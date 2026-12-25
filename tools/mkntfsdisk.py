@@ -194,8 +194,11 @@ def main():
                 bad = next(i for i in range(len(want)) if i >= len(got) or got[i] != want[i])
                 f.close()
                 os.remove(tmp)
-                sys.exit(f"mkntfsdisk: the disk image's copy of the volume differs at byte {at + bad} - "
-                         f"not written; run again, and if it repeats, suspect this machine's memory or disk")
+                w, g = want[bad], (got[bad] if bad < len(got) else None)
+                bits = "" if g is None else f", bits {w ^ g:#04x} differ"
+                sys.exit(f"mkntfsdisk: the disk image's copy of the volume differs at byte {at + bad} "
+                         f"(volume {w:#04x}, copy {g if g is None else hex(g)}{bits}) - not written; "
+                         f"run again, and if it repeats, suspect this machine's memory or disk")
             at += len(want)
     os.replace(tmp, OUT)
     print(f"  ntfs disk     {OUT} ({total * BLOCK // MIB} MiB)")

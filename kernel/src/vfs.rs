@@ -724,6 +724,24 @@ pub fn mount_all() -> usize {
 }
 
 /// What is mounted, as labels, for anything that wants to say so.
+/// Mounts a USB disk that arrived after `mount_all` (see `usb::rescan`),
+/// leaving every volume already mounted as it is. Returns how many.
+pub fn mount_new_sticks() -> usize {
+    let count = crate::usb::STACK.lock().len();
+    let mut n = 0;
+    for i in 0..count {
+        if MOUNTS.lock().iter().any(|m| m.disk == Disk::Stick(i)) {
+            continue;
+        }
+        if let Some(Some(fs)) = with_disk(Disk::Stick(i), |b| Fat::mount(b)) {
+            crate::serial_println!("  mounted {} - a usb disk that arrived after the scan", fs.label);
+            crate::thread::hold(&MOUNTS).push(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs });
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn volumes() -> Vec<(String, bool)> {
     MOUNTS
         .lock()

@@ -760,6 +760,89 @@ pub struct Stack {
     pub mouse: Option<Mouse>,
     pub disk: Option<Storage>,
     pub devices: Vec<(u8, Info)>,
+    /// Ports `rescan` has tried and how often: a device that will not
+    /// describe itself is asked a few times, not reset forever.
+    pub tried: Vec<(u8, u8)>,
+}
+
+/// How many times `rescan` asks a port that will not enumerate.
+const RESCAN_TRIES: u8 = 3;
+
+impl Stack {
+    /// Every port with something on it that the scan never described:
+    /// reset, addressed, described and claimed as the scan would have.
+    /// Returns how many devices came up.
+    fn rescan(
+        &mut self,
+        index: usize,
+        mapper: &mut impl Mapper<Size4KiB>,
+        frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
+    ) -> usize {
+        let mut up = 0;
+        for port in self.c.connected() {
+            if self.devices.iter().any(|(p, _)| *p == port) {
+                continue;
+            }
+            let tries = match self.tried.iter().position(|(p, _)| *p == port) {
+                Some(i) => i,
+                None => {
+                    self.tried.push((port, 0));
+                    self.tried.len() - 1
+                }
+            };
+            if self.tried[tries].1 >= RESCAN_TRIES {
+                continue;
+            }
+            self.tried[tries].1 += 1;
+            if !self.c.reset_port(port) {
+                continue;
+            }
+            let addressed = match self.c.address_device(port, mapper, frames) {
+                Some(d) => Some(d),
+                None if self.c.force_reset_port(port) => self.c.address_device(port, mapper, frames),
+                None => None,
+            };
+            let Some(mut dev) = addressed else { continue };
+            let Some(info) = enumerate(&mut self.c, &mut dev) else { continue };
+            crate::serial_println!("  usb: controller {} port {} came up after the scan: {:04x}:{:04x} {} {}",
+                                   index, port, info.vendor, info.product, info.what(), info.name);
+            let (as_keyboard, as_mouse, as_disk) = (info.keyboard(), info.mouse(), info.storage());
+            self.devices.push((port, info));
+            up += 1;
+            if let (Some(f), true) = (as_keyboard, self.kbd.is_none()) {
+                self.kbd = Keyboard::attach(&mut self.c, dev, f, mapper, frames);
+            } else if let (Some(f), true) = (as_mouse, self.mouse.is_none()) {
+                self.mouse = Mouse::attach(&mut self.c, dev, f, mapper, frames);
+            } else if let (Some(f), true) = (as_disk, self.disk.is_none()) {
+                self.disk = Storage::attach(&mut self.c, dev, f, mapper, frames);
+                if let Some(d) = self.disk.as_ref() {
+                    crate::serial_println!("  usb: disk {}  {} blocks of {} bytes", d.name(), d.blocks, d.block_size);
+                }
+            }
+        }
+        up
+    }
+}
+
+/// Looks again at every controller's ports, for what the boot's one look
+/// missed: a USB 3 link that finished training after it, a stick put back
+/// in, a keyboard plugged in late. `scan` ran once at boot and nothing
+/// looked again, so a stick that connected a moment too late was never
+/// mounted and the boot stopped at a bare prompt - twice on the laptop
+/// (2026-12-24), where waiting longer for training had been tried first
+/// and was not enough.
+///
+/// Returns how many devices came up. A port that will not describe
+/// itself is tried `RESCAN_TRIES` times and then left alone.
+pub fn rescan() -> usize {
+    let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+    let mut frames = crate::memory::GlobalFrames;
+    let mut stacks = crate::thread::hold(&STACK);
+    let mut up = 0;
+    for (i, st) in stacks.iter_mut().enumerate() {
+        up += st.rescan(i, &mut mapper, &mut frames);
+    }
+    up
 }
 
 /// Every controller that came up. There is more than one on a laptop

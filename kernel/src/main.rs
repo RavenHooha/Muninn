@@ -528,7 +528,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if let Some(d) = disk.take() {
         nvme::install(d);
     }
-    let mounted = vfs::mount_all();
+    let mounted = vfs::mount_all() + ports_again();
     println!("");
     println!("  ---- volumes ----");
     if mounted == 0 {
@@ -1366,7 +1366,7 @@ fn usb_bringup(
                 None => println!("    no FAT32 volume we can mount on it."),
             }
         }
-        stacks.push(usb::Stack { c, kbd, mouse, disk, devices });
+        stacks.push(usb::Stack { c, kbd, mouse, disk, devices, tried: alloc::vec::Vec::new() });
     }
 
     check::record("xhci controller", any_up,
@@ -1390,6 +1390,36 @@ fn usb_bringup(
     }
 
     *usb::STACK.lock() = stacks;
+}
+
+/// The ports looked at a second time, as the autorun and `usb rescan` do:
+/// what came up after the boot's scan is claimed, and nothing that was
+/// already up is disturbed - no device lost, no claimed keyboard, mouse or
+/// disk let go. Returns how many volumes that mounted.
+fn ports_again() -> usize {
+    let census = || {
+        let held = usb::STACK.lock();
+        let devices: usize = held.iter().map(|s| s.devices.len()).sum();
+        let claimed: usize = held.iter()
+            .map(|s| s.kbd.is_some() as usize + s.mouse.is_some() as usize + s.disk.is_some() as usize)
+            .sum();
+        (devices, claimed)
+    };
+    let before = census();
+    let up = usb::rescan();
+    let mounted = vfs::mount_new_sticks();
+    let after = census();
+    let right = after.0 >= before.0 && after.1 >= before.1 && after.0 == before.0 + up;
+    if up > 0 {
+        println!("  a second look at the ports: {} device(s) came up late, {} volume(s) mounted", up, mounted);
+    }
+    check::record("the ports looked at again", right,
+                  match (right, up) {
+                      (true, 0) => "nothing new, and everything already up left as it was",
+                      (true, _) => "what came up late was claimed, and nothing already up disturbed",
+                      _ => "a second look lost or doubled a device",
+                  });
+    mounted
 }
 
 /// What is actually plugged in.

@@ -224,6 +224,29 @@ impl Shell {
     ///
     /// Returns whether the shell should stop rather than open a prompt.
     fn autorun(&mut self, table: &[Command], ctx: &mut Ctx) -> bool {
+        // The stick is where AUTORUN.TXT lives. If the boot's look at the
+        // ports missed it - a USB 3 link still training, a stick put back
+        // in - it is looked for again, for a while, before giving up on
+        // the autorun: a bare prompt with nothing saved is the worst way
+        // a boot can end.
+        if !crate::vfs::volumes().iter().any(|(_, internal)| !internal) {
+            crate::println!("  no usb disk mounted yet - watching the ports for up to {} s", STICK_WAIT_MS / 1000);
+            let began = crate::time::cycles();
+            loop {
+                crate::usb::rescan();
+                if crate::vfs::mount_new_sticks() > 0 {
+                    break;
+                }
+                if crate::time::ms_since(began) >= STICK_WAIT_MS {
+                    crate::println!("  no usb disk came - `usb rescan` looks again by hand");
+                    break;
+                }
+                let pause = crate::time::cycles();
+                while crate::time::ms_since(pause) < 100 {
+                    crate::thread::yield_now();
+                }
+            }
+        }
         let Some(bytes) = crate::vfs::read("AUTORUN.TXT") else {
             return false;
         };
@@ -283,6 +306,9 @@ impl Shell {
         false
     }
 }
+
+/// How long the autorun waits for a USB disk the boot's scan missed.
+const STICK_WAIT_MS: u64 = 10_000;
 
 /// Whether an autorun line begins with `offline`, and the rest of it.
 /// `offline` may come before or after a `limit`.

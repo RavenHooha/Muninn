@@ -1454,7 +1454,9 @@ fn link_state(portsc: u32) -> u32 {
 /// detected (xHCI 1.2, table 5-27: PLS 7, Polling).
 const PLS_POLLING: u32 = 7;
 
-/// How much longer than the settle a training link is waited for: the
-/// Polling timeout (360 ms) and some room past it, since a link may go
-/// round once more before it lands.
-const POLLING_WAIT_MS: u64 = 800;
+/// How much longer than the settle a training link is waited for: with
+/// the settle, past the Polling timeout (360 ms). Not longer - some ports
+/// on the laptop sit in Polling with nothing on them, and every boot paid
+/// for them - because a device that trains later still comes up:
+/// `usb::rescan` looks again, and the autorun waits for a late stick.
+const POLLING_WAIT_MS: u64 = 300;

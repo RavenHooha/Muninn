@@ -3587,3 +3587,17 @@ writing, and drew nothing. The host's own wait - SET_REFERENCE on the 3D
 subchannel, NVK's pre-Hopper host WFI - follows it now. Every copy after a
 draw had the same race; the texture and storage tests passed because their
 copies were far enough behind.
+
+## 2026-12-24: a symptom fixed where the gap was in plain sight
+
+The laptop booted twice to a bare prompt with the stick unmounted: a USB 3
+link that finished training after the kernel's one look at the ports. The
+kernel looks at USB once, at boot, and never again - and that was seen and
+written down the first time ("a hot-plug gap worth fixing later") and then
+not fixed. What was fixed instead was the timing of that one look: wait
+longer for a link in Polling. One more boot showed it was not enough, and
+that a few ports sit in Polling with nothing on them, so every boot paid
+the wait as well. A missed stick ends the boot with nothing saved, which is
+the worst way one can end - a gap with that cost is not a later. Now the
+ports are looked at again (`usb::rescan`), a late stick is mounted
+(`vfs::mount_new_sticks`), and the autorun waits for one before it gives up.

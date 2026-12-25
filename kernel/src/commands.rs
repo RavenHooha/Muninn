@@ -26,7 +26,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "uptime", help: "how long since boot", run: uptime },
     Command { name: "write", help: "write <NAME.EXT> <text> - make a file", run: write_cmd },
     Command { name: "report", help: "write the verdict to VERDICT.TXT", run: report },
-    Command { name: "usb", help: "the usb bus, port by port", run: usb },
+    Command { name: "usb", help: "usb [rescan] - the usb bus, port by port; rescan looks again and mounts a late stick", run: usb },
     Command { name: "input", help: "every bus a keyboard can be on", run: input },
     Command { name: "verdict", help: "write VERDICT.TXT to the stick again", run: verdict },
     Command { name: "keys", help: "dump raw keyboard reports for 10 seconds", run: keys },
@@ -1243,7 +1243,15 @@ fn put(_: &mut Ctx, name: &str, data: &[u8]) {
 /// Printed from the live controller rather than from what boot found, so
 /// a device unplugged since then shows as a port that has gone quiet
 /// instead of as a device that is still there.
-fn usb(_: &[&str], _ctx: &mut Ctx) {
+fn usb(args: &[&str], _ctx: &mut Ctx) {
+    // `usb rescan`: the ports looked at again, and any USB disk that has
+    // come up since mounted - for a stick plugged in at the prompt.
+    if args.first() == Some(&"rescan") {
+        let up = crate::usb::rescan();
+        let mounted = crate::vfs::mount_new_sticks();
+        crate::println!("  {} device(s) came up, {} volume(s) mounted", up, mounted);
+        return;
+    }
     let Some(mut held) = crate::usb::STACK.try_lock() else {
         crate::serial_println!("  the usb stack is busy.");
         return;
