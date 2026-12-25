@@ -19,6 +19,9 @@ name it is known by on the volume.
 
 PROGRAMS = [
     ("nettest", "x86_64-pc-windows-msvc", "nettest.exe", "NETTEST.EXE"),
+    # HTTPS the way the game does it: TLS in the program, crypt32
+    # deciding whom to believe (userland/httpstest).
+    ("httpstest", "x86_64-pc-windows-msvc", "httpstest.exe", "HTTPSTEST.EXE"),
     ("regtest", "x86_64-pc-windows-msvc", "regtest.exe", "REGTEST.EXE"),
     # A Windows binary built by a toolchain that has never heard of this
     # kernel.

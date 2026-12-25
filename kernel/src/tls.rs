@@ -458,8 +458,42 @@ fn server_share(body: &[u8]) -> Option<[u8; 32]> {
     None
 }
 
-/// Opens a connection and gets through the handshake.
+/// Opens a connection and gets through the handshake, believing the
+/// server only if its chain verifies against `roots.rs`.
 pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Session> {
+    connect_checked(host, address, port, ms, &|chain: &[Vec<u8>], host: &str| {
+        let verdict = crate::x509::verify_chain(chain, host, crate::clock::now());
+        if verdict != crate::x509::Verdict::Trusted {
+            crate::serial_println!("  refusing {}: {}", host, verdict.text());
+            return false;
+        }
+        if let Some(leaf) = crate::x509::parse(&chain[0]) {
+            crate::serial_println!(
+                "  {} has a chain to a root: {} certificates, valid to {}",
+                host,
+                chain.len(),
+                crate::clock::text(leaf.not_after)
+            );
+        }
+        true
+    })
+}
+
+/// The same, with the decision about the server's certificates made by
+/// `trusted` - given the chain as sent, leaf first, and the host name.
+/// HTTPSTEST runs this file in a Windows program with crypt32 making
+/// that decision, the way Unity's TLS asks crypt32; the kernel makes it
+/// with x509.rs. Everything else - that the server holds the key in its
+/// certificate, the Finished messages, the records - is checked here
+/// either way, and the decision is taken before anything of ours is
+/// sent under the handshake keys.
+pub fn connect_checked(
+    host: &str,
+    address: [u8; 4],
+    port: u16,
+    ms: u64,
+    trusted: &dyn Fn(&[Vec<u8>], &str) -> bool,
+) -> Option<Session> {
     if !crate::random::trustworthy() {
         crate::serial_println!("  no hardware random generator - refusing to make a key");
         return None;
@@ -639,9 +673,7 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
 
     // Who are we talking to. This happens before our own Finished goes
     // out, so nothing is sent to a server that has not been identified.
-    let verdict = crate::x509::verify_chain(&chain, host, crate::clock::now());
-    if verdict != crate::x509::Verdict::Trusted {
-        crate::serial_println!("  refusing {}: {}", host, verdict.text());
+    if chain.is_empty() || !trusted(&chain, host) {
         session.alert(2, 42); // fatal, bad_certificate
         session.close();
         return None;
@@ -661,15 +693,6 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
         session.close();
         return None;
     }
-    if let Some(leaf) = crate::x509::parse(&chain[0]) {
-        crate::serial_println!(
-            "  {} is who it says: {} certificates to a root, valid to {}",
-            host,
-            chain.len(),
-            crate::clock::text(leaf.not_after)
-        );
-    }
-
     // Our own Finished, which proves we saw the same handshake.
     let mut finished_key = [0u8; 32];
     crate::crypto::expand_label(&client_hs, "finished", &[], &mut finished_key);

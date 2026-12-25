@@ -418,7 +418,7 @@ struct ChainBox {
 }
 
 unsafe fn chain_box(public: *const c_void) -> Option<&'static ChainBox> {
-    if public.is_null() {
+    if !store::plausible(public) {
         return None;
     }
     let b = public as *const ChainBox;

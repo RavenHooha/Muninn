@@ -180,9 +180,19 @@ pub fn new_context(cert: Cert) -> *mut Ctx {
     raw
 }
 
+/// Whether a handle could be one of ours at all: past the first 64 KiB,
+/// which nothing is allocated in, and aligned as every allocation here
+/// is. A number like 0x1234 handed in as a handle is refused here rather
+/// than read. (A pointer to freed memory or someone else's object cannot
+/// be told apart this way; Windows does not try either.)
+pub fn plausible(p: *const c_void) -> bool {
+    let a = p as usize;
+    a >= 0x10000 && a % 8 == 0 && a < 0x0000_8000_0000_0000
+}
+
 /// A context pointer a caller handed in, if it is one of ours.
 pub unsafe fn context(public: *const c_void) -> Option<&'static Ctx> {
-    if public.is_null() {
+    if !plausible(public) {
         return None;
     }
     let ctx = public as *const Ctx;
@@ -234,7 +244,7 @@ pub fn new_store(read_only: bool) -> *mut Store {
 }
 
 pub unsafe fn store(handle: *mut c_void) -> Option<&'static Store> {
-    if handle.is_null() {
+    if !plausible(handle) {
         return None;
     }
     let s = handle as *const Store;

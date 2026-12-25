@@ -163,6 +163,20 @@ fn main() {
             _ => Vec::new(),
         };
 
+        // The HTTPS servers HTTPSTEST talks to, on the host's loopback,
+        // which the guest reaches as 10.0.2.2. Stopped when the emulator
+        // stops; they stop by themselves after an hour regardless.
+        let mut servers = Command::new(python())
+            .arg(root.join("tools/tlstest/serve.py"))
+            .current_dir(&root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+        if servers.is_none() {
+            println!("note: the HTTPS test servers would not start - those checks will be absent");
+        }
+
         let mut child = Command::new(&qemu)
             .args(&monitor_args)
             .args(["-cpu", &cpu])
@@ -217,6 +231,10 @@ fn main() {
             }
         }
         let status = child.wait().expect("qemu did not exit cleanly");
+        if let Some(s) = servers.as_mut() {
+            s.kill().ok();
+            s.wait().ok();
+        }
         println!("log:        {}", path.display());
         exit(status.code().unwrap_or(0));
     }
@@ -267,6 +285,12 @@ fn build_programs(root: &Path) {
     step(
         "kernel32 shim",
         Command::new(python()).arg(root.join("tools/mkshim.py")).current_dir(root),
+    );
+    // The test certificates and root-store hive, before the programs:
+    // HTTPSTEST carries the certificates, and the disk image the hive.
+    step(
+        "test certificates",
+        Command::new(python()).arg(root.join("tools/tlstest/mkpki.py")).current_dir(root),
     );
     step(
         "hello program",
@@ -346,6 +370,7 @@ fn build_programs(root: &Path) {
         ("vktexel.exe", "userland/vktexel"),
         ("vksync.exe", "userland/vksync"),
         ("nettest.exe", "userland/nettest"),
+        ("httpstest.exe", "userland/httpstest"),
         ("regtest.exe", "userland/regtest"),
         ("faulter.exe", "userland/faulter"),
         ("imptest.exe", "userland/imptest"),
@@ -536,6 +561,7 @@ fn report_artifacts(root: &Path) {
         ("VKTEXEL.EXE", root.join("userland/vktexel/target/x86_64-pc-windows-msvc/release/vktexel.exe")),
         ("VKSYNC.EXE", root.join("userland/vksync/target/x86_64-pc-windows-msvc/release/vksync.exe")),
         ("NETTEST.EXE", root.join("userland/nettest/target/x86_64-pc-windows-msvc/release/nettest.exe")),
+        ("HTTPSTEST.EXE", root.join("userland/httpstest/target/x86_64-pc-windows-msvc/release/httpstest.exe")),
         ("REGTEST.EXE", root.join("userland/regtest/target/x86_64-pc-windows-msvc/release/regtest.exe")),
         ("FAULTER.EXE", root.join("userland/faulter/target/x86_64-pc-windows-msvc/release/faulter.exe")),
         ("IMPTEST.EXE", root.join("userland/imptest/target/x86_64-pc-windows-msvc/release/imptest.exe")),
