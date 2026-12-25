@@ -125,12 +125,32 @@ fn run(dir: &Path) -> Vec<(String, Result<usize, String>)> {
             None => compile_specialized(&w, &any_binding, &[]),
         });
         out.push((name, match r {
-            Ok(Ok(c)) => Ok(c.code.len() / 4),
+            Ok(Ok(c)) => match highest_written(&c.code) {
+                Some(r) if c.registers < r as u32 + 3 => Err(format!(
+                    "writes R{r} under a register count of {} - the card would stop it, register out of range", c.registers)),
+                _ => Ok(c.code.len() / 4),
+            },
             Ok(Err(e)) => Err(e),
             Err(_) => Err("PANIC".into()),
         }));
     }
     out
+}
+
+/// The highest register the code writes: each instruction's destination
+/// field (bits 23:16), RZ aside, skipping what has no register there -
+/// control flow, barriers, stores and reductions, whose bits there are
+/// other fields or nothing. On Volta and later the SM stops a warp that
+/// touches a register past its count less the two it keeps.
+fn highest_written(code: &[u32]) -> Option<u8> {
+    code.chunks(4).filter_map(|w| {
+        let opcode = w[0] & 0xfff;
+        let dst = ((w[0] >> 16) & 0xff) as u8;
+        let no_destination = matches!(opcode,
+            0x947 | 0x94d | 0x945 | 0x941 | 0x942 | 0x355 | 0x918 | 0x992 | 0x98f | 0xb1d
+            | 0x385 | 0x386 | 0x387 | 0x388 | 0x98e);
+        (!no_destination && dst != 255).then_some(dst)
+    }).max()
 }
 
 fn report(results: &[(String, Result<usize, String>)]) -> usize {

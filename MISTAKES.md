@@ -3831,3 +3831,23 @@ into a register) and its tests stand either way; GPUSAFE step 9 runs that
 exact LOP3 at a known place on the next boot and will say whether the
 card refuses it - and if the game still faults, the kernel's log will now
 name the instruction.
+
+## 2026-12-25: graphics shaders' register count left out the two the hardware keeps
+
+On Volta and later every thread loses two registers to its program
+counter, so the count given to the card is the highest register used
+plus one plus two. NAK adds the two for every stage (hw_reserved_gprs);
+we added them for compute only, and gave vertex, geometry and pixel
+shaders highest + 1 with a floor of 24. Every shader the card ran stayed
+at R21 or below, inside the floor's slack, until M&M's first to reach
+R23: sixteen SMs stopped with "register out of range" and the channel
+was lost. The rule now lives in one function for all stages, the
+allocator never hands out R253/R254, and the corpus test checks every
+shader's count against the registers its code writes - a check that
+fails under the old rule. Same shape as the LOP3 entry: a hardware rule
+the reference compiler states was applied in one place and not the
+other.
+
+The PC capture from 12-24 did its job on its first boot: GPUSAFE's
+step 9 shows the card refusing the LOP3 form (so that fix was right),
+and the game's fault came back as one instruction at one address.

@@ -4851,6 +4851,23 @@ impl Lower<'_> {
     }
 }
 
+/// The highest register a thread may use: R252. Above it are the
+/// two the hardware keeps and RZ.
+pub const HIGHEST_REGISTER: u8 = 252;
+
+/// The registers a thread needs, for SET_PIPELINE_REGISTER_COUNT or a
+/// QMD, when R0 to `highest` are used: those, plus the two Volta and
+/// later keep for each thread's program counter - NAK's
+/// hw_reserved_gprs, for every stage. A count without them lets the
+/// top two registers fall outside the thread's allocation, and the SM
+/// stops the warp there with "register out of range" - which is how
+/// M&M's first shader to reach R23 under a count of 24 ended. At least
+/// 24, as before.
+pub fn register_count(highest: u8) -> u32 {
+    debug_assert!(highest <= HIGHEST_REGISTER);
+    (highest as u32 + 3).max(24)
+}
+
 /// Where a pixel shader's outputs go, from the keys it writes (4 *
 /// location + component, FRAG_DEPTH_KEY): each written target's first
 /// register, packed in target order (index by location), and the depth's
@@ -6659,8 +6676,13 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
             }
         }
     }
+    // R253 and R254 are never handed out: with the two registers the
+    // hardware reserves, a thread using them would need a count past
+    // 255, which the count's field cannot say (register_count).
+    let mut used = [false; 255];
+    used[HIGHEST_REGISTER as usize + 1..].fill(true);
     let mut a = Alloc {
-        reg: BTreeMap::new(), used: [false; 255], last_use, out: Vec::new(), highest: 0,
+        reg: BTreeMap::new(), used, last_use, out: Vec::new(), highest: 0,
         freed: BTreeSet::new(), early, preg: BTreeMap::new(), pused: [false; 7],
     };
     a.run(&l.ir)?;
@@ -6732,14 +6754,12 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         }
         Stage::Compute => {}
     }
-    // A compute shader's register count is the QMD's: NAK's, with the
-    // two the hardware reserves on SM70 and later.
     let compute = (stage == Stage::Compute).then(|| ComputeInfo {
         local_size: m.local_size,
         shared_bytes: l.shared_bytes,
         barriers: l.barrier,
     });
-    let registers = if stage == Stage::Compute { (a.highest as u32 + 3).max(24) } else { (a.highest as u32 + 1).max(24) };
+    let registers = register_count(a.highest);
     Ok(Compiled {
         stage,
         header: if stage == Stage::Compute { [0; 32] } else { h.words },
