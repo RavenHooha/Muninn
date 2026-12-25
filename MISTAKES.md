@@ -3601,3 +3601,46 @@ the wait as well. A missed stick ends the boot with nothing saved, which is
 the worst way one can end - a gap with that cost is not a later. Now the
 ports are looked at again (`usb::rescan`), a late stick is mounted
 (`vfs::mount_new_sticks`), and the autorun waits for one before it gives up.
+
+## 2026-12-24: a layer nobody wrote, a viewport nobody programmed, and gl_PerVertex read by position
+
+Monsters & Memories died in DXVK's own meta pipeline: a vertex shader
+writing gl_Layer, which the compiler refused, while the driver reported
+geometryShader (DXVK requires it) over a compiler that refused every
+geometry shader, and maxFramebufferLayers 1 while "layered rendering -
+the first layer is drawn" was the whole of layered rendering. Building
+the real thing (the layer and viewport index written at 0x64 and 0x68,
+every layer of a pass bound and cleared, SET_RT_LAYER from the shader,
+geometry shaders with ISBERD, OUT and their program header) turned up
+three things already wrong and one of mine, the last two found by the
+independent review, not by my tests:
+
+- **Attribute stores ignored alignment.** Output words were merged into
+  one store up to the next 16-byte boundary from wherever the run began,
+  so the layer at 0x64 beside the viewport index and point size would
+  have been one three-word store from an address that is not 16-aligned.
+  NAK stores four (or three) only from a 16-byte boundary, two from an
+  8-byte one, else one. Nothing had stored below the position before.
+- **gl_PerVertex was read by member number.** A member with no BuiltIn
+  decoration was taken as the BuiltIn its index named, so member 0 of
+  any block was the position - a geometry shader's `in VS_OUT { vec4
+  color; } gs_in[]` would have read every vertex's position as its
+  colour. Now a member must say which built-in it is, and a block of
+  the shader's own varyings is refused by name.
+- **An access chain's second index into gl_Position was dropped.**
+  `gl_Position.y = -gl_Position.y` is one chain with two indices; the
+  compiler took the whole position, and negated and stored all four
+  words. Vertex shaders have had this since the first; the geometry
+  stage inherited it.
+- **Mine: shaderOutputViewportIndex reported over one viewport.** The
+  compiler writes the viewport index, but only the first viewport and
+  scissor are ever programmed, so an index of 1 would have drawn with
+  state nobody set. It is the morning's capabilities mistake for the
+  fourth time today: a feature is reported when what it promises works,
+  not when its first half does. It is not reported until viewports past
+  the first are.
+
+And a test of mine that did not test: the check for the gl_Position.y
+fix passed on the unfixed compiler too, because it only looked for the
+negation, not for the other three words left alone. Each new test of a
+fix is now run against the code before the fix, and must fail there.

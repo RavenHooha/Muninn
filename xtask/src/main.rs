@@ -345,6 +345,7 @@ fn build_programs(root: &Path) {
         ("vktex.exe", "userland/vktex"),
         ("vktexel.exe", "userland/vktexel"),
         ("vksync.exe", "userland/vksync"),
+        ("vklayer.exe", "userland/vklayer"),
         ("nettest.exe", "userland/nettest"),
         ("regtest.exe", "userland/regtest"),
         ("faulter.exe", "userland/faulter"),

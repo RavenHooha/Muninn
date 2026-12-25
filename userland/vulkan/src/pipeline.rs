@@ -46,8 +46,16 @@ pub unsafe extern "system" fn vkCreateShaderModule(
 /// A module's SPIR-V compiled against a pipeline layout, with the
 /// stage's specialization constants: the code and its register count,
 /// or why not.
-fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<(Vec<u8>, u32), vk::Result> {
-    compile_full(module, layout, spec, false).map(|(code, registers, _)| (code, registers))
+/// A graphics stage's compile: its code, its registers, and whether it
+/// writes the layer.
+struct Stage {
+    code: Vec<u8>,
+    registers: u32,
+    writes_layer: bool,
+}
+
+fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<Stage, vk::Result> {
+    compile_full(module, layout, spec, false).map(|(code, registers, _, writes_layer)| Stage { code, registers, writes_layer })
 }
 
 /// Shaders compiled so far: each one's dump number.
@@ -99,7 +107,7 @@ pub const COMPUTE_SLOTS: usize = 8;
 /// constant buffers are the QMD's eight: uniform buffers past slot 7
 /// are refused.
 fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool)
-                -> Result<(Vec<u8>, u32, Option<shader::ComputeInfo>), vk::Result> {
+                -> Result<(Vec<u8>, u32, Option<shader::ComputeInfo>, bool), vk::Result> {
     let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
         match kind {
             shader::Kind::Texture => {
@@ -141,7 +149,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
                  c.stage, c.code.len() / 4, c.registers);
             let bytes = c.bytes();
             dump(n, module, layout, spec, &bytes);
-            return Ok((bytes, c.registers, c.compute));
+            return Ok((bytes, c.registers, c.compute, c.writes_layer));
         }
         Err(why) => why,
     };
@@ -149,7 +157,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     match KNOWN.iter().find(|k| k.0 == bytes.as_slice() && spec.is_empty()) {
         Some(&(_, code, registers)) => {
             log!("vulkan: the compiler refused a shader ({why}); using NVK's capture of it");
-            Ok((code.to_vec(), registers, None))
+            Ok((code.to_vec(), registers, None, false))
         }
         None => {
             log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
@@ -247,6 +255,12 @@ pub unsafe extern "system" fn vkDestroyPipelineLayout(_d: vk::Device, l: vk::Pip
 /// says so (None).
 pub struct Pipeline {
     pub vs: (u64, u32, u32),
+    /// The geometry shader, if the pipeline has one.
+    pub gs: Option<(u64, u32, u32)>,
+    /// The last stage before the rasterizer (the geometry shader, or
+    /// else the vertex shader) writes the layer: SET_RT_LAYER takes it
+    /// from the shader.
+    pub writes_layer: bool,
     /// The vertex shader reads a draw parameter (InstanceIndex, the
     /// base vertex or instance, the draw index): each draw writes them.
     pub draw_params: bool,
@@ -422,6 +436,10 @@ fn topology(t: vk::PrimitiveTopology) -> Option<(u32, u32)> {
         vk::PrimitiveTopology::TRIANGLE_LIST => draw::TOPOLOGY_TRIANGLES,
         vk::PrimitiveTopology::TRIANGLE_STRIP => draw::TOPOLOGY_TRIANGLE_STRIP,
         vk::PrimitiveTopology::TRIANGLE_FAN => draw::TOPOLOGY_TRIANGLE_FAN,
+        vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY => draw::TOPOLOGY_LINES_ADJACENCY,
+        vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY => draw::TOPOLOGY_LINE_STRIP_ADJACENCY,
+        vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY => draw::TOPOLOGY_TRIANGLES_ADJACENCY,
+        vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY => draw::TOPOLOGY_TRIANGLE_STRIP_ADJACENCY,
         _ => return None,
     })
 }
@@ -589,13 +607,17 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     };
     let mut vs = None;
     let mut fs = None;
+    let mut gs = None;
+    let (mut vs_layer, mut gs_layer) = (false, false);
     let mut draw_params = false;
     let mut early_z = false;
     for s in 0..info.stage_count as usize {
         let stage = unsafe { &*info.p_stages.add(s) };
-        if stage.stage != vk::ShaderStageFlags::VERTEX && stage.stage != vk::ShaderStageFlags::FRAGMENT {
-            log!("vulkan: a pipeline with a {:#x} stage - vertex and fragment shaders are \
-                  drawn here yet", stage.stage.as_raw());
+        if ![vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::FRAGMENT]
+            .contains(&stage.stage)
+        {
+            log!("vulkan: a pipeline with a {:#x} stage - vertex, geometry and fragment shaders are \
+                  drawn here, tessellation not yet", stage.stage.as_raw());
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         }
         let Some(module) = stage_module(stage) else {
@@ -603,13 +625,17 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
             return Err(vk::Result::ERROR_INVALID_SHADER_NV);
         };
         let spec = specialization(unsafe { stage.p_specialization_info.as_ref() });
-        let (code, registers) = compile(&module, layout, &spec)?;
-        let Some(va) = dev.place_code(&code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
-        log!("vulkan: stage {:#x}'s code ({} bytes) at {:#x}", stage.stage.as_raw(), code.len(), va);
-        let shader = (va, registers, shaders::prefetch(code.len()));
+        let c = compile(&module, layout, &spec)?;
+        let Some(va) = dev.place_code(&c.code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
+        log!("vulkan: stage {:#x}'s code ({} bytes) at {:#x}", stage.stage.as_raw(), c.code.len(), va);
+        let shader = (va, c.registers, shaders::prefetch(c.code.len()));
         if stage.stage == vk::ShaderStageFlags::VERTEX {
             draw_params = reads_draw_params(&module.spirv);
+            vs_layer = c.writes_layer;
             vs = Some(shader);
+        } else if stage.stage == vk::ShaderStageFlags::GEOMETRY {
+            gs_layer = c.writes_layer;
+            gs = Some(shader);
         } else {
             early_z = early_fragment_tests(&module.spirv);
             fs = Some(shader);
@@ -684,7 +710,10 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     };
     let (depth, depth_dynamic) = depth_stencil(info, &dynamic);
     let (clamp, clip) = clamp_and_clip(info);
-    Ok(Pipeline { vs, draw_params, fs, bindings, attributes, topology, restart, early_z, color, viewport, scissor, cull,
+    // The layer comes from the last stage before the rasterizer: with a
+    // geometry shader, a layer the vertex shader writes is its input.
+    let writes_layer = if gs.is_some() { gs_layer } else { vs_layer };
+    Ok(Pipeline { vs, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, color, viewport, scissor, cull,
                   depth, depth_dynamic, clamp, clip })
 }
 
@@ -745,7 +774,7 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);
     };
     let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
-    let (code, registers, compute) = compile_full(&module, layout, &spec, true)?;
+    let (code, registers, compute, _) = compile_full(&module, layout, &spec, true)?;
     let Some(info) = compute else {
         log!("vulkan: a compute pipeline whose shader is not a compute shader");
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);

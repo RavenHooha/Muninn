@@ -681,7 +681,7 @@ mod tests {
                 target_format: GR_FORMAT_A8R8G8B8, target_memory: GR_LAYOUT_PITCH, zeta: None,
                 depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x10_0003_0000, streams: &streams,
                 attributes, vs_va: 0x10_0004_0000, vs_registers: 16, vs_prefetch: 0, fs_va: 0x10_0004_1000,
-                fs_registers: 8, fs_prefetch: 0, topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
+                fs_registers: 8, fs_prefetch: 0, gs: None, layer_from_shader: false, target_layers: (1, 0), topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                 first_vertex: 7, vertex_count: 36, instances: (5, 3), index, restart: false, early_z: false,
                 cull: None, front_face: FRONT_FACE_CCW, semaphore_va: 0x10_0005_0000, payload: 0, textures: None,
             };

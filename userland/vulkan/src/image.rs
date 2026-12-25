@@ -453,6 +453,9 @@ pub struct ImageView {
     /// image, its first slice: where an attachment of it is drawn.
     pub level: u32,
     pub layer: u32,
+    /// How many layers (or slices) from `layer` it has: as many as a
+    /// layered pass drawing into it may draw into.
+    pub layers: u32,
 }
 
 /// A view's component mapping applied over its format's own sources:
@@ -652,7 +655,8 @@ pub unsafe extern "system" fn vkCreateImageView(
         }
     }
     unsafe {
-        *out = handle(ImageView { image, tic, storage, device: dev, format: info.format, level, layer });
+        *out = handle(ImageView { image, tic, storage, device: dev, format: info.format, level, layer,
+                                  layers: layers.max(1) });
     }
     vk::Result::SUCCESS
 }

@@ -118,6 +118,14 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.max_vertex_input_attribute_offset = 2047;
     l.max_vertex_input_binding_stride = 2048;
     l.max_vertex_output_components = 128;
+    // Geometry shaders (shader's `compile`, GS lowering): NVK's limits,
+    // which the compiler checks - invocations and output vertices - and
+    // the attribute space the header's maps cover.
+    l.max_geometry_shader_invocations = shader::compile::MAX_GEOMETRY_INVOCATIONS;
+    l.max_geometry_input_components = 128;
+    l.max_geometry_output_components = 128;
+    l.max_geometry_output_vertices = shader::compile::MAX_GEOMETRY_VERTICES;
+    l.max_geometry_total_output_components = 1024;
     l.max_fragment_input_components = 128;
     l.max_fragment_output_attachments = 1;
     // Storage buffers, storage images and texel buffers a pixel shader
@@ -154,7 +162,10 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.sub_pixel_interpolation_offset_bits = 4;
     l.max_framebuffer_width = 16384;
     l.max_framebuffer_height = 16384;
-    l.max_framebuffer_layers = 1;
+    // A layered pass binds its colour and depth targets with a third
+    // dimension of up to the image's layers (`cmd::pass_targets`); NVK
+    // reports 2048, as many as an image may have here.
+    l.max_framebuffer_layers = 2048;
     l.framebuffer_color_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
@@ -356,7 +367,10 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// - dualSrcBlend, independentBlend: no blending; a pipeline that blends
 ///   says so.
 /// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
-/// - geometryShader, tessellationShader: such a pipeline is refused.
+/// - tessellationShader: such a pipeline is refused. geometryShader is
+///   done (`pipeline`, the compiler's GS lowering) but for vertex streams
+///   past 0, which need transform feedback, and clip and cull distances
+///   in gl_PerVertex, which the compiler refuses by name.
 /// - multiViewport: viewports and scissors past the first are refused
 ///   with a line in the log.
 /// - shaderClipDistance, shaderCullDistance, shaderImageGatherExtended,
@@ -459,6 +473,16 @@ unsafe fn fill_features(mut next: *mut vk::BaseOutStructure<'_>) {
                     timeline_semaphore: t,
                     buffer_device_address: t,
                     vulkan_memory_model: t,
+                    // The layer written by a vertex shader (compiled to
+                    // RT_ARRAY_INDEX, the draw's SET_RT_LAYER taking it
+                    // from the shader, `cmd::pass_targets` binding every
+                    // layer). shaderOutputViewportIndex is not reported:
+                    // the compiler writes VIEWPORT_INDEX, but only the
+                    // first viewport and scissor are programmed (see
+                    // multiViewport), so an index past 0 would draw with
+                    // state nobody set. DXVK takes it as optional.
+                    shader_output_viewport_index: vk::FALSE,
+                    shader_output_layer: t,
                     ..Default::default()
                 }),
                 S::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => fill(next, vk::PhysicalDeviceVulkan13Features {

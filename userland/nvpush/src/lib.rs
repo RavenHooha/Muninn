@@ -655,6 +655,16 @@ pub mod gpfifo {
         /// The bind groups the reference driver assigns.
         pub const VERTEX_BINDING: u32 = 0;
         pub const PIXEL_BINDING: u32 = 4;
+        /// The geometry stage: SET_PIPELINE_SHADER type 4 at slot 4 (NVK
+        /// maps index to type), bind group 3 (nvk_pipeline_bind_group).
+        pub const GEOMETRY_SLOT: u32 = 4;
+        pub const GEOMETRY_BINDING: u32 = 3;
+        /// `SET_RT_LAYER`: V (15:0), and CONTROL (16) - 0 V selects the
+        /// layer, 1 the last stage before the rasterizer does
+        /// (GEOMETRY_SHADER_SELECTS_LAYER, which NVK sets when that
+        /// stage writes the layer, a vertex shader included).
+        pub const SET_RT_LAYER: u32 = 0x15cc;
+        pub const RT_LAYER_FROM_SHADER: u32 = 1 << 16;
         /// `SET_PRIMITIVE_TOPOLOGY` - V_TRIANGLELIST is 4.
         pub const SET_PRIMITIVE_TOPOLOGY: u32 = 0x1970;
         pub const TRIANGLELIST: u32 = 4;
@@ -1166,6 +1176,16 @@ t.blend.emit(&mut m);
             pub fs_va: u64,
             pub fs_registers: u32,
             pub fs_prefetch: u32,
+            /// The geometry shader, if there is one: where its code is,
+            /// its registers, its prefetch.
+            pub gs: Option<(u64, u32, u32)>,
+            /// The last stage before the rasterizer writes the layer:
+            /// SET_RT_LAYER takes it from the shader.
+            pub layer_from_shader: bool,
+            /// The colour target's SET_COLOR_TARGET_THIRD_DIMENSION and
+            /// ARRAY_PITCH in bytes (`depth::Targets`): a layered pass's
+            /// layer count and layer stride; one and zero for one layer.
+            pub target_layers: (u32, u32),
             /// SET_PRIMITIVE_TOPOLOGY's value and SET_DRAW_CONTROL_A's
             /// topology field, which number the same shapes differently.
             pub topology: u32,
@@ -1365,6 +1385,13 @@ t.blend.emit(&mut m);
         pub const TOPOLOGY_TRIANGLES: (u32, u32) = (4, 4);
         pub const TOPOLOGY_TRIANGLE_STRIP: (u32, u32) = (5, 5);
         pub const TOPOLOGY_TRIANGLE_FAN: (u32, u32) = (6, 6);
+        /// The adjacency shapes, a geometry shader's inputs: the same
+        /// numbers in both (cl9097.h's LINELIST_ADJCY 0xa ..
+        /// TRIANGLESTRIP_ADJCY 0xd, BEGIN_OP likewise).
+        pub const TOPOLOGY_LINES_ADJACENCY: (u32, u32) = (0xa, 0xa);
+        pub const TOPOLOGY_LINE_STRIP_ADJACENCY: (u32, u32) = (0xb, 0xb);
+        pub const TOPOLOGY_TRIANGLES_ADJACENCY: (u32, u32) = (0xc, 0xc);
+        pub const TOPOLOGY_TRIANGLE_STRIP_ADJACENCY: (u32, u32) = (0xd, 0xd);
         /// SET_DRAW_CONTROL_A's INSTANCE_ITERATE, bit 9.
         pub const INSTANCE_ITERATE: u32 = 1 << 9;
         /// SET_VERTEX_STREAM_A_FORMAT's ENABLE, bit 12, beside the
@@ -1400,6 +1427,9 @@ t.blend.emit(&mut m);
                 fs_va: t.fs_va,
                 fs_registers: t.fs_registers,
                 fs_prefetch: t.fs_prefetch,
+                gs: None,
+                layer_from_shader: false,
+                target_layers: (1, 0),
                 topology: TRIANGLELIST,
                 draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                 first_vertex: 0,
@@ -1414,6 +1444,16 @@ t.blend.emit(&mut m);
                 payload: t.payload,
                 textures: None,
             }, false, true)
+        }
+
+        /// The bind groups a draw's constant buffers go to: the vertex
+        /// and pixel stages', and the geometry stage's when it has one.
+        pub fn bind_groups(geometry: bool) -> &'static [u32] {
+            if geometry {
+                &[VERTEX_BINDING, GEOMETRY_BINDING, PIXEL_BINDING]
+            } else {
+                &[VERTEX_BINDING, PIXEL_BINDING]
+            }
         }
 
         /// The state a draw call sets beyond the pipeline's: the vertex
@@ -1442,6 +1482,7 @@ t.blend.emit(&mut m);
             };
             m(SET_DA_PRIMITIVE_RESTART, &[t.restart as u32, all_ones]);
             m(SET_API_MANDATED_EARLY_Z, &[t.early_z as u32]);
+            m(SET_RT_LAYER, &[if t.layer_from_shader { RT_LAYER_FROM_SHADER } else { 0 }]);
             m(OGL_SET_CULL, &[t.cull.is_some() as u32, t.front_face, t.cull.unwrap_or(CULL_BACK)]);
             if let Some([x, y, sw, sh]) = t.scissor {
                 m(SET_SCISSOR_ENABLE,
@@ -1529,9 +1570,10 @@ t.blend.emit(&mut m);
                     .chain(x.sets.iter().enumerate().map(|(s, b)| (1 + s as u32, b)))
                     .chain(x.buffers.iter().enumerate()
                         .map(|(k, b)| (BUFFER_SLOT + k as u32, b)));
+                let groups = bind_groups(t.gs.is_some());
                 for k in 0..BUFFERS as u32 {
                     if x.null_buffers & (1 << k) != 0 {
-                        for group in [VERTEX_BINDING, PIXEL_BINDING] {
+                        for group in groups {
                             m(BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
                               &[(BUFFER_SLOT + k) << 4]);
                         }
@@ -1543,7 +1585,7 @@ t.blend.emit(&mut m);
                     }
                     m(SET_CONSTANT_BUFFER_SELECTOR_A,
                       &[*bytes, (*va >> 32) as u32, *va as u32]);
-                    for group in [VERTEX_BINDING, PIXEL_BINDING] {
+                    for group in groups {
                         m(BIND_GROUP_CONSTANT_BUFFER + group * BIND_GROUP_STRIDE,
                           &[1 | (slot << 4)]);
                     }
@@ -1556,7 +1598,7 @@ t.blend.emit(&mut m);
               &[t.width << 16, t.height << 16]);
             // The colour target and the zeta target, the same words the
             // shadow's target group sends.
-            super::super::depth::Targets::new(t.target, t.target_format, t.target_memory, t.zeta).emit(&mut m);
+            super::super::depth::Targets::of_draw(t).emit(&mut m);
 
             // ---- the viewport ----------------------------------------
             let [vx, vy, vw, vh, near, far] = t.viewport;
@@ -1587,6 +1629,16 @@ t.blend.emit(&mut m);
                   &[1 | (slot << 4)]);
                 m(PIPELINE_REGISTER_COUNT_AT + slot * PIPELINE_STRIDE,
                   &[registers, binding,
+                    (va >> 32) as u32 & 0xff, va as u32, prefetch]);
+            }
+            // A geometry shader: its slot enabled after the three were
+            // turned off above, so a draw without one sends what it
+            // always did.
+            if let Some((va, registers, prefetch)) = t.gs {
+                m(SET_PIPELINE_SHADER + GEOMETRY_SLOT * PIPELINE_STRIDE,
+                  &[1 | (GEOMETRY_SLOT << 4)]);
+                m(PIPELINE_REGISTER_COUNT_AT + GEOMETRY_SLOT * PIPELINE_STRIDE,
+                  &[registers, GEOMETRY_BINDING,
                     (va >> 32) as u32 & 0xff, va as u32, prefetch]);
             }
 
@@ -1767,7 +1819,7 @@ t.blend.emit(&mut m);
                     depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x20_0000_0d00,
                     streams: &[Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
                     attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
-                    fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
+                    fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1, gs: None, layer_from_shader: false, target_layers: (1, 0),
                     topology: TRIANGLELIST, draw_topology: DRAW_CONTROL_TRIANGLES & 0xf,
                     first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None,
                     restart: false, early_z: false, cull: None, front_face: FRONT_FACE_CCW,
@@ -1779,6 +1831,8 @@ t.blend.emit(&mut m);
                     header(SET_GLOBAL_BASE_VERTEX_INDEX, 2, GR_SUBCHANNEL), 0, 0,
                     header(SET_DA_PRIMITIVE_RESTART, 2, GR_SUBCHANNEL), 0, u32::MAX,
                     header(SET_API_MANDATED_EARLY_Z, 1, GR_SUBCHANNEL), 0,
+                    // The layer from V (zero), not the shader.
+                    header(SET_RT_LAYER, 1, GR_SUBCHANNEL), 0,
                     header(OGL_SET_CULL, 3, GR_SUBCHANNEL), 0, FRONT_FACE_CCW, CULL_BACK,
                 ];
                 want.extend(crate::depth::words(|m| crate::depth::Depth::OFF.emit(m)));
@@ -1805,7 +1859,7 @@ t.blend.emit(&mut m);
                     zeta: None, depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
                     zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
                     vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
-                    fs_prefetch: 1, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
+                    fs_prefetch: 1, gs: None, layer_from_shader: false, target_layers: (1, 0), topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
                     vertex_count: 0, instances: (3, 2),
                     index: Some(Index { va: 0x12_3456_7800, bytes: 600, size: INDEX_SIZE_TWO_BYTES,
                                         first: 5, count: 30, base_vertex: -4 }),

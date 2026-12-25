@@ -43,6 +43,11 @@ pub struct Compiled {
     pub code: Vec<u32>,
     pub registers: u32,
     pub compute: Option<ComputeInfo>,
+    /// A vertex or geometry shader writes the layer (RT_ARRAY_INDEX):
+    /// as the last stage before the rasterizer, the draw takes the
+    /// layer from it (SET_RT_LAYER's GEOMETRY_SHADER_SELECTS_LAYER, as
+    /// NVK sets it from NAK's writes_layer).
+    pub writes_layer: bool,
 }
 
 /// A compute shader's facts for the QMD: the workgroup size, the bytes
@@ -79,8 +84,10 @@ enum Val {
 
 #[derive(Clone, Debug)]
 enum Ir {
-    /// Load attribute words from `addr` into consecutive values.
-    Ald { dst: Vec<V>, addr: u16 },
+    /// Load attribute words from `addr` into consecutive values - of
+    /// the vertex whose handle `vtx` holds (a geometry shader's input
+    /// vertex, from ISBERD), or the shader's own.
+    Ald { dst: Vec<V>, addr: u16, vtx: Option<V> },
     Ipa { dst: V, addr: u16, freq: Freq },
     /// A special function (reciprocal, square root, exp2, ...).
     MuFu { dst: V, op: MuFu, src: Val },
@@ -140,8 +147,17 @@ enum Ir {
     /// A parallel copy into values defined in several places (phis,
     /// variables): every source read before any destination written.
     Copy { moves: Vec<(V, Val)> },
-    /// Store words to consecutive attributes from `addr`.
-    Ast { addr: u16, vals: Vec<Val> },
+    /// Store words to consecutive attributes from `addr` - of the
+    /// output vertex whose handle `vtx` holds (a geometry shader's), or
+    /// the shader's own.
+    Ast { addr: u16, vals: Vec<Val>, vtx: Option<V> },
+    /// A geometry shader's OUT: the vertex stored at `handle` emitted
+    /// (or, with `cut`, the strip ended); `dst` the next vertex's handle.
+    Emit { dst: V, handle: V, cut: bool },
+    /// The geometry shader's last OUT, at its end.
+    OutFinal { handle: V },
+    /// ISBERD: input vertex `src`'s handle.
+    Isberd { dst: V, src: V },
     /// The pixel shader's outputs, in the registers the header names.
     Out { vals: Vec<(u8, Val)> },
     /// A texture instruction (`op`) into the components `mask` names,
@@ -279,6 +295,26 @@ const POSITION: u16 = 0x70;
 const POSITION_W: u16 = 0x7c;
 /// The vertex id system value's attribute address (NAK_ATTR_VERTEX_ID).
 const VERTEX_ID: u16 = 0x2fc;
+/// The primitive id, layer and viewport index attributes
+/// (NAK_ATTR_PRIMITIVE_ID, NAK_ATTR_RT_ARRAY_INDEX, NAK_ATTR_VIEWPORT_INDEX).
+const PRIMITIVE_ID: u16 = 0x60;
+const LAYER: u16 = 0x64;
+const VIEWPORT_INDEX: u16 = 0x68;
+const POINT_SIZE: u16 = 0x6c;
+/// SPIR-V's BuiltIn numbers for them.
+const BUILTIN_PRIMITIVE_ID: u32 = 7;
+const BUILTIN_INVOCATION_ID: u32 = 8;
+const BUILTIN_LAYER: u32 = 9;
+const BUILTIN_VIEWPORT_INDEX: u32 = 10;
+
+/// The attribute of one of those built-ins.
+fn system_attr(builtin: u32) -> u16 {
+    match builtin {
+        BUILTIN_PRIMITIVE_ID => PRIMITIVE_ID,
+        BUILTIN_LAYER => LAYER,
+        _ => VIEWPORT_INDEX,
+    }
+}
 /// The instance id system value's attribute address (NAK_ATTR_INSTANCE_ID).
 const INSTANCE_ID: u16 = 0x2f8;
 /// The constant buffer the driver writes each draw's parameters to
@@ -296,6 +332,17 @@ enum Place {
     DrawParam { offset: u16, instance: bool },
     Output { addr: u16, comps: u32 },
     PerVertex,
+    /// A geometry shader's per-vertex input, before a vertex is chosen:
+    /// `len` vertices of `comps` words from `addr`, or with `block` an
+    /// array of gl_PerVertex blocks (that struct type), whose member
+    /// picks the attribute.
+    VertexArray { addr: u16, comps: u32, len: u32, block: Option<Id> },
+    /// The same, one vertex's block, before its member is chosen.
+    VertexBlock { vertex: Val, block: Id },
+    /// One input vertex's attribute words.
+    VertexIn { vertex: Val, addr: u16, comps: u32 },
+    /// A geometry shader's invocation number (gl_InvocationID).
+    Invocation,
     Local(Id),
     /// Part of a local variable: the words from `at` of the variable's
     /// value, a value of type `ty` (a vector component, a matrix column).
@@ -399,6 +446,18 @@ struct Lower<'a> {
     shared: BTreeMap<Id, u32>,
     shared_bytes: u32,
     barrier: bool,
+    /// Output words a store writes (attribute addresses), for the
+    /// header.
+    stored: BTreeSet<u16>,
+    /// A geometry shader: the variable holding the current output
+    /// vertex's handle, the value where this primitive's input vertices
+    /// start in the input-side buffer, and every output word the shader
+    /// stores anywhere (found by a first pass) - each EmitVertex stores
+    /// all of them, a word stored only later in the code (round a loop)
+    /// included.
+    gs_handle: V,
+    gs_vbase: V,
+    emit_keys: Vec<u16>,
 }
 
 impl Lower<'_> {
@@ -499,6 +558,9 @@ impl Lower<'_> {
                 Place::Part { set, binding, dim: piece, index: None }
             });
         }
+        if storage == spirv::STORAGE_INPUT && self.stage == Stage::Geometry {
+            return self.geometry_input(pointee, d);
+        }
         if let Some(Type::Struct { .. }) = self.m.types.get(&pointee) {
             return Ok(Place::PerVertex);
         }
@@ -507,6 +569,27 @@ impl Lower<'_> {
         match (storage, d.builtin, d.location) {
             (spirv::STORAGE_OUTPUT, Some(spirv::BUILTIN_POSITION), _) => {
                 Ok(Place::Output { addr: POSITION, comps: 4 })
+            }
+            // The layer and viewport a primitive goes to, written by the
+            // last stage before the rasterizer: RT_ARRAY_INDEX (0x64) and
+            // VIEWPORT_INDEX (0x68), as NAK maps VARYING_SLOT_LAYER and
+            // VARYING_SLOT_VIEWPORT; and a geometry shader's primitive id
+            // (0x60). Each one integer word.
+            (spirv::STORAGE_OUTPUT, Some(b @ (BUILTIN_LAYER | BUILTIN_VIEWPORT_INDEX)), _)
+                if matches!(self.stage, Stage::Vertex | Stage::Geometry) =>
+            {
+                Ok(Place::Output { addr: system_attr(b), comps: 1 })
+            }
+            (spirv::STORAGE_OUTPUT, Some(BUILTIN_PRIMITIVE_ID), _) if self.stage == Stage::Geometry => {
+                Ok(Place::Output { addr: PRIMITIVE_ID, comps: 1 })
+            }
+            // The same three read by a pixel shader: flat (constant)
+            // reads of the same attributes, as NAK's load_fs_input does
+            // for load_layer_id and load_primitive_id.
+            (spirv::STORAGE_INPUT, Some(b @ (BUILTIN_LAYER | BUILTIN_VIEWPORT_INDEX | BUILTIN_PRIMITIVE_ID)), _)
+                if self.stage == Stage::Fragment =>
+            {
+                Ok(Place::Input { addr: system_attr(b), comps: 1, flat: true, linear: false })
             }
             // The vertex's index: the vertex ID attribute (NAK:
             // load_vertex_id at 0x2fc), which counts from
@@ -541,8 +624,181 @@ impl Lower<'_> {
         }
     }
 
+    /// A geometry shader's input variable: its primitive id or
+    /// invocation, or an array with one element per input vertex - of
+    /// gl_PerVertex blocks, of the position, or of a located attribute.
+    fn geometry_input(&self, pointee: Id, d: spirv::Decor) -> Result<Place, String> {
+        match d.builtin {
+            Some(BUILTIN_PRIMITIVE_ID) => return Ok(Place::Input { addr: PRIMITIVE_ID, comps: 1, flat: false, linear: false }),
+            Some(BUILTIN_INVOCATION_ID) => return Ok(Place::Invocation),
+            _ => {}
+        }
+        let Some(Type::Array { element, length }) = self.m.types.get(&pointee).cloned() else {
+            return Err("a geometry shader input that is not an array of vertices".into());
+        };
+        let len = *self.m.constants.get(&length).ok_or("a geometry shader input array of no constant length")?;
+        if let Some(Type::Struct { .. }) = self.m.types.get(&element) {
+            return Ok(Place::VertexArray { addr: 0, comps: 0, len, block: Some(element) });
+        }
+        let comps = self.m.components(element)
+            .filter(|_| matches!(self.m.types.get(&element), Some(Type::Vector { .. } | Type::Int { .. } | Type::Float { .. })))
+            .ok_or("a geometry shader input of vertices that are not scalars or vectors (arrays, matrices)")?;
+        match (d.builtin, d.location) {
+            (Some(spirv::BUILTIN_POSITION), _) => Ok(Place::VertexArray { addr: POSITION, comps: 4, len, block: None }),
+            (Some(b), _) => Err(format!("a geometry shader's per-vertex input built-in {b} is not read yet")),
+            (None, Some(loc)) => Ok(Place::VertexArray {
+                addr: GENERIC + (loc as u16) * 16 + (d.component.unwrap_or(0) as u16) * 4, comps, len, block: None,
+            }),
+            (None, None) => Err("a geometry shader input with no location".into()),
+        }
+    }
+
+    /// A member of a gl_PerVertex block, by its BuiltIn decoration:
+    /// Position at 0x70, PointSize at 0x6c. Clip and cull distances are
+    /// refused by name, and so is a member with no BuiltIn - a block of
+    /// the shader's own varyings (`out VS_OUT { vec4 c; }`), whose
+    /// members sit at its Location, not at a built-in's attribute.
+    fn per_vertex_member(&self, block: Id, member: u32) -> Result<(u16, u32), String> {
+        let Some(builtin) = self.m.member_decor.get(&(block, member)).and_then(|d| d.builtin) else {
+            return Err("an interface block of the shader's own varyings (members with no BuiltIn) is not carried yet".into());
+        };
+        match builtin {
+            spirv::BUILTIN_POSITION => Ok((POSITION, 4)),
+            spirv::BUILTIN_POINT_SIZE => Ok((POINT_SIZE, 1)),
+            b => Err(format!("gl_PerVertex member built-in {b} (clip or cull distance) is not carried yet")),
+        }
+    }
+
+    /// An access chain from one of a geometry shader's per-vertex
+    /// inputs: the vertex first (any value), then a block member and a
+    /// component (constants).
+    fn vertex_chain(&self, base: Place, ids: &[Id]) -> Result<Place, String> {
+        let mut p = base;
+        for id in ids {
+            let v = self.get(*id)?;
+            let [v] = v[..] else { return Err("an index that is not one value".into()) };
+            let constant = match v { Val::Imm(k) => Some(k), _ => None };
+            p = match p {
+                Place::VertexArray { addr, comps, block: None, .. } => Place::VertexIn { vertex: v, addr, comps },
+                Place::VertexArray { block: Some(block), .. } => Place::VertexBlock { vertex: v, block },
+                Place::VertexBlock { vertex, block } => {
+                    let k = constant.ok_or("a dynamic index into gl_PerVertex")?;
+                    let (addr, comps) = self.per_vertex_member(block, k)?;
+                    Place::VertexIn { vertex, addr, comps }
+                }
+                Place::VertexIn { vertex, addr, comps } => {
+                    let k = constant.ok_or("a dynamic component index into a geometry shader input")?;
+                    if k >= comps {
+                        return Err("a component past a geometry shader input's end".into());
+                    }
+                    Place::VertexIn { vertex, addr: addr + 4 * k as u16, comps: 1 }
+                }
+                _ => return Err("an access chain into a geometry shader input not carried yet".into()),
+            };
+        }
+        Ok(p)
+    }
+
+    /// Input vertex `vertex`'s handle: ISBERD at where this primitive's
+    /// vertices start plus the vertex (NAK's nak_nir_lower_vtg_io:
+    /// INVOCATION_INFO's byte 0 times its byte 2, plus the index).
+    fn vertex_handle(&mut self, vertex: Val) -> V {
+        let idx = self.value();
+        self.ir.push(Ir::IMad { dst: idx, a: Val::V(self.gs_vbase), b: Val::Imm(1), c: vertex });
+        let h = self.value();
+        self.ir.push(Ir::Isberd { dst: h, src: idx });
+        h
+    }
+
+    /// The start of a geometry shader: the input-side buffer index of
+    /// this primitive's vertices, and the first output vertex's handle,
+    /// zero (NAK's nak_nir_lower_gs_intrinsics starts its handle at 0).
+    fn geometry_prologue(&mut self) {
+        let info = self.value();
+        self.ir.push(Ir::S2R { dst: info, sr: crate::encode::sr::INVOCATION_INFO });
+        let lo = self.value();
+        self.ir.push(Ir::Lop3 { dst: lo, a: info, b: Val::Imm(0xff), c: Val::Imm(0), lut: 0xc0 });
+        let shifted = self.value();
+        self.ir.push(Ir::Shf { dst: shifted, x: info, by: 16, right: true, signed: false });
+        let hi = self.value();
+        self.ir.push(Ir::Lop3 { dst: hi, a: shifted, b: Val::Imm(0xff), c: Val::Imm(0), lut: 0xc0 });
+        self.gs_vbase = self.value();
+        self.ir.push(Ir::IMad { dst: self.gs_vbase, a: Val::V(lo), b: Val::V(hi), c: Val::Imm(0) });
+        self.gs_handle = self.value();
+        self.ir.push(Ir::Copy { moves: vec![(self.gs_handle, Val::Imm(0))] });
+    }
+
+    /// EmitVertex (or, with `cut`, EndPrimitive): every output word the
+    /// shader stores stored at the current output vertex, then OUT -
+    /// which gives the next vertex's handle. A word not yet written has
+    /// no value to store (its value is undefined in SPIR-V, and after an
+    /// emit every output is): with control flow its variable is stored,
+    /// which some path may have written; without, it is left out.
+    fn emit(&mut self, cut: bool) -> Result<(), String> {
+        if self.stage != Stage::Geometry {
+            return Err("EmitVertex or EndPrimitive outside a geometry shader".into());
+        }
+        if !cut {
+            let mut keys: BTreeSet<u16> = BTreeSet::new();
+            for k in self.emit_keys.iter().chain(self.outputs.keys()) {
+                keys.insert(*k);
+            }
+            let mut words: Vec<(u16, Val)> = Vec::new();
+            for k in keys {
+                let v = if self.has_cf {
+                    self.load(Place::Output { addr: k, comps: 1 })?[0]
+                } else {
+                    match self.outputs.get(&k) {
+                        Some(v) => *v,
+                        None => continue,
+                    }
+                };
+                let v = self.plain(v);
+                words.push((k, v));
+            }
+            let handle = self.gs_handle;
+            for (addr, vals) in store_runs(&words) {
+                self.ir.push(Ir::Ast { addr, vals, vtx: Some(handle) });
+            }
+        }
+        let next = self.value();
+        self.ir.push(Ir::Emit { dst: next, handle: self.gs_handle, cut });
+        self.ir.push(Ir::Copy { moves: vec![(self.gs_handle, Val::V(next))] });
+        Ok(())
+    }
+
     fn load(&mut self, place: Place) -> Result<Vec<Val>, String> {
         match place {
+            Place::VertexIn { vertex, addr, comps } => {
+                let h = self.vertex_handle(vertex);
+                let dst: Vec<V> = (0..comps).map(|_| self.value()).collect();
+                for c in 0..comps as u16 {
+                    self.inputs.insert(addr + 4 * c, PixelImap::Unused);
+                }
+                // As NAK splits them: a vector load from an aligned word.
+                let mut at = 0usize;
+                while at < dst.len() {
+                    let a = addr + 4 * at as u16;
+                    let most = if a & 0xf == 0 { 4 } else if a & 0x7 == 0 { 2 } else { 1 };
+                    let n = most.min(dst.len() - at);
+                    self.ir.push(Ir::Ald { dst: dst[at..at + n].to_vec(), addr: a, vtx: Some(h) });
+                    at += n;
+                }
+                Ok(dst.into_iter().map(Val::V).collect())
+            }
+            // The whole array: every vertex's words in turn.
+            Place::VertexArray { addr, comps, len, block: None } => {
+                let mut out = Vec::new();
+                for k in 0..len {
+                    out.extend(self.load(Place::VertexIn { vertex: Val::Imm(k), addr, comps })?);
+                }
+                Ok(out)
+            }
+            Place::Invocation => {
+                let d = self.value();
+                self.ir.push(Ir::S2R { dst: d, sr: crate::encode::sr::INVOCATION_ID });
+                Ok(vec![Val::V(d)])
+            }
             Place::DrawParam { offset, instance } => {
                 let word = self.value();
                 self.ir.push(Ir::Ldc { dst: vec![word], cb: DRAW_PARAMS_CB, offset, mem: Mem::B32, index: None });
@@ -551,7 +807,7 @@ impl Lower<'_> {
                 }
                 self.inputs.insert(INSTANCE_ID, PixelImap::Unused);
                 let id = self.value();
-                self.ir.push(Ir::Ald { dst: vec![id], addr: INSTANCE_ID });
+                self.ir.push(Ir::Ald { dst: vec![id], addr: INSTANCE_ID, vtx: None });
                 let d = self.value();
                 self.ir.push(Ir::IMad { dst: d, a: Val::V(id), b: Val::Imm(1), c: Val::V(word) });
                 Ok(vec![Val::V(d)])
@@ -562,7 +818,18 @@ impl Lower<'_> {
                     for c in 0..comps as u16 {
                         self.inputs.insert(addr + 4 * c, PixelImap::Unused);
                     }
-                    self.ir.push(Ir::Ald { dst: dst.clone(), addr });
+                    self.ir.push(Ir::Ald { dst: dst.clone(), addr, vtx: None });
+                    Ok(dst.into_iter().map(Val::V).collect())
+                }
+                // A geometry shader's per-primitive input (its primitive
+                // id): the attribute of no vertex, as NAK's ald with
+                // vertex zero.
+                Stage::Geometry => {
+                    let dst: Vec<V> = (0..comps).map(|_| self.value()).collect();
+                    for c in 0..comps as u16 {
+                        self.inputs.insert(addr + 4 * c, PixelImap::Unused);
+                    }
+                    self.ir.push(Ir::Ald { dst: dst.clone(), addr, vtx: None });
                     Ok(dst.into_iter().map(Val::V).collect())
                 }
                 Stage::Fragment => {
@@ -689,6 +956,7 @@ impl Lower<'_> {
             Place::Output { addr, comps } => {
                 for (c, v) in vals.into_iter().take(comps as usize).enumerate() {
                     let key = self.output_key(addr, c as u16);
+                    self.stored.insert(addr + 4 * c as u16);
                     // With branches, which store reached the end depends
                     // on the path: the word is a variable each store
                     // writes.
@@ -797,9 +1065,14 @@ impl Lower<'_> {
 
     /// Where an output word is kept: by attribute address (vertex) or,
     /// for a pixel output, register 4 * location + component.
+    /// Whether the shader writes the output word at `addr`.
+    fn output_written(&self, addr: u16) -> bool {
+        self.stored.contains(&addr)
+    }
+
     fn output_key(&self, addr: u16, c: u16) -> u16 {
         match self.stage {
-            Stage::Vertex => addr + 4 * c,
+            Stage::Vertex | Stage::Geometry => addr + 4 * c,
             Stage::Fragment => (addr - GENERIC) / 4 + c,
             Stage::Compute => addr + 4 * c,
         }
@@ -1402,6 +1675,11 @@ impl Lower<'_> {
                         self.places.insert(w[2], p);
                         return Ok(());
                     }
+                    if let Place::VertexArray { .. } | Place::VertexBlock { .. } | Place::VertexIn { .. } = base {
+                        let p = self.vertex_chain(base, &w[4..])?;
+                        self.places.insert(w[2], p);
+                        return Ok(());
+                    }
                     if let Place::PartArray { set, binding, dim } = base {
                         if w.len() != 5 {
                             return Err("an access chain into an array of arrays of descriptors".into());
@@ -1446,10 +1724,25 @@ impl Lower<'_> {
                         return Ok(());
                     }
                     let p = match base {
-                        Place::PerVertex => match (index(4), self.stage) {
-                            (Some(0), Stage::Vertex) => Place::Output { addr: POSITION, comps: 4 },
-                            _ => return Err("a gl_PerVertex member other than Position".into()),
-                        },
+                        // The output block: its member by BuiltIn decoration.
+                        Place::PerVertex => {
+                            let (Some(k), Stage::Vertex | Stage::Geometry) = (index(4), self.stage) else {
+                                return Err("a gl_PerVertex output indexed dynamically, or outside a vertex or geometry shader".into());
+                            };
+                            let ptr = self.m.variables.get(&w[3]).map(|v| v.0)
+                                .ok_or("a gl_PerVertex that is not a variable")?;
+                            let block = self.m.pointee(ptr).ok_or("a gl_PerVertex that is not a pointer")?;
+                            if self.per_vertex_member(block, k)?.0 != POSITION {
+                                return Err("a gl_PerVertex output member other than Position (point size, clip or cull distance)".into());
+                            }
+                            // The position whole, or one component of it
+                            // (gl_Position.y = ...: a second index).
+                            match (w.len(), w.get(5).and_then(|id| self.m.constants.get(id).copied())) {
+                                (5, _) => Place::Output { addr: POSITION, comps: 4 },
+                                (6, Some(c)) if c < 4 => Place::Output { addr: POSITION + 4 * c as u16, comps: 1 },
+                                _ => return Err("an access chain into gl_Position past one constant component".into()),
+                            }
+                        }
                         Place::Output { addr, .. } if w.len() == 5 => match index(4) {
                             Some(i) => Place::Output { addr: addr + 4 * i as u16, comps: 1 },
                             None => return Err("a dynamic index".into()),
@@ -1581,6 +1874,17 @@ impl Lower<'_> {
                 // OpCopyLogical (400): the same words under a type laid out
                 // the same way - a copy of the value, like OpCopyObject.
                 op::COPY_OBJECT | 400 => self.alias(w[2], w[3])?,
+                // OpEmitVertex, OpEndPrimitive, and their stream forms -
+                // stream 0 alone: other streams feed transform feedback,
+                // which this driver does not have (geometryStreams is not
+                // reported).
+                218 | 219 => self.emit(inst.opcode == 219)?,
+                220 | 221 => {
+                    if self.m.constants.get(&w[1]).copied() != Some(0) {
+                        return Err("a geometry shader vertex stream other than 0 (transform feedback is not done)".into());
+                    }
+                    self.emit(inst.opcode == 221)?
+                }
                 op::DEMOTE => {
                     if self.stage != Stage::Fragment {
                         return Err("demote outside a pixel shader".into());
@@ -2202,6 +2506,9 @@ impl Lower<'_> {
     fn run(&mut self) -> Result<(), String> {
         let body = self.m.body.clone();
         self.has_cf = self.any_control_flow(&body, 0)?;
+        if self.stage == Stage::Geometry {
+            self.geometry_prologue();
+        }
         if !self.has_cf {
             for i in body.iter().filter(|x| x.opcode != op::LABEL) {
                 self.inst(i)?;
@@ -3536,20 +3843,15 @@ impl Lower<'_> {
         match self.stage {
             Stage::Vertex => {
                 let words: Vec<(u16, Val)> = self.outputs.iter().map(|(a, v)| (*a, *v)).collect();
-                let mut i = 0;
-                while i < words.len() {
-                    let start = words[i].0;
-                    let mut vals = vec![words[i].1];
-                    let mut j = i + 1;
-                    while j < words.len() && words[j].0 == start + 4 * vals.len() as u16
-                        && (words[j].0 & 0xf) != 0 && vals.len() < 4
-                    {
-                        vals.push(words[j].1);
-                        j += 1;
-                    }
-                    self.ir.push(Ir::Ast { addr: start, vals });
-                    i = j;
+                for (addr, vals) in store_runs(&words) {
+                    self.ir.push(Ir::Ast { addr, vals, vtx: None });
                 }
+            }
+            // Every vertex was stored as it was emitted; what is left is
+            // the last OUT.
+            Stage::Geometry => {
+                let handle = self.gs_handle;
+                self.ir.push(Ir::OutFinal { handle });
             }
             Stage::Fragment => {
                 let vals = self.outputs.iter().map(|(r, v)| (*r as u8, *v)).collect();
@@ -3558,6 +3860,31 @@ impl Lower<'_> {
             Stage::Compute => {}
         }
     }
+}
+
+/// Output words (by attribute address, in order) as the attribute stores
+/// that write them: consecutive words in one store, as wide as the first
+/// one's alignment allows - four (or three) from a 16-byte boundary, two
+/// from an 8-byte one, else one - and never across a 16-byte boundary.
+/// NAK's nak_nir_lower_vtg_io splits them the same way; a wider store
+/// from an unaligned address (a layer at 0x64 beside the viewport index
+/// and point size) is not one the hardware takes.
+fn store_runs(words: &[(u16, Val)]) -> Vec<(u16, Vec<Val>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let start = words[i].0;
+        let most = if start & 0xf == 0 { 4 } else if start & 0x7 == 0 { 2 } else { 1 };
+        let mut vals = vec![words[i].1];
+        let mut j = i + 1;
+        while j < words.len() && words[j].0 == start + 4 * vals.len() as u16 && vals.len() < most {
+            vals.push(words[j].1);
+            j += 1;
+        }
+        out.push((start, vals));
+        i = j;
+    }
+    out
 }
 
 /// The id an instruction in a function body defines, if any: its
@@ -3619,7 +3946,10 @@ fn uses(ir: &Ir) -> Vec<V> {
         Val::Imm(_) => None,
     }).collect::<Vec<_>>();
     match ir {
-        Ir::Ald { .. } | Ir::Ipa { .. } => vec![],
+        Ir::Ald { vtx, .. } => vtx.iter().copied().collect(),
+        Ir::Ipa { .. } => vec![],
+        Ir::Emit { handle, .. } | Ir::OutFinal { handle } => vec![*handle],
+        Ir::Isberd { src, .. } => vec![*src],
         Ir::MuFu { src, .. } | Ir::Mov { src, .. } => vals(&[*src]),
         Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } | Ir::FMnMx { a, b, .. } => vals(&[*a, *b]),
         Ir::FFma { a, b, c, .. } => vals(&[*a, *b, *c]),
@@ -3640,7 +3970,11 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(vals(&[*b]));
             v
         }
-        Ir::Ast { vals: vs, .. } => vals(vs),
+        Ir::Ast { vals: vs, vtx, .. } => {
+            let mut v = vals(vs);
+            v.extend(vtx.iter().copied());
+            v
+        }
         Ir::Out { vals: vs } => vals(&vs.iter().map(|x| x.1).collect::<Vec<_>>()),
         Ir::Tex { src0, src1, .. } => {
             let mut v = vals(src0);
@@ -3712,6 +4046,8 @@ fn defs(ir: &Ir) -> Vec<V> {
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
         | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. } => vec![*dst],
+        Ir::Emit { dst, .. } | Ir::Isberd { dst, .. } => vec![*dst],
+        Ir::OutFinal { .. } => vec![],
         Ir::Ldc { dst, .. } => dst.clone(),
         Ir::Tex { dst, .. } => dst.clone(),
         Ir::SetP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. } | Ir::PLop3 { dst, .. } => vec![*dst],
@@ -3860,6 +4196,8 @@ fn drop_dead(ir: &mut Vec<Ir>) {
             Ir::Copy { moves } => !moves.is_empty(),
             Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
             | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => true,
+            // A geometry shader's emits and its last OUT.
+            Ir::Emit { .. } | Ir::OutFinal { .. } => true,
             // Memory writes and barriers do something whether or not
             // their result is read.
             Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
@@ -3880,8 +4218,11 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Val::Imm(_) => {}
     };
     match ir {
-        Ir::Ald { .. } | Ir::Ipa { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. }
+        Ir::Ald { vtx, .. } => { if let Some(x) = vtx { *x = f(*x) } }
+        Ir::Ipa { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. }
         | Ir::BClear { .. } | Ir::Nop => {}
+        Ir::Emit { handle, .. } | Ir::OutFinal { handle } => *handle = f(*handle),
+        Ir::Isberd { src, .. } => *src = f(*src),
         Ir::MuFu { src, .. } | Ir::Mov { src, .. } => val(src),
         Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } | Ir::FMnMx { a, b, .. } | Ir::SetP { a, b, .. }
         | Ir::IMnMx { a, b, .. } => { val(a); val(b); }
@@ -3894,7 +4235,10 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::Shfl { src, .. } => *src = f(*src),
         Ir::FSwzAdd { a, b, .. } => { *a = f(*a); *b = f(*b); }
         Ir::IMulHi { a, b, .. } => { *a = f(*a); val(b); }
-        Ir::Ast { vals, .. } => { for v in vals { val(v) } }
+        Ir::Ast { vals, vtx, .. } => {
+            for v in vals { val(v) }
+            if let Some(x) = vtx { *x = f(*x) }
+        }
         Ir::Out { vals } => { for (_, v) in vals { val(v) } }
         Ir::Tex { src0, src1, .. } => {
             for c in src0 { val(c) }
@@ -4365,12 +4709,29 @@ impl Alloc {
                     let keep: Vec<u8> = regs.iter().map(|m| m.0).collect();
                     self.parallel(regs, &keep)?;
                 }
-                Ir::Ald { dst, addr } => {
+                Ir::Ald { dst, addr, vtx } => {
+                    let v = vtx.map(|x| self.reg[&x]).unwrap_or(255);
                     let base = self.take(dst.len())?;
-                    for (k, v) in dst.iter().enumerate() {
-                        self.reg.insert(*v, base + k as u8);
+                    for (k, d) in dst.iter().enumerate() {
+                        self.reg.insert(*d, base + k as u8);
                     }
-                    self.out.push(Op::ALd { dst: base, addr: *addr, comps: dst.len() as u8, output: false });
+                    self.out.push(Op::ALd { dst: base, addr: *addr, comps: dst.len() as u8, output: false, vtx: v });
+                }
+                Ir::Isberd { dst, src } => {
+                    let s = self.reg[src];
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Isberd { dst: r, src: s });
+                }
+                Ir::Emit { dst, handle, cut } => {
+                    let h = self.reg[handle];
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Out { dst: r, handle: h, cut: *cut });
+                }
+                Ir::OutFinal { handle } => {
+                    let h = self.reg[handle];
+                    self.out.push(Op::OutFinal { handle: h });
                 }
                 Ir::Ipa { dst, addr, freq } => {
                     let r = self.take(1)?;
@@ -4534,7 +4895,8 @@ impl Alloc {
                         }
                     }
                 }
-                Ir::Ast { addr, vals } => {
+                Ir::Ast { addr, vals, vtx } => {
+                    let vreg = vtx.map(|x| self.reg[&x]).unwrap_or(255);
                     let n = vals.len();
                     // Stored from where its words already are, when they
                     // sit in a run whose other slots are free.
@@ -4565,7 +4927,7 @@ impl Alloc {
                         self.highest = self.highest.max(r);
                         self.mov(r, vals[k]);
                     }
-                    self.out.push(Op::ASt { data: base, addr: *addr, comps: n as u8 });
+                    self.out.push(Op::ASt { data: base, addr: *addr, comps: n as u8, vtx: vreg });
                     // The slots that held no live value are free again.
                     for k in 0..n {
                         let r = base + k as u8;
@@ -4687,6 +5049,8 @@ fn class(op: &Op) -> Class {
         | Op::Break { .. } | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
         Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::Shfl { .. } => Class::Agu,
+        // NAK's sm80 table: Out, OutFinal and Isberd are DecoupledAgu.
+        Op::Out { .. } | Op::OutFinal { .. } | Op::Isberd { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
         | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
@@ -4748,8 +5112,15 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(b));
             (vec![], s)
         }
-        Op::ALd { dst, comps, .. } => ((*dst..*dst + *comps).collect(), vec![]),
-        Op::ASt { data, comps, .. } => (vec![], (*data..*data + *comps).collect()),
+        Op::ALd { dst, comps, vtx, .. } => ((*dst..*dst + *comps).collect(), one(*vtx)),
+        Op::ASt { data, comps, vtx, .. } => {
+            let mut s: Vec<u8> = (*data..*data + *comps).collect();
+            s.extend(one(*vtx));
+            (vec![], s)
+        }
+        Op::Out { dst, handle, .. } => (vec![*dst], vec![*handle]),
+        Op::OutFinal { handle } => (vec![], vec![*handle]),
+        Op::Isberd { dst, src } => (vec![*dst], vec![*src]),
         Op::Ipa { dst, .. } => (vec![*dst], vec![]),
         Op::MuFu { dst, src, .. } => (vec![*dst], r(src)),
         Op::FMul { dst, a, b, .. } | Op::FAdd { dst, a, b, .. } | Op::FMnMx { dst, a, b, .. } => {
@@ -5072,6 +5443,26 @@ pub fn compile_with(words: &[u32], bind: Bindings<'_>) -> Result<Compiled, Strin
     compile_specialized(words, bind, &[])
 }
 
+/// The largest output vertex count and invocation count a geometry
+/// shader may ask for (the limits the driver reports, NVK's).
+pub const MAX_GEOMETRY_VERTICES: u32 = 1024;
+pub const MAX_GEOMETRY_INVOCATIONS: u32 = 32;
+
+/// A lowering of module `m`, nothing lowered yet.
+fn lower_new<'a>(m: &'a Module, bind: Bindings<'a>, stage: Stage, emit_keys: Vec<u16>) -> Lower<'a> {
+    Lower {
+        m, bind, textures: BTreeMap::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
+        locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
+        types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
+        bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),
+        kills: false, next_label: 0x8000_0000, calls: 0,
+        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), local_known: BTreeMap::new(),
+        depth: 0, blocks_lowered: 0,
+        shared: BTreeMap::new(), shared_bytes: 0, barrier: false,
+        stored: BTreeSet::new(), gs_handle: 0, gs_vbase: 0, emit_keys,
+    }
+}
+
 /// SPIR-V words to what the card runs, descriptors where `bind` says
 /// and specialization constants as `spec` sets them: (SpecId, value),
 /// the value a VkSpecializationMapEntry's bytes read little-endian and
@@ -5084,18 +5475,46 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         spirv::MODEL_VERTEX => Stage::Vertex,
         spirv::MODEL_FRAGMENT => Stage::Fragment,
         spirv::MODEL_GL_COMPUTE => Stage::Compute,
+        spirv::MODEL_GEOMETRY => Stage::Geometry,
         other => return Err(format!("execution model {other} is not compiled yet")),
     };
-    let mut l = Lower {
-        m: &m, bind, textures: BTreeMap::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
-        locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
-        types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
-        bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),
-        kills: false, next_label: 0x8000_0000, calls: 0,
-        bvecs: BTreeMap::new(), bool_locals: BTreeMap::new(), bool_phis: BTreeMap::new(), local_known: BTreeMap::new(),
-        depth: 0, blocks_lowered: 0,
-        shared: BTreeMap::new(), shared_bytes: 0, barrier: false,
+    // A geometry shader's shape, checked before anything is lowered.
+    let topology = if stage == Stage::Geometry {
+        let g = m.geometry;
+        let t = match g.output {
+            spirv::MODE_OUTPUT_POINTS => 1,
+            spirv::MODE_OUTPUT_LINE_STRIP => 6,
+            spirv::MODE_OUTPUT_TRIANGLE_STRIP => 7,
+            _ => return Err("a geometry shader with no output primitive".into()),
+        };
+        if g.input_vertices == 0 {
+            return Err("a geometry shader with no input primitive".into());
+        }
+        if g.max_vertices == 0 || g.max_vertices > MAX_GEOMETRY_VERTICES {
+            return Err(format!("a geometry shader of {} output vertices - 1 to {MAX_GEOMETRY_VERTICES} here",
+                               g.max_vertices));
+        }
+        if g.invocations == 0 || g.invocations > MAX_GEOMETRY_INVOCATIONS {
+            return Err(format!("a geometry shader of {} invocations - 1 to {MAX_GEOMETRY_INVOCATIONS} here",
+                               g.invocations));
+        }
+        t
+    } else {
+        0
     };
+    // A geometry shader is lowered twice: the first time only to learn
+    // every output word it stores, which each EmitVertex of the second
+    // then stores (a store later in the code than an emit can still
+    // come before it, round a loop).
+    let emit_keys: Vec<u16> = if stage == Stage::Geometry {
+        let mut first = lower_new(&m, bind, stage, Vec::new());
+        first.lay_out_shared()?;
+        first.run()?;
+        first.stored.iter().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let mut l = lower_new(&m, bind, stage, emit_keys);
     l.lay_out_shared()?;
     l.run()?;
     l.finish();
@@ -5140,33 +5559,35 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         h.set_memory(any, stores);
     }
     match stage {
-        Stage::Vertex => {
+        Stage::Vertex | Stage::Geometry => {
+            // Inputs: generic words by bit, the system values below them
+            // (a geometry shader's position, primitive id) in the AB
+            // word and those from 0x2c0 (instance and vertex id) in C -
+            // NAK's mark_attrs_read.
             let mut mask: u128 = 0;
+            let mut system_ab = 0u32;
             let mut system_c = 0u16;
             for addr in l.inputs.keys() {
                 if (0x2c0..0x300).contains(addr) {
                     system_c |= 1 << ((addr - 0x2c0) / 4);
+                } else if *addr < GENERIC {
+                    system_ab |= 1 << (addr / 4);
                 } else {
                     mask |= 1 << ((addr - GENERIC) / 4);
                 }
             }
             h.set_vertex_inputs(mask);
+            if system_ab != 0 {
+                h.set_system_values_in_ab(system_ab);
+            }
             if system_c != 0 {
                 h.set_system_values_in_c(system_c);
             }
-            let mut out_mask: u128 = 0;
-            let mut position = 0u8;
-            for addr in l.outputs.keys() {
-                if (POSITION..POSITION + 16).contains(addr) {
-                    position |= 1 << ((addr - POSITION) / 4);
-                } else {
-                    out_mask |= 1 << ((addr - GENERIC) / 4);
-                }
-            }
-            h.set_vertex_outputs(out_mask);
-            h.set_writes_position(position);
-            if let (Some(first), Some(last)) = (l.outputs.keys().next(), l.outputs.keys().last()) {
-                h.set_store_range((first / 4) as u8, (last / 4) as u8);
+            let keys: Vec<u16> = l.stored.iter().copied().collect();
+            output_header(&mut h, &keys);
+            if stage == Stage::Geometry {
+                let g = m.geometry;
+                h.set_geometry(topology, g.max_vertices as u16, g.invocations as u8);
             }
         }
         Stage::Fragment => {
@@ -5207,7 +5628,29 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
         code: crate::encode::encode_all(&instrs),
         registers,
         compute,
+        writes_layer: matches!(stage, Stage::Vertex | Stage::Geometry) && l.output_written(LAYER),
     })
+}
+
+/// A VTG shader's outputs in its header: the generic attribute words
+/// (OMAP_GENERIC_VECTOR), the system values below them - position,
+/// layer, viewport index, primitive id - one bit a word
+/// (OMAP_SYSTEM_VALUES_AB), and the first and last words it stores.
+fn output_header(h: &mut Header, keys: &[u16]) {
+    let mut out_mask: u128 = 0;
+    let mut system = 0u32;
+    for addr in keys {
+        if *addr < GENERIC {
+            system |= 1 << (addr / 4);
+        } else {
+            out_mask |= 1 << ((addr - GENERIC) / 4);
+        }
+    }
+    h.set_vertex_outputs(out_mask);
+    h.set_system_values_out_ab(system);
+    if let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) {
+        h.set_store_range((first / 4) as u8, (last / 4) as u8);
+    }
 }
 
 /// The inverse of a square matrix of 2, 3 or 4 columns, column by

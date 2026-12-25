@@ -133,6 +133,12 @@ pub enum Scope {
 /// The system registers S2R reads (NAK's NAK_SV_*).
 pub mod sr {
     pub const LANE_ID: u8 = 0x00;
+    /// A geometry shader's invocation (NAK_SV_INVOCATION_ID).
+    pub const INVOCATION_ID: u8 = 0x11;
+    /// Byte 0 times byte 2 is where this primitive's input vertices
+    /// start in the input-side buffer (NAK_SV_INVOCATION_INFO, as
+    /// nak_nir_lower_vtg_io reads it).
+    pub const INVOCATION_INFO: u8 = 0x1d;
     pub const TID_X: u8 = 0x21;
     pub const TID_Y: u8 = 0x22;
     pub const TID_Z: u8 = 0x23;
@@ -232,10 +238,25 @@ pub enum Op {
     Mov { dst: u8, src: Src },
     /// `udst = src`, a uniform destination.
     UMov { dst: u8, src: Src },
-    /// Load `comps` attribute words from `addr` into `dst..`.
-    ALd { dst: u8, addr: u16, comps: u8, output: bool },
-    /// Store `comps` words from `data..` to attribute `addr`.
-    ASt { data: u8, addr: u16, comps: u8 },
+    /// Load `comps` attribute words from `addr` into `dst..`, of the
+    /// vertex whose handle is in register `vtx` (RZ: the shader's own -
+    /// a vertex shader's inputs, a geometry shader's primitive id).
+    ALd { dst: u8, addr: u16, comps: u8, output: bool, vtx: u8 },
+    /// Store `comps` words from `data..` to attribute `addr` of the
+    /// output vertex whose handle is in `vtx` (RZ: the vertex shader's
+    /// own; a geometry shader's current output vertex, from OUT).
+    ASt { data: u8, addr: u16, comps: u8, vtx: u8 },
+    /// A geometry shader's OUT: `dst` the handle of the next output
+    /// vertex, from the handle in `handle` - EMIT the vertex stored
+    /// so far, or CUT the strip (78:79: 1 emit, 2 cut), on stream 0.
+    Out { dst: u8, handle: u8, cut: bool },
+    /// The geometry shader's last OUT, after its last emit: the
+    /// primitive finished (NAK's OpOutFinal - OUT with no result).
+    OutFinal { handle: u8 },
+    /// ISBERD: the word of the input-side buffer at index `src` - for a
+    /// geometry shader, the handle of input vertex `src` (NAK's
+    /// nak_nir_lower_vtg_io: a map read, 8-bit, no offset).
+    Isberd { dst: u8, src: u8 },
     /// Interpolate attribute `addr` into `dst`.
     Ipa { dst: u8, addr: u16, freq: Freq },
     MuFu { dst: u8, op: MuFu, src: Src },
@@ -546,22 +567,42 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             };
             e.set(9, 3, form);
         }
-        Op::ALd { dst, addr, comps, output } => {
+        Op::ALd { dst, addr, comps, output, vtx } => {
             e.set(0, 12, 0x321);
             e.set(16, 8, dst as u64);
-            e.set(32, 8, RZ as u64); // vertex: none
+            e.set(32, 8, vtx as u64); // the vertex (RZ: none)
             e.set(24, 8, RZ as u64); // offset: none
             e.set(40, 10, addr as u64);
             e.set(74, 2, (comps - 1) as u64);
             e.bit(79, output);
         }
-        Op::ASt { data, addr, comps } => {
+        Op::ASt { data, addr, comps, vtx } => {
             e.set(0, 12, 0x322);
             e.set(32, 8, data as u64);
-            e.set(64, 8, RZ as u64);
+            e.set(64, 8, vtx as u64);
             e.set(24, 8, RZ as u64);
             e.set(40, 10, addr as u64);
             e.set(74, 2, (comps - 1) as u64);
+        }
+        // NAK OpOut: encode_alu(0x124, dst, handle, stream) with the
+        // stream RZ (stream 0 is NAK's Src from 0, the zero register),
+        // the kind at 79:78.
+        Op::Out { dst, handle, cut } => {
+            alu(&mut e, 0x124, Some(dst), Some(Src::R(handle)), Some(Src::Zero), None);
+            e.set(78, 2, if cut { 2 } else { 1 });
+        }
+        // NAK OpOutFinal: the same opcode, no result (RZ), stream RZ,
+        // kind 0.
+        Op::OutFinal { handle } => {
+            alu(&mut e, 0x124, Some(RZ), Some(Src::R(handle)), Some(Src::Zero), None);
+        }
+        // NAK OpIsberd: 0x923, the index at 31:24; the immediate offset
+        // (55:40), size (75:74, 0 = U8), access (77:76, 0 = MAP), skew
+        // and output bits all zero.
+        Op::Isberd { dst, src } => {
+            e.set(0, 12, 0x923);
+            e.set(16, 8, dst as u64);
+            e.set(24, 8, src as u64);
         }
         Op::Ipa { dst, addr, freq } => {
             e.set(0, 12, 0x326);
