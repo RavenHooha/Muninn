@@ -5753,15 +5753,15 @@ impl Alloc {
                     self.out.push(Op::ShfR { dst: r, x: sx, by: sb, right: *right, signed: *signed });
                 }
                 Ir::Lop3 { dst, a, b, c, lut } => {
-                    // LOP3's third source is a register, always: the SM
-                    // has no form with an immediate there (0x412), and
-                    // NAK's legalizer never makes one - it swaps a
-                    // non-register third source into the second slot
-                    // and copies whatever is left into a register
-                    // (sm70_encode.rs, OpLop3::legalize). The bitfield
-                    // insert's mask went there, and a vertex shader
-                    // with one took Monsters & Memories' channel down
-                    // with "Illegal Instruction Encoding" (2026-12-25).
+                    // LOP3's third source is a register, always, as
+                    // NAK's legalizer makes it - it swaps a non-register
+                    // third source into the second slot and copies
+                    // whatever is left into a register (sm70_encode.rs,
+                    // OpLop3::legalize). The bitfield insert's mask went
+                    // there (form 2, 0x412), the prime suspect for the
+                    // "Illegal Instruction Encoding" that took Monsters
+                    // & Memories' channel down (2026-12-24/25; GPUSAFE
+                    // step 9 tries it on the card).
                     let (sa, mut sb, mut sc, mut lut) = (Src::R(self.reg[a]), self.src(*b), self.src(*c), *lut);
                     let mut temp = None;
                     if matches!(sc, Src::Imm(_) | Src::UR(_)) {
@@ -6915,10 +6915,6 @@ mod round_tests {
     }
 }
 
-/// The magic number of unsigned division by a constant 1 < d < 2^31
-/// that is not a power of two: (m, l) with l = ceil(log2 d) and
-/// m = floor(2^(32+l) / d) + 1 - 2^32, so that with t = mulhi(m, n),
-/// n / d = (t + ((n - t) >> 1)) >> (l - 1) for every 32-bit n.
 /// A LOP3 table with its second and third sources exchanged: bit i of
 /// the table is the result for a = i.2, b = i.1, c = i.0, so the new
 /// table at (a, b, c) is the old one at (a, c, b).
@@ -6933,6 +6929,10 @@ pub fn lop3_swap_bc(lut: u8) -> u8 {
     out
 }
 
+/// The magic number of unsigned division by a constant 1 < d < 2^31
+/// that is not a power of two: (m, l) with l = ceil(log2 d) and
+/// m = floor(2^(32+l) / d) + 1 - 2^32, so that with t = mulhi(m, n),
+/// n / d = (t + ((n - t) >> 1)) >> (l - 1) for every 32-bit n.
 fn udiv_magic(d: u32) -> (u32, u32) {
     let l = 32 - (d - 1).leading_zeros();
     let m = ((1u64 << (32 + l)) / d as u64 + 1 - (1u64 << 32)) as u32;

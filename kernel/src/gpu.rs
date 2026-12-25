@@ -359,6 +359,8 @@ pub struct Lost {
     /// faulted: its error, its PC, and where that PC is in the code the
     /// program registered (`smfault`).
     pub sm: Option<SmFault>,
+    /// Everything `fault_after` asks has been asked: `sm` is final.
+    pub settled: bool,
 }
 
 /// A shader fault, as the SM reported it and as placed in the program's
@@ -416,6 +418,15 @@ pub fn heard_rc(engine: u32, chid: u32, exception: u32) -> Option<usize> {
 
 // Device buffers hold raw addresses; one owner at a time behind the lock.
 unsafe impl Send for Channel {}
+
+/// Bumped when a slot's channel is taken out to be closed, under
+/// CHANNELS and before its objects are freed (which needs the firmware
+/// conversation). A question asked of the firmware about a slot with no
+/// lock of this file held checks it from inside the conversation: equal
+/// means the slot's objects are still the channel the question is about,
+/// not a later program's in the same slot.
+static SLOT_GEN: [core::sync::atomic::AtomicU32; SLOTS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; SLOTS];
 
 static CHANNELS: spin::Mutex<[Option<Channel>; SLOTS]> =
     spin::Mutex::new([const { None }; SLOTS]);
@@ -1109,7 +1120,7 @@ fn notice_loss(ch: &mut Channel) -> Option<Lost> {
             crate::log_println!("  gpu: {} (slot {}) is lost: exception {} ({}) - from now on its \
                 waits, submits, acquires and presents are refused at once, and closing it gives \
                 everything back", whose, ch.slot, exception, exception_name(exception));
-            ch.lost = Some(Lost { exception, fault: None, asked: false, sm: None });
+            ch.lost = Some(Lost { exception, fault: None, asked: false, sm: None, settled: false });
         }
     }
     ch.lost
@@ -1122,13 +1133,13 @@ fn notice_loss(ch: &mut Channel) -> Option<Lost> {
 /// program's was refused because its channel is lost, so the log says
 /// it whether or not the program asks: nothing to do once asked.
 pub fn fault_after(owner: u64) {
-    let slot = {
+    let (slot, gen) = {
         let mut all = crate::thread::hold(&CHANNELS);
         let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) else { return };
         match ch.lost.as_mut() {
             Some(l) if !l.asked => {
                 l.asked = true;
-                ch.slot
+                (ch.slot, SLOT_GEN[ch.slot].load(Ordering::Acquire))
             }
             _ => return,
         }
@@ -1147,7 +1158,11 @@ pub fn fault_after(owner: u64) {
         l.exception
     };
     if exception == RC_GR_EXCEPTION {
-        shader_fault_after(owner, slot);
+        shader_fault_after(owner, slot, gen);
+    }
+    let mut all = crate::thread::hold(&CHANNELS);
+    if let Some(l) = all.iter_mut().flatten().find(|c| c.owner == owner).and_then(|c| c.lost.as_mut()) {
+        l.settled = true;
     }
 }
 
@@ -1158,11 +1173,20 @@ pub fn fault_after(owner: u64) {
 /// placed in the code the program registered, with the bytes found
 /// there. Kept in the loss for `sm_fault`. Never before the RC: a
 /// debugger that exists when the fault happens defers the recovery.
-fn shader_fault_after(owner: u64, slot: usize) {
+fn shader_fault_after(owner: u64, slot: usize, gen: u32) {
     use crate::smfault;
     let (_, chan, _, gr) = handles(slot);
     let seen = smfault::take_seen();
-    let asked = crate::commands::with_firmware(|fw| smfault::ask_the_firmware(fw, debugger_handle(slot), chan, gr));
+    // Asked only while the slot is still this channel's: checked inside
+    // the conversation, which `close` needs to free the objects, after
+    // bumping the generation (SLOT_GEN).
+    let asked = crate::commands::with_firmware(|fw| {
+        if SLOT_GEN[slot].load(Ordering::Acquire) != gen {
+            return (Vec::new(), alloc::vec![alloc::string::String::from(
+                "the channel was closed before the firmware could be asked about it")]);
+        }
+        smfault::ask_the_firmware(fw, debugger_handle(slot), chan, gr)
+    });
     let mut reports: Vec<smfault::Report> = Vec::new();
     match asked {
         Some((found, said)) => {
@@ -1192,7 +1216,13 @@ fn shader_fault_after(owner: u64, slot: usize) {
     }
     // The PC to name: the firmware's for an SM with a warp error, else
     // the registers'. A PC of zero is no PC.
-    let best = reports.iter().find(|r| r.source == smfault::Source::Firmware && r.warp_esr & 0xffff != 0 && r.pc != 0)
+    // A firmware report whose warp ESR is the one the message gave comes
+    // first (another SM's left-over state would not match it), then any
+    // with a warp error, then the registers'.
+    let said_esr = seen.map(|(r, _, _)| r.warp_esr);
+    let firmware = |r: &&smfault::Report| r.source == smfault::Source::Firmware && r.warp_esr & 0xffff != 0 && r.pc != 0;
+    let best = reports.iter().filter(firmware).find(|r| Some(r.warp_esr) == said_esr)
+        .or_else(|| reports.iter().find(firmware))
         .or_else(|| reports.iter().find(|r| r.source == smfault::Source::Registers && r.pc != 0))
         .copied();
     let mut all = crate::thread::hold(&CHANNELS);
@@ -1250,8 +1280,16 @@ pub fn note_code(owner: u64, code: crate::smfault::Code) -> Result<(), Refusal> 
 /// asking, once, as it does). None when the channel is not lost, or was
 /// lost some other way, or no PC was had.
 pub fn sm_fault(owner: u64, listen_ms: u64) -> Result<Option<SmFault>, Refusal> {
-    let st = status(owner, listen_ms)?;
-    Ok(st.lost.and_then(|l| l.sm))
+    let began = crate::time::cycles();
+    loop {
+        let st = status(owner, listen_ms)?;
+        // Another thread of the program may be asking right now: its
+        // answer, not "nothing", once it is in - a few firmware calls.
+        match st.lost {
+            Some(l) if !l.settled && crate::time::us_since(began) < 10_000_000 => crate::thread::yield_now(),
+            lost => return Ok(lost.and_then(|l| l.sm)),
+        }
+    }
 }
 
 /// How often a waiting thread reads the firmware's queue for news of its
@@ -2167,7 +2205,9 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
         let mut all = crate::thread::hold(&CHANNELS);
         let s = all.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == owner))
             .ok_or(Refusal::NoChannel)?;
-        all[s].take().ok_or(Refusal::NoChannel)?
+        let ch = all[s].take().ok_or(Refusal::NoChannel)?;
+        SLOT_GEN[ch.slot].fetch_add(1, Ordering::AcqRel);
+        ch
     };
     for (handle, _, _, _) in &ch.windows {
         crate::window::set_gpu_drawn(*handle, false);

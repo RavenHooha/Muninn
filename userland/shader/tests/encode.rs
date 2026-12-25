@@ -356,7 +356,7 @@ fn lop3_with_registers_and_with_an_immediate_second_source() {
 #[test]
 #[should_panic(expected = "LOP3's third source must be a register")]
 fn lop3_with_an_immediate_third_source_is_refused() {
-    // Form 2 (0x412): no such instruction - the card refused it as an
-    // illegal encoding, and NAK's legalizer never makes it.
+    // Form 2 (0x412): NAK's legalizer never makes it, and it is the
+    // suspect of the illegal encoding of 2026-12-24/25.
     op(Op::Lop3 { dst: 1, a: Src::R(1), b: Src::R(2), c: Src::Imm(2), lut: 0xd8 });
 }

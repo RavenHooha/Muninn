@@ -49,7 +49,10 @@
 //!   registered for fatal exceptions - which is every debugger until it
 //!   says otherwise - *defers* RC recovery (ctrl83dedebug.h), which
 //!   would turn a channel the firmware cleanly took down into one that
-//!   hangs. The kernel makes it on its own client, on the lost
+//!   hangs. Its exception mask is set to none at once, so that for the
+//!   few calls it lives a fault in any other channel is still recovered
+//!   straight away, and each SM's state is cleared once read, so a later
+//!   question does not find this fault again. The kernel makes it on its own client, on the lost
 //!   channel's own 3D object, reads, and frees it; no program can name
 //!   it or reach it, and it reads the SM state the firmware holds for
 //!   that one channel.
@@ -266,7 +269,10 @@ pub fn heard_error_log(card: &crate::nvidia::Card, text: &str) -> Option<alloc::
 /// What the reader saw, taken: the report from the registers, or None
 /// when nothing was seen. The re-read warp ESR is returned beside it.
 pub fn take_seen() -> Option<(Report, bool, u32)> {
-    let v = SEEN.swap(0, Ordering::Acquire);
+    // The data read while SEEN still guards it, and SEEN given back only
+    // if it is still the record read: a reader between the two would
+    // otherwise write a new record over the one being taken.
+    let v = SEEN.load(Ordering::Acquire);
     if v & SEEN_VALID == 0 {
         return None;
     }
@@ -278,7 +284,9 @@ pub fn take_seen() -> Option<(Report, bool, u32)> {
         pc: SEEN_PC.load(Ordering::Relaxed),
         source: Source::Registers,
     };
-    Some((r, v & SEEN_READ != 0, SEEN_ESR_NOW.load(Ordering::Relaxed)))
+    let now = SEEN_ESR_NOW.load(Ordering::Relaxed);
+    SEEN.compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    Some((r, v & SEEN_READ != 0, now))
 }
 
 // ---- the firmware's SM error state ----------------------------------------
@@ -287,6 +295,15 @@ pub fn take_seen() -> Option<(Report, bool, u32)> {
 pub const GT200_DEBUGGER: u32 = 0x83de;
 /// `NV83DE_CTRL_CMD_DEBUG_READ_SINGLE_SM_ERROR_STATE`.
 pub const READ_SINGLE_SM_ERROR_STATE: u32 = 0x83de_030b;
+/// `NV83DE_CTRL_CMD_DEBUG_CLEAR_SINGLE_SM_ERROR_STATE`: hTargetChannel,
+/// smID - so a later question does not read this fault's state again.
+pub const CLEAR_SINGLE_SM_ERROR_STATE: u32 = 0x83de_030f;
+/// `NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK` with
+/// `NV83DE_CTRL_DEBUG_SET_EXCEPTION_MASK_NONE` (0): a debugger that
+/// exists is registered for every exception class until told otherwise,
+/// and one registered for fatal ones defers RC recovery for any channel
+/// that faults meanwhile (ctrl83dedebug.h).
+pub const SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 /// Its parameters in 535.113.01 (ctrl83dedebug.h): hTargetChannel 0,
 /// smID 4, then `NV83DE_SM_ERROR_STATE_REGISTERS` aligned to 8 at 8 -
 /// hwwGlobalEsr 8, hwwWarpEsr 12, hwwWarpEsrPc 16,
@@ -332,6 +349,16 @@ pub(crate) fn ask_the_firmware(fw: &mut crate::commands::Firmware, debugger: u32
                                  crate::commands::status_name(made)));
         return (found, said);
     }
+    // Registered for nothing before anything else: while it lives, a
+    // fault in another channel must still be recovered at once. Refused,
+    // the object is freed and nothing is asked.
+    let masked = fw.control(debugger, SET_EXCEPTION_MASK, &0u32.to_le_bytes()).0;
+    if masked != 0 {
+        said.push(alloc::format!("the debugger's exception mask was refused ({}), so it was freed \
+            unasked", crate::commands::status_name(masked)));
+        free_debugger(fw, debugger, &mut said);
+        return (found, said);
+    }
     let mut asked = 0;
     let mut last = 0;
     for sm in 0..MAX_SMS {
@@ -345,10 +372,17 @@ pub(crate) fn ask_the_firmware(fw: &mut crate::commands::Firmware, debugger: u32
         }
         asked += 1;
         match sm_state(&answer) {
-            Some((global, warp, _, pc)) if warp != 0 || global != 0 => found.push(Report {
-                place: None, sm_id: Some(sm), warp_esr: warp, global_esr: global, pc,
-                source: Source::Firmware,
-            }),
+            Some((global, warp, _, pc)) if warp != 0 || global != 0 => {
+                found.push(Report {
+                    place: None, sm_id: Some(sm), warp_esr: warp, global_esr: global, pc,
+                    source: Source::Firmware,
+                });
+                let cleared = fw.control(debugger, CLEAR_SINGLE_SM_ERROR_STATE, &q[..8]).0;
+                if cleared != 0 {
+                    said.push(alloc::format!("SM {}'s error state was not cleared: {}", sm,
+                                             crate::commands::status_name(cleared)));
+                }
+            }
             Some(_) => {}
             None => {
                 said.push(alloc::format!("SM {}'s error state came back {} bytes long", sm, answer.len()));
@@ -360,11 +394,21 @@ pub(crate) fn ask_the_firmware(fw: &mut crate::commands::Firmware, debugger: u32
         asked, found.len(),
         if last != 0 { alloc::format!(", then {}", crate::commands::status_name(last)) }
         else { alloc::string::String::new() }));
-    let freed = fw.free(debugger);
-    if freed != 0 {
-        said.push(alloc::format!("the debugger object was not freed: {}", crate::commands::status_name(freed)));
-    }
+    free_debugger(fw, debugger, &mut said);
     (found, said)
+}
+
+/// The debugger object freed, asked twice before it is left (the 3D
+/// object's own free at close takes it with it then).
+fn free_debugger(fw: &mut crate::commands::Firmware, debugger: u32, said: &mut Vec<alloc::string::String>) {
+    let mut freed = fw.free(debugger);
+    if freed != 0 {
+        freed = fw.free(debugger);
+    }
+    if freed != 0 {
+        said.push(alloc::format!("the debugger object was not freed: {} - it goes with the channel's \
+            3D object at close", crate::commands::status_name(freed)));
+    }
 }
 
 // ---- where a program put its code ------------------------------------------

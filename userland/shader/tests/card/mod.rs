@@ -242,11 +242,12 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                 };
             }
             0x012 => {
-                // LOP3's third source is a register: there is no form 2
-                // (an immediate there) - NAK never makes one and the card
-                // refused it as an illegal encoding (2026-12-25).
+                // LOP3's third source is a register: NAK never makes form
+                // 2 (an immediate there), the suspect of the illegal
+                // encoding of 2026-12-24/25 - refused here as the card is
+                // believed to refuse it (GPUSAFE step 9 checks).
                 assert!(matches!(f(w, 9, 3), 1 | 4), "LOP3 in form {}: its third source is not a register, \
-                         which the card refuses as an illegal instruction encoding", f(w, 9, 3));
+                         which NAK never makes", f(w, 9, 3));
                 let lut = f(w, 72, 8);
                 let mut v = 0u32;
                 for bit in 0..32 {
