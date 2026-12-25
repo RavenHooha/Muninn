@@ -3892,7 +3892,8 @@ instructions after it is right (21, 22) - but an LDS the cycle after it
 is not (7, 20, 23), whatever its encoding. The scheduler gave BAR and
 MEMBAR one cycle; NAK gives them six (exec_latency on SM80) and a NOP
 of two after, as NVIDIA's compiler does. That is now in, with a test;
-the next boot's steps 7 and 23 are what say whether it is the cause.
+and on the next boot (e14eccf) VKCOMPUTE went 23 of 23 and M&M's light
+pass stopped running off the end of shared memory - that was the cause.
 The latency table had been carried over from NAK for what reads and
 writes registers, and not for what has latency of its own.
 
