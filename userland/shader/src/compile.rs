@@ -505,6 +505,13 @@ impl Lower<'_> {
     fn int_reg(&mut self, v: Val) -> V {
         match v {
             Val::V(x) => x,
+            // A float negated by OpFNegate and then taken as an integer
+            // (OpBitcast): its sign flipped for real first - MOV takes no
+            // modifier, and an integer op's negation is two's complement.
+            Val::N(_) => match self.plain(v) {
+                Val::V(x) => x,
+                _ => unreachable!(),
+            },
             other => {
                 let d = self.value();
                 self.ir.push(Ir::Mov { dst: d, src: other });
@@ -666,6 +673,10 @@ impl Lower<'_> {
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
             }),
+            // A pixel shader has eight colour targets.
+            (spirv::STORAGE_OUTPUT, None, Some(loc)) if self.stage == Stage::Fragment && loc >= 8 => {
+                Err(format!("a pixel shader output at location {loc} - there are eight colour targets"))
+            }
             (spirv::STORAGE_OUTPUT, None, Some(loc)) => Ok(Place::Output { addr: addr(loc), comps }),
             _ => Err(format!("an interface variable (storage {storage}, builtin {:?}) not carried yet", d.builtin)),
         }
@@ -970,22 +981,25 @@ impl Lower<'_> {
                 let n = self.size(ty)?;
                 self.ensure_local(var)?;
                 let whole = self.load(Place::Local(var))?;
-                let picks = self.index_picks(idx, count);
+                let word = |k: u32, j: usize| -> Result<Val, String> {
+                    whole.get((at + k * stride + inner) as usize + j).copied().ok_or_else(|| "a read past a local's end".into())
+                };
                 let mut out = Vec::new();
                 for j in 0..n {
-                    let word = |k: u32| -> Result<Val, String> {
-                        whole.get((at + k * stride + inner) as usize + j).copied().ok_or_else(|| "a read past a local's end".into())
-                    };
-                    let mut v = word(0)?;
-                    for (k, p) in picks.iter().enumerate().skip(1) {
-                        let e = word(k as u32)?;
-                        v = match p {
+                    out.push(word(0, j)?);
+                }
+                // Element by element, each comparison made just before the
+                // selects that read it: one predicate live at a time.
+                for k in 1..count {
+                    let p = self.index_pick(idx, k);
+                    for (j, v) in out.iter_mut().enumerate() {
+                        let e = word(k, j)?;
+                        *v = match p {
                             Cond::Known(true) => e,
-                            Cond::Known(false) => v,
-                            Cond::Pred(p, n) => self.select(*p, *n, e, v),
+                            Cond::Known(false) => *v,
+                            Cond::Pred(p, n) => self.select(p, n, e, *v),
                         };
                     }
-                    out.push(v);
                 }
                 Ok(out)
             }
@@ -1140,10 +1154,10 @@ impl Lower<'_> {
                 }
                 self.ensure_local(var)?;
                 let whole_n = self.size(self.local_type(var)?)?;
-                let picks = self.index_picks(idx, count);
                 let vals: Vec<Val> = vals.into_iter().map(|v| self.plain(v)).collect();
-                for (k, p) in picks.iter().enumerate() {
-                    let start = at + k as u32 * stride + inner;
+                for k in 0..count {
+                    let p = &self.index_pick(idx, k);
+                    let start = at + k * stride + inner;
                     if start as usize + n > whole_n {
                         return Err("a store past a local's end".into());
                     }
@@ -1590,11 +1604,10 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// For each of `count` elements, whether a run-time index picks it:
-    /// a predicate of `idx == k` (one ISETP each), or known for a
-    /// constant index.
-    fn index_picks(&mut self, idx: Val, count: u32) -> Vec<Cond> {
-        (0..count).map(|k| match idx {
+    /// Whether a run-time index picks element `k`: a predicate of
+    /// `idx == k` (one ISETP), or known for a constant index.
+    fn index_pick(&mut self, idx: Val, k: u32) -> Cond {
+        match idx {
             Val::Imm(i) => Cond::Known(i == k),
             v => {
                 let p = self.value();
@@ -1602,7 +1615,7 @@ impl Lower<'_> {
                 self.ir.push(Ir::SetP { dst: p, a: v, b: Val::Imm(k), cmp: Cmp::I(ICmp::Eq, false) });
                 Cond::Pred(p, false)
             }
-        }).collect()
+        }
     }
 
     /// `v` in a register, plain (a negated value made real first).
@@ -2864,7 +2877,7 @@ impl Lower<'_> {
                             core::mem::swap(&mut a, &mut b);
                             cmp = match cmp {
                                 Cmp::F(c) => Cmp::F(c.flip()),
-                                Cmp::FAbs(c) => Cmp::FAbs(c.flip()),
+                                Cmp::FAbs(_) => return Err("an absolute-value comparison with its operands swapped".into()),
                                 Cmp::I(c, s) => Cmp::I(c.flip(), s),
                             };
                         }
@@ -2900,8 +2913,11 @@ impl Lower<'_> {
                     };
                     let from = width(self, self.type_of(w[3])?).ok_or("a conversion from an unknown type")?;
                     let to = width(self, w[1]).ok_or("a conversion to an unknown type")?;
+                    // Same width: the same bits - a float negated by a
+                    // modifier made real, since what reads it may be an
+                    // integer op, where the modifier means something else.
                     let out = if from == to {
-                        v
+                        v.into_iter().map(|x| self.plain(x)).collect()
                     } else if inst.opcode == op::BITCAST || from > 32 || to > 32 {
                         return Err(format!("a conversion from {from} to {to} bits is not compiled yet"));
                     } else if to > from && inst.opcode == op::U_CONVERT {
@@ -4572,6 +4588,18 @@ impl Lower<'_> {
             if at + 4 * n as u32 > 65536 {
                 return Err("a uniform past 64 KiB".into());
             }
+            // With a register offset, an immediate of 32 KiB or more is
+            // added into the register instead: NAK never puts an
+            // immediate beside a register in LDC, and whether the
+            // hardware reads that field as signed is not established.
+            let (at, index) = match index {
+                Some(i) if at >= 0x8000 => {
+                    let d = l.value();
+                    l.ir.push(Ir::IMad { dst: d, a: i, b: Val::Imm(1), c: Val::Imm(at) });
+                    (0, Some(Val::V(d)))
+                }
+                _ => (at, index),
+            };
             let dst: Vec<V> = (0..n).map(|_| l.value()).collect();
             let mem = if n == 2 { Mem::B64 } else { Mem::B32 };
             l.ir.push(Ir::Ldc { dst: dst.clone(), cb, offset: at as u16, mem, index });
@@ -6620,10 +6648,6 @@ mod invert_tests {
     }
 }
 
-/// A float rounded to an integral value in FRND's direction `mode`,
-/// for constants: no std here, so by hand. Every float of magnitude
-/// 2^23 or more is already integral; NaN and infinities are left to
-/// the card (None).
 /// A float's bits as a half's, rounded to nearest even - overflow to
 /// infinity, the half's denormals kept, NaN kept a (quiet) NaN: what
 /// F2FP gives a constant would.
@@ -6759,6 +6783,10 @@ mod half_tests {
     }
 }
 
+/// A float rounded to an integral value in FRND's direction `mode`,
+/// for constants: no std here, so by hand. Every float of magnitude
+/// 2^23 or more is already integral; NaN and infinities are left to
+/// the card (None).
 fn round_constant(x: f32, mode: u8) -> Option<f32> {
     if x.is_nan() || x.is_infinite() {
         return None;

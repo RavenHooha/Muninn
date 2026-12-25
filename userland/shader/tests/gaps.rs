@@ -506,3 +506,37 @@ fn local_arrays_indexed_at_run_time() {
         assert_eq!(f32::from_bits(got[48 + i]), w[((j + 1) & 3) as usize] + w[(j & 3) as usize], "w, j = {j}");
     }
 }
+
+static NEGBITS: &[u8] = include_bytes!("glsl/negbits.comp.spv");
+
+/// Found by review: a float negated by a source modifier reached integer
+/// code through a bitcast still carrying the modifier - a MOV with its
+/// negation bit (MOV takes none), or an IMAD whose negation is two's
+/// complement. And a run-time index into a 32-element local ran out of
+/// predicates, every comparison made before any select.
+#[test]
+fn a_negated_float_as_integer_bits_and_a_large_indexed_local() {
+    let c = compile_with(&words(NEGBITS), &one_buffer).unwrap();
+    // No MOV (opcode 0x002, any form) with a negation bit at 63.
+    for i in instructions(&c.code) {
+        assert!(!(i & 0x1ff == 0x002 && (i >> 9) & 7 == 1 && (i >> 63) & 1 == 1), "a MOV with a negation: {i:032x}");
+    }
+    let xs = [1.5f32, -2.0, 0.0, -0.0, 3.25, f32::INFINITY, -1e-30, 100.0];
+    let ds = [1u32, 3, 7, 2, 5, 11, 9, 6];
+    let mut init = vec![0u32; 56];
+    for i in 0..8 {
+        init[i] = xs[i].to_bits();
+        init[8 + i] = ds[i];
+    }
+    let got = run_one(&c.code, 8, &init);
+    for i in 0..8 {
+        let u = (-xs[i]).to_bits();
+        assert_eq!(got[16 + i], u, "floatBitsToUint(-{})", xs[i]);
+        assert_eq!(got[24 + i], u / ds[i], "u / d");
+        assert_eq!(got[32 + i] as i32, (u as i32).wrapping_neg(), "-int(u)");
+        assert_eq!(got[40 + i], (u ^ 1).wrapping_add(3), "(u ^ 1) + 3");
+        let mut t: Vec<i32> = (0..32).map(|k| k * 3).collect();
+        t[((ds[i] * 5) & 31) as usize] = 1000;
+        assert_eq!(got[48 + i] as i32, t[((ds[i] * 5) & 31) as usize] + t[((ds[i] + 7) & 31) as usize], "t[], d = {}", ds[i]);
+    }
+}

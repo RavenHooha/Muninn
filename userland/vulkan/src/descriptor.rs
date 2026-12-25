@@ -180,10 +180,16 @@ pub unsafe extern "system" fn vkCreateDescriptorPool(
     for i in 0..info.pool_size_count as usize {
         let s = unsafe { *info.p_pool_sizes.add(i) };
         bytes += s.descriptor_count as u64 * element_bytes(s.ty) as u64;
-        // Inline blocks start on 16 bytes: room for a set's padding
-        // (maxDescriptorSetInlineUniformBlocks is 4).
+        // Room for the padding a set's layout can put before its
+        // bindings: up to 12 bytes before each 16-byte buffer element's
+        // binding (at most one binding per descriptor), and up to 15
+        // before and after each inline block (four a set,
+        // maxDescriptorSetInlineUniformBlocks).
+        if element_bytes(s.ty) == 16 {
+            bytes += s.descriptor_count as u64 * 12;
+        }
         if s.ty == vk::DescriptorType::INLINE_UNIFORM_BLOCK {
-            bytes += info.max_sets as u64 * 64;
+            bytes += info.max_sets as u64 * 4 * 32;
         }
     }
     let bytes = bytes.max(SET_ALIGN as u64);
