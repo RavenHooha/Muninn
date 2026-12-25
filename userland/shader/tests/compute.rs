@@ -257,3 +257,41 @@ fn more_late_writer_steps_in_the_model() {
         }
     }
 }
+
+/// Steps 17-19 give every thread the late thread's sum in the card model;
+/// step 20's option turns STS/LDS into the non-uniform forms and nothing
+/// else.
+#[test]
+fn register_address_and_atomic_steps_in_the_model() {
+    static STEPS: [(&str, &[u8]); 3] = [
+        ("17", include_bytes!("../../vkcompute/shaders/steps/17late0regaddr.comp.spv")),
+        ("18", include_bytes!("../../vkcompute/shaders/steps/18late0xchg.comp.spv")),
+        ("19", include_bytes!("../../vkcompute/shaders/steps/19late0atomread.comp.spv")),
+    ];
+    for (name, spirv) in STEPS {
+        let c = compile_with(&words(spirv), &bind).unwrap();
+        let info = c.compute.as_ref().unwrap();
+        let src: Vec<u32> = (1..=256).collect();
+        let mut desc = vec![0u32; 16];
+        desc[0] = 0x1000; desc[2] = 1024; desc[4] = 0x2000; desc[6] = 1024;
+        let mut card = Card { cbs: BTreeMap::from([(1, le(&desc)), (0, le(&vec![0u32; 132]))]),
+                              memory: vec![(0x1000, vec![0u8; 1024]), (0x2000, le(&src))] };
+        dispatch(&mut card, &c.code, info.local_size, [1, 1, 1], info.shared_bytes);
+        for t in 0..64 {
+            assert_eq!(card.read(0x1000 + 4 * t), 16 * 32896, "step {name}, thread {t}");
+        }
+    }
+    static LATE: &[u8] = include_bytes!("../../vkcompute/shaders/steps/7late0.comp.spv");
+    let w = words(LATE);
+    let plain = shader::compile_specialized(&w, &bind, &[]).unwrap();
+    let nv = shader::compile_options(&w, &bind, &[], shader::Options { shared_plain: true, ..Default::default() }).unwrap();
+    let mut changed = 0;
+    for (p, n) in plain.code.chunks(4).zip(nv.code.chunks(4)) {
+        match p[0] & 0xfff {
+            0x988 => { changed += 1; assert_eq!(n[0] & 0xfff, 0x388); assert_eq!(n[2] & (0x3f | 1 << 27), 0); }
+            0x984 => { changed += 1; assert_eq!(n[1] & 0x3f, 0); assert_eq!(n[2] & 1 << 27, 0); }
+            _ => assert_eq!(p, n),
+        }
+    }
+    assert_eq!(changed, 2, "step 7 has one STS and one LDS");
+}

@@ -82,7 +82,20 @@ pub struct Options {
     /// VKCOMPUTE step 12 asks for this (`BAR_BIT80_SPEC_ID`) to see
     /// whether that bit is the difference.
     pub bar_bit80: bool,
+    /// Shared loads and stores in the form NVIDIA's compiler gives them
+    /// - an experiment, not a default. We (as NAK) use the uniform
+    /// register form: STS 0x988 and LDS 0x984 with bit 91 set, the
+    /// address RZ + URZ + offset. ptxas gives STS 0x388 and LDS with bit
+    /// 91 clear, the address a register plus offset. VKCOMPUTE's failing
+    /// barrier steps all keep their shared word at a constant address -
+    /// RZ + URZ - and so does the count M&M read as garbage; step 20 asks
+    /// for this (`SHARED_PLAIN_SPEC_ID`) to see whether the form is it.
+    pub shared_plain: bool,
 }
+
+/// The specialization constant by which a program asks for
+/// `Options::shared_plain` on one pipeline.
+pub const SHARED_PLAIN_SPEC_ID: u32 = 0x4d55_0388;
 
 /// A specialization constant ID no shader declares, by which a program
 /// asks the driver for `Options::bar_bit80` on one pipeline.
@@ -6844,6 +6857,25 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
         for w in code.chunks_mut(4) {
             if w[0] & 0xfff == 0xb1d {
                 w[2] |= 1 << (80 - 64);
+            }
+        }
+    }
+    if opts.shared_plain {
+        for w in code.chunks_mut(4) {
+            match w[0] & 0xfff {
+                // LDS: no uniform register (37:32, URZ here) and bit 91
+                // clear.
+                0x984 => {
+                    w[1] &= !0x3f;
+                    w[2] &= !(1 << (91 - 64));
+                }
+                // STS: the non-uniform opcode 0x388, no uniform register
+                // (69:64) and bit 91 clear.
+                0x988 => {
+                    w[0] = (w[0] & !0xfff) | 0x388;
+                    w[2] &= !(0x3f | 1 << (91 - 64));
+                }
+                _ => {}
             }
         }
     }

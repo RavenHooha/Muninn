@@ -1,0 +1,19 @@
+#version 450
+// Step 19: step 7 with every thread reading through an atomic add of 0
+// (ATOMS) rather than a load.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) buffer Src { uint s[]; } src;
+shared uint total;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 4096u; i++) {
+            acc += src.s[i & 255u];
+        }
+        total = acc;
+    }
+    barrier();
+    dst.d[t] = atomicAdd(total, 0u);
+}

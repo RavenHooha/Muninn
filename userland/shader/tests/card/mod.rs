@@ -190,9 +190,14 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                         }
                     }
                     _ => {
-                        assert_eq!(f(w, 87, 4), 0, "only ATOMS.ADD is modelled");
+                        // NAK's set_atom_op: ADD 0, EXCH 8.
                         let old = rd(shared, at);
-                        let new = old.wrapping_add(r[f(w, 32, 8) as usize]);
+                        let data = r[f(w, 32, 8) as usize];
+                        let new = match f(w, 87, 4) {
+                            0 => old.wrapping_add(data),
+                            8 => data,
+                            op => panic!("ATOMS op {op} is not modelled"),
+                        };
                         shared[at..at + 4].copy_from_slice(&new.to_le_bytes());
                         t.r[dst] = old;
                     }

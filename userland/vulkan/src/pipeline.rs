@@ -235,6 +235,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     // for by a specialization constant no shader declares.
     let plain = shader::Options {
         bar_bit80: spec.iter().any(|&(id, v)| id == shader::BAR_BIT80_SPEC_ID && v != 0),
+        shared_plain: spec.iter().any(|&(id, v)| id == shader::SHARED_PLAIN_SPEC_ID && v != 0),
         ..shader::Options::default()
     };
     let checked = shader::Options { shared_check: check, ..plain };

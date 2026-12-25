@@ -378,10 +378,17 @@ static STEP_LATE0_TWICE: &[u8] = include_bytes!("../shaders/steps/14late0twice.c
 static STEP_LATE0_WARP: &[u8] = include_bytes!("../shaders/steps/15late0warp.comp.spv");
 static STEP_LATE0_128: &[u8] = include_bytes!("../shaders/steps/16late0x128.comp.spv");
 
-/// Step 12's experiment: the driver's shader::BAR_BIT80_SPEC_ID, a
-/// specialization constant no shader declares, set for the next step.
+static STEP_LATE0_REGADDR: &[u8] = include_bytes!("../shaders/steps/17late0regaddr.comp.spv");
+static STEP_LATE0_XCHG: &[u8] = include_bytes!("../shaders/steps/18late0xchg.comp.spv");
+static STEP_LATE0_ATOMREAD: &[u8] = include_bytes!("../shaders/steps/19late0atomread.comp.spv");
+
+/// Steps 12 and 20's experiments: the driver's shader::BAR_BIT80_SPEC_ID
+/// and shader::SHARED_PLAIN_SPEC_ID, specialization constants no shader
+/// declares; the one in `EXPERIMENT` (0 for none) is set for the next
+/// step's pipeline.
 const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
-static BAR_BIT80: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const SHARED_PLAIN_SPEC_ID: u32 = 0x4d55_0388;
+static EXPERIMENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// One small grid on a device of its own, so a fault in it takes down
 /// only that step's channel and the next step starts clean: binding 0
@@ -441,13 +448,13 @@ unsafe fn step(physical: vk::PhysicalDevice, name: &[u8], spirv: &[u8], bindings
             p_buffer_info: &infos[k as usize], ..Default::default() }).collect();
         vkUpdateDescriptorSets(device, bindings, writes.as_ptr(), 0, core::ptr::null());
         let one = 1u32;
-        let entry = vk::SpecializationMapEntry { constant_id: BAR_BIT80_SPEC_ID, offset: 0, size: 4 };
-        let bar80 = vk::SpecializationInfo {
+        let asked = EXPERIMENT.load(core::sync::atomic::Ordering::Relaxed);
+        let entry = vk::SpecializationMapEntry { constant_id: asked, offset: 0, size: 4 };
+        let experiment = vk::SpecializationInfo {
             map_entry_count: 1, p_map_entries: &entry, data_size: 4, p_data: &one as *const u32 as *const c_void,
             ..Default::default()
         };
-        let asked = BAR_BIT80.load(core::sync::atomic::Ordering::Relaxed);
-        let pipeline = compute_pipeline_spec(device, pl, spirv, 85, asked.then_some(&bar80));
+        let pipeline = compute_pipeline_spec(device, pl, spirv, 85, (asked != 0).then_some(&experiment));
         check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 87, b"vkBeginCommandBuffer (step)");
         vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
         vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, 1, &set, 0, core::ptr::null());
@@ -549,10 +556,10 @@ pub extern "win64" fn start() -> ! {
                             &late) as u32;
         steps_right += step(physical, b"11: step 7 with groupMemoryBarrier (MEMBAR.CTA) before the barrier", STEP_LATE0_CTA, 2, false, 1, false,
                             &late) as u32;
-        BAR_BIT80.store(true, core::sync::atomic::Ordering::Relaxed);
+        EXPERIMENT.store(BAR_BIT80_SPEC_ID, core::sync::atomic::Ordering::Relaxed);
         steps_right += step(physical, b"12: step 7 with bit 80 set on BAR, as NVIDIA's BAR.SYNC.DEFER_BLOCKING", STEP_LATE0, 2, false, 1, false,
                             &late) as u32;
-        BAR_BIT80.store(false, core::sync::atomic::Ordering::Relaxed);
+        EXPERIMENT.store(0, core::sync::atomic::Ordering::Relaxed);
         steps_right += step(physical, b"13: step 7 with thread 0 late by arithmetic alone, no loads", STEP_LATE0_ALU, 2, false, 1, false,
                             &late) as u32;
         steps_right += step(physical, b"14: step 7 with two barriers before the read", STEP_LATE0_TWICE, 2, false, 1, false,
@@ -562,9 +569,19 @@ pub extern "win64" fn start() -> ! {
         let late128: Vec<(usize, u32)> = (0..128).map(|t| (t, 16 * 32896)).collect();
         steps_right += step(physical, b"16: step 7 with 128 threads - which of the other three warps go through", STEP_LATE0_128, 2, false, 1,
                             false, &late128) as u32;
+        steps_right += step(physical, b"17: step 7 with the shared word at an address in a register", STEP_LATE0_REGADDR, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"18: step 7 with thread 0 storing by atomic exchange (ATOMS)", STEP_LATE0_XCHG, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"19: step 7 with every thread reading by atomic add of 0 (ATOMS)", STEP_LATE0_ATOMREAD, 2, false, 1,
+                            false, &late) as u32;
+        EXPERIMENT.store(SHARED_PLAIN_SPEC_ID, core::sync::atomic::Ordering::Relaxed);
+        steps_right += step(physical, b"20: step 7 with STS/LDS in NVIDIA's form (STS 0x388, bit 91 clear)", STEP_LATE0, 2, false, 1, false,
+                            &late) as u32;
+        EXPERIMENT.store(0, core::sync::atomic::Ordering::Relaxed);
         say(b"  steps right: ");
         number(steps_right as u64);
-        say(b" of 16\n");
+        say(b" of 20\n");
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {

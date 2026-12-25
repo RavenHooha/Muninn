@@ -1,0 +1,23 @@
+#version 450
+// Step 17: step 7 with the shared word reached through an index only
+// known at run time (src[0] - 1 = 0), so its address is in a register.
+// Steps 7-16 keep it at a constant address - RZ and URZ in the
+// instruction - and fail; steps 3 and 6 address through registers and
+// pass; M&M's garbage count sits at the constant address 0xea0.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) buffer Src { uint s[]; } src;
+shared uint total[4];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint k = src.s[0] - 1u;
+    if (t == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 4096u; i++) {
+            acc += src.s[i & 255u];
+        }
+        total[k] = acc;
+    }
+    barrier();
+    dst.d[t] = total[k];
+}
