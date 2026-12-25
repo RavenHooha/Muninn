@@ -14581,6 +14581,12 @@ fn drain_until(card: &crate::nvidia::Card, link: &mut Link,
                 });
             }
             out.push(alloc::format!("      \"{}\"", text));
+            // An SM's warp exception: its PC read from the SM's
+            // registers now, at the addresses the message names, before
+            // anything else can latch over them (`smfault`).
+            if let Some(line) = crate::smfault::heard_error_log(card, &text) {
+                out.push(line);
+            }
         }
         if recv::is_event(function) && length as usize > rpc::BYTES
             && length as usize <= rpc::BYTES + 16 {

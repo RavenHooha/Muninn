@@ -75,6 +75,19 @@ pub(crate) mod op {
     pub const UNALIAS: u64 = 11;
     pub const STATUS: u64 = 12;
     pub const SUBMIT_LIST: u64 = 13;
+    /// Where a shader's code is (`note_code`), so the kernel can name
+    /// the shader and instruction a faulting warp's PC falls in.
+    pub const NOTE_CODE: u64 = 15;
+}
+
+/// Tell the kernel the code at card address `va` is `bytes` long with
+/// `header` bytes of program header in front, the driver's dump `tag`
+/// and Vulkan stage bit `stage`: if a warp of it faults, the kernel's
+/// log names the shader and the instruction. A refusal costs nothing but
+/// that line.
+pub(crate) fn note_code(va: u64, bytes: usize, header: u32, tag: u32, stage: u32) {
+    let record: [u32; 6] = [va as u32, (va >> 32) as u32, bytes as u32, header, tag, stage];
+    unsafe { muninn_gpu(op::NOTE_CODE, record.as_ptr() as u64, 0) };
 }
 
 /// Set once the kernel has said this program's channel is lost.

@@ -339,6 +339,10 @@ pub struct Channel {
     witness: Buffer,
     /// Set once the firmware's RC for this channel has been noticed.
     lost: Option<Lost>,
+    /// Where the program said it put shader code (`note_code`), so a
+    /// faulting shader's PC can be named: newest last, at most
+    /// `smfault::MAX_CODE`.
+    code: Vec<crate::smfault::Code>,
 }
 
 /// Why a channel was lost: RC_TRIGGERED's exception type, and the
@@ -351,6 +355,19 @@ pub struct Lost {
     /// Whether the firmware has been asked for the fault record yet:
     /// that is a firmware call, made with no lock of this file held.
     pub asked: bool,
+    /// For a GR exception, what the SM said about the warp that
+    /// faulted: its error, its PC, and where that PC is in the code the
+    /// program registered (`smfault`).
+    pub sm: Option<SmFault>,
+}
+
+/// A shader fault, as the SM reported it and as placed in the program's
+/// code.
+#[derive(Clone, Copy, Debug)]
+pub struct SmFault {
+    pub report: crate::smfault::Report,
+    /// The registered code holding the PC, and the PC's offset into it.
+    pub place: Option<(crate::smfault::Code, u64)>,
 }
 
 /// RC_TRIGGERED's exception types this file names (`ROBUST_CHANNEL_*`
@@ -413,6 +430,13 @@ fn handles(slot: usize) -> (u32, u32, u32, u32) {
 /// A slot's compute object, the handle after the 3D object's.
 fn compute_handle(slot: usize) -> u32 {
     handles(slot).3 + 1
+}
+
+/// The debugger object made on a slot's lost channel for one question
+/// and freed after it (`smfault::ask_the_firmware`), the handle after
+/// compute's.
+fn debugger_handle(slot: usize) -> u32 {
+    handles(slot).3 + 2
 }
 
 fn host(bytes: usize, align: u64, caching: Caching) -> Option<Buffer> {
@@ -541,6 +565,24 @@ impl Channel {
         let covers = gpu >> above << above;
         let t = self.tables.tables.iter().find(|t| t.level == level && t.covers == covers)?;
         t.entries.get(walk[level].index(gpu)).copied()
+    }
+
+    /// `out.len()` bytes at card address `va` of the program's memory,
+    /// when all of them are in one page of it: for the log, after a
+    /// fault, from the frames the kernel gave the program.
+    fn read_card(&self, va: u64, out: &mut [u8]) -> bool {
+        if (va & 0xfff) + out.len() as u64 > 0x1000 {
+            return false;
+        }
+        let Some(m) = self.memory.iter().find(|m| va >= m.gpu && va < m.gpu + m.bytes()) else {
+            return false;
+        };
+        let frame = &m.frames[((va - m.gpu) / 0x1000) as usize];
+        let at = crate::memory::phys_offset() + frame.start_address().as_u64() + (va & 0xfff);
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = unsafe { core::ptr::read_volatile(at.as_ptr::<u8>().add(i)) };
+        }
+        true
     }
 }
 
@@ -1067,15 +1109,19 @@ fn notice_loss(ch: &mut Channel) -> Option<Lost> {
             crate::log_println!("  gpu: {} (slot {}) is lost: exception {} ({}) - from now on its \
                 waits, submits, acquires and presents are refused at once, and closing it gives \
                 everything back", whose, ch.slot, exception, exception_name(exception));
-            ch.lost = Some(Lost { exception, fault: None, asked: false });
+            ch.lost = Some(Lost { exception, fault: None, asked: false, sm: None });
         }
     }
     ch.lost
 }
 
 /// The fault record of `owner`'s lost channel, asked of the firmware
-/// once, with no lock of this file held, and kept with the loss.
-fn fault_after(owner: u64) {
+/// once, with no lock of this file held, and kept with the loss - and
+/// for a GR exception, the faulting warp's PC (`shader_fault_after`).
+/// Called by `status`, and by the system call after any call of a
+/// program's was refused because its channel is lost, so the log says
+/// it whether or not the program asks: nothing to do once asked.
+pub fn fault_after(owner: u64) {
     let slot = {
         let mut all = crate::thread::hold(&CHANNELS);
         let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) else { return };
@@ -1093,12 +1139,119 @@ fn fault_after(owner: u64) {
                                                       slot, name, kind, va),
         None => crate::log_println!("  gpu: slot {} has no fault record", slot),
     }
-    let mut all = crate::thread::hold(&CHANNELS);
-    if let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) {
-        if let Some(l) = ch.lost.as_mut() {
-            l.fault = record.map(|(va, kind, _)| (kind, va));
+    let exception = {
+        let mut all = crate::thread::hold(&CHANNELS);
+        let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) else { return };
+        let Some(l) = ch.lost.as_mut() else { return };
+        l.fault = record.map(|(va, kind, _)| (kind, va));
+        l.exception
+    };
+    if exception == RC_GR_EXCEPTION {
+        shader_fault_after(owner, slot);
+    }
+}
+
+/// A GR exception's warp, asked after and said: the SM's report from
+/// the firmware (a debugger object on the lost channel, made and freed
+/// here, with no lock of this file held - it is firmware calls) and from
+/// the SM's registers as the queue's reader read them, then the PC
+/// placed in the code the program registered, with the bytes found
+/// there. Kept in the loss for `sm_fault`. Never before the RC: a
+/// debugger that exists when the fault happens defers the recovery.
+fn shader_fault_after(owner: u64, slot: usize) {
+    use crate::smfault;
+    let (_, chan, _, gr) = handles(slot);
+    let seen = smfault::take_seen();
+    let asked = crate::commands::with_firmware(|fw| smfault::ask_the_firmware(fw, debugger_handle(slot), chan, gr));
+    let mut reports: Vec<smfault::Report> = Vec::new();
+    match asked {
+        Some((found, said)) => {
+            for line in said {
+                crate::log_println!("  gpu: slot {}: {}", slot, line);
+            }
+            reports.extend(found);
+        }
+        None => crate::log_println!("  gpu: slot {}: no firmware to ask for the SM's error state", slot),
+    }
+    match seen {
+        Some((r, readable, now)) => {
+            crate::log_println!("  gpu: slot {}: the SM's registers when the message came: {} - the \
+                warp ESR read back {:#x}{}", slot, r.say(), now,
+                if readable { "" } else { "; the PC registers were not readable, so that PC is not one" });
+            if readable {
+                reports.push(r);
+            }
+        }
+        None => crate::log_println!("  gpu: slot {}: no SM warp exception was heard from the firmware \
+            before this loss", slot),
+    }
+    for r in &reports {
+        if r.source == smfault::Source::Firmware {
+            crate::log_println!("  gpu: slot {}: {}", slot, r.say());
         }
     }
+    // The PC to name: the firmware's for an SM with a warp error, else
+    // the registers'. A PC of zero is no PC.
+    let best = reports.iter().find(|r| r.source == smfault::Source::Firmware && r.warp_esr & 0xffff != 0 && r.pc != 0)
+        .or_else(|| reports.iter().find(|r| r.source == smfault::Source::Registers && r.pc != 0))
+        .copied();
+    let mut all = crate::thread::hold(&CHANNELS);
+    let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) else { return };
+    let Some(r) = best else {
+        crate::log_println!("  gpu: slot {}: the faulting warp's PC is not known - neither the firmware \
+            nor the SM's registers gave one", slot);
+        return;
+    };
+    let place = smfault::place_pc(&ch.code, r.pc);
+    let mut bytes = [0u8; 16];
+    let read = ch.read_card(r.pc & !0xf, &mut bytes);
+    let there = if read {
+        let mut t = alloc::string::String::new();
+        for b in bytes {
+            t.push_str(&alloc::format!("{:02x}", b));
+        }
+        t
+    } else {
+        alloc::string::String::from("(not in this channel's memory)")
+    };
+    match &place {
+        Some((c, off)) => crate::log_println!("  gpu: slot {}: {}; the 16 bytes there: {}", slot,
+                                              smfault::say_place(r.pc, c, *off), there),
+        None => crate::log_println!("  gpu: slot {}: PC {:#x} is in no code this program registered \
+            ({} range(s)); the 16 bytes there: {}", slot, r.pc, ch.code.len(), there),
+    }
+    if let Some(l) = ch.lost.as_mut() {
+        l.sm = Some(SmFault { report: r, place });
+    }
+}
+
+/// Code at `va..va + bytes` in `owner`'s channel, by the program's own
+/// account: kept so a faulting PC can be named. The range must be
+/// memory the channel has; the oldest entries are forgotten past
+/// `smfault::MAX_CODE`.
+pub fn note_code(owner: u64, code: crate::smfault::Code) -> Result<(), Refusal> {
+    let mut all = crate::thread::hold(&CHANNELS);
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    let end = code.va.checked_add(code.bytes as u64).ok_or(Refusal::Range)?;
+    if code.bytes == 0 || code.header > code.bytes
+        || !ch.memory.iter().any(|m| code.va >= m.gpu && end <= m.gpu + m.bytes())
+    {
+        return Err(Refusal::Range);
+    }
+    if ch.code.len() >= crate::smfault::MAX_CODE {
+        ch.code.drain(..crate::smfault::MAX_CODE / 4);
+    }
+    ch.code.push(code);
+    Ok(())
+}
+
+/// What the SM said about `owner`'s lost channel's faulting warp:
+/// listening up to `listen_ms` for the loss, as `status` does (and
+/// asking, once, as it does). None when the channel is not lost, or was
+/// lost some other way, or no PC was had.
+pub fn sm_fault(owner: u64, listen_ms: u64) -> Result<Option<SmFault>, Refusal> {
+    let st = status(owner, listen_ms)?;
+    Ok(st.lost.and_then(|l| l.sm))
 }
 
 /// How often a waiting thread reads the firmware's queue for news of its
@@ -1154,7 +1307,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         memory: Vec::new(), next: 0, alias_next: 0, usermode,
         token: (runlist << 16) | id,
         context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0, compute_class: 0,
-        windows: Vec::new(), witness, lost: None,
+        windows: Vec::new(), witness, lost: None, code: Vec::new(),
     };
     // The ring and the kernel's pushes read-only: the card fetches them
     // and has no reason to write them. The fence page writable: each
