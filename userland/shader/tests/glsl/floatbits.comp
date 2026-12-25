@@ -1,0 +1,41 @@
+#version 450
+// isnan, isinf, integer negation, and the pack and unpack functions
+// (2026-12-24: OpIsNan, OpSNegate and GLSL.std.450 PackHalf2x16 stopped
+// Monsters & Memories' shaders; the rest are the siblings DXVK emits).
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    float x[8];
+    int ix[8];
+    uint ux[8];
+    uint nan[8];
+    uint inf[8];
+    int neg[8];
+    uint ph[8];
+    vec2 uh[8];
+    uint pu4[8];
+    uint ps4[8];
+    uint pu2[8];
+    uint ps2[8];
+    vec4 uu4[8];
+    vec4 us4[8];
+    vec2 uu2[8];
+    vec2 us2[8];
+} b;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    float x = b.x[i];
+    b.nan[i] = isnan(x) ? 1u : 0u;
+    b.inf[i] = isinf(x) ? 1u : 0u;
+    b.neg[i] = -b.ix[i];
+    b.ph[i] = packHalf2x16(vec2(x, -x * 0.5));
+    b.uh[i] = unpackHalf2x16(b.ux[i]);
+    vec4 v = vec4(x, x * 0.25, -x, 0.5);
+    b.pu4[i] = packUnorm4x8(v);
+    b.ps4[i] = packSnorm4x8(v);
+    b.pu2[i] = packUnorm2x16(v.xy);
+    b.ps2[i] = packSnorm2x16(v.zw);
+    b.uu4[i] = unpackUnorm4x8(b.ux[i]);
+    b.us4[i] = unpackSnorm4x8(b.ux[i]);
+    b.uu2[i] = unpackUnorm2x16(b.ux[i]);
+    b.us2[i] = unpackSnorm2x16(b.ux[i]);
+}

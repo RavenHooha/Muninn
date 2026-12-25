@@ -267,12 +267,106 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
             }
             0x109 => t.r[dst] = s1.count_ones(),
             0x020 => t.r[dst] = (fl(a) * fl(s1)).to_bits(),
-            0x021 => t.r[dst] = (fl(a) + fl(if f(w, 9, 3) == 2 { s2 } else { s1 })).to_bits(),
+            // FADD, with .SAT (77) clamping to [0, 1] and NaN to 0.
+            0x021 => {
+                let v = fl(a) + fl(if f(w, 9, 3) == 2 { s2 } else { s1 });
+                t.r[dst] = if f(w, 77, 1) == 1 { sat(v) } else { v }.to_bits();
+            }
+            // FSETP: the comparison (79:76) of a (|a| with bit 73) and b,
+            // ANDed with the accumulating predicate (89:87, not at 90),
+            // into the predicate at 83:81.
+            0x00b => {
+                let x = if f(w, 73, 1) == 1 { fl(a).abs() } else { fl(a) };
+                let y = fl(s1);
+                let unord = x.is_nan() || y.is_nan();
+                let c = f(w, 76, 4);
+                let r = match c & 7 {
+                    1 => x < y, 2 => x == y, 3 => x <= y, 4 => x > y, 5 => x != y && !unord, 6 => x >= y,
+                    o => panic!("fsetp {o}"),
+                };
+                let r = if c & 8 != 0 { r || unord } else { r && !unord };
+                t.p[f(w, 81, 3) as usize] = r && pr(&t.p, 87, 90);
+            }
+            // FMNMX: the smaller (PT at 89:87) or larger (!PT), a NaN
+            // giving the other operand.
+            0x009 => {
+                let (x, y) = (fl(a), fl(s1));
+                t.r[dst] = if pr(&t.p, 87, 90) { x.min(y) } else { x.max(y) }.to_bits();
+            }
+            // FRND, rounding by 79:78.
+            0x107 => {
+                let x = fl(s1);
+                t.r[dst] = match f(w, 78, 2) {
+                    0 => round_even(x), 1 => x.floor(), 2 => x.ceil(), _ => x.trunc(),
+                }.to_bits();
+            }
+            // F2F.F32.F16: the half (61:60 selecting H0 or H1) widened.
+            0x104 => {
+                assert_eq!((f(w, 75, 2), f(w, 84, 2)), (2, 1), "only F2F.F32.F16 is modelled");
+                let h = if f(w, 60, 2) == 1 { s1 >> 16 } else { s1 & 0xffff };
+                t.r[dst] = (half_to_f64(h as u16) as f32).to_bits();
+            }
+            // F2FP.PACK_AB: a to the high half, b to the low, each rounded
+            // to nearest even.
+            0x03e => {
+                assert_eq!(f(w, 79, 2), 0, "only round-to-nearest-even F2FP is modelled");
+                t.r[dst] = (f64_to_half(fl(a) as f64) as u32) << 16 | f64_to_half(fl(s1) as f64) as u32;
+            }
             0x023 => t.r[dst] = (fl(a) * fl(s1) + fl(s2)).to_bits(),
             o => panic!("not modelled: {o:#x} ({opcode:#x}) at {}", t.pc - 1),
         }
     }
     panic!("ran too long");
+}
+
+/// [0, 1], NaN to 0: .SAT.
+fn sat(v: f32) -> f32 {
+    if v > 0.0 { v.min(1.0) } else { 0.0 }
+}
+
+/// Round to nearest, ties to even.
+pub fn round_even(x: f32) -> f32 {
+    let r = x.round();
+    if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 { r - x.signum() } else { r }
+}
+
+/// A half's value, by its definition: (-1)^s 2^(e-15) (1 + m/1024), or
+/// 2^-14 (m/1024) for a denormal.
+pub fn half_to_f64(h: u16) -> f64 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as f64;
+    match e {
+        0 => s * m / 1024.0 * 2f64.powi(-14),
+        31 => if m == 0.0 { s * f64::INFINITY } else { f64::NAN },
+        e => s * (1.0 + m / 1024.0) * 2f64.powi(e - 15),
+    }
+}
+
+/// The nearest half to `x`, ties to the even significand, by search
+/// over every finite half rather than by bit arithmetic - the reference
+/// the compiler's own rounding is checked against. Past the largest half
+/// by half an ulp or more: infinity.
+pub fn f64_to_half(x: f64) -> u16 {
+    if x.is_nan() {
+        return 0x7e00;
+    }
+    let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    // The largest finite half at or below a (halves 0..0x7bff increase).
+    let (mut lo, mut hi) = (0u16, 0x7bff);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if half_to_f64(mid) <= a { lo = mid } else { hi = mid - 1 }
+    }
+    let below = lo;
+    let above = below + 1;
+    let (db, da) = (a - half_to_f64(below), half_to_f64(above) - a);
+    let pick = if db < da { below } else if da < db { above } else if below & 1 == 0 { below } else { above };
+    sign | pick
 }
 
 /// A grid run: every workgroup in turn, its threads in rounds that end

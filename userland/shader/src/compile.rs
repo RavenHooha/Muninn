@@ -123,6 +123,12 @@ enum Ir {
     FSwzAdd { dst: V, a: V, b: V, ops: u8 },
     /// The high 32 bits of the 64-bit product a * b (IMAD.WIDE).
     IMulHi { dst: V, a: V, b: Val, signed: bool },
+    /// A half-precision float in the low (or `high`) half of `src`,
+    /// widened (F2F.F32.F16).
+    F2F16 { dst: V, src: V, high: bool },
+    /// Two floats rounded to halves and packed, `a` high and `b` low
+    /// (F2FP.PACK_AB).
+    F2FP { dst: V, a: V, b: Val },
     /// Control flow: a block's start, a branch (on a predicate value,
     /// negated or not), demote, reconvergence, a no-op for BSSY to name.
     Label(u32),
@@ -206,10 +212,12 @@ enum Cond {
     Pred(V, bool),
 }
 
-/// A comparison: float (FSETP) or integer (ISETP, signed or not).
+/// A comparison: float (FSETP), float of the first operand's absolute
+/// value (FSETP with |a|), or integer (ISETP, signed or not).
 #[derive(Clone, Copy, Debug)]
 enum Cmp {
     F(FCmp),
+    FAbs(FCmp),
     I(ICmp, bool),
 }
 
@@ -1353,6 +1361,217 @@ impl Lower<'_> {
         }
     }
 
+    /// `v` in a register, plain (a negated value made real first).
+    fn reg_plain(&mut self, v: Val) -> V {
+        let p = self.plain(v);
+        self.int_reg(p)
+    }
+
+    /// x << by or x >> by (logical, or arithmetic with `signed`) on a
+    /// register, by a constant below 32.
+    fn shift(&mut self, x: V, by: u32, right: bool, signed: bool) -> V {
+        if by == 0 {
+            return x;
+        }
+        let d = self.value();
+        self.ir.push(Ir::Shf { dst: d, x, by: by as u8, right, signed });
+        d
+    }
+
+    /// `a | b` on registers or a constant.
+    fn or(&mut self, a: Val, b: Val) -> Val {
+        match (a, b) {
+            (Val::Imm(p), Val::Imm(q)) => Val::Imm(p | q),
+            (Val::Imm(0), x) | (x, Val::Imm(0)) => x,
+            (x, y) => {
+                let (r, o) = split(x, y).expect("one is a register");
+                let r = self.int_reg(r);
+                let d = self.value();
+                self.ir.push(Ir::Lop3 { dst: d, a: r, b: o, c: Val::Imm(0), lut: 0xfc });
+                Val::V(d)
+            }
+        }
+    }
+
+    /// A float to an integer, rounding toward zero (F2I, saturating as
+    /// the card's does: NaN to 0), signed or not. Constants are done here
+    /// the same way.
+    fn f2i(&mut self, v: Val, signed: bool) -> Val {
+        if let Val::Imm(b) = v {
+            let x = f32::from_bits(b);
+            return Val::Imm(if signed { x as i32 as u32 } else { x as u32 });
+        }
+        let src = self.reg_plain(v);
+        let d = self.value();
+        self.ir.push(Ir::Cvt { dst: d, src, to_float: false, signed, frnd: None });
+        Val::V(d)
+    }
+
+    /// An integer to a float, rounded to nearest even (I2F).
+    fn i2f(&mut self, v: Val, signed: bool) -> Val {
+        if let Val::Imm(b) = v {
+            return Val::Imm(if signed { (b as i32 as f32).to_bits() } else { (b as f32).to_bits() });
+        }
+        let src = self.int_reg(v);
+        let d = self.value();
+        self.ir.push(Ir::Cvt { dst: d, src, to_float: true, signed, frnd: None });
+        Val::V(d)
+    }
+
+    /// The pack and unpack instructions of GLSL.std.450 as NIR lowers
+    /// them for NAK (nir_opt_algebraic's lower_pack_* and
+    /// lower_unpack_* rules, nir_lower_alu_width for the half-precision
+    /// pair): 54 PackSnorm4x8, 55 PackUnorm4x8, 56 PackSnorm2x16, 57
+    /// PackUnorm2x16, 58 PackHalf2x16, 60 UnpackSnorm2x16, 61
+    /// UnpackUnorm2x16, 62 UnpackHalf2x16, 63 UnpackSnorm4x8. None: not
+    /// one of these.
+    fn pack_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Option<Vec<Val>>, String> {
+        if !matches!(inst, 54..=58 | 60..=63) {
+            return Ok(None);
+        }
+        let a = args.first().ok_or("a pack or unpack of nothing")?.clone();
+        Ok(Some(match inst {
+            // f2u32(fround_even(fsat(v) * scale)), components packed from
+            // the low bits up: unorm.
+            55 | 57 => {
+                let (scale, bits) = if inst == 55 { (255.0f32, 8) } else { (65535.0f32, 16) };
+                let mut acc = Val::Imm(0);
+                for (k, c) in a.iter().enumerate() {
+                    let t = self.saturate(*c);
+                    let m = self.mul(t, Val::Imm(scale.to_bits()));
+                    let r = self.frnd(m, 0);
+                    let u = self.f2i(r, false);
+                    let part = match u {
+                        Val::Imm(x) => Val::Imm(x.wrapping_shl(bits * k as u32)),
+                        x => { let r = self.int_reg(x); Val::V(self.shift(r, bits * k as u32, false, false)) }
+                    };
+                    acc = self.or(acc, part);
+                }
+                vec![acc]
+            }
+            // extract_u(f2i32(fround_even(fmin(1, fmax(-1, v)) * scale))):
+            // snorm, each component's low bits.
+            54 | 56 => {
+                let (scale, bits) = if inst == 54 { (127.0f32, 8) } else { (32767.0f32, 16) };
+                let mask = (1u32 << bits) - 1;
+                let mut acc = Val::Imm(0);
+                for (k, c) in a.iter().enumerate() {
+                    let lo = self.min_max(*c, Val::Imm((-1.0f32).to_bits()), true);
+                    let t = self.min_max(lo, Val::Imm(1.0f32.to_bits()), false);
+                    let m = self.mul(t, Val::Imm(scale.to_bits()));
+                    let r = self.frnd(m, 0);
+                    let i = self.f2i(r, true);
+                    let part = match i {
+                        Val::Imm(x) => Val::Imm((x & mask).wrapping_shl(bits * k as u32)),
+                        x => {
+                            let r = self.int_reg(x);
+                            // The low bits shifted up: a left shift alone
+                            // drops the sign bits above them, except for
+                            // the lowest component, which is masked.
+                            if k as u32 * bits + bits == 32 {
+                                Val::V(self.shift(r, bits * k as u32, false, false))
+                            } else {
+                                let d = self.value();
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::Imm(mask), c: Val::Imm(0), lut: 0xc0 });
+                                Val::V(self.shift(d, bits * k as u32, false, false))
+                            }
+                        }
+                    };
+                    acc = self.or(acc, part);
+                }
+                vec![acc]
+            }
+            // pack_half_2x16_split(x, y): F2FP.PACK_AB with y high, x low
+            // (NAK on SM86), rounded to nearest even.
+            58 => {
+                let (x, y) = (*a.first().ok_or("a half pack of nothing")?, *a.get(1).ok_or("a half pack of one")?);
+                let (x, y) = (self.plain(x), self.plain(y));
+                match (x, y) {
+                    (Val::Imm(p), Val::Imm(q)) => vec![Val::Imm(f32_to_f16(p) as u32 | (f32_to_f16(q) as u32) << 16)],
+                    _ => {
+                        let hi = self.int_reg(y);
+                        let d = self.value();
+                        self.ir.push(Ir::F2FP { dst: d, a: hi, b: x });
+                        vec![Val::V(d)]
+                    }
+                }
+            }
+            // f2f32 of each half (F2F.F32.F16, H0 then H1).
+            62 => {
+                let x = *a.first().ok_or("a half unpack of nothing")?;
+                if let Val::Imm(w) = x {
+                    vec![Val::Imm(f16_to_f32(w as u16)), Val::Imm(f16_to_f32((w >> 16) as u16))]
+                } else {
+                    let r = self.int_reg(x);
+                    let mut out = Vec::new();
+                    for high in [false, true] {
+                        let d = self.value();
+                        self.ir.push(Ir::F2F16 { dst: d, src: r, high });
+                        out.push(Val::V(d));
+                    }
+                    out
+                }
+            }
+            // u2f32(extract_u16(v, k)) * (1 / 65535).
+            61 => {
+                let x = *a.first().ok_or("an unpack of nothing")?;
+                let mut out = Vec::new();
+                for k in 0..2u32 {
+                    let e = match x {
+                        Val::Imm(w) => Val::Imm((w >> (16 * k)) & 0xffff),
+                        x => {
+                            let r = self.int_reg(x);
+                            Val::V(if k == 0 {
+                                let d = self.value();
+                                self.ir.push(Ir::Lop3 { dst: d, a: r, b: Val::Imm(0xffff), c: Val::Imm(0), lut: 0xc0 });
+                                d
+                            } else {
+                                self.shift(r, 16, true, false)
+                            })
+                        }
+                    };
+                    let f = self.i2f(e, false);
+                    out.push(self.mul(f, Val::Imm((1.0f32 / 65535.0).to_bits())));
+                }
+                out
+            }
+            // fmin(1, fmax(-1, i2f(extract_i(v, k)) * (1 / scale))).
+            60 | 63 => {
+                let x = *a.first().ok_or("an unpack of nothing")?;
+                let (n, bits, scale) = if inst == 60 { (2u32, 16u32, 32767.0f32) } else { (4, 8, 127.0) };
+                let mut out = Vec::new();
+                for k in 0..n {
+                    let e = match x {
+                        Val::Imm(w) => Val::Imm((((w << (32 - bits * (k + 1))) as i32) >> (32 - bits)) as u32),
+                        x => {
+                            let r = self.int_reg(x);
+                            let up = self.shift(r, 32 - bits * (k + 1), false, false);
+                            Val::V(self.shift(up, 32 - bits, true, true))
+                        }
+                    };
+                    let f = self.i2f(e, true);
+                    let m = self.mul(f, Val::Imm((1.0f32 / scale).to_bits()));
+                    let lo = self.min_max(m, Val::Imm((-1.0f32).to_bits()), true);
+                    out.push(self.min_max(lo, Val::Imm(1.0f32.to_bits()), false));
+                }
+                out
+            }
+            _ => unreachable!(),
+        }))
+    }
+
+    /// fsat: clamped to [0, 1], NaN to 0 - FADD.SAT of -0.0, as the
+    /// clamp's own lowering does; a constant here.
+    fn saturate(&mut self, v: Val) -> Val {
+        if let Val::Imm(b) = v {
+            let x = f32::from_bits(b);
+            return Val::Imm(if x > 0.0 { if x < 1.0 { b } else { 0x3f80_0000 } } else { 0 });
+        }
+        let d = self.value();
+        self.ir.push(Ir::FAdd { dst: d, a: v, b: Val::Imm(0x8000_0000), sat: true });
+        Val::V(d)
+    }
+
     /// GLSL.std.450, the instructions DXVK and glslang emit, applied
     /// component by component.
     fn ext_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Vec<Val>, String> {
@@ -1404,6 +1623,9 @@ impl Lower<'_> {
             };
             let inv = invert(&k).ok_or("a matrix inverse of a matrix that has none")?;
             return Ok(inv.into_iter().map(|x| Val::Imm((x as f32).to_bits())).collect());
+        }
+        if let Some(r) = self.pack_inst(inst, args)? {
+            return Ok(r);
         }
         // UnpackUnorm4x8 (64): byte k of the word over 255, as a vec4.
         // Each byte isolated (a shift then a mask - LOP3 with 0xff),
@@ -2294,6 +2516,7 @@ impl Lower<'_> {
                             core::mem::swap(&mut a, &mut b);
                             cmp = match cmp {
                                 Cmp::F(c) => Cmp::F(c.flip()),
+                                Cmp::FAbs(c) => Cmp::FAbs(c.flip()),
                                 Cmp::I(c, s) => Cmp::I(c.flip(), s),
                             };
                         }
@@ -2356,6 +2579,53 @@ impl Lower<'_> {
                 op::F_NEGATE => {
                     let v = self.get(w[3])?;
                     self.set_values(w[2], v.into_iter().map(neg).collect());
+                }
+                // OpSNegate: 0 - x, as x * -1 + 0 (one IMAD; NAK's ineg
+                // is an IADD3 of the negated source - the same bits).
+                op::S_NEGATE => {
+                    let v = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in v {
+                        out.push(match x {
+                            Val::Imm(k) => Val::Imm(k.wrapping_neg()),
+                            x => {
+                                let r = self.int_reg(x);
+                                let d = self.value();
+                                self.ir.push(Ir::IMad { dst: d, a: Val::V(r), b: Val::Imm(u32::MAX), c: Val::Imm(0) });
+                                Val::V(d)
+                            }
+                        });
+                    }
+                    self.set_values(w[2], out);
+                }
+                // OpIsNan: x != x, unordered - FSETP.NEU x, x (NIR's fneu,
+                // which vtn makes of it); OpIsInf: |x| == +inf, ordered -
+                // FSETP.EQ with the absolute-value modifier (vtn's feq of
+                // fabs). A component by component, a constant known here.
+                156 | 157 => {
+                    let v = self.get(w[3])?;
+                    let mut out = Vec::new();
+                    for x in v {
+                        out.push(match x {
+                            Val::Imm(b) => {
+                                let f = f32::from_bits(b);
+                                Cond::Known(if inst.opcode == 156 { f.is_nan() } else { f.is_infinite() })
+                            }
+                            x => {
+                                let p = self.value();
+                                self.preds.insert(p);
+                                if inst.opcode == 156 {
+                                    self.ir.push(Ir::SetP { dst: p, a: x, b: x, cmp: Cmp::F(FCmp::UnordNe) });
+                                } else {
+                                    // |-x| is |x|: the register itself.
+                                    let r = match x { Val::N(r) => Val::V(r), x => x };
+                                    self.ir.push(Ir::SetP { dst: p, a: r, b: Val::Imm(0x7f80_0000), cmp: Cmp::FAbs(FCmp::OrdEq) });
+                                }
+                                Cond::Pred(p, false)
+                            }
+                        });
+                    }
+                    self.set_conds(w[2], out);
                 }
                 op::EXT_INST => {
                     let mut args = Vec::new();
@@ -4015,7 +4285,12 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(vals(&[*b, *c]));
             v
         }
-        Ir::Cvt { src, .. } => vec![*src],
+        Ir::Cvt { src, .. } | Ir::F2F16 { src, .. } => vec![*src],
+        Ir::F2FP { a, b, .. } => {
+            let mut v = vec![*a];
+            v.extend(vals(&[*b]));
+            v
+        }
         Ir::Shfl { src, .. } => vec![*src],
         Ir::FSwzAdd { a, b, .. } => vec![*a, *b],
         Ir::IMulHi { a, b, .. } => {
@@ -4098,7 +4373,8 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
-        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. } => vec![*dst],
+        | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. }
+        | Ir::F2F16 { dst, .. } | Ir::F2FP { dst, .. } => vec![*dst],
         Ir::Emit { dst, .. } | Ir::Isberd { dst, .. } => vec![*dst],
         Ir::OutFinal { .. } => vec![],
         Ir::Ldc { dst, .. } => dst.clone(),
@@ -4284,7 +4560,8 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
         Ir::Shf { x, .. } => *x = f(*x),
         Ir::ShfR { x, by, .. } => { *x = f(*x); *by = f(*by); }
         Ir::Lop3 { a, b, c, .. } => { *a = f(*a); val(b); val(c); }
-        Ir::Cvt { src, .. } => *src = f(*src),
+        Ir::Cvt { src, .. } | Ir::F2F16 { src, .. } => *src = f(*src),
+        Ir::F2FP { a, b, .. } => { *a = f(*a); val(b); }
         Ir::Shfl { src, .. } => *src = f(*src),
         Ir::FSwzAdd { a, b, .. } => { *a = f(*a); *b = f(*b); }
         Ir::IMulHi { a, b, .. } => { *a = f(*a); val(b); }
@@ -4694,7 +4971,8 @@ impl Alloc {
                     self.pused[p as usize] = true;
                     self.preg.insert(*dst, p);
                     self.out.push(match cmp {
-                        Cmp::F(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c },
+                        Cmp::F(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c, abs: false },
+                        Cmp::FAbs(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c, abs: true },
                         Cmp::I(c, signed) => Op::ISetP { dst: p, a: sa, b: sb, cmp: *c, signed: *signed },
                     });
                 }
@@ -4902,6 +5180,20 @@ impl Alloc {
                         Op::F2I { dst: r, src: s, signed: *signed }
                     });
                 }
+                Ir::F2F16 { dst, src, high } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::F2F16 { dst: r, src: s, high: *high });
+                }
+                Ir::F2FP { dst, a, b } => {
+                    let (sa, sb) = (Src::R(self.reg[a]), self.src(*b));
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::F2FP { dst: r, a: sa, b: sb });
+                }
                 Ir::Shf { dst, x, by, right, signed } => {
                     let sx = self.reg[x];
                     self.release_dead(at, &read);
@@ -5067,6 +5359,7 @@ impl Alloc {
             }
             if !matches!(i, Ir::MuFu { .. } | Ir::Mov { .. } | Ir::FMnMx { .. } | Ir::FMul { .. } | Ir::Shf { .. }
                 | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
+                | Ir::F2F16 { .. } | Ir::F2FP { .. }
                 | Ir::Shfl { .. } | Ir::FSwzAdd { .. } | Ir::IMulHi { .. }
                 | Ir::FAdd { .. } | Ir::FFma { .. }) {
                 self.release_dead(at, &read);
@@ -5097,7 +5390,7 @@ fn class(op: &Op) -> Class {
         Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::ShfR { .. }
         | Op::Lop3 { .. } | Op::Nop
         | Op::FSetP { .. } | Op::ISetP { .. }
-        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } => Class::Alu,
+        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } | Op::F2FP { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::Break { .. } | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
@@ -5106,7 +5399,7 @@ fn class(op: &Op) -> Class {
         Op::Out { .. } | Op::OutFinal { .. } | Op::Isberd { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
         Op::MuFu { .. } | Op::Tex { .. } | Op::Ldc { .. } | Op::Exit
-        | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } => Class::Decoupled,
+        | Op::I2F { .. } | Op::F2I { .. } | Op::FRnd { .. } | Op::F2F16 { .. } => Class::Decoupled,
         Op::IMadWide { .. } => Class::Wide,
         // Memory and barriers read their registers late, as attribute
         // loads do: NAK's sm80 table has Ld, St, Atom, Bar and CCtl as
@@ -5198,7 +5491,13 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             s.extend(r(c));
             (vec![*dst], s)
         }
-        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. } => (vec![*dst], r(src)),
+        Op::I2F { dst, src, .. } | Op::F2I { dst, src, .. } | Op::FRnd { dst, src, .. }
+        | Op::F2F16 { dst, src, .. } => (vec![*dst], r(src)),
+        Op::F2FP { dst, a, b } => {
+            let mut s = r(a);
+            s.extend(r(b));
+            (vec![*dst], s)
+        }
         Op::Shfl { dst, src, .. } => (vec![*dst], vec![*src]),
         Op::FSwzAdd { dst, a, b, .. } => (vec![*dst], vec![*a, *b]),
         Op::IMad { dst, a, b, c, .. } => {
@@ -5774,6 +6073,141 @@ mod invert_tests {
 /// for constants: no std here, so by hand. Every float of magnitude
 /// 2^23 or more is already integral; NaN and infinities are left to
 /// the card (None).
+/// A float's bits as a half's, rounded to nearest even - overflow to
+/// infinity, the half's denormals kept, NaN kept a (quiet) NaN: what
+/// F2FP gives a constant would.
+fn f32_to_f16(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let man = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 | (man >> 13) as u16 } else { 0 };
+    }
+    // The value is man' * 2^(e - 23 - 127) with the hidden bit in man'.
+    let (m, e) = if exp == 0 { (man, -126 - 23) } else { (man | 0x80_0000, exp - 127 - 23) };
+    if m == 0 {
+        return sign;
+    }
+    // A half is h * 2^(E - 10 - 15), h < 2^11, E at least 1 (with
+    // denormals at the same scale as E = 1): the shift that puts m at
+    // that scale, rounding the bits shifted out to nearest even.
+    let top = 31 - m.leading_zeros() as i32; // m's highest bit
+    let value_exp = e + top; // floor(log2 |x|)
+    let half_exp = value_exp.max(-14);
+    let shift = half_exp - 10 - e; // bits of m below the half's last
+    let r = if shift <= 0 {
+        m << (-shift) as u32
+    } else if shift >= 32 {
+        0
+    } else {
+        let q = m >> shift as u32;
+        let rem = m & ((1u32 << shift as u32) - 1);
+        let half = 1u32 << (shift as u32 - 1);
+        if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+    };
+    // r is the significand at exponent half_exp (with the hidden bit when
+    // normal); rounding up may carry it to 2^11.
+    let biased = half_exp + 15;
+    let bits16 = if r >= 0x800 {
+        ((biased + 1) as u32) << 10 | ((r >> 1) & 0x3ff)
+    } else if r >= 0x400 {
+        (biased as u32) << 10 | (r & 0x3ff)
+    } else {
+        r // denormal (biased exponent 0)
+    };
+    if bits16 >= 0x7c00 {
+        return sign | 0x7c00;
+    }
+    sign | bits16 as u16
+}
+
+/// A half's bits widened to a float's - exact.
+fn f16_to_f32(h: u16) -> u32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    match exp {
+        0 if man == 0 => sign,
+        0 => {
+            // A denormal: normalise.
+            let shift = man.leading_zeros() - 21; // to bring the top bit to bit 10
+            let m = (man << shift) & 0x3ff;
+            sign | ((127 - 15 + 1 - shift) << 23) | (m << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (man << 13),
+        e => sign | ((e + 127 - 15) << 23) | (man << 13),
+    }
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::{f16_to_f32, f32_to_f16};
+    extern crate std;
+    use std::vec::Vec;
+
+    /// A half's value from its definition, in double precision.
+    fn value(h: u16) -> f64 {
+        let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let (e, m) = (((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f64);
+        match e {
+            0 => s * m * libm_pow2(-24),
+            31 => if m == 0.0 { s * f64::INFINITY } else { f64::NAN },
+            e => s * (1024.0 + m) * libm_pow2(e - 25),
+        }
+    }
+
+    fn libm_pow2(e: i32) -> f64 {
+        f64::from_bits(((e + 1023) as u64) << 52)
+    }
+
+    /// Every half widens to the value its definition gives.
+    #[test]
+    fn every_half_widens_exactly() {
+        for h in 0..=u16::MAX {
+            let (got, want) = (f32::from_bits(f16_to_f32(h)) as f64, value(h));
+            assert!(got == want || (got.is_nan() && want.is_nan()), "{h:#x}: {got} not {want}");
+        }
+    }
+
+    /// Floats round to the nearest half, ties to even, by search over the
+    /// finite halves - every float of a range of exponents in steps, and
+    /// every half and every midpoint between two exactly.
+    #[test]
+    fn floats_round_to_the_nearest_half() {
+        let finite: Vec<f64> = (0..0x7c00u16).map(value).collect();
+        let nearest = |x: f32| -> u16 {
+            let a = (x as f64).abs();
+            let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+            if a >= 65520.0 {
+                return sign | 0x7c00;
+            }
+            let i = finite.partition_point(|v| *v <= a) - 1;
+            if i + 1 == finite.len() {
+                return sign | i as u16; // below 65520: the largest half
+            }
+            let (lo, hi) = (i as u16, i as u16 + 1);
+            let (dl, dh) = (a - finite[i], finite[i + 1] - a);
+            sign | if dl < dh || (dl == dh && lo & 1 == 0) { lo } else { hi }
+        };
+        let check = |x: f32| assert_eq!(f32_to_f16(x.to_bits()), nearest(x), "{x:e} ({:#x})", x.to_bits());
+        for h in 0..0x7bffu16 {
+            let (a, b) = (value(h) as f32, value(h + 1) as f32);
+            check(a);
+            check(-a);
+            check(((a as f64 + b as f64) / 2.0) as f32);
+            check(f32::from_bits(a.to_bits() + 1));
+        }
+        let mut bits = 0x3000_0000u32; // from 2^-31 up past 65520
+        while bits < 0x4800_0000 {
+            check(f32::from_bits(bits));
+            bits += 0x1235;
+        }
+        assert_eq!(f32_to_f16(f32::INFINITY.to_bits()), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY.to_bits()), 0xfc00);
+        assert_eq!(f32_to_f16(f32::NAN.to_bits()) & 0x7e00, 0x7e00);
+    }
+}
+
 fn round_constant(x: f32, mode: u8) -> Option<f32> {
     if x.is_nan() || x.is_infinite() {
         return None;

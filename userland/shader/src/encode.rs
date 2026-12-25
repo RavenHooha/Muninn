@@ -326,8 +326,18 @@ pub enum Op {
     /// The active threads leave convergence barrier `bar`.
     Break { bar: u8 },
     BClear { bar: u8 },
-    /// Compare into a predicate.
-    FSetP { dst: u8, a: Src, b: Src, cmp: FCmp },
+    /// Compare into a predicate; `abs` compares |a| (the first source's
+    /// absolute-value modifier, bit 73).
+    FSetP { dst: u8, a: Src, b: Src, cmp: FCmp, abs: bool },
+    /// F2F.F32.F16: the half-precision float in the low (or with `high`
+    /// the high) 16 bits of `src` widened to 32 bits - exact, so no
+    /// rounding to choose and denormals kept (NAK's OpF2F, the half
+    /// chosen by the source's swizzle, H0 or H1 at 61:60).
+    F2F16 { dst: u8, src: Src, high: bool },
+    /// F2FP.F16.F32.PACK_AB: `a` and `b` rounded to nearest even as
+    /// halves, `a` into the high 16 bits and `b` into the low (NAK's
+    /// OpF2FP, which pack_half_2x16_split lowers to on SM86).
+    F2FP { dst: u8, a: Src, b: Src },
     ISetP { dst: u8, a: Src, b: Src, cmp: ICmp, signed: bool },
     /// `dst = cond ? a : b`, the condition a predicate register, negated
     /// or not. `a` a register (or RZ), `b` a register or an immediate.
@@ -854,13 +864,34 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(24, 4, bar as u64);
             e.bit(84, true);
         }
-        Op::FSetP { dst, a, b, cmp } => {
+        Op::FSetP { dst, a, b, cmp, abs } => {
             alu(&mut e, 0x00b, None, Some(a), Some(b), None);
+            e.bit(73, abs);
             e.set(81, 3, dst as u64);
             e.set(84, 3, PT as u64); // no second destination
             e.set(87, 3, PT as u64); // accumulate with true, AND
             e.set(74, 2, 0);
             e.set(76, 4, cmp as u64);
+        }
+        // NAK OpF2F (32 bits or less): 0x104, the source in the second
+        // slot with an F16 swizzle at 61:60 (H0 0, H1 1), destination size
+        // 76:75 (log2 bytes: 2), source size 85:84 (1), rounding 79:78
+        // and flush-to-zero 80 clear.
+        Op::F2F16 { dst, src, high } => {
+            alu(&mut e, 0x104, Some(dst), None, Some(src), None);
+            e.set(60, 2, high as u64);
+            e.set(75, 2, 2);
+            e.set(78, 2, 0);
+            e.bit(80, false);
+            e.set(84, 2, 1);
+        }
+        // NAK OpF2FP (not uniform): 0x03e with the third source RZ, no
+        // .MERGE_C (78) or .H1 (72), rounding at 80:79 nearest even.
+        Op::F2FP { dst, a, b } => {
+            alu(&mut e, 0x03e, Some(dst), Some(a), Some(b), Some(Src::Zero));
+            e.bit(78, false);
+            e.bit(72, false);
+            e.set(79, 2, 0);
         }
         Op::ISetP { dst, a, b, cmp, signed } => {
             alu(&mut e, 0x00c, None, Some(a), Some(b), None);
