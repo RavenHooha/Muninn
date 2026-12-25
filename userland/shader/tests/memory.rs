@@ -173,8 +173,11 @@ fn system_registers_and_barriers() {
     // BAR.SYNC: 0xb1d and nothing else.
     assert_eq!(op(Op::Bar), word(&[(0, 12, 0xb1d), (12, 3, PT)]));
     // MEMBAR.GPU / .CTA: 0x992, the scope at 78:76.
-    assert_eq!(op(Op::MemBar { scope: Scope::Gpu }), word(&[(0, 12, 0x992), (12, 3, PT), (76, 3, 2)]));
-    assert_eq!(op(Op::MemBar { scope: Scope::Cta }), word(&[(0, 12, 0x992), (12, 3, PT)]));
+    assert_eq!(op(Op::MemBar { scope: Scope::Gpu, guard: None }), word(&[(0, 12, 0x992), (12, 3, PT), (76, 3, 2)]));
+    assert_eq!(op(Op::MemBar { scope: Scope::Cta, guard: None }), word(&[(0, 12, 0x992), (12, 3, PT)]));
+    // @P3 MEMBAR.SYS: the scope 3, the guard 14:12 as any instruction's
+    // (the shared memory check's barrier, only where a record was written).
+    assert_eq!(op(Op::MemBar { scope: Scope::Sys, guard: Some((3, false)) }), word(&[(0, 12, 0x992), (12, 3, 3), (76, 3, 3)]));
     // CCTL.IVALL and .WBALL: 0x98f, RZ at 31:24, the op at 90:87
     // (CCtlOp::IVAll 4, WBAll 7).
     assert_eq!(op(Op::CCtl { op: 4 }), word(&[(0, 12, 0x98f), (12, 3, PT), (24, 8, 255), (87, 4, 4)]));

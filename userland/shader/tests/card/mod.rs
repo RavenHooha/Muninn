@@ -102,8 +102,18 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                 continue;
             }
             // Barriers for reconvergence (BSSY, BSYNC, BREAK, the clear),
-            // NOP, MEMBAR, CCTL: nothing to threads run one at a time.
-            0x945 | 0x941 | 0x942 | 0x355 | 0x918 | 0x992 | 0x98f => continue,
+            // NOP, CCTL: nothing to threads run one at a time.
+            0x945 | 0x941 | 0x942 | 0x355 | 0x918 | 0x98f => continue,
+            // MEMBAR: nothing either - every store here has landed before
+            // the next instruction, which is what a barrier waits for, so
+            // a guarded one (the shared memory check's) is the same as
+            // any. Its fields are still read: a scope the hardware has
+            // no name for, or the MMIO bit, is a wrong encoding.
+            0x992 => {
+                assert!(matches!(f(w, 76, 3), 0 | 2 | 3), "MEMBAR scope {}", f(w, 76, 3));
+                assert_eq!(f(w, 72, 1), 0, "MEMBAR with the MMIO bit");
+                continue;
+            }
             0xb1d => return Stop::Bar,
             _ => {}
         }

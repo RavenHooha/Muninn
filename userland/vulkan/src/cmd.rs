@@ -1802,8 +1802,14 @@ pub unsafe extern "system" fn vkCmdBindDescriptorSets2KHR(
 
 // ---- dispatches --------------------------------------------------------------
 
+/// A grid's slot 0: a draw's (draw::PUSH_BYTES) and the shared memory
+/// check's words after them, at `shader::SHARED_CHECK_AT`.
+const GRID_SLOT0_BYTES: u32 = draw::PUSH_BYTES + shader::SHARED_CHECK_BYTES;
+const _: () = assert!(shader::SHARED_CHECK_AT as u32 == draw::PUSH_BYTES);
+
 /// A grid: its constant buffer (the push constants as they stand, the
-/// group counts at byte 256, the dynamic storage offsets) and its QMD
+/// group counts at byte 256, the dynamic storage offsets, the shared
+/// memory check's words at 512) and its QMD
 /// written into the command buffer's upload memory, and the launch.
 /// Slot 0 is that buffer, 1-4 the sets, 5-7 the first three uniform
 /// buffers; a null uniform buffer is bound to zeros.
@@ -1827,20 +1833,26 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3], indirect: Option<u64
         return;
     }
     let dev = unsafe { &*b.device };
-    let (Some(root), Some(qmd_at)) = (b.uploads.take(draw::PUSH_BYTES as u64), b.uploads.take(256)) else {
+    let (Some(root), Some(qmd_at)) = (b.uploads.take(GRID_SLOT0_BYTES as u64), b.uploads.take(256)) else {
         log!("vulkan: no card memory for a dispatch's QMD");
         return;
     };
-    let mut words = [0u32; draw::PUSH_BYTES as usize / 4];
+    let mut words = [0u32; GRID_SLOT0_BYTES as usize / 4];
     words[..64].copy_from_slice(&b.push_data);
     words[64..67].copy_from_slice(&groups);
     let d = draw::DYNAMIC_AT as usize / 4;
     words[d..d + draw::DYNAMIC_WORDS].copy_from_slice(&b.compute.dynamic);
+    // The shared memory check's words: where a record goes, and the tag
+    // it is written with - the pipeline's dump number (zeros with no
+    // buffer; such a device's shaders are compiled without the check).
+    let at = shader::SHARED_CHECK_AT as usize / 4;
+    let record = dev.shared_check.1;
+    words[at..at + 3].copy_from_slice(&[record as u32, (record >> 32) as u32, p.dump]);
     for (k, w) in words.iter().enumerate() {
         unsafe { core::ptr::write_volatile((root.0 as *mut u32).add(k), *w) };
     }
     let mut cbs = [(0u64, 0u32); COMPUTE_SLOTS];
-    cbs[0] = (root.1, draw::PUSH_BYTES);
+    cbs[0] = (root.1, GRID_SLOT0_BYTES);
     for (s, set) in b.compute.sets.iter().enumerate() {
         cbs[1 + s] = *set;
     }
