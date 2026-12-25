@@ -30,7 +30,7 @@ fn bind(set: u32, binding: u32, kind: Kind) -> Option<(u8, u16)> {
     }
 }
 
-const CHECKED: Options = Options { shared_check: true };
+const CHECKED: Options = Options { shared_check: true, bar_bit80: false };
 const BUF: u64 = 0x10_0000_0000;
 /// The record buffer, as the driver allocates one per device.
 const RECORD: u64 = 0x10_0000_4000;

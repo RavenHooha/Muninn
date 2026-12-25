@@ -231,7 +231,12 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             }
         }
     };
-    let plain = shader::Options::default();
+    // VKCOMPUTE step 12's experiment (shader::Options::bar_bit80), asked
+    // for by a specialization constant no shader declares.
+    let plain = shader::Options {
+        bar_bit80: spec.iter().any(|&(id, v)| id == shader::BAR_BIT80_SPEC_ID && v != 0),
+        ..shader::Options::default()
+    };
     let checked = shader::Options { shared_check: check, ..plain };
     let compiled = match shader::compile_options(&module.spirv, &bind, spec, checked) {
         Err(why) if check => {

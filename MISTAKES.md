@@ -3866,23 +3866,24 @@ batch per table sector: 128 commands for the same file, counted by a
 fatcheck test. The fast path existed and was used on the read side
 only; the write side was never measured at the sizes it now sees.
 
-## 2026-12-25: BAR.SYNC without the yield hint, and a barrier test where nobody waited
+## 2026-12-25: a barrier test where nobody waited, and a cause announced before the card agreed
 
-NAK gives the yield hint (control bit 109) to BAR, BSYNC and NANOSLEEP
-(`needs_yield`). The scheduler here gave it to BSYNC only. On the card a
-BAR.SYNC without it let one warp of a workgroup through while the other
-was still working toward the barrier: a value a late thread left in
-shared memory was read as the zero from before by every thread of the
-other warp. M&M's light-binning pass reads a count that way, got
-garbage, and ran its loop to index 7,224 of a 128-entry array - the
-"address out of range" that took the channel down.
+M&M's light-binning pass reads a count over a barrier, got garbage, and
+ran its loop to index 7,224 of a 128-entry array - the "address out of
+range" that took the channel down. It took three boots and a diagnostic
+to see because the one barrier test on hardware (VKCOMPUTE step 3) had
+every thread do equal work: no warp ever had to wait for another, and a
+barrier that does not hold passed it. A test of a synchronisation
+primitive has to make somebody wait. Steps 7-9 do (one warp 4,096 loads
+late): 7 and 8 fail on the card, 9 - a MEMBAR.GPU before the barrier -
+passes.
 
-It took three boots and a diagnostic to find because the one barrier
-test on hardware (VKCOMPUTE step 3) had every thread do equal work, so
-no warp ever had to wait for another and a barrier that does not hold
-passed it. A test of a synchronisation primitive has to make somebody
-wait. Steps 7-9 do (one warp 4,096 loads late); step 9, with a MEMBAR
-before the barrier, passed where 7 and 8 failed, and that difference is
-what pointed at the control bits rather than the instruction. The
-encoding had been compared with NAK's field by field - the scheduling
-bits were the part of the instruction not compared.
+Then the second mistake. NAK gives the yield hint (bit 109) to BAR as
+well as BSYNC, ours gave it to BSYNC only, and I told Sean that was the
+cause before the card had run it. It was not: with the hint, steps 7 and
+8 failed exactly as before. The hint stays (it is NAK's rule), but a
+difference from the reference is a candidate, not a cause, until the
+test that failed passes. Steps 10-12 now split what is left: the
+barrier holding but the late store still in flight, a CTA-scope MEMBAR,
+and BAR's bit 80, which NVIDIA's compiler sets and NAK does not.
+

@@ -74,7 +74,19 @@ pub struct Options {
     /// to do before doing it anyway (compile/shared_check.rs). Off, the
     /// code is the plain compile's, byte for byte.
     pub shared_check: bool,
+    /// Bit 80 set on every BAR - an experiment, not a default. NAK
+    /// encodes BAR.SYNC as the opcode alone; NVIDIA's compiler's
+    /// `BAR.SYNC.DEFER_BLOCKING 0x0`, as remembered from its disassembly,
+    /// has bit 80 set too. On the card our barrier let one warp through
+    /// before the other arrived (VKCOMPUTE steps 7 and 8, 2026-12-25);
+    /// VKCOMPUTE step 12 asks for this (`BAR_BIT80_SPEC_ID`) to see
+    /// whether that bit is the difference.
+    pub bar_bit80: bool,
 }
+
+/// A specialization constant ID no shader declares, by which a program
+/// asks the driver for `Options::bar_bit80` on one pipeline.
+pub const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
 
 /// The colour targets a pixel shader can write (SPHV3_T2's OMAP_TARGET
 /// has eight; NVK_MAX_RTS).
@@ -6827,10 +6839,18 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
         barriers: l.barrier,
     });
     let registers = register_count(a.highest);
+    let mut code = crate::encode::encode_all(&instrs);
+    if opts.bar_bit80 {
+        for w in code.chunks_mut(4) {
+            if w[0] & 0xfff == 0xb1d {
+                w[2] |= 1 << (80 - 64);
+            }
+        }
+    }
     Ok(Compiled {
         stage,
         header: if stage == Stage::Compute { [0; 32] } else { h.words },
-        code: crate::encode::encode_all(&instrs),
+        code,
         registers,
         compute,
         writes_layer: matches!(stage, Stage::Vertex | Stage::Geometry) && l.output_written(LAYER),

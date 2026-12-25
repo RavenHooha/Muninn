@@ -25,5 +25,5 @@ pub mod spirv;
 pub use compile::{
     compile, compile_options, compile_specialized, compile_with, read_shared_record, shared_limit, Bindings, Compiled,
     ComputeInfo, Kind, Options, SharedRecord, NUM_WORKGROUPS_AT, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
-    SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
+    SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS, BAR_BIT80_SPEC_ID,
 };

@@ -286,12 +286,19 @@ unsafe fn module(device: vk::Device, spirv: &[u8], code: u32) -> vk::ShaderModul
 }
 
 unsafe fn compute_pipeline(device: vk::Device, layout: vk::PipelineLayout, spirv: &[u8], code: u32) -> vk::Pipeline {
+    unsafe { compute_pipeline_spec(device, layout, spirv, code, None) }
+}
+
+/// `compute_pipeline` with a specialization map.
+unsafe fn compute_pipeline_spec(device: vk::Device, layout: vk::PipelineLayout, spirv: &[u8], code: u32,
+                                spec: Option<&vk::SpecializationInfo<'_>>) -> vk::Pipeline {
     let mut p = vk::Pipeline::null();
     unsafe {
         let m = module(device, spirv, code);
         let info = vk::ComputePipelineCreateInfo {
             stage: vk::PipelineShaderStageCreateInfo {
-                stage: vk::ShaderStageFlags::COMPUTE, module: m, p_name: c"main".as_ptr(), ..Default::default()
+                stage: vk::ShaderStageFlags::COMPUTE, module: m, p_name: c"main".as_ptr(),
+                p_specialization_info: spec.map_or(core::ptr::null(), |s| s as *const _), ..Default::default()
             },
             layout,
             ..Default::default()
@@ -364,6 +371,13 @@ static STEP_TREE: &[u8] = include_bytes!("../shaders/steps/6tree.comp.spv");
 static STEP_LATE0: &[u8] = include_bytes!("../shaders/steps/7late0.comp.spv");
 static STEP_LATE63: &[u8] = include_bytes!("../shaders/steps/8late63.comp.spv");
 static STEP_LATE0_DXVK: &[u8] = include_bytes!("../shaders/steps/9late0dxvk.comp.spv");
+static STEP_LATE0_READBACK: &[u8] = include_bytes!("../shaders/steps/10late0readback.comp.spv");
+static STEP_LATE0_CTA: &[u8] = include_bytes!("../shaders/steps/11late0cta.comp.spv");
+
+/// Step 12's experiment: the driver's shader::BAR_BIT80_SPEC_ID, a
+/// specialization constant no shader declares, set for the next step.
+const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
+static BAR_BIT80: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// One small grid on a device of its own, so a fault in it takes down
 /// only that step's channel and the next step starts clean: binding 0
@@ -422,7 +436,14 @@ unsafe fn step(physical: vk::PhysicalDevice, name: &[u8], spirv: &[u8], bindings
             dst_set: set, dst_binding: k, descriptor_count: 1, descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
             p_buffer_info: &infos[k as usize], ..Default::default() }).collect();
         vkUpdateDescriptorSets(device, bindings, writes.as_ptr(), 0, core::ptr::null());
-        let pipeline = compute_pipeline(device, pl, spirv, 85);
+        let one = 1u32;
+        let entry = vk::SpecializationMapEntry { constant_id: BAR_BIT80_SPEC_ID, offset: 0, size: 4 };
+        let bar80 = vk::SpecializationInfo {
+            map_entry_count: 1, p_map_entries: &entry, data_size: 4, p_data: &one as *const u32 as *const c_void,
+            ..Default::default()
+        };
+        let asked = BAR_BIT80.load(core::sync::atomic::Ordering::Relaxed);
+        let pipeline = compute_pipeline_spec(device, pl, spirv, 85, asked.then_some(&bar80));
         check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 87, b"vkBeginCommandBuffer (step)");
         vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
         vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, 1, &set, 0, core::ptr::null());
@@ -520,9 +541,17 @@ pub extern "win64" fn start() -> ! {
                             &late) as u32;
         steps_right += step(physical, b"9: step 7 as DXVK writes it - memoryBarrierShared, then the barrier", STEP_LATE0_DXVK, 2, false, 1, false,
                             &late) as u32;
+        steps_right += step(physical, b"10: step 7 with thread 0 reading its store back before the barrier", STEP_LATE0_READBACK, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"11: step 7 with groupMemoryBarrier (MEMBAR.CTA) before the barrier", STEP_LATE0_CTA, 2, false, 1, false,
+                            &late) as u32;
+        BAR_BIT80.store(true, core::sync::atomic::Ordering::Relaxed);
+        steps_right += step(physical, b"12: step 7 with bit 80 set on BAR, as NVIDIA's BAR.SYNC.DEFER_BLOCKING", STEP_LATE0, 2, false, 1, false,
+                            &late) as u32;
+        BAR_BIT80.store(false, core::sync::atomic::Ordering::Relaxed);
         say(b"  steps right: ");
         number(steps_right as u64);
-        say(b" of 9\n");
+        say(b" of 12\n");
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {

@@ -183,3 +183,53 @@ fn barriers_and_reconvergence_yield() {
         assert!(seen[0] > 0 && seen[1] > 0, "{name}: no BAR or no BSYNC to look at ({seen:?})");
     }
 }
+
+/// VKCOMPUTE step 12's experiment: the reserved specialization constant
+/// sets bit 80 on every BAR and changes nothing else; no shader declares
+/// the constant, so naming it is not an error.
+#[test]
+fn bar_bit80_is_asked_for_and_nothing_else_moves() {
+    static LATE: &[u8] = include_bytes!("../../vkcompute/shaders/steps/7late0.comp.spv");
+    let w = words(LATE);
+    let plain = shader::compile_specialized(&w, &bind, &[]).unwrap();
+    let asked = shader::compile_options(&w, &bind, &[(shader::BAR_BIT80_SPEC_ID, 1)],
+                                        shader::Options { bar_bit80: true, ..Default::default() }).unwrap();
+    let unasked = shader::compile_specialized(&w, &bind, &[(shader::BAR_BIT80_SPEC_ID, 1)]).unwrap();
+    assert_eq!(plain.code, unasked.code, "the constant alone changes nothing in the compiler");
+    let mut bars = 0;
+    for (p, a) in plain.code.chunks(4).zip(asked.code.chunks(4)) {
+        if p[0] & 0xfff == 0xb1d {
+            bars += 1;
+            assert_eq!(p[2] >> 16 & 1, 0);
+            assert_eq!(a[2], p[2] | 1 << 16);
+            assert_eq!((a[0], a[1], a[3]), (p[0], p[1], p[3]));
+        } else {
+            assert_eq!(p, a);
+        }
+    }
+    assert!(bars > 0);
+}
+
+/// Steps 7, 10 and 11's shaders give every thread the late thread's sum
+/// in the card model, as they must on the card.
+#[test]
+fn late_writer_steps_in_the_model() {
+    static STEPS: [(&str, &[u8]); 3] = [
+        ("7", include_bytes!("../../vkcompute/shaders/steps/7late0.comp.spv")),
+        ("10", include_bytes!("../../vkcompute/shaders/steps/10late0readback.comp.spv")),
+        ("11", include_bytes!("../../vkcompute/shaders/steps/11late0cta.comp.spv")),
+    ];
+    for (name, spirv) in STEPS {
+        let c = compile_with(&words(spirv), &bind).unwrap();
+        let info = c.compute.as_ref().unwrap();
+        let src: Vec<u32> = (1..=256).collect();
+        let mut desc = vec![0u32; 16];
+        desc[0] = 0x1000; desc[2] = 1024; desc[4] = 0x2000; desc[6] = 1024;
+        let mut card = Card { cbs: BTreeMap::from([(1, le(&desc)), (0, le(&vec![0u32; 132]))]),
+                              memory: vec![(0x1000, vec![0u8; 1024]), (0x2000, le(&src))] };
+        dispatch(&mut card, &c.code, info.local_size, [1, 1, 1], info.shared_bytes);
+        for t in 0..64 {
+            assert_eq!(card.read(0x1000 + 4 * t), 16 * 32896, "step {name}, thread {t}");
+        }
+    }
+}
