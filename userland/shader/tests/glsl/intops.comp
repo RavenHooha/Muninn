@@ -1,0 +1,16 @@
+#version 450
+// The integer functions the game's compute shaders reached on the card
+// (2026-12-25): abs on an int (GLSL.std.450 SAbs), findLSB, findMSB on
+// signed and unsigned, and bitfieldInsert at a varying offset and count.
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer B {
+    int a; uint u; uint base; uint ins; uint off; uint bits;
+    int r_abs; int r_lsb; int r_smsb; int r_umsb; uint r_bfi;
+} buf;
+void main() {
+    buf.r_abs = abs(buf.a);
+    buf.r_lsb = findLSB(buf.u);
+    buf.r_smsb = findMSB(buf.a);
+    buf.r_umsb = findMSB(buf.u);
+    buf.r_bfi = bitfieldInsert(buf.base, buf.ins, int(buf.off), int(buf.bits));
+}

@@ -379,6 +379,13 @@ pub enum Op {
     PopC { dst: u8, src: Src },
     /// The bits of a register in reverse order.
     BRev { dst: u8, src: Src },
+    /// |src|.
+    IAbs { dst: u8, src: Src },
+    /// Find leading one: the bit's position, or 31 minus it (`shift`);
+    /// signed, the leading bit unlike the sign. -1 when there is none.
+    Flo { dst: u8, src: Src, signed: bool, shift: bool },
+    /// ((1 << (width & 31)) - 1) << (pos & 31): the wrapping form.
+    BMsk { dst: u8, pos: Src, width: Src },
     /// CCTL on every global line the SM caches: `op` 4 IVALL (drop
     /// them, to see other threads' stores) or 7 WBALL (write them back).
     CCtl { op: u8 },
@@ -1092,6 +1099,26 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
         // NAK OpBRev: 0x101, the source in the second slot as POPC's is.
         Op::BRev { dst, src } => {
             alu(&mut e, 0x101, Some(dst), None, Some(src), None);
+        }
+        // NAK OpIAbs: 0x013, the source in the second slot.
+        Op::IAbs { dst, src } => {
+            alu(&mut e, 0x013, Some(dst), None, Some(src), None);
+        }
+        // NAK OpFlo: 0x100, the source in the second slot, no predicate
+        // destination (PT at 83:81), .SH at 74, .S32 at 73, no bitwise not
+        // at 63.
+        Op::Flo { dst, src, signed, shift } => {
+            alu(&mut e, 0x100, Some(dst), None, Some(src), None);
+            e.set(81, 3, PT as u64);
+            e.bit(74, shift);
+            e.bit(73, signed);
+            e.bit(63, false);
+        }
+        // NAK OpBMsk: 0x01b, position first, width second, .W at 75 (the
+        // wrapping form nir_op_bfm wants: both operands taken mod 32).
+        Op::BMsk { dst, pos, width } => {
+            alu(&mut e, 0x01b, Some(dst), Some(pos), Some(width), None);
+            e.bit(75, true);
         }
         // NAK OpCCtl, global: 0x98f, the address RZ at 31:24 with no
         // offset (63:32), the op at 90:87 (IVALL 4, WBALL 7).

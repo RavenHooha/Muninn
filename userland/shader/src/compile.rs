@@ -221,6 +221,13 @@ enum Ir {
     /// The set bits of a value (POPC).
     PopC { dst: V, src: V },
     BRev { dst: V, src: V },
+    /// |src|, two's complement (NAK OpIAbs).
+    IAbs { dst: V, src: V },
+    /// The position of the leading one (or, signed, the leading bit unlike
+    /// the sign), -1 for none; `shift`: 31 minus that (NAK OpFlo).
+    Flo { dst: V, src: V, signed: bool, shift: bool },
+    /// ((1 << (width & 31)) - 1) << (pos & 31) (NAK OpBMsk, .W).
+    BMsk { dst: V, pos: V, width: V },
     /// A surface instruction (compile/image.rs): a load, store or atomic
     /// on the texel at `coord` of the surface whose header index is
     /// `handle` - results into `dst`, data from `data` (CAS: comparand,
@@ -1873,6 +1880,10 @@ impl Lower<'_> {
     /// component by component.
     fn ext_inst(&mut self, inst: u32, args: &[Vec<Val>]) -> Result<Vec<Val>, String> {
         const FABS: u32 = 4;
+        const SABS: u32 = 5;
+        const FIND_ILSB: u32 = 73;
+        const FIND_SMSB: u32 = 74;
+        const FIND_UMSB: u32 = 75;
         const RADIANS: u32 = 11;
         const DEGREES: u32 = 12;
         const SIN: u32 = 13;
@@ -1998,6 +2009,45 @@ impl Lower<'_> {
                 }
                 RADIANS => self.mul(x, Val::Imm((core::f32::consts::PI / 180.0).to_bits())),
                 DEGREES => self.mul(x, Val::Imm((180.0 / core::f32::consts::PI).to_bits())),
+                // |x|, two's complement: IABS (NAK's iabs); the most
+                // negative number stays itself, as GLSL leaves it.
+                SABS => match x {
+                    Val::Imm(k) => Val::Imm((k as i32).wrapping_abs() as u32),
+                    x => {
+                        let s = self.int_reg(x);
+                        let d = self.value();
+                        self.ir.push(Ir::IAbs { dst: d, src: s });
+                        Val::V(d)
+                    }
+                },
+                // The lowest set bit: the bits reversed, then FLO with
+                // .SH - 31 minus the reversed value's leading one, which
+                // is the original's lowest (NAK's find_lsb). -1 for 0.
+                FIND_ILSB => match x {
+                    Val::Imm(k) => Val::Imm(if k == 0 { u32::MAX } else { k.trailing_zeros() }),
+                    x => {
+                        let s = self.int_reg(x);
+                        let rev = self.value();
+                        self.ir.push(Ir::BRev { dst: rev, src: s });
+                        let d = self.value();
+                        self.ir.push(Ir::Flo { dst: d, src: rev, signed: false, shift: true });
+                        Val::V(d)
+                    }
+                },
+                // The highest set bit, or (signed) the highest bit unlike
+                // the sign: FLO.U32 / FLO.S32 (NAK's ufind_msb/ifind_msb).
+                FIND_UMSB | FIND_SMSB => match x {
+                    Val::Imm(k) => {
+                        let k = if inst == FIND_SMSB && (k as i32) < 0 { !k } else { k };
+                        Val::Imm(if k == 0 { u32::MAX } else { 31 - k.leading_zeros() })
+                    }
+                    x => {
+                        let s = self.int_reg(x);
+                        let d = self.value();
+                        self.ir.push(Ir::Flo { dst: d, src: s, signed: inst == FIND_SMSB, shift: false });
+                        Val::V(d)
+                    }
+                },
                 FABS => match x {
                     Val::Imm(bits) => Val::Imm(bits & 0x7fff_ffff),
                     x => self.min_max(x, neg(x), true),
@@ -2796,7 +2846,33 @@ impl Lower<'_> {
                     let (base, ins) = (self.get(w[3])?, self.get(w[4])?);
                     let (off, count) = (self.get(w[5])?, self.get(w[6])?);
                     let (Val::Imm(o), Val::Imm(c)) = (off[0], count[0]) else {
-                        return Err("a bitfield insert at a varying offset or count is not compiled yet".into());
+                        // A varying offset or count, as NIR lowers it for
+                        // NAK: the mask from BMSK.W(offset, count), the
+                        // insert shifted up by the offset, the base kept
+                        // outside the mask - and a count of 32 (offset 0,
+                        // GLSL's only legal way to have it) is the insert
+                        // itself, since BMSK.W takes the count mod 32.
+                        let (o, c) = (self.int_reg(off[0]), self.int_reg(count[0]));
+                        let mask = self.value();
+                        self.ir.push(Ir::BMsk { dst: mask, pos: o, width: c });
+                        let whole = self.value();
+                        self.preds.insert(whole);
+                        self.ir.push(Ir::SetP { dst: whole, a: Val::V(c), b: Val::Imm(32), cmp: Cmp::I(ICmp::Eq, false) });
+                        let mut out = Vec::new();
+                        for (x, y) in base.into_iter().zip(ins) {
+                            let r = self.int_reg(x);
+                            let y = self.int_reg(y);
+                            let shifted = self.value();
+                            self.ir.push(Ir::ShfR { dst: shifted, x: y, by: o, right: false, signed: false });
+                            let merged = self.value();
+                            // (a & ~c) | (b & c)
+                            self.ir.push(Ir::Lop3 { dst: merged, a: r, b: Val::V(shifted), c: Val::V(mask), lut: 0xd8 });
+                            let d = self.value();
+                            self.ir.push(Ir::Sel { dst: d, cond: (whole, false), a: Val::V(y), b: Val::V(merged) });
+                            out.push(Val::V(d));
+                        }
+                        self.set_values(w[2], out);
+                        return Ok(());
                     };
                     let (o, c) = (o & 31, c.min(32 - (o & 31)));
                     let mask = if c == 32 { u32::MAX } else { ((1u32 << c) - 1) << o };
@@ -4973,7 +5049,8 @@ fn uses(ir: &Ir) -> Vec<V> {
             v.extend(c.iter().copied());
             v
         }
-        Ir::PopC { src, .. } | Ir::BRev { src, .. } => vec![*src],
+        Ir::PopC { src, .. } | Ir::BRev { src, .. } | Ir::IAbs { src, .. } | Ir::Flo { src, .. } => vec![*src],
+        Ir::BMsk { pos, width, .. } => vec![*pos, *width],
         Ir::Su { coord, data, handle, .. } => {
             let mut v = vals(coord);
             v.extend(vals(data));
@@ -5000,7 +5077,8 @@ fn defs(ir: &Ir) -> Vec<V> {
         Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
         | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => vec![],
         Ir::Ldg { dst, .. } | Ir::Lds { dst, .. } => dst.clone(),
-        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } | Ir::BRev { dst, .. } => vec![*dst],
+        Ir::AtomG { dst, .. } | Ir::AtomS { dst, .. } | Ir::S2R { dst, .. } | Ir::PopC { dst, .. } | Ir::BRev { dst, .. }
+        | Ir::IAbs { dst, .. } | Ir::Flo { dst, .. } | Ir::BMsk { dst, .. } => vec![*dst],
         Ir::Su { dst, .. } => dst.clone(),
         Ir::IMadWide { dst, .. } => dst.to_vec(),
         Ir::Stg { .. } | Ir::Sts { .. } | Ir::Bar | Ir::MemBar { .. } | Ir::CCtl { .. } => vec![],
@@ -5225,7 +5303,8 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
             val(b);
             for x in c.iter_mut() { *x = f(*x) }
         }
-        Ir::PopC { src, .. } | Ir::BRev { src, .. } => *src = f(*src),
+        Ir::PopC { src, .. } | Ir::BRev { src, .. } | Ir::IAbs { src, .. } | Ir::Flo { src, .. } => *src = f(*src),
+        Ir::BMsk { pos, width, .. } => { *pos = f(*pos); *width = f(*width); }
         Ir::Su { coord, data, handle, .. } => {
             for c in coord { val(c) }
             for d in data { val(d) }
@@ -5962,6 +6041,27 @@ impl Alloc {
                     self.reg.insert(*dst, r);
                     self.out.push(Op::BRev { dst: r, src: s });
                 }
+                Ir::IAbs { dst, src } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::IAbs { dst: r, src: s });
+                }
+                Ir::Flo { dst, src, signed, shift } => {
+                    let s = Src::R(self.reg[src]);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::Flo { dst: r, src: s, signed: *signed, shift: *shift });
+                }
+                Ir::BMsk { dst, pos, width } => {
+                    let (p, w) = (Src::R(self.reg[pos]), Src::R(self.reg[width]));
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.reg.insert(*dst, r);
+                    self.out.push(Op::BMsk { dst: r, pos: p, width: w });
+                }
                 Ir::Out { vals } => {
                     // A parallel copy into the output registers.
                     let targets: Vec<u8> = vals.iter().map(|x| x.0).collect();
@@ -6029,7 +6129,10 @@ fn class(op: &Op) -> Class {
         | Op::AtomS { .. } | Op::Bar | Op::CCtl { .. } => Class::Agu,
         Op::S2R { .. } | Op::MemBar { .. } => Class::Decoupled,
         // POPC: variable latency (NAK: BRev, Flo, PopC are not fixed).
-        Op::PopC { .. } | Op::BRev { .. } => Class::Decoupled,
+        // FLO is variable-latency in NAK's sm80 table, as POPC and BREV
+        // are; IABS and BMSK are fixed ALU operations.
+        Op::PopC { .. } | Op::BRev { .. } | Op::Flo { .. } => Class::Decoupled,
+        Op::IAbs { .. } | Op::BMsk { .. } => Class::Alu,
         // NAK's sm80 table: SuLd, SuSt and SuAtom are Decoupled, as
         // the texture instructions are.
         Op::Su { .. } => Class::Decoupled,
@@ -6146,7 +6249,8 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             (one(*dst), s)
         }
         Op::S2R { dst, .. } => (vec![*dst], vec![]),
-        Op::PopC { dst, src } | Op::BRev { dst, src } => (vec![*dst], r(src)),
+        Op::PopC { dst, src } | Op::BRev { dst, src } | Op::IAbs { dst, src } | Op::Flo { dst, src, .. } => (vec![*dst], r(src)),
+        Op::BMsk { dst, pos, width } => (vec![*dst], { let mut v = r(pos); v.extend(r(width)); v }),
         Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),
         Op::Su { op, dst, coord, data, handle, dim } => {
             let mut s: Vec<u8> = (*coord..*coord + dim.coords()).collect();

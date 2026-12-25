@@ -273,6 +273,21 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
                 t.r[dst] = if f(w, 72, 1) == 1 { fl(s1) as i32 as u32 } else { fl(s1) as u32 };
             }
             0x109 => t.r[dst] = s1.count_ones(),
+            // BREV, IABS.
+            0x101 => t.r[dst] = s1.reverse_bits(),
+            0x013 => t.r[dst] = (s1 as i32).wrapping_abs() as u32,
+            // FLO: the leading one (.S32 at 73: the leading bit unlike the
+            // sign), -1 for none; .SH at 74: 31 minus it.
+            0x100 => {
+                let v = if f(w, 73, 1) == 1 && (s1 as i32) < 0 { !s1 } else { s1 };
+                let pos: i64 = if v == 0 { -1 } else { 31 - v.leading_zeros() as i64 };
+                t.r[dst] = if pos < 0 { u32::MAX } else if f(w, 74, 1) == 1 { (31 - pos) as u32 } else { pos as u32 };
+            }
+            // BMSK, .W at 75: position and width taken mod 32.
+            0x01b => {
+                let (pos, width) = if f(w, 75, 1) == 1 { (a & 31, s1 & 31) } else { (a.min(32), s1.min(32)) };
+                t.r[dst] = ((((1u64 << width) - 1) << pos) & 0xffff_ffff) as u32;
+            }
             0x020 => t.r[dst] = (fl(a) * fl(s1)).to_bits(),
             // FADD, with .SAT (77) clamping to [0, 1] and NaN to 0.
             0x021 => {

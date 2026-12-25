@@ -540,3 +540,45 @@ fn a_negated_float_as_integer_bits_and_a_large_indexed_local() {
         assert_eq!(got[48 + i] as i32, t[((ds[i] * 5) & 31) as usize] + t[((ds[i] + 7) & 31) as usize], "t[], d = {}", ds[i]);
     }
 }
+
+static INTOPS: &[u8] = include_bytes!("glsl/intops.comp.spv");
+
+/// abs on an int, findLSB, findMSB signed and unsigned (IABS, BREV+FLO.SH,
+/// FLO.S32/U32), and bitfieldInsert at a varying offset and count (BMSK.W,
+/// the shifted insert under the mask, and the insert itself for a count
+/// of 32) - what the game's compute shaders reached on the card
+/// (2026-12-25). Expected values worked out here from GLSL's definitions.
+#[test]
+fn integer_abs_find_bits_and_a_varying_bitfield_insert() {
+    let c = compile_with(&words(INTOPS), &one_buffer).unwrap();
+    let ops: Vec<u32> = instructions(&c.code).iter().map(|i| (*i & 0x1ff) as u32).collect();
+    for (what, op) in [("IABS", 0x013), ("FLO", 0x100), ("BREV", 0x101), ("BMSK", 0x01b)] {
+        assert!(ops.contains(&op), "no {what}");
+    }
+    let lsb = |u: u32| if u == 0 { -1 } else { u.trailing_zeros() as i32 };
+    let umsb = |u: u32| if u == 0 { -1 } else { 31 - u.leading_zeros() as i32 };
+    let smsb = |a: i32| umsb(if a < 0 { !(a as u32) } else { a as u32 });
+    let bfi = |base: u32, ins: u32, off: u32, bits: u32| {
+        if bits == 0 { base } else if bits == 32 { ins } else {
+            let mask = ((1u32 << bits) - 1) << off;
+            (base & !mask) | ((ins << off) & mask)
+        }
+    };
+    let cases: [(i32, u32, u32, u32, u32, u32); 6] = [
+        (-12345, 0x00f0_0000, 0xffff_ffff, 0x5, 4, 3),
+        (7, 1, 0, 0xdead_beef, 0, 32),
+        (0, 0, 0x1234_5678, 0xffff, 8, 0),
+        (i32::MIN, 0x8000_0000, 0xaaaa_aaaa, 0x3, 30, 2),
+        (-1, 0x0000_0100, 0, 0xffff_ffff, 31, 1),
+        (1 << 20, 0xffff_ffff, 0x0f0f_0f0f, 0x1234, 12, 16),
+    ];
+    for (a, u, base, ins, off, bits) in cases {
+        let init = [a as u32, u, base, ins, off, bits, 0, 0, 0, 0, 0];
+        let got = run_one(&c.code, 1, &init);
+        assert_eq!(got[6] as i32, a.wrapping_abs(), "abs({a})");
+        assert_eq!(got[7] as i32, lsb(u), "findLSB({u:#x})");
+        assert_eq!(got[8] as i32, smsb(a), "findMSB({a})");
+        assert_eq!(got[9] as i32, umsb(u), "findMSB({u:#x}u)");
+        assert_eq!(got[10], bfi(base, ins, off, bits), "bitfieldInsert({base:#x}, {ins:#x}, {off}, {bits})");
+    }
+}
