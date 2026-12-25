@@ -79,15 +79,23 @@ struct Made {
 /// Shaders compiled so far: each one's dump number.
 static DUMPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// A compiled shader said whole in the log, so what the card ran can be
+/// A compiled shader kept whole, so what the card ran can be
 /// disassembled and the compile repeated on the build machine: the
 /// layout's bindings (set, binding, descriptor type, offset in the set),
 /// its uniform and dynamic storage buffers, the specialization
 /// constants, the SPIR-V as given and the code as made (header first
-/// for a graphics stage), each as hex lines. A D3D11 program's shaders
-/// are made by DXVK at run time for this driver's features, so no
-/// capture from elsewhere is the shader the card ran (2026-12-23: an
-/// illegal instruction in D3DTEST that no captured shader reproduced).
+/// for a graphics stage). A D3D11 program's shaders are made by DXVK at
+/// run time for this driver's features, so no capture from elsewhere is
+/// the shader the card ran (2026-12-23: an illegal instruction in
+/// D3DTEST that no captured shader reproduced).
+///
+/// As files on the stick, `\DUMPS\P<process>-<n>.spv`, `.layout` and
+/// `.code` - the first two exactly what the shader corpus test reads, so
+/// a boot's shaders run on the build machine as they are. They were hex
+/// lines in the boot log, and M&M's hundred pipelines made seven of the
+/// log's eight megabytes: the middle was dropped, and with it the lines
+/// that said which pipeline a fault was in. The log keeps them only when
+/// the files cannot be written.
 fn dump(n: u32, module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], code: &[u8]) {
     let mut sets = alloc::string::String::new();
     for (s, shape) in layout.sets.iter().enumerate() {
@@ -100,8 +108,15 @@ fn dump(n: u32, module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     let ds: Vec<alloc::string::String> = layout.dynamic.iter()
         .map(|b| alloc::format!("{}.{}->{}+{}", b.set, b.binding, b.first, b.count)).collect();
     let sp: Vec<alloc::string::String> = spec.iter().map(|(id, v)| alloc::format!("{id}={v:#x}")).collect();
-    log!("vulkan: dump {n} layout:{sets} | uniform {} | dynamic {} | spec {}",
-         ub.join(" "), ds.join(" "), sp.join(" "));
+    let layout_line = alloc::format!("{sets} | uniform {} | dynamic {} | spec {}",
+                                     ub.join(" "), ds.join(" "), sp.join(" "));
+    let spirv: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let name = alloc::format!("P{}-{n:04}", unsafe { crate::GetCurrentProcessId() });
+    if dump_files(&name, &layout_line, &spirv, code) {
+        log!("vulkan: dump {n} written: \\DUMPS\\{name}.spv, .layout, .code");
+        return;
+    }
+    log!("vulkan: dump {n} layout:{layout_line}");
     let hex = |tag: &str, bytes: &[u8]| {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         for (k, chunk) in bytes.chunks(64).enumerate() {
@@ -113,9 +128,39 @@ fn dump(n: u32, module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             log!("vulkan: dump {n} {tag} {k:04} {line}");
         }
     };
-    let spirv: Vec<u8> = module.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
     hex("spirv", &spirv);
     hex("code", code);
+}
+
+/// The three files of a dump; false if any could not be written (no
+/// stick, a full one), and the caller says it all in the log instead.
+fn dump_files(name: &str, layout: &str, spirv: &[u8], code: &[u8]) -> bool {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+    fn write(path: &str, bytes: &[u8]) -> bool {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        const INVALID: *mut core::ffi::c_void = usize::MAX as *mut _;
+        let p = wide(path);
+        unsafe {
+            let h = crate::CreateFileW(p.as_ptr(), GENERIC_WRITE, 0, core::ptr::null_mut(),
+                                       CREATE_ALWAYS, 0, core::ptr::null_mut());
+            if h.is_null() || h == INVALID {
+                return false;
+            }
+            let mut done = 0u32;
+            let ok = crate::WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut done,
+                                      core::ptr::null_mut()) != 0 && done as usize == bytes.len();
+            crate::CloseHandle(h);
+            ok
+        }
+    }
+    // Already there is as good as made.
+    unsafe { crate::CreateDirectoryW(wide("\\DUMPS").as_ptr(), core::ptr::null_mut()) };
+    write(&alloc::format!("\\DUMPS\\{name}.layout"), layout.as_bytes())
+        && write(&alloc::format!("\\DUMPS\\{name}.spv"), spirv)
+        && write(&alloc::format!("\\DUMPS\\{name}.code"), code)
 }
 
 /// The constant buffers a QMD binds.

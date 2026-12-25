@@ -94,6 +94,15 @@ def main():
 
     shutil.copyfile(src, into)
     print(f"runs/{os.path.basename(into)}  ({len(text)} bytes)")
+    # The shaders the boot's programs compiled, which the Vulkan driver
+    # writes to \DUMPS on the stick rather than into the log: beside the
+    # log, as a directory the shader corpus test runs as it is
+    # (SHADER_CORPUS=runs/<stamp>-dumps).
+    dumps = os.path.join(stick, "DUMPS")
+    if os.path.isdir(dumps):
+        to = os.path.join(RUNS, f"{stamp}-dumps")
+        shutil.copytree(dumps, to)
+        print(f"runs/{os.path.basename(to)}/  ({len(os.listdir(to))} files)")
     for line in summarise(text):
         print(f"  {line}")
 

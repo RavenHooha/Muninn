@@ -11,6 +11,10 @@ the compile repeated here:
 gives <out-dir>/<n>.spv, <n>.code (header then code for a graphics
 stage) and <n>.txt (the layout, uniform buffers, dynamic storage
 buffers and specialization constants, as the driver said them).
+
+Since 2026-12-25 the driver writes those files itself, to \DUMPS on the
+stick (collect.py files them as runs/<stamp>-dumps), and logs the hex
+lines only when it cannot. This is for those logs and older ones.
 """
 import os
 import re

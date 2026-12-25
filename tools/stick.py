@@ -274,6 +274,15 @@ def main():
     # Before anything is written over.
     keep_the_last_boot(stick)
 
+    # The last boot's shader dumps, which collect.py has filed by now (or
+    # which belonged to a boot nobody collected): a new build's are its
+    # own, and dumps of two builds side by side would read as one.
+    dumps = os.path.join(stick, "DUMPS")
+    if os.path.isdir(dumps):
+        n = len(os.listdir(dumps))
+        shutil.rmtree(dumps)
+        print(f"  {'DUMPS':<16} cleared, {n} files from the last boot")
+
     # The one file nothing builds. Written rather than copied, from the
     # same bytes the image packer uses, because the copy here was
     # whatever had been put there last - three evenings old, still saying

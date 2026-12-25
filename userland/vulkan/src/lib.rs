@@ -53,6 +53,14 @@ unsafe extern "system" {
     fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
     fn HeapFree(heap: *mut c_void, flags: u32, at: *mut c_void) -> i32;
     fn ExitProcess(code: u32) -> !;
+    // For shader dumps written as files (pipeline.rs `dump`).
+    pub(crate) fn CreateDirectoryW(path: *const u16, security: *mut c_void) -> i32;
+    pub(crate) fn CreateFileW(path: *const u16, access: u32, share: u32, security: *mut c_void,
+                              disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+    pub(crate) fn WriteFile(file: *mut c_void, data: *const u8, len: u32, written: *mut u32,
+                            overlapped: *mut c_void) -> i32;
+    pub(crate) fn CloseHandle(handle: *mut c_void) -> i32;
+    pub(crate) fn GetCurrentProcessId() -> u32;
 }
 
 pub(crate) unsafe fn exit(code: u32) -> ! {
