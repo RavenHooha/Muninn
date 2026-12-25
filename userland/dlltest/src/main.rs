@@ -696,20 +696,23 @@ unsafe fn crypt32() {
     say(b"crypt32\n");
     unsafe {
         const E_INVALIDARG: u32 = 0x8007_0057;
-        SetLastError(0);
+        // Real stores now (userland/crypt32; HTTPSTEST holds the chains
+        // and the policy to Windows' answers). What is checked here is
+        // the shape: a memory store and the machine's ROOT open and close.
         let s = CertOpenStore(2 as *const u8, 0, 0, 0, core::ptr::null());
-        let (e, got) = error_is(50);
-        check(s.is_null() && e, b"CertOpenStore(memory): NULL, ERROR_NOT_SUPPORTED", got);
-        SetLastError(0);
+        check(!s.is_null() && CertCloseStore(s, 0) == 1, b"CertOpenStore(memory): a store, and it closes", 0);
         let s = CertOpenStore(10 as *const u8, 0, 0, 0x2_0000, w!("ROOT").as_ptr() as *const c_void);
-        let (e, got) = error_is(2);
-        check(s.is_null() && e, b"CertOpenStore(system, \"ROOT\"): NULL, ERROR_FILE_NOT_FOUND", got);
+        check(!s.is_null() && CertCloseStore(s, 0) == 1, b"CertOpenStore(system, \"ROOT\"): the machine's roots, read-only", 0);
+        SetLastError(0);
+        let s = CertOpenStore(3 as *const u8, 0, 0, 0, core::ptr::null());
+        let (e, got) = error_is(50);
+        check(s.is_null() && e, b"CertOpenStore(file): NULL, ERROR_NOT_SUPPORTED", got);
         let mut context: *mut c_void = BOGUS;
         let der = [0x30u8, 0x03, 0x02, 0x01, 0x00];
         SetLastError(0);
         let r = CertAddEncodedCertificateToStore(BOGUS, 1, der.as_ptr(), 5, 4, &mut context);
         let (e, got) = error_is(E_INVALIDARG);
-        check(r == 0 && e && context.is_null(), b"CertAddEncodedCertificateToStore: FALSE, E_INVALIDARG", got);
+        check(r == 0 && e && context.is_null(), b"CertAddEncodedCertificateToStore to something not a store: FALSE, E_INVALIDARG", got);
         let mut chain: *const c_void = BOGUS;
         SetLastError(0);
         let r = CertGetCertificateChain(core::ptr::null_mut(), BOGUS, core::ptr::null(), core::ptr::null_mut(),

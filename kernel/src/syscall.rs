@@ -291,6 +291,12 @@ pub const SYS_GPU: u64 = 54;
 /// programs assumed three gigahertz - and on the laptop, whose counter
 /// runs about ten percent faster, every Windows timer ran fast with it.
 pub const SYS_CLOCK_HZ: u64 = 55;
+/// `wallclock(0)` - the battery-backed clock at boot, in seconds since
+/// 1970, or 0 when it could not be read; `wallclock(1)` - the
+/// `SYS_UPTIME` count at that moment. Together they are the date: what
+/// `GetSystemTimeAsFileTime` reports, and what a certificate's validity
+/// is checked against.
+pub const SYS_WALLCLOCK: u64 = 56;
 /// `address(size, at, value)` - sleep while a word of memory holds a
 /// value; `address(0, at)` - wake everything sleeping on it.
 ///
@@ -623,7 +629,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_BIND => "bind", SYS_LISTEN => "listen", SYS_ACCEPT => "accept",
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
-        SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_ADDRESS => "address",
+        SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_WALLCLOCK => "wallclock", SYS_ADDRESS => "address",
         SYS_SUSPEND => "suspend", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl",
@@ -805,6 +811,7 @@ fn serve(r: &mut Regs) {
         SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
         SYS_ADDRESS => address_wait(r.rdi, r.rsi, r.rdx),
+        SYS_WALLCLOCK => crate::clock::at_boot(r.rdi),
         SYS_CLOCK_HZ => match crate::time::hz() {
             0 => 3_000_000_000,
             hz => hz,

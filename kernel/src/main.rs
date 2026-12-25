@@ -4793,6 +4793,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_chain_to_a_root();
     the_refusals();
     a_page_over_tls();
+    https_the_way_the_game_does_it();
     the_disk_frees_a_core();
     the_registry();
     colour_in_the_console();
@@ -9472,6 +9473,60 @@ fn a_page_over_tls() {
                   } else {
                       "the handshake completed and nothing sensible came back"
                   });
+}
+
+/// HTTPS the way Monsters & Memories does it: TLS inside the program,
+/// crypt32 deciding whom to believe.
+///
+/// `HTTPSTEST.EXE` runs the kernel's TLS client (tls.rs, compiled into
+/// it) over Winsock and puts every server's chain to crypt32 in the
+/// sequence Unity's TLS does, reading the answers the way Unity reads
+/// them. It checks crypt32's calls, thirty chains made for the purpose
+/// against the exact verdict each must get, real HTTPS to the test
+/// servers xtask runs on the emulator's host (a page from the good ones,
+/// refusals from the expired, wrong-name, untrusted and tampered ones),
+/// and example.com's real chain against the root store crypt32 read out
+/// of the Windows installation's SOFTWARE hive - in the emulator a test
+/// hive; on the laptop, the laptop's own Windows. A line per check; 0
+/// when none failed. The checks that need the emulator's test hive and
+/// servers say "absent" elsewhere.
+fn https_the_way_the_game_does_it() {
+    serial_println!("");
+    serial_println!("  ---- HTTPS the way the game does it ----");
+    const PROGRAM: &str = "HTTPSTEST.EXE";
+    const NAME: &str = "HTTPS through crypt32, as Unity asks it: real chains, real roots, every refusal for its reason";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "HTTPSTEST.EXE is not on this disk");
+        return;
+    }
+    user::LAST_TRAP.lock().clear();
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 240_000 {
+            check::record(NAME, false, "it did not finish within four minutes");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let said = serial::log_text().contains("httpstest: all ") && serial::log_text().contains(" checks passed");
+    serial_println!("  it ended with {:#x} after {} ms", status, time::ms_since(began));
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "crypt32's calls answer as documented; good chains trusted, bad ones refused for the right reason; \
+                       pages over HTTPS where there are servers to ask");
+    } else if status == user::UNRESOLVED_IMPORT {
+        serial_println!("  the import it stopped on: {}", user::LAST_TRAP.lock().clone());
+        check::record(NAME, false, "an import did not bind - the line above names it");
+    } else if status == 1 {
+        check::record(NAME, false, "a check did not pass - its FAIL line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
+    }
 }
 
 /// The registry: the file format, and a program using the Windows API.

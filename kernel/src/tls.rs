@@ -417,13 +417,18 @@ fn transcript_signed(leaf: &[u8], algorithm: u16, hashed: &[u8; 32], signature: 
     certificate.verify(scheme, &[&signed], signature, salt)
 }
 
-/// Pulls the server's public point out of a ServerHello.
-fn server_share(body: &[u8]) -> Option<[u8; 32]> {
+/// Pulls the server's public point out of a ServerHello - only from a
+/// TLS 1.3 one (supported_versions says 0x0304) that echoes the session
+/// id this client sent, as RFC 8446 requires of both.
+fn server_share(body: &[u8], session_id: &[u8; 32]) -> Option<[u8; 32]> {
     // version, random, then a session id whose length is in the way.
     if body.len() < 35 {
         return None;
     }
     let id_length = body[34] as usize;
+    if body.get(35..35 + id_length) != Some(&session_id[..]) {
+        return None;
+    }
     let mut at = 35 + id_length;
     if body.len() < at + 4 {
         return None;
@@ -439,6 +444,8 @@ fn server_share(body: &[u8]) -> Option<[u8; 32]> {
     let total = u16::from_be_bytes([body[at], body[at + 1]]) as usize;
     at += 2;
     let end = (at + total).min(body.len());
+    let mut version_ok = false;
+    let mut share: Option<[u8; 32]> = None;
     while at + 4 <= end {
         let kind = u16::from_be_bytes([body[at], body[at + 1]]);
         let length = u16::from_be_bytes([body[at + 2], body[at + 3]]) as usize;
@@ -446,20 +453,57 @@ fn server_share(body: &[u8]) -> Option<[u8; 32]> {
         if at + length > end {
             return None;
         }
+        if kind == 43 && length == 2 && body[at..at + 2] == [0x03, 0x04] {
+            version_ok = true;
+        }
         if kind == 51 && length >= 36 {
             let group = u16::from_be_bytes([body[at], body[at + 1]]);
             if group != GROUP {
                 return None;
             }
-            return body[at + 4..at + 36].try_into().ok();
+            share = body[at + 4..at + 36].try_into().ok();
         }
         at += length;
     }
-    None
+    if version_ok { share } else { None }
 }
 
-/// Opens a connection and gets through the handshake.
+/// Opens a connection and gets through the handshake, believing the
+/// server only if its chain verifies against `roots.rs`.
 pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Session> {
+    connect_checked(host, address, port, ms, &|chain: &[Vec<u8>], host: &str| {
+        let verdict = crate::x509::verify_chain(chain, host, crate::clock::now());
+        if verdict != crate::x509::Verdict::Trusted {
+            crate::serial_println!("  refusing {}: {}", host, verdict.text());
+            return false;
+        }
+        if let Some(leaf) = crate::x509::parse(&chain[0]) {
+            crate::serial_println!(
+                "  {} has a chain to a root: {} certificates, valid to {}",
+                host,
+                chain.len(),
+                crate::clock::text(leaf.not_after)
+            );
+        }
+        true
+    })
+}
+
+/// The same, with the decision about the server's certificates made by
+/// `trusted` - given the chain as sent, leaf first, and the host name.
+/// HTTPSTEST runs this file in a Windows program with crypt32 making
+/// that decision, the way Unity's TLS asks crypt32; the kernel makes it
+/// with x509.rs. Everything else - that the server holds the key in its
+/// certificate, the Finished messages, the records - is checked here
+/// either way, and the decision is taken before anything of ours is
+/// sent under the handshake keys.
+pub fn connect_checked(
+    host: &str,
+    address: [u8; 4],
+    port: u16,
+    ms: u64,
+    trusted: &dyn Fn(&[Vec<u8>], &str) -> bool,
+) -> Option<Session> {
     if !crate::random::trustworthy() {
         crate::serial_println!("  no hardware random generator - refusing to make a key");
         return None;
@@ -508,7 +552,7 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
                     return None;
                 }
                 transcript.extend_from_slice(&body);
-                break server_share(&body[4..])?;
+                break server_share(&body[4..], &session_id)?;
             }
             ALERT => {
                 crate::serial_println!("  the server refused: alert {:?}", body);
@@ -522,6 +566,13 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
     // and from the transcript so far, which is what ties the keys to
     // this particular conversation.
     let shared = crate::x25519::shared(&their_public, &secret);
+    // A point of small order makes the shared secret all zeros, known to
+    // anyone; RFC 8446 7.4.2 says to stop. Checked without branching on
+    // the secret's bytes.
+    if shared.iter().fold(0u8, |a, &b| a | b) == 0 {
+        crate::serial_println!("  the server's key share gives a zero secret - refusing");
+        return None;
+    }
     let early = crate::crypto::hkdf_extract(&[0u8; 32], &[0u8; 32]);
     let derived = crate::crypto::derive_secret(&early, "derived", &crate::crypto::sha256(b""));
     let handshake_secret = crate::crypto::hkdf_extract(&derived, &shared);
@@ -556,6 +607,7 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
     // and the signature had not. That is exactly what the signature
     // covers, so it has to be taken at that moment and not later.
     let mut signed_transcript: Option<[u8; 32]> = None;
+    let mut step = 0usize;
     while their_finished.is_none() {
         let (kind, mut body) = take_record(session.link, &mut session.pending, until)?;
         if kind == CHANGE_CIPHER_SPEC {
@@ -586,6 +638,20 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
             }
             let whole: Vec<u8> = messages[..4 + length].to_vec();
             messages.drain(..4 + length);
+            // RFC 8446's order, each once: EncryptedExtensions,
+            // Certificate, CertificateVerify, Finished. Anything else, or
+            // anything out of turn - a second Certificate after the
+            // signature, a signature before the certificate, a request
+            // for a client certificate this client cannot answer - ends
+            // the handshake.
+            let expected = [ENCRYPTED_EXTENSIONS, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+            if step >= expected.len() || whole[0] != expected[step] {
+                crate::serial_println!("  the server sent handshake message {} out of turn", whole[0]);
+                session.alert(2, 10); // fatal, unexpected_message
+                session.close();
+                return None;
+            }
+            step += 1;
             match whole[0] {
                 ENCRYPTED_EXTENSIONS => {}
                 CERTIFICATE => {
@@ -639,9 +705,7 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
 
     // Who are we talking to. This happens before our own Finished goes
     // out, so nothing is sent to a server that has not been identified.
-    let verdict = crate::x509::verify_chain(&chain, host, crate::clock::now());
-    if verdict != crate::x509::Verdict::Trusted {
-        crate::serial_println!("  refusing {}: {}", host, verdict.text());
+    if chain.is_empty() || !trusted(&chain, host) {
         session.alert(2, 42); // fatal, bad_certificate
         session.close();
         return None;
@@ -661,15 +725,6 @@ pub fn connect(host: &str, address: [u8; 4], port: u16, ms: u64) -> Option<Sessi
         session.close();
         return None;
     }
-    if let Some(leaf) = crate::x509::parse(&chain[0]) {
-        crate::serial_println!(
-            "  {} is who it says: {} certificates to a root, valid to {}",
-            host,
-            chain.len(),
-            crate::clock::text(leaf.not_after)
-        );
-    }
-
     // Our own Finished, which proves we saw the same handshake.
     let mut finished_key = [0u8; 32];
     crate::crypto::expand_label(&client_hs, "finished", &[], &mut finished_key);

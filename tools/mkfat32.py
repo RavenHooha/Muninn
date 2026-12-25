@@ -108,6 +108,18 @@ shim = os.path.join(root, "target", "KERNEL32.SHM")
 if os.path.exists(shim):
     files.append(("KERNEL32", "SHM", io.open(shim, "rb").read()))
 
+# The test registry hive, where crypt32 looks for the machine's root
+# store when the Windows directory is C:\ - which it is here, with no
+# Windows partition: \System32\config\SOFTWARE. Made by
+# tools/tlstest/mkpki.py. Only this image, the emulator's own disk,
+# carries it: tools/programs.py does not list it, so the stick the
+# laptop boots from never does, and the test root in it is trusted
+# nowhere but here.
+hive = os.path.join(root, "target", "tlstest", "SOFTWARE")
+directories = []
+if os.path.exists(hive):
+    directories.append((("SYSTEM32", "CONFIG"), [("SOFTWARE", "", io.open(hive, "rb").read())]))
+
 def put_fat(i, v):
     for n in range(FATS):
         at = (RESERVED + n * fat_sectors) * SECTOR + i * 4
@@ -189,6 +201,46 @@ for name, ext, data in files:
         slot += 1
     listed.append(f"{name}.{ext} = {len(data)} bytes over {need} cluster(s)")
     next_cluster += need
+
+# Subdirectories: a cluster of entries each, "." and ".." first, chained
+# from the directory above the way a reader walks down a path.
+def place(data):
+    need = max(1, (len(data) + CLUSTER - 1) // CLUSTER)
+    first = next_cluster_box[0]
+    for n in range(need):
+        c = first + n
+        put_fat(c, 0x0FFFFFFF if n == need - 1 else c + 1)
+        at = (data_start + (c - 2) * SPC) * SECTOR
+        img[at:at + CLUSTER] = data[n * CLUSTER:(n + 1) * CLUSTER].ljust(CLUSTER, b"\0")
+    next_cluster_box[0] += need
+    return first
+
+
+next_cluster_box = [next_cluster]
+for path, contents in directories:
+    # Clusters for each level first, so each can name its parent.
+    clusters = []
+    for level in path:
+        clusters.append(next_cluster_box[0])
+        put_fat(next_cluster_box[0], 0x0FFFFFFF)
+        next_cluster_box[0] += 1
+    files_at = [(n, e, place(d), len(d)) for n, e, d in contents]
+    for depth, level in enumerate(path):
+        c = clusters[depth]
+        parent = clusters[depth - 1] if depth else 0
+        entries = [entry(".", "", c, 0, 0x10), entry("..", "", parent, 0, 0x10)]
+        if depth + 1 < len(path):
+            entries.append(entry(path[depth + 1], "", clusters[depth + 1], 0, 0x10))
+        else:
+            entries += [entry(n, e, first, size) for n, e, first, size in files_at]
+        at = (data_start + (c - 2) * SPC) * SECTOR
+        for i, e in enumerate(entries):
+            img[at + i * 32:at + (i + 1) * 32] = e
+    if (slot + 1) * 32 > CLUSTER:
+        sys.exit("mkfat32.py: the root directory is one cluster and it is full")
+    img[root + slot * 32:root + (slot + 1) * 32] = entry(path[0], "", clusters[0], 0, 0x10)
+    slot += 1
+    listed.append("\\".join(path) + "\\" + ", ".join(n for n, _, _ in contents))
 
 io.open(PATH, "wb").write(img)
 print(f"{PATH}: {TOTAL} sectors, {clusters} clusters, "

@@ -65,6 +65,7 @@ const SYS_WRITE: u64 = 1;
 const SYS_ALLOC: u64 = 3;
 const SYS_UPTIME: u64 = 4;
 const SYS_CLOCK_HZ: u64 = 55;
+const SYS_WALLCLOCK: u64 = 56;
 
 /// How fast `SYS_UPTIME` counts, asked of the kernel once. It used to be
 /// assumed: three gigahertz, "near enough" - and on the laptop it was ten
@@ -1749,14 +1750,32 @@ pub extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
     if out.is_null() {
         return;
     }
-    // FILETIME counts hundred-nanosecond intervals since 1601. There
-    // is no real-time clock here, so this is time since boot offset
-    // from that epoch: monotonic, and honestly wrong about the date
-    // rather than dishonestly right.
+    // FILETIME counts hundred-nanosecond intervals since 1601. The date
+    // is the battery-backed clock the kernel read at boot, carried
+    // forward by the cycle counter, so it is monotonic and it is the
+    // date - which a program checking a certificate's validity needs:
+    // with time since boot offset from 1970, as this used to report,
+    // every certificate in the world was "not yet valid". A machine
+    // whose clock could not be read still gets time since boot from
+    // 1970: honestly wrong about the date, and so every certificate is
+    // refused rather than one wrongly believed.
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static AT_BOOT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static CYCLES_THEN: AtomicU64 = AtomicU64::new(0);
     const EPOCH_1601_TO_1970: u64 = 116_444_736_000_000_000;
+    if AT_BOOT.load(Ordering::Acquire) == u64::MAX {
+        CYCLES_THEN.store(unsafe { call(SYS_WALLCLOCK, 1, 0, 0) }, Ordering::Relaxed);
+        let base = match unsafe { call(SYS_WALLCLOCK, 0, 0, 0) } {
+            u64::MAX => 0,
+            b => b,
+        };
+        AT_BOOT.store(base, Ordering::Release);
+    }
+    let base = AT_BOOT.load(Ordering::Acquire);
     let cycles = unsafe { call(SYS_UPTIME, 0, 0, 0) };
-    let hundreds_of_ns = (cycles as u128 * 10_000_000 / clock_hz() as u128) as u64;
-    unsafe { *out = EPOCH_1601_TO_1970 + hundreds_of_ns };
+    let since = if base == 0 { cycles } else { cycles.saturating_sub(CYCLES_THEN.load(Ordering::Relaxed)) };
+    let hundreds_of_ns = (since as u128 * 10_000_000 / clock_hz() as u128) as u64;
+    unsafe { *out = EPOCH_1601_TO_1970 + base * 10_000_000 + hundreds_of_ns };
 }
 
 // ---- what is left of the old stubs --------------------------------------
