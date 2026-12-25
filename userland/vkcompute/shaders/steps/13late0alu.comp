@@ -1,0 +1,20 @@
+#version 450
+// Step 13: step 7 with thread 0 late by arithmetic alone - no memory in
+// its loop - so nothing of warp 0 is outstanding at the barrier. Its sum
+// is the same 0x80800: src[k] = k + 1, so the loop adds (i & 255) + 1.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) buffer Src { uint s[]; } src;
+shared uint total;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 4096u; i++) {
+            acc += (i & 255u) + 1u;
+        }
+        total = acc;
+    }
+    barrier();
+    dst.d[t] = total;
+}

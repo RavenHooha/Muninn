@@ -373,6 +373,10 @@ static STEP_LATE63: &[u8] = include_bytes!("../shaders/steps/8late63.comp.spv");
 static STEP_LATE0_DXVK: &[u8] = include_bytes!("../shaders/steps/9late0dxvk.comp.spv");
 static STEP_LATE0_READBACK: &[u8] = include_bytes!("../shaders/steps/10late0readback.comp.spv");
 static STEP_LATE0_CTA: &[u8] = include_bytes!("../shaders/steps/11late0cta.comp.spv");
+static STEP_LATE0_ALU: &[u8] = include_bytes!("../shaders/steps/13late0alu.comp.spv");
+static STEP_LATE0_TWICE: &[u8] = include_bytes!("../shaders/steps/14late0twice.comp.spv");
+static STEP_LATE0_WARP: &[u8] = include_bytes!("../shaders/steps/15late0warp.comp.spv");
+static STEP_LATE0_128: &[u8] = include_bytes!("../shaders/steps/16late0x128.comp.spv");
 
 /// Step 12's experiment: the driver's shader::BAR_BIT80_SPEC_ID, a
 /// specialization constant no shader declares, set for the next step.
@@ -549,9 +553,18 @@ pub extern "win64" fn start() -> ! {
         steps_right += step(physical, b"12: step 7 with bit 80 set on BAR, as NVIDIA's BAR.SYNC.DEFER_BLOCKING", STEP_LATE0, 2, false, 1, false,
                             &late) as u32;
         BAR_BIT80.store(false, core::sync::atomic::Ordering::Relaxed);
+        steps_right += step(physical, b"13: step 7 with thread 0 late by arithmetic alone, no loads", STEP_LATE0_ALU, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"14: step 7 with two barriers before the read", STEP_LATE0_TWICE, 2, false, 1, false,
+                            &late) as u32;
+        steps_right += step(physical, b"15: the whole of warp 0 late, so it reaches the barrier undivided", STEP_LATE0_WARP, 2, false, 1, false,
+                            &late) as u32;
+        let late128: Vec<(usize, u32)> = (0..128).map(|t| (t, 16 * 32896)).collect();
+        steps_right += step(physical, b"16: step 7 with 128 threads - which of the other three warps go through", STEP_LATE0_128, 2, false, 1,
+                            false, &late128) as u32;
         say(b"  steps right: ");
         number(steps_right as u64);
-        say(b" of 12\n");
+        say(b" of 16\n");
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {

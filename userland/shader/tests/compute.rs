@@ -233,3 +233,27 @@ fn late_writer_steps_in_the_model() {
         }
     }
 }
+
+/// Steps 13-16 give every thread the late thread's sum in the card model.
+#[test]
+fn more_late_writer_steps_in_the_model() {
+    static STEPS: [(&str, &[u8], u32); 4] = [
+        ("13", include_bytes!("../../vkcompute/shaders/steps/13late0alu.comp.spv"), 64),
+        ("14", include_bytes!("../../vkcompute/shaders/steps/14late0twice.comp.spv"), 64),
+        ("15", include_bytes!("../../vkcompute/shaders/steps/15late0warp.comp.spv"), 64),
+        ("16", include_bytes!("../../vkcompute/shaders/steps/16late0x128.comp.spv"), 128),
+    ];
+    for (name, spirv, threads) in STEPS {
+        let c = compile_with(&words(spirv), &bind).unwrap();
+        let info = c.compute.as_ref().unwrap();
+        let src: Vec<u32> = (1..=256).collect();
+        let mut desc = vec![0u32; 16];
+        desc[0] = 0x1000; desc[2] = 1024; desc[4] = 0x2000; desc[6] = 1024;
+        let mut card = Card { cbs: BTreeMap::from([(1, le(&desc)), (0, le(&vec![0u32; 132]))]),
+                              memory: vec![(0x1000, vec![0u8; 1024]), (0x2000, le(&src))] };
+        dispatch(&mut card, &c.code, info.local_size, [1, 1, 1], info.shared_bytes);
+        for t in 0..threads as u64 {
+            assert_eq!(card.read(0x1000 + 4 * t), 16 * 32896, "step {name}, thread {t}");
+        }
+    }
+}
