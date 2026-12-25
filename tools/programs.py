@@ -272,6 +272,24 @@ def built_path(root, crate, triple, built):
     return os.path.join(root, *parts)
 
 
+# DXVK's configuration, read from `dxvk.conf` in the program's current
+# directory - the root, on Muninn - by every program that runs Direct3D 11
+# through it.
+#
+# By default DXVK makes an NVIDIA card claim to be AMD (vendor 0x1002),
+# so that games do not take paths that need NVIDIA's own driver library,
+# NVAPI, which Wine usually lacks. That is a spoof, and Muninn answers
+# what a program asks truthfully - the game is told the card is the
+# NVIDIA GA106 it is. NVAPI is not here: `nvapi64.dll` does not exist, and
+# a program that loads it is told so, which is the truth and what NVIDIA's
+# own loader already handles. `hideNvkGpu` too, so DXVK cannot hide the
+# card under its rule for Mesa's NVIDIA driver either.
+DXVK_CONF = (
+    b"# Muninn: the GPU is reported as what it is (tools/programs.py).\r\n"
+    b"dxgi.hideNvidiaGpu = False\r\n"
+    b"dxgi.hideNvkGpu = False\r\n"
+)
+
 # What `HELLO.TXT` holds, in one place because two tools write it: the
 # image packer and the stick tool. It was only in the packer, so the copy
 # on the USB stick was whatever had been written there last - which was

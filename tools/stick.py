@@ -285,6 +285,12 @@ def main():
         with open(at, "wb") as f:
             f.write(programs.HELLO_TEXT)
         print(f"  {'HELLO.TXT':<16} written, {len(programs.HELLO_TEXT)} bytes")
+    # DXVK's configuration, beside everything that runs through it.
+    at = os.path.join(stick, "dxvk.conf")
+    if not os.path.exists(at) or open(at, "rb").read() != programs.DXVK_CONF:
+        with open(at, "wb") as f:
+            f.write(programs.DXVK_CONF)
+        print(f"  {'dxvk.conf':<16} written, {len(programs.DXVK_CONF)} bytes")
 
     # Everything is checked before anything is copied. A stick with half
     # of a build on it is worse than one with none of it, because the
