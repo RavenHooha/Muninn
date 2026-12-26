@@ -346,6 +346,7 @@ pub fn page_directory(address: u64, aperture: Aperture, big_64k: bool) -> (u32, 
 
 // ---- building a table ------------------------------------------------
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// A page table being built, in ordinary memory.
@@ -367,6 +368,10 @@ pub struct Table {
     /// a mapping can find the table it belongs in rather than being
     /// told, which is the sort of thing a caller gets wrong once.
     pub covers: u64,
+    /// Whether an entry has changed since it was last written out
+    /// (`write_changed`). Set by every write to `entries` this file
+    /// makes, and by being new.
+    pub dirty: bool,
 }
 
 /// A whole hierarchy under construction.
@@ -377,11 +382,29 @@ pub struct Builder {
     /// How many entries were refused because something above them
     /// could not be allocated.
     pub refused: u64,
+    /// Which table is at (level, covers): its index in `tables`, which
+    /// only ever grows, so an index stays right. A program with
+    /// gigabytes of card memory has thousands of tables, and finding
+    /// one by walking them all - five times a page, for every page of a
+    /// 256 MiB allocation - had become the cost of mapping.
+    index: BTreeMap<(usize, u64), usize>,
 }
 
 impl Builder {
     pub fn new(big: bool) -> Builder {
-        Builder { big, tables: Vec::new(), refused: 0 }
+        Builder { big, tables: Vec::new(), refused: 0, index: BTreeMap::new() }
+    }
+
+    /// The table at `level` responsible for addresses whose higher
+    /// indices are `covers`, if it has been made.
+    pub fn find(&self, level: usize, covers: u64) -> Option<usize> {
+        self.index.get(&(level, covers)).copied()
+    }
+
+    fn covers(&self, level: usize, va: u64) -> u64 {
+        let walk = self.walk();
+        let above = walk[level].shift + walk[level].bits;
+        if above >= 64 { 0 } else { va >> above << above }
     }
 
     fn walk(&self) -> &'static [Level; 5] {
@@ -412,7 +435,7 @@ impl Builder {
         let above = walk[level].shift + walk[level].bits;
         let covers = if above >= 64 { 0 } else { va >> above << above };
 
-        if let Some(i) = self.tables.iter().position(|t| t.level == level && t.covers == covers) {
+        if let Some(i) = self.find(level, covers) {
             return Some(i);
         }
         // A table is aligned to its own size, which for everything but
@@ -431,7 +454,9 @@ impl Builder {
             entries: alloc::vec![INVALID;
                 walk[level].entries() * (walk[level].entry / 8)],
             covers,
+            dirty: true,
         });
+        self.index.insert((level, covers), self.tables.len() - 1);
         Some(self.tables.len() - 1)
     }
 
@@ -491,6 +516,7 @@ impl Builder {
         let index = self.walk()[depth - 1].index(va);
         self.tables[leaf].entries[index] =
             entry(physical, aperture, writable, true, privileged, kind);
+        self.tables[leaf].dirty = true;
 
         // And the directories above it, each pointing at the next.
         for level in (0..depth - 1).rev() {
@@ -527,6 +553,7 @@ impl Builder {
             } else {
                 self.tables[here].entries[index] = directory(target, Aperture::SystemCoherent);
             }
+            self.tables[here].dirty = true;
         }
         true
     }
@@ -538,14 +565,12 @@ impl Builder {
     pub fn unmap(&mut self, va: u64) -> bool {
         let walk = self.walk();
         let level = walk.len() - 1;
-        let above = walk[level].shift + walk[level].bits;
-        let covers = if above >= 64 { 0 } else { va >> above << above };
-        let Some(t) = self.tables.iter().position(|t| t.level == level && t.covers == covers)
-        else {
+        let Some(t) = self.find(level, self.covers(level, va)) else {
             return false;
         };
         let index = walk[level].index(va);
         self.tables[t].entries[index] = INVALID;
+        self.tables[t].dirty = true;
         true
     }
 
@@ -588,6 +613,41 @@ impl Builder {
             written += table.entries.len();
         }
         Ok(written)
+    }
+
+    /// Write the tables changed since the last `mark_written` - every
+    /// table, the first time - the way `write_out` writes them all.
+    ///
+    /// `write_out` rewrote a whole hierarchy on every change, which was
+    /// nothing while a channel's tables were a few dozen pages; with
+    /// gigabytes mapped they are thousands, in uncached memory, and
+    /// every allocation and free paid for all of them twice (the write
+    /// and the read-back). Nothing about the tables that did not change
+    /// is different in the card's copy, so this writes the ones that
+    /// did. Their dirty marks stay until the caller has read them back
+    /// and calls `mark_written`.
+    pub fn write_changed(
+        &self,
+        mut find: impl FnMut(u64) -> Option<*mut u64>,
+    ) -> Result<usize, u64> {
+        let mut written = 0;
+        for table in self.tables.iter().filter(|t| t.dirty) {
+            let Some(page) = find(table.at) else {
+                return Err(table.at);
+            };
+            for (i, entry) in table.entries.iter().enumerate() {
+                unsafe { core::ptr::write_volatile(page.add(i), *entry) };
+            }
+            written += table.entries.len();
+        }
+        Ok(written)
+    }
+
+    /// Every table's changes are in the card's copy, read back.
+    pub fn mark_written(&mut self) {
+        for t in self.tables.iter_mut() {
+            t.dirty = false;
+        }
     }
 
     /// Resolve an address the way the card would, for checking.

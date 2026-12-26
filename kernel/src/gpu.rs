@@ -141,14 +141,64 @@ pub const SLOTS: usize = 4;
 /// The owner the kernel's own channel tests use, which no process id is.
 pub const KERNEL: u64 = u64::MAX;
 
-/// Where a program's card memory is, in the program: a gigabyte of its
-/// own, above everything else the loader places.
-pub const MEMORY_AT: u64 = crate::process::USER_BASE + 0x4000_0000;
-pub const MEMORY_SPAN: u64 = 0x4000_0000;
-/// Where the same pages are in the channel's address space. A program
-/// address minus `USER_BASE` plus this; under a terabyte, so the card
-/// can fetch pushbuffers from it.
-pub const GPU_USER_BASE: u64 = 0x10_0000_0000;
+/// Where a program's card memory is, in the program: sixteen gigabytes
+/// near the top of its slot, with four unmapped gigabytes between it and
+/// the import traps (`user::PE_TRAPS`), so running off its end lands in
+/// nothing. The whole stretch from here to the end of the slot is one of
+/// the loader's ranges in the address-space map (`vm::Vm::new`), so no
+/// `VirtualAlloc` - placed or not - can be handed any of it.
+///
+/// It was a gigabyte at +1 GiB until 2026-12-25, boxed in by the
+/// libraries at +2 GiB, and allocated by a bump that never reused what
+/// was freed. Monsters & Memories ran a hundred seconds on the card
+/// before DXVK asked for 96 MiB more with 944 MiB allocated and 808 in
+/// use, and the kernel said no: the end of the window, not the end of
+/// memory. Now the window is placed first fit (`gpuvm::Space`) and
+/// freed ranges come back.
+pub const MEMORY_AT: u64 = crate::process::USER_BASE + 0x7A_0000_0000;
+pub const MEMORY_SPAN: u64 = 0x4_0000_0000;
+/// Where the same pages are in the channel's address space: a program
+/// address minus `MEMORY_AT` plus this. Under a terabyte, so the card
+/// can fetch pushbuffers from it, and with the alias range after it
+/// still under 0x20_0000_0000 (asserted with `ALIAS_BASE`), below every
+/// fixed address a channel's space has.
+pub const GPU_MEMORY_AT: u64 = 0x10_0000_0000;
+const _: () = assert!(MEMORY_AT + MEMORY_SPAN + 0x1_0000_0000 <= crate::user::PE_TRAPS);
+const _: () = assert!(MEMORY_AT >= crate::user::PE_THREADS
+                      + crate::user::PE_MAX_THREADS * crate::user::PE_THREAD_SLOT);
+
+/// The card address of program address `cpu` in the window.
+pub const fn card_address(cpu: u64) -> u64 {
+    cpu - MEMORY_AT + GPU_MEMORY_AT
+}
+
+/// An empty window, as a channel starts with: program addresses, first
+/// fit, page-granular. The boot check builds its own the same way.
+pub fn window_space() -> crate::gpuvm::Space {
+    crate::gpuvm::Space::new(MEMORY_AT, MEMORY_AT + MEMORY_SPAN)
+}
+
+/// An empty alias range, card addresses, the same way.
+pub fn alias_space() -> crate::gpuvm::Space {
+    crate::gpuvm::Space::new(ALIAS_BASE, ALIAS_BASE + ALIAS_SPAN)
+}
+
+/// How much card memory to tell a program it has (`SYS_GPU` op 16):
+/// half the machine's memory, at most the window, in whole 64 MiB.
+///
+/// The window is address space; what limits a program for real is the
+/// commit accounting `memory` goes through (`vm::take`), which grants
+/// frames while the free ones cover every promise. A heap the size of
+/// the window would invite a program to plan for sixteen gigabytes on a
+/// machine with fifteen; half leaves the program's own memory, the
+/// kernel's and everything else the other half. A program that goes
+/// past it is not refused for that - only when the frames run out.
+pub fn heap_bytes() -> u64 {
+    const STEP: u64 = 64 << 20;
+    let total = crate::memory::frame_stats().1;
+    ((total / 2).min(MEMORY_SPAN) / STEP * STEP).max(STEP)
+}
+
 /// A channel's own page in its address space: the ring and the
 /// kernel's pushes (each submission's fence release), mapped read-only -
 /// the card fetches from it and never needs to write it. The fence page
@@ -314,11 +364,14 @@ pub struct Channel {
     /// The last fence handed out.
     submitted: u32,
     memory: Vec<Memory>,
-    /// How far into the program's memory region the next request goes.
-    /// Bumped, never reused, so a freed address is never a live one.
-    next: u64,
-    /// The same for the alias region.
-    alias_next: u64,
+    /// Which program addresses of the window are taken: first fit, and
+    /// a range comes back once `free` has cleared its entries and the
+    /// card's TLB has been told - so the address reused is never one
+    /// the card can still see the old frames through. Memory kept
+    /// because the card could not be told keeps its range too.
+    window: crate::gpuvm::Space,
+    /// The same for the alias range, in card addresses.
+    alias_room: crate::gpuvm::Space,
     usermode: u32,
     token: u32,
     /// The graphics context as promoted: (promote id, card memory,
@@ -477,9 +530,8 @@ impl Channel {
         }
     }
 
-    /// Map pages into the channel's address space and write every table
-    /// back out. The tables are small; rewriting them whole is what keeps
-    /// the heap's copy and the card's copy from ever disagreeing.
+    /// Map pages into the channel's address space and write the tables
+    /// that changed back out (`write_out_tables`).
     fn map(&mut self, gpu: u64, frames: &[PhysFrame<Size4KiB>]) -> bool {
         let pages: Vec<u64> = frames.iter().map(|f| f.start_address().as_u64()).collect();
         self.enter(gpu, &pages, crate::nvmmu::Aperture::SystemCoherent, true, false)
@@ -617,17 +669,24 @@ fn enter_pages(tables: &mut crate::nvmmu::Builder, table_memory: &mut Vec<Buffer
     true
 }
 
-/// Every table written out, then read back word by word against the
-/// builder's copy: the boot learned that a table the builder and the
-/// resolver both vouch for can still be zeros where the card reads.
-/// (written out, words read back wrong).
+/// Every table that changed written out, then read back word by word
+/// against the builder's copy: the boot learned that a table the builder
+/// and the resolver both vouch for can still be zeros where the card
+/// reads. (written out, words read back wrong.)
+///
+/// Only the changed ones (`Builder::write_changed`): this used to write
+/// and read back every table, which with a gigabyte of card memory is
+/// five hundred uncached pages each way on every allocation and free,
+/// and with sixteen would be eight thousand. The marks are cleared only
+/// when everything read back right, so a table that came back wrong is
+/// written again next time.
 fn write_out_tables(tables: &mut crate::nvmmu::Builder, memory: &[Buffer]) -> (bool, usize) {
     let find = |phys: u64| memory.iter().find(|b| b.phys == phys)
         .map(|b| b.at.as_mut_ptr::<u64>());
-    let ok = tables.write_out(find).is_ok();
+    let ok = tables.write_changed(find).is_ok();
     fence(Ordering::SeqCst);
     let mut wrong = 0;
-    for t in &tables.tables {
+    for t in tables.tables.iter().filter(|t| t.dirty) {
         if let Some(b) = memory.iter().find(|b| b.phys == t.at) {
             let at = b.at.as_mut_ptr::<u64>();
             for (i, e) in t.entries.iter().enumerate() {
@@ -636,6 +695,9 @@ fn write_out_tables(tables: &mut crate::nvmmu::Builder, memory: &[Buffer]) -> (b
                 }
             }
         }
+    }
+    if ok && wrong == 0 {
+        tables.mark_written();
     }
     (ok, wrong)
 }
@@ -1342,7 +1404,7 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
         tables: crate::nvmmu::Builder::new(false),
         table_memory: Vec::new(),
         root: 0, put: 0, submitted: 0, 
-        memory: Vec::new(), next: 0, alias_next: 0, usermode,
+        memory: Vec::new(), window: window_space(), alias_room: alias_space(), usermode,
         token: (runlist << 16) | id,
         context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0, compute_class: 0,
         windows: Vec::new(), witness, lost: None, code: Vec::new(),
@@ -1558,15 +1620,24 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
     }
     let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
-    let pages = bytes.div_ceil(0x1000);
-    if ch.next + pages * 0x1000 > MEMORY_SPAN {
+    if bytes > MEMORY_SPAN {
         return Err(Refusal::NoMemory);
     }
+    let pages = bytes.div_ceil(0x1000);
     // Frames committed memory was not promised (`vm::take`): taking those
     // would leave a program's later first touch with nothing.
     if !crate::vm::take(pages) {
         return Err(Refusal::NoMemory);
     }
+    // The range before the frames, so a window too fragmented for this
+    // request costs nothing to refuse; given back on every way out
+    // below that does not keep the memory.
+    let Some(cpu) = ch.window.reserve(pages * 0x1000, 0x1000, "program") else {
+        crate::log_println!("  gpu: slot {}: no run of {} page(s) left in the window ({} MiB of \
+            {} taken, the largest gap {} MiB)", ch.slot, pages, ch.window.used() >> 20,
+            MEMORY_SPAN >> 20, ch.window.largest_gap() >> 20);
+        return Err(Refusal::NoMemory);
+    };
     let mut frames = Vec::with_capacity(pages as usize);
     for _ in 0..pages {
         match crate::memory::GlobalFrames.allocate_frame() {
@@ -1579,30 +1650,49 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
             }
             None => {
                 for f in frames { unsafe { crate::memory::GlobalFrames.deallocate_frame(f) }; }
+                ch.window.release(cpu);
                 return Err(Refusal::NoMemory);
             }
         }
     }
-    let cpu = MEMORY_AT + ch.next;
-    let gpu = cpu - crate::process::USER_BASE + GPU_USER_BASE;
+    let gpu = card_address(cpu);
     // Marked shared in the program's tables, so the process ending does
     // not free them under the card: `close_all` does, after the channel
-    // is down.
+    // is down. A mapping that fails part way is taken back whole before
+    // the frames go: the pages it did map would otherwise point at
+    // frames somebody else is about to be given, and - now that the
+    // range is reused - stand in the way of the next request here.
     if !unsafe { crate::user::map_frames_at(&frames, cpu) } {
+        unsafe { crate::user::unmap_view(cpu, pages) };
         for f in frames { unsafe { crate::memory::GlobalFrames.deallocate_frame(f) }; }
+        ch.window.release(cpu);
         return Err(Refusal::NoMemory);
     }
     let mapped = ch.map(gpu, &frames);
     crate::log_println!("  gpu: slot {} maps {} page(s): program {:#x}, card {:#x} -> {:#x}, \
-        leaf entry {:#018x}, resolves to {:x?}, {} table(s)", ch.slot, pages, cpu, gpu,
-        frames[0].start_address().as_u64(), ch.leaf(gpu).unwrap_or(0),
-        ch.tables.resolve(gpu), ch.tables.tables.len());
+        leaf entry {:#018x}, resolves to {:x?}, {} table(s), {} MiB of the window taken", ch.slot,
+        pages, cpu, gpu, frames[0].start_address().as_u64(), ch.leaf(gpu).unwrap_or(0),
+        ch.tables.resolve(gpu), ch.tables.tables.len(), ch.window.used() >> 20);
     if !mapped {
+        // Whatever `map` entered may have reached the card's copy of the
+        // tables before the write-out failed, and the program can name
+        // these addresses whether or not it was told them. So the same
+        // order as `free`: entries cleared, written, the card told, and
+        // only then the frames back; if the card cannot be told, kept.
+        for p in 0..pages {
+            ch.tables.unmap(gpu + p * 0x1000);
+        }
         unsafe { crate::user::unmap_view(cpu, pages) };
-        for f in frames { unsafe { crate::memory::GlobalFrames.deallocate_frame(f) }; }
+        if ch.write_tables() && invalidate(ch).is_ok() {
+            for f in frames { unsafe { crate::memory::GlobalFrames.deallocate_frame(f) }; }
+            ch.window.release(cpu);
+        } else {
+            crate::log_println!("  gpu: slot {} keeps {} page(s) at card {:#x}: a mapping that \
+                failed could not be taken back from the card", ch.slot, pages, gpu);
+            core::mem::forget(frames);
+        }
         return Err(Refusal::Tables);
     }
-    ch.next += pages * 0x1000;
     ch.memory.push(Memory { cpu, gpu, frames, aliases: Vec::new() });
     // Mapped, but the card may hold the old tables: told before the
     // program can submit anything that uses this.
@@ -1729,26 +1819,36 @@ pub fn free(owner: u64, cpu: u64, courteous: bool) -> Result<(), Refusal> {
     for f in m.frames {
         unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
     }
+    // And the addresses, now that nothing - the program's tables, the
+    // card's, its TLB - still maps them to anything.
+    ch.window.release(m.cpu);
+    for &(at, _, _) in &m.aliases {
+        ch.alias_room.release(at);
+    }
     Ok(())
 }
 
 /// Where a channel's aliases go: right after the card's view of the
-/// program's memory region (which starts `MEMORY_AT - USER_BASE` into
-/// the card's user range), in sixteen gigabytes of their own, under a
-/// terabyte like everything else.
-const ALIAS_BASE: u64 = MEMORY_AT - crate::process::USER_BASE + GPU_USER_BASE + MEMORY_SPAN;
-const ALIAS_SPAN: u64 = 0x4_0000_0000;
-const _: () = assert!(ALIAS_BASE >= MEMORY_AT - crate::process::USER_BASE + GPU_USER_BASE + MEMORY_SPAN
-                      && ALIAS_BASE + ALIAS_SPAN <= 0x20_0000_0000);
+/// program's window, in sixteen gigabytes of their own - as much as the
+/// window, so every page of it can be seen again once - and under
+/// 0x20_0000_0000, the page a boot check proves is unmapped, so below
+/// `CHANNEL_VA`, `WITNESS_VA`, the context and the window surfaces.
+pub const ALIAS_BASE: u64 = GPU_MEMORY_AT + MEMORY_SPAN;
+pub const ALIAS_SPAN: u64 = MEMORY_SPAN;
+const _: () = assert!(ALIAS_BASE >= card_address(MEMORY_AT + MEMORY_SPAN)
+                      && ALIAS_BASE + ALIAS_SPAN <= 0x20_0000_0000
+                      && 0x20_0000_0000 < CHANNEL_VA && CHANNEL_VA < WITNESS_VA
+                      && WITNESS_VA < CONTEXT_VA && CONTEXT_VA < window_va(0));
 
 /// Pages of `owner`'s memory - `bytes` from program address `cpu`, both
 /// whole pages - mapped again at a new card address with PTE kind
 /// `kind`: the card address. What a depth image needs, which NVK binds
 /// with its format's kind: the program's view, and its first card
 /// address, stay as they were (generic memory), and the image is drawn
-/// through the new one. Bumped like `memory`, never reused.
+/// through the new one. Placed first fit like `memory`; `unalias` and `free`
+/// give the range back once the card has been told.
 pub fn alias(owner: u64, cpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal> {
-    if bytes == 0 || cpu % 0x1000 != 0 || !crate::nvmmu::kind_allowed(kind) {
+    if bytes == 0 || bytes > ALIAS_SPAN || cpu % 0x1000 != 0 || !crate::nvmmu::kind_allowed(kind) {
         return Err(Refusal::Range);
     }
     let pages = bytes.div_ceil(0x1000);
@@ -1757,19 +1857,24 @@ pub fn alias(owner: u64, cpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal
     let i = ch.memory.iter()
         .position(|m| cpu >= m.cpu && cpu + pages * 0x1000 <= m.cpu + m.bytes())
         .ok_or(Refusal::Range)?;
-    if ch.alias_next + pages * 0x1000 > ALIAS_SPAN {
-        return Err(Refusal::NoMemory);
-    }
     let first = (cpu - ch.memory[i].cpu) / 0x1000;
     let frames: Vec<u64> = ch.memory[i].frames[first as usize..(first + pages) as usize].iter()
         .map(|f| f.start_address().as_u64()).collect();
-    let gpu = ALIAS_BASE + ch.alias_next;
+    let gpu = ch.alias_room.reserve(pages * 0x1000, 0x1000, "alias").ok_or(Refusal::NoMemory)?;
     if !(ch.enter_kind(gpu, &frames, crate::nvmmu::Aperture::SystemCoherent, true, false, kind)
          && ch.write_tables())
     {
+        // Entries that reached the builder, or the card, are taken back
+        // and the card told before the range can be someone's again;
+        // the pages are the memory's either way, so nothing is freed.
+        for p in 0..pages {
+            ch.tables.unmap(gpu + p * 0x1000);
+        }
+        if ch.write_tables() && invalidate(ch).is_ok() {
+            ch.alias_room.release(gpu);
+        }
         return Err(Refusal::Tables);
     }
-    ch.alias_next += pages * 0x1000;
     ch.memory[i].aliases.push((gpu, first, pages));
     crate::log_println!("  gpu: slot {} sees {} page(s) of {:#x} again at card {:#x}, kind {:#x}, leaf {:#018x}",
                         ch.slot, pages, cpu, gpu, kind, ch.leaf(gpu).unwrap_or(0));
@@ -1802,8 +1907,15 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
     for p in 0..pages {
         ch.tables.unmap(gpu + p * 0x1000);
     }
-    ch.write_tables();
-    invalidate(ch)
+    // The range comes back only once the card has forgotten it; if it
+    // could not be told, the range stays taken, so no later alias can
+    // be entered under a translation the card may still hold.
+    let written = ch.write_tables();
+    invalidate(ch)?;
+    if written && pages > 0 {
+        ch.alias_room.release(gpu);
+    }
+    Ok(())
 }
 
 /// Put `words` of pushbuffer at card address `gpu` on `owner`'s ring,

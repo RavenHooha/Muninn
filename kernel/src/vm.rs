@@ -9,13 +9,14 @@
 //! **The address space.** A process has one top-level slot, 512 GiB
 //! starting at `USER_BASE` (8 TiB). The loader keeps three fixed stretches
 //! of it - the image, the shim, the old heaps and the window views in the
-//! first 160 MiB; the card's window, the libraries and the thread slots
-//! from 1 GiB to 6 GiB; and the import traps in the last 4 GiB - and
-//! everything between is the map's to hand out: about 503 GiB, in two
-//! pieces. Windows gives a program 128 TiB; 503 GiB is far beyond what a
-//! game reserves (Unity's largest single reservation is 4 GiB) and costs
-//! nothing to have, and growing past one slot would mean a second
-//! top-level entry per process - possible later, not needed now.
+//! first 160 MiB; the libraries and the thread slots from 2 GiB to 6 GiB;
+//! and the card's window, an unmapped gap and the import traps in the
+//! last 24 GiB (from `gpu::MEMORY_AT`) - and everything between is the
+//! map's to hand out: about 490 GiB, in two pieces. Windows gives a
+//! program 128 TiB; 490 GiB is far beyond what a game reserves (Unity's
+//! largest single reservation is 4 GiB) and costs nothing to have, and
+//! growing past one slot would mean a second top-level entry per process
+//! - possible later, not needed now.
 //!
 //! **Committing is a promise, not a frame.** A committed page gets its
 //! frame the first time it is touched: the fault lands here, the page is
@@ -99,10 +100,14 @@ impl Vm {
         let low_end = crate::user::PE_VIEWS + crate::user::PE_VIEW_SPAN;
         let threads_end = crate::user::PE_THREADS
             + crate::user::PE_MAX_THREADS * crate::user::PE_THREAD_SLOT;
+        // The card's window runs into the traps with only unmapped
+        // address space between, and all of it is kept: a reservation
+        // in the gap would sit where running off the window's end is
+        // meant to land in nothing.
         let system = [
             (USER_BASE, low_end),
-            (crate::gpu::MEMORY_AT, threads_end),
-            (crate::user::PE_TRAPS, USER_BASE + SLOT_SIZE),
+            (crate::user::PE_DLLS, threads_end),
+            (crate::gpu::MEMORY_AT, USER_BASE + SLOT_SIZE),
         ];
         Vm { space: Space::new(USER_BASE, USER_BASE + SLOT_SIZE, &system), guards: vad::Ranges::new() }
     }

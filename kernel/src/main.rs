@@ -1548,6 +1548,7 @@ fn devices(
             sound_is_a_device(&all, mapper);
             the_radeon_answers(&all, mapper);
             the_card_gets_its_own_addresses();
+            a_program_s_card_window_is_its_own_and_comes_back();
             the_page_table_entries_are_packed_right();
             a_page_table_resolves_what_was_put_in_it();
             the_card_s_message_queues_add_up();
@@ -3135,6 +3136,147 @@ fn the_card_gets_its_own_addresses() {
 
     check::record("the card gets its own addresses", trouble.is_empty(),
         "reserved, aligned, backed, resolved, released and refused, without overlapping");
+}
+
+/// That a program's card window (`gpu::MEMORY_AT`) is nobody else's,
+/// and that what is freed in it can be had again.
+///
+/// The hardware boot of 2026-12-25 ran out of a one-gigabyte window
+/// that was bump-allocated: Monsters & Memories had 944 MiB allocated
+/// and 808 in use when the kernel refused 96 MiB more. The window is
+/// sixteen gigabytes now, placed first fit, and kept out of the
+/// address-space map. Both halves are bookkeeping, and both are checked
+/// here, where the emulator has no card: `gpu::memory` itself needs a
+/// channel, so the frames and the card's tables are the hardware's to
+/// test, but the addresses it would hand out come from the same
+/// `gpu::window_space` this builds.
+///
+/// The map: no `VirtualAlloc` - at an address in the window, at the
+/// gap above it, top-down, or bottom-up until the slot is full - may be
+/// given any of the window, the gap, the traps, or the libraries and
+/// thread slots. The window: two gigabytes in assorted pieces, all
+/// inside it and mapping inside the card's view of it; freed and asked
+/// again, landing in what was freed; and ten thousand rounds of 256 MiB
+/// taken and given back, which the bump would have refused at round
+/// sixty-four.
+fn a_program_s_card_window_is_its_own_and_comes_back() {
+    use alloc::format;
+    use gpu::{card_address, ALIAS_BASE, GPU_MEMORY_AT, MEMORY_AT, MEMORY_SPAN};
+    use vad::{GRANULE, MEM_PRIVATE, PAGE_READWRITE};
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let mut trouble: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    // The map's side.
+    let slot_end = process::USER_BASE + process::SLOT_SIZE;
+    let threads_end = user::PE_THREADS + user::PE_MAX_THREADS * user::PE_THREAD_SLOT;
+    let kept = [(MEMORY_AT, slot_end), (user::PE_DLLS, threads_end)];
+    let lands_on_kept = |at: u64, size: u64| kept.iter().any(|&(a, b)| at < b && a < at + size);
+    let mut vm = vm::Vm::new();
+    let space = &mut vm.space;
+    let mut reserve = |at: Option<u64>, size: u64, top_down: bool| {
+        space.reserve(at, size, top_down, MEM_PRIVATE, PAGE_READWRITE, false, 0)
+    };
+    for at in [MEMORY_AT, MEMORY_AT + MEMORY_SPAN - GRANULE, MEMORY_AT + MEMORY_SPAN,
+               user::PE_TRAPS - GRANULE, MEMORY_AT - GRANULE] {
+        if let Ok(got) = reserve(Some(at), 2 * GRANULE, false) {
+            trouble.push(format!("a reservation asked for at {:#x} was given {:#x}", at, got));
+        }
+    }
+    match reserve(None, 4 * GIB, true) {
+        Ok(at) if lands_on_kept(at, 4 * GIB) =>
+            trouble.push(format!("a top-down 4 GiB reservation landed at {:#x}", at)),
+        Ok(_) => {}
+        Err(e) => trouble.push(format!("a top-down 4 GiB reservation was refused: {:?}", e)),
+    }
+    let mut filled = 0u64;
+    for size in [64 * GIB, 4 * GIB, 256 * MIB, GRANULE] {
+        while let Ok(at) = reserve(None, size, false) {
+            if lands_on_kept(at, size) {
+                trouble.push(format!("a {} MiB reservation landed at {:#x}", size / MIB, at));
+                break;
+            }
+            filled += size;
+        }
+    }
+    if filled < 400 * GIB {
+        trouble.push(format!("only {} GiB could be reserved around the kept ranges", filled / GIB));
+    }
+
+    // The window's side.
+    let mut w = gpu::window_space();
+    let sizes = [96 * MIB, 0x1000, 256 * MIB, MIB + 0x1000, 64 * MIB, 3 * 0x1000];
+    let mut given: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let mut total = 0;
+    let mut k = 0;
+    while total < 2 * GIB {
+        let size = sizes[k % sizes.len()];
+        k += 1;
+        match w.reserve(size, 0x1000, "piece") {
+            Some(at) => {
+                let card = card_address(at);
+                if at < MEMORY_AT || at + size > MEMORY_AT + MEMORY_SPAN
+                    || card < GPU_MEMORY_AT || card + size > ALIAS_BASE
+                {
+                    trouble.push(format!("a piece at {:#x} (card {:#x}) is outside the window", at, card));
+                }
+                given.push((at, size));
+                total += size;
+            }
+            None => {
+                trouble.push(format!("refused after {} MiB", total / MIB));
+                break;
+            }
+        }
+    }
+    for (i, &(a, alen)) in given.iter().enumerate() {
+        for &(b, blen) in given.iter().skip(i + 1) {
+            if a < b + blen && b < a + alen {
+                trouble.push(format!("pieces at {:#x} and {:#x} overlap", a, b));
+            }
+        }
+    }
+    let high = given.iter().map(|&(a, n)| a + n).max().unwrap_or(MEMORY_AT);
+    // Every other piece back, and the same sizes again: each has a gap
+    // its own size below the high-water mark, so none may go above it.
+    for &(at, _) in given.iter().step_by(2) {
+        if w.release(at).is_none() {
+            trouble.push(format!("the piece at {:#x} could not be given back", at));
+        }
+    }
+    for &(_, size) in given.iter().step_by(2) {
+        match w.reserve(size, 0x1000, "again") {
+            Some(at) if at + size <= high => {}
+            Some(at) => trouble.push(format!("{} KiB asked again went to {:#x}, past {:#x}, \
+                not into what was freed", size / 1024, at, high)),
+            None => trouble.push(format!("{} KiB asked again was refused", size / 1024)),
+        }
+    }
+    let used = w.used();
+    let mut churned = 0;
+    for _ in 0..10_000 {
+        match w.reserve(256 * MIB, 0x1000, "churn") {
+            Some(at) => {
+                w.release(at);
+                churned += 1;
+            }
+            None => break,
+        }
+    }
+    if churned != 10_000 || w.used() != used {
+        trouble.push(format!("256 MiB taken and given back {} times of 10000, {} MiB left in use \
+            where {} were", churned, w.used() / MIB, used / MIB));
+    }
+
+    serial_println!("  card window: {:#x}-{:#x} (card {:#x}-{:#x}), {} GiB reserved around it, \
+        {} pieces, {} MiB in use, largest gap {} MiB, {} rounds of 256 MiB",
+        MEMORY_AT, MEMORY_AT + MEMORY_SPAN, GPU_MEMORY_AT, card_address(MEMORY_AT + MEMORY_SPAN),
+        filled / GIB, w.areas().len(), w.used() / MIB, w.largest_gap() / MIB, churned);
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    check::record("a program's card window is its own and comes back", trouble.is_empty(),
+        "kept from VirtualAlloc; 2 GiB in pieces, freed, reused, churned");
 }
 
 /// That a page table entry for the graphics card has its fields where
