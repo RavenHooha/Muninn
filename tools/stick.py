@@ -277,6 +277,12 @@ def main():
     # The last boot's shader dumps, which collect.py has filed by now (or
     # which belonged to a boot nobody collected): a new build's are its
     # own, and dumps of two builds side by side would read as one.
+    # And its pictures of the screen, filed the same way.
+    shots = [n for n in os.listdir(stick) if n.upper().startswith("SHOT-") and n.upper().endswith(".BMP")]
+    for n in shots:
+        os.remove(os.path.join(stick, n))
+    if shots:
+        print(f"  {'SHOT-*.BMP':<16} cleared, {len(shots)} from the last boot")
     dumps = os.path.join(stick, "DUMPS")
     if os.path.isdir(dumps):
         n = len(os.listdir(dumps))

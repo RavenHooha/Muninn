@@ -69,6 +69,36 @@ def booted_stamp(text):
     return None
 
 
+def bmp_to_png(path):
+    """A 32-bit BMP (the kernel's shots) as PNG bytes, colour only."""
+    import struct, zlib
+    b = open(path, "rb").read()
+    if b[:2] != b"BM" or len(b) < 54:
+        return None
+    off = struct.unpack_from("<I", b, 10)[0]
+    w, h = struct.unpack_from("<ii", b, 18)
+    bpp = struct.unpack_from("<H", b, 28)[0]
+    if bpp != 32 or w <= 0:
+        return None
+    top_down = h < 0
+    h = abs(h)
+    rows = []
+    for y in range(h):
+        src = y if top_down else h - 1 - y
+        row = b[off + src * w * 4: off + (src + 1) * w * 4]
+        out = bytearray(1 + w * 3)
+        out[1::3] = row[2::4]
+        out[2::3] = row[1::4]
+        out[3::3] = row[0::4]
+        rows.append(bytes(out))
+    def chunk(kind, data):
+        c = kind + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b""))
+
+
 def main():
     stick = find_stick()
     src = os.path.join(stick, "BOOT.LOG")
@@ -98,6 +128,20 @@ def main():
     # writes to \DUMPS on the stick rather than into the log: beside the
     # log, as a directory the shader corpus test runs as it is
     # (SHADER_CORPUS=runs/<stamp>-dumps).
+    # Pictures of the screen the kernel kept (kernel/src/shots.rs), as
+    # PNG beside each BMP: the colour without the alpha, which a program's
+    # frames often leave at zero and a viewer would show as nothing.
+    shots = sorted(n for n in os.listdir(stick) if n.upper().startswith("SHOT-") and n.upper().endswith(".BMP"))
+    if shots:
+        to = os.path.join(RUNS, f"{stamp}-shots")
+        os.makedirs(to, exist_ok=True)
+        for n in shots:
+            shutil.copyfile(os.path.join(stick, n), os.path.join(to, n))
+            png = bmp_to_png(os.path.join(to, n))
+            if png:
+                with open(os.path.join(to, n[:-4] + ".png"), "wb") as f:
+                    f.write(png)
+        print(f"runs/{os.path.basename(to)}/  ({len(shots)} picture(s))")
     dumps = os.path.join(stick, "DUMPS")
     if os.path.isdir(dumps):
         to = os.path.join(RUNS, f"{stamp}-dumps")

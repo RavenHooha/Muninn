@@ -2100,6 +2100,14 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
     if matches!(n, 1 | 2 | 3 | 60 | 600) {
         say_the_picture(owner, handle, image, n);
     }
+    // And now and then the whole frame, for a file (shots.rs).
+    if crate::shots::due(k, n) {
+        if let Some((sk, images, len, stride, width, height)) = crate::window::surface_for(handle, owner) {
+            if let Some(&base) = images.get(image).filter(|a| **a != 0) {
+                crate::shots::capture(sk, n, base, len, stride, width, height);
+            }
+        }
+    }
     let t2 = crate::time::cycles();
     crate::window::flip(k, image);
     crate::commands::hurry();

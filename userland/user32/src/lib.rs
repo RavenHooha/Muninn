@@ -309,6 +309,11 @@ pub(crate) unsafe fn set_window_pos(i: usize, x: i32, y: i32, w: i32, h: i32, fl
                 fail(ERROR_INVALID_PARAMETER);
                 return false;
             }
+            // Said, because a window that changes size changes a
+            // swapchain's: M&M asked for 1280x720 and presented at
+            // 2560x1440 with nothing in the log saying who resized it.
+            say(&[b"window ", b" resized to ", b"x", b" (was ", b"x", b")"],
+                &[i as i64, pos.cx as i64, pos.cy as i64, size[0] as i64, size[1] as i64, i64::MIN]);
             (&raw mut WINDOW_DIRTY as *mut bool).add(i).write(true);
         } else {
             changed |= SWP_NOSIZE | SWP_NOCLIENTSIZE;

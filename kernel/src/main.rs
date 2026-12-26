@@ -70,6 +70,7 @@ mod image;
 mod winchecks;
 pub mod gdt;
 pub mod gpuvm;
+pub mod shots;
 pub mod gsp;
 pub mod hda;
 mod hang;
@@ -3277,6 +3278,8 @@ fn a_program_s_card_window_is_its_own_and_comes_back() {
     }
     check::record("a program's card window is its own and comes back", trouble.is_empty(),
         "kept from VirtualAlloc; 2 GiB in pieces, freed, reused, churned");
+    check::record("a picture of the screen is a BMP a viewer opens", shots::bmp_is_right(),
+        "header, top-down rows, 32 bits a pixel");
 }
 
 /// That a page table entry for the graphics card has its fields where
