@@ -259,7 +259,7 @@ unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
                     max_multiview_view_count: 1,
                     max_multiview_instance_index: 0,
                     max_per_set_descriptors: 16384,
-                    max_memory_allocation_size: 1 << 30,
+                    max_memory_allocation_size: heap_bytes(),
                     ..Default::default()
                 }),
                 S::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => fill(next, vk::PhysicalDeviceVulkan12Properties {
@@ -312,7 +312,7 @@ unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
                     storage_texel_buffer_offset_single_texel_alignment: vk::TRUE,
                     uniform_texel_buffer_offset_alignment_bytes: 16,
                     uniform_texel_buffer_offset_single_texel_alignment: vk::TRUE,
-                    max_buffer_size: 1 << 30,
+                    max_buffer_size: heap_bytes(),
                     ..Default::default()
                 }),
                 S::PHYSICAL_DEVICE_DRIVER_PROPERTIES => fill(next, vk::PhysicalDeviceDriverProperties {
@@ -594,6 +594,31 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceQueueFamilyProperties2(
     }
 }
 
+/// How big the heap is: what the kernel says a program should plan for
+/// (`SYS_GPU` op 16 - half the machine's memory, at most the sixteen
+/// gigabytes of a program's card window), asked once.
+///
+/// It was a fixed gigabyte, the size of the window then. DXVK plans its
+/// chunks against this number and Monsters & Memories reached it -
+/// 944 MiB allocated - a hundred seconds in. The largest single
+/// allocation, buffer and resource are the same number: the kernel maps
+/// an allocation page by page, so one the size of the heap is as good
+/// as many that add up to it. A kernel that does not answer gets the old
+/// gigabyte.
+pub(crate) fn heap_bytes() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static HEAP: AtomicU64 = AtomicU64::new(0);
+    match HEAP.load(Relaxed) {
+        0 => {
+            let asked = unsafe { crate::muninn_gpu(crate::op::HEAP, 0, 0) };
+            let bytes = if asked == crate::REFUSED || asked == 0 { 1 << 30 } else { asked };
+            HEAP.store(bytes, Relaxed);
+            bytes
+        }
+        known => known,
+    }
+}
+
 /// One heap, one type: memory both the program and the card see. It is
 /// system memory today; when buffers move into the card's own, a second
 /// type joins this one and nothing a program wrote has to change.
@@ -610,7 +635,7 @@ fn memory() -> vk::PhysicalDeviceMemoryProperties {
         heap_index: 0,
     };
     m.memory_heaps[0] = vk::MemoryHeap {
-        size: 1 << 30,
+        size: heap_bytes(),
         flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
     };
     m
@@ -727,7 +752,7 @@ fn image_format(format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling, 
         max_array_layers: if linear_tiling { 1 } else { layers },
         sample_counts: vk::SampleCountFlags::TYPE_1,
         // The largest allocation (maxMemoryAllocationSize).
-        max_resource_size: 1 << 30,
+        max_resource_size: heap_bytes(),
     })
 }
 

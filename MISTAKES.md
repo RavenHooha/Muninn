@@ -3896,3 +3896,32 @@ the next boot's steps 7 and 23 are what say whether it is the cause.
 The latency table had been carried over from NAK for what reads and
 writes registers, and not for what has latency of its own.
 
+
+## 2026-12-25: a gigabyte that never gave anything back
+
+Monsters & Memories ran a hundred seconds on the card, its first frames
+drawn, and then DXVK asked for 96 MiB with 944 MiB allocated and 808 in
+use, the kernel said "out of memory", and Unity crashed on the null
+buffer. The machine had fifteen gigabytes. What ran out was a program's
+card window: a gigabyte, sized when the largest user was a triangle, and
+handed out by a bump whose comment gave its reason - "a freed address
+is never a live one". That reason had already been answered by `free`
+itself, which clears the entries and waits for the card's TLB to be
+told before a frame goes back; the bump kept protecting against a
+hazard the free path had closed, and every freed range was lost for the
+life of the program. Neither number was wrong when written. Both were
+left standing after what they were sized for had changed, and the
+driver reported the same gigabyte as its heap, so DXVK planned for
+exactly the wall it then hit. A limit has to say what it is the limit
+of, and be read again when that changes.
+
+Reading the path to change it found two old bugs in the refusals. A
+program mapping that failed part way gave its frames back with the
+pages it had mapped still pointing at them; and a card mapping whose
+tables did not write out gave its frames back without the card being
+told, the entries possibly already in the copy the card reads. Neither
+is known to have happened. Both now take back what they entered, tell
+the card, and only then free - the order `free` always had - and keep
+the frames if the card cannot be told. Error paths are read less often
+than the path that works; they are where the rules the working path
+follows get left out.

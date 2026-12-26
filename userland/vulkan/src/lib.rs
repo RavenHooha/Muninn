@@ -87,6 +87,8 @@ pub(crate) mod op {
     /// Where a shader's code is (`note_code`), so the kernel can name
     /// the shader and instruction a faulting warp's PC falls in.
     pub const NOTE_CODE: u64 = 15;
+    /// How much card memory to report as the heap, in bytes.
+    pub const HEAP: u64 = 16;
 }
 
 /// Tell the kernel the code at card address `va` is `bytes` long with

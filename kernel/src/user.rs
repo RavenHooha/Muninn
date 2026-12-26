@@ -836,12 +836,18 @@ pub fn run_image(
 ///   0x00800000  process blocks     32 KiB   (PEB, parameters, command line)
 ///   0x01000000  growable heap      64 MiB
 ///   0x06000000  window buffers     64 MiB
-///   0x0A000000  VirtualAlloc       to 1 GiB  (vm.rs)
-///   0x40000000  card memory        1 GiB    (gpu::MEMORY_AT)
+///   0x0A000000  VirtualAlloc       to 2 GiB  (vm.rs)
 ///   0x80000000  loaded libraries   1 GiB
 ///  0x100000000  thread slots       64 x 32 MiB
-///  0x180000000  VirtualAlloc       to 508 GiB (vm.rs)
+///  0x180000000  VirtualAlloc       to 488 GiB (vm.rs)
+/// 0x7A00000000  card memory        16 GiB   (gpu::MEMORY_AT)
+/// 0x7E00000000  nothing            4 GiB
 /// 0x7F00000000  import traps       to the end of the slot
+///
+/// Card memory was a gigabyte at 0x40000000 until a game needed more
+/// than that and the libraries above it left no room to grow; it moved
+/// to the top, where sixteen gigabytes cost nothing, and the gigabyte
+/// it left went back to `VirtualAlloc`.
 ///
 /// The last two moved out of the bottom sixteen megabytes, where they
 /// had four megabytes of libraries and sixteen 64 KiB stacks between

@@ -1,5 +1,8 @@
-//! The address-space map (`kernel/src/vad.rs`) and the heap
-//! (`userland/kernel32/src/heap.rs`), tested on this computer.
+//! The address-space map (`kernel/src/vad.rs`), the heap
+//! (`userland/kernel32/src/heap.rs`), the card's address allocator
+//! (`kernel/src/gpuvm.rs`, which places a program's card memory) and the
+//! card's page-table builder (`kernel/src/nvmmu.rs`), tested on this
+//! computer.
 //!
 //! Both files are built as they are, the way `fatcheck` builds the FAT
 //! driver: the kernel and kernel32 are bare-metal images with no test
@@ -17,6 +20,14 @@ pub mod vad;
 #[path = "../../../userland/kernel32/src/heap.rs"]
 #[allow(dead_code)]
 pub mod heap;
+
+#[path = "../../../kernel/src/gpuvm.rs"]
+#[allow(dead_code)]
+pub mod gpuvm;
+
+#[path = "../../../kernel/src/nvmmu.rs"]
+#[allow(dead_code)]
+pub mod nvmmu;
 
 /// What the heap asks of the system, done with this computer's
 /// allocator: a reservation is a zeroed, 64 KiB-aligned block, committing
@@ -433,5 +444,191 @@ mod heap_tests {
                  took, took.as_nanos() as f64 / 1e6);
         let (used, _) = totals();
         let _ = used;
+    }
+}
+
+/// A program's card window, the way `gpu::window_space` makes it:
+/// sixteen gigabytes, first fit, page-granular. The address is the
+/// window's real one in a program's slot (USER_BASE + 0x7A_0000_0000).
+#[cfg(test)]
+mod window_tests {
+    use super::gpuvm::Space;
+
+    const AT: u64 = 0x800_0000_0000 + 0x7A_0000_0000;
+    const SPAN: u64 = 16 << 30;
+    const MIB: u64 = 1 << 20;
+
+    fn window() -> Space {
+        Space::new(AT, AT + SPAN)
+    }
+
+    /// What a bump allocator lost: 256 MiB taken and given back, ten
+    /// thousand times. The bump refused at the sixty-fifth.
+    #[test]
+    fn churn_never_runs_out() {
+        let mut w = window();
+        let keep = w.reserve(100 * MIB, 0x1000, "kept").unwrap();
+        for round in 0..10_000 {
+            let at = w.reserve(256 * MIB, 0x1000, "churn")
+                .unwrap_or_else(|| panic!("refused at round {}", round));
+            assert!(at >= AT && at + 256 * MIB <= AT + SPAN);
+            assert!(w.release(at).is_some());
+        }
+        assert_eq!(w.used(), 100 * MIB);
+        assert_eq!(w.areas().len(), 1);
+        assert_eq!(w.areas()[0].gpu, keep);
+    }
+
+    /// The boot that found this: 944 MiB allocated, then 96 MiB more.
+    #[test]
+    fn the_request_that_was_refused() {
+        let mut w = window();
+        let mut total = 0;
+        while total < 944 * MIB {
+            w.reserve(16 * MIB, 0x1000, "chunk").unwrap();
+            total += 16 * MIB;
+        }
+        assert!(w.reserve(96 * MIB, 0x1000, "the one refused").is_some());
+    }
+
+    /// Freed gaps are found first: every other piece given back, and
+    /// the same sizes asked again all land below the old high-water
+    /// mark; and the window fills to the last page and refuses the
+    /// next, rather than wrapping.
+    #[test]
+    fn freed_gaps_first_then_full() {
+        let mut w = window();
+        let sizes = [96 * MIB, 0x1000, 256 * MIB, MIB + 0x1000, 64 * MIB, 0x3000];
+        let mut given = Vec::new();
+        for k in 0..60 {
+            let size = sizes[k % sizes.len()];
+            given.push((w.reserve(size, 0x1000, "piece").unwrap(), size));
+        }
+        let high = given.iter().map(|&(a, n)| a + n).max().unwrap();
+        for &(at, _) in given.iter().step_by(2) {
+            w.release(at).unwrap();
+        }
+        for &(_, size) in given.iter().step_by(2) {
+            let at = w.reserve(size, 0x1000, "again").unwrap();
+            assert!(at + size <= high, "{:#x} past {:#x}", at, high);
+        }
+        let rest = AT + SPAN - high;
+        assert_eq!(w.largest_gap(), rest);
+        assert!(w.reserve(rest, 0x1000, "the rest").is_some());
+        assert!(w.reserve(0x1000, 0x1000, "one more").is_none());
+        assert_eq!(w.used(), SPAN - (high - AT) + given.iter().map(|g| g.1).sum::<u64>());
+    }
+
+    /// Random takes and gives: nothing overlaps, nothing leaves the
+    /// window, and the bytes in use are exactly what is held.
+    #[test]
+    fn random_never_overlaps() {
+        let mut w = window();
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            if held.len() > 40 || (!held.is_empty() && next() % 3 == 0) {
+                let i = (next() % held.len() as u64) as usize;
+                let (at, _) = held.swap_remove(i);
+                assert!(w.release(at).is_some());
+            } else {
+                let size = (next() % (512 * MIB)).max(1);
+                if let Some(at) = w.reserve(size, 0x1000, "random") {
+                    let size = size.div_ceil(0x1000) * 0x1000;
+                    assert!(at % 0x1000 == 0 && at >= AT && at + size <= AT + SPAN);
+                    assert!(held.iter().all(|&(b, n)| at + size <= b || b + n <= at));
+                    held.push((at, size));
+                }
+            }
+            assert_eq!(w.used(), held.iter().map(|h| h.1).sum::<u64>());
+        }
+    }
+}
+
+/// The page-table builder writing out only what changed: after any
+/// sequence of maps and unmaps, with `write_changed` after each step,
+/// the card's copy must be exactly what writing every table would give.
+#[cfg(test)]
+mod table_tests {
+    use super::nvmmu::{Aperture, Builder, SMALL_WALK};
+    use std::collections::HashMap;
+
+    struct Card {
+        pages: HashMap<u64, Vec<u64>>,
+        next: u64,
+    }
+
+    impl Card {
+        fn place(&mut self, bytes: u64) -> u64 {
+            let at = self.next;
+            self.next += bytes.max(0x1000);
+            self.pages.insert(at, vec![0; bytes as usize / 8]);
+            at
+        }
+        fn write(&mut self, b: &Builder, all: bool) -> usize {
+            let ptrs: HashMap<u64, *mut u64> =
+                self.pages.iter_mut().map(|(k, v)| (*k, v.as_mut_ptr())).collect();
+            let find = |at: u64| ptrs.get(&at).copied();
+            if all { b.write_out(find).unwrap() } else { b.write_changed(find).unwrap() }
+        }
+    }
+
+    fn map(b: &mut Builder, card: &mut Card, va: u64, phys: u64) {
+        let mut place = |_level: usize, bytes: u64| Some(card.place(bytes));
+        assert!(b.map(va, phys, Aperture::SystemCoherent, true, false, &mut place));
+    }
+
+    #[test]
+    fn changed_tables_add_up_to_all_of_them() {
+        let mut b = Builder::new(false);
+        let mut card = Card { pages: HashMap::new(), next: 0x10_0000 };
+        let base = 0x10_0000_0000u64;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut mapped = Vec::new();
+        for step in 0..400 {
+            if !mapped.is_empty() && next() % 3 == 0 {
+                let va = mapped.swap_remove((next() % mapped.len() as u64) as usize);
+                assert!(b.unmap(va));
+            } else {
+                // Runs of pages anywhere in 32 GiB, so tables at every
+                // level are made as it goes.
+                let va = base + (next() % (8 << 20)) * 0x1000;
+                for p in 0..(next() % 600) {
+                    map(&mut b, &mut card, va + p * 0x1000, 0x1_0000_0000 + (step * 1000 + p) * 0x1000);
+                    mapped.push(va + p * 0x1000);
+                }
+            }
+            let written = card.write(&b, false);
+            let dirty = b.tables.iter().filter(|t| t.dirty).map(|t| t.entries.len()).sum::<usize>();
+            assert_eq!(written, dirty);
+            b.mark_written();
+            // The incremental copy against a full write into a fresh card.
+            let mut whole = Card { pages: card.pages.keys().map(|&k| (k, vec![0; card.pages[&k].len()])).collect(),
+                                   next: card.next };
+            whole.write(&b, true);
+            assert!(card.pages == whole.pages, "step {}: the changed tables did not add up", step);
+            // And the index finds what a walk of every table finds.
+            for t in &b.tables {
+                assert_eq!(b.find(t.level, t.covers).map(|i| b.tables[i].at), Some(t.at));
+            }
+        }
+        // Something was written, at every level.
+        for level in 0..SMALL_WALK.len() {
+            assert!(b.tables.iter().any(|t| t.level == level));
+        }
+        // A second write with nothing changed writes nothing.
+        assert_eq!(card.write(&b, false), 0);
     }
 }

@@ -2111,6 +2111,10 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
                 gpu::note_code(me, code).map(|_| 0)
             }
         }
+        // How much card memory the program should plan for, in bytes:
+        // the driver's heap size (`gpu::heap_bytes`). No channel needed -
+        // a program asks before it has a device.
+        16 => Ok(gpu::heap_bytes()),
         _ => Err(Refusal::Range),
     };
     // A channel found lost: its fault record, and for a shader's fault
