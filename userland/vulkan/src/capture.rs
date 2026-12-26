@@ -8,22 +8,23 @@
 //! every image is memory the program can read, so the answer is to read
 //! them, once, after a frame the game has settled into.
 //!
-//! **Which frame.** The one that ends with the `FRAME`th present to a
-//! swapchain at least `MIN_WIDTH` wide - the Vulkan test programs before
-//! the game draw into small windows and are skipped, and the game's
-//! loading screens are behind it by then. Counting presents is the only
-//! clock that does not depend on how fast the card is.
+//! **Which frame.** The first heavy one - `HEAVY` draws and dispatches or
+//! more - ending with a present from `START` on, to a swapchain at least
+//! `MIN_WIDTH` wide (the Vulkan test programs before the game draw into
+//! small windows and are skipped); present `LAST` if none comes first. A
+//! fixed present was tried first and caught a loading screen.
 //!
 //! **The trace.** A command buffer is recorded before it is submitted,
 //! and DXVK records the next frame's on its own thread while the last
 //! one is still being submitted and presented, so which frame a command
 //! buffer belongs to is not known while it is recorded. It is known when
-//! it is submitted: everything submitted between present `FRAME - 1` and
-//! present `FRAME` is the frame. So from `WARM` presents before, every
-//! command buffer keeps a line for each command as it is recorded
-//! (`Trace`, a few strings, discarded when it begins again), and the
-//! submissions of the frame write theirs to the log. A command buffer
-//! begun before that keeps nothing, and says so if it is in the frame.
+//! it is submitted: everything submitted between two presents is a frame.
+//! So from `WARM` presents before `START`, every command buffer keeps a
+//! line for each command as it is recorded (`Trace`, a few strings,
+//! discarded when it begins again); each submission's traces are kept
+//! until the present that ends the frame, which writes them to the log
+//! if the frame is the one, and drops them if not. A command buffer
+//! begun before tracing keeps nothing, and says so if it is in the frame.
 //!
 //! **The images.** Each image gets a small number when it is made (`id`),
 //! and the trace names images by it; an image's description is written
@@ -58,19 +59,29 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 /// read, and the only cost is an image's number when it is made.
 pub const ON: bool = true;
 
-/// The present that ends the frame captured, counting presents to wide
-/// swapchains only: 40 is a few seconds of the game at the 6 frames a
-/// second it draws now, after its loading screens and before a long run
-/// can go wrong some other way first.
-pub const FRAME: u32 = 40;
+/// Which frame: the first heavy one - at least `HEAVY` draws and
+/// dispatches - ending with a present from `START` on, counting presents
+/// to wide swapchains only; if none is by present `LAST`, that one.
+///
+/// It was a fixed present, the fortieth, and on the card that frame was
+/// the game's loading screen: four command buffers, one quad, nothing of
+/// the scene (2026-12-25). Where the scene starts depends on how long the
+/// game loads, so the frame is chosen by what it holds.
+pub const START: u32 = 60;
+pub const HEAVY: u32 = 100;
+pub const LAST: u32 = 600;
+
+/// The present the captured frame ended with, for the log (0 before).
+static AT: AtomicU32 = AtomicU32::new(0);
 
 /// The narrowest swapchain whose presents count: the test programs'
 /// windows are smaller, the game's 2560 wide.
 const MIN_WIDTH: u32 = 1280;
 
-/// Presents before `FRAME` from which command buffers keep a trace. DXVK
+/// Presents before `START` from which command buffers keep a trace. DXVK
 /// records at most a few frames ahead of the one it submits; eight is
-/// room to spare, and costs eight frames of formatting.
+/// room to spare. From then until the capture every command buffer is
+/// traced, which is formatting a frame's worth of lines each frame.
 const WARM: u32 = 8;
 
 /// Lines the frame's trace may write to the log, and one command
@@ -114,6 +125,10 @@ static STORAGE: [AtomicUsize; POOL_ENTRIES as usize] = [const { AtomicUsize::new
 struct Inner {
     targets: Vec<(u32, *mut Image)>,
     seen: Vec<u32>,
+    /// The frame being submitted: each command buffer's trace (none for
+    /// one begun before tracing), and its draws and dispatches so far.
+    frame: Vec<Option<Trace>>,
+    ops: u32,
 }
 
 struct FrameState {
@@ -125,7 +140,7 @@ unsafe impl Sync for FrameState {}
 
 static STATE: FrameState = FrameState {
     lock: Lock::new(),
-    inner: UnsafeCell::new(Inner { targets: Vec::new(), seen: Vec::new() }),
+    inner: UnsafeCell::new(Inner { targets: Vec::new(), seen: Vec::new(), frame: Vec::new(), ops: 0 }),
 };
 
 /// A new image's number.
@@ -135,15 +150,16 @@ pub fn new_id() -> u32 {
 
 /// A swapchain was made: wide enough, and the capture is armed.
 pub fn swapchain_made(width: u32) {
-    if ON && width >= MIN_WIDTH && PRESENTS.load(Relaxed) < FRAME && !ARMED.swap(true, Relaxed) {
-        log!("vulkan: frame capture armed - the frame ending with present {FRAME} to a swapchain at least \
-              {MIN_WIDTH} wide is traced and its images written to \\FRAMES");
+    if ON && width >= MIN_WIDTH && PRESENTS.load(Relaxed) < LAST && !ARMED.swap(true, Relaxed) {
+        log!("vulkan: frame capture armed - the first frame from present {START} on with at least {HEAVY} \
+              draws and dispatches (or present {LAST}), to a swapchain at least {MIN_WIDTH} wide, is traced \
+              and its images written to \\FRAMES");
     }
 }
 
 /// Whether a command buffer begun now keeps a trace.
 pub fn recording() -> bool {
-    ON && ARMED.load(Relaxed) && PRESENTS.load(Relaxed) + WARM >= FRAME
+    ON && ARMED.load(Relaxed) && PRESENTS.load(Relaxed) + WARM >= START
 }
 
 /// A storage view was made, its header `tic`, of `image`.
@@ -182,7 +198,7 @@ pub fn forget(image: *mut Image) {
 /// A command buffer's record of what it was asked, while the capture is
 /// near: a line for each command (a run of the same line kept once, with
 /// a count), and each image it named - whether it wrote to it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Trace {
     lines: Vec<(String, u32)>,
     images: Vec<(u32, *mut Image, bool)>,
@@ -257,7 +273,7 @@ pub fn float(v: f32) -> String {
 /// One line of the frame's trace into the log, if the bound allows.
 fn say(text: &str) {
     if LINES.fetch_add(1, Relaxed) < MAX_LINES {
-        log!("vulkan: F{FRAME} {text}");
+        log!("vulkan: FC {text}");
     } else {
         DROPPED.fetch_add(1, Relaxed);
     }
@@ -285,14 +301,32 @@ fn describe(id: u32, image: &Image) -> String {
 /// its trace to the log - the images it names described first, the
 /// images it writes put on the list to read back.
 pub fn submitted(buffers: &[&crate::cmd::CommandBuffer]) {
-    if !ON || !ARMED.load(Relaxed) || PRESENTS.load(Relaxed) != FRAME - 1 {
+    if !ON || !ARMED.load(Relaxed) || PRESENTS.load(Relaxed) + 1 < START {
         return;
     }
+    // Kept until the present says whether this is the frame (`presenting`).
     let _held = STATE.lock.hold();
     let inner = unsafe { &mut *STATE.inner.get() };
     for b in buffers {
+        let t = b.trace().cloned();
+        if let Some(t) = &t {
+            inner.ops += t.lines.iter()
+                .filter(|(text, _)| text.starts_with("draw ") || text.starts_with("dispatch "))
+                .map(|(_, times)| *times)
+                .sum::<u32>();
+        }
+        inner.frame.push(t);
+    }
+}
+
+/// The kept frame into the log: each command buffer's trace, the images
+/// it names described first, the images it writes put on the list to
+/// read back.
+fn emit(inner: &mut Inner) {
+    let frame = core::mem::take(&mut inner.frame);
+    for t in frame {
         let n = BUFFERS.fetch_add(1, Relaxed);
-        let Some(t) = b.trace() else {
+        let Some(t) = t else {
             say(&alloc::format!("command buffer {n}: not traced - begun before the trace did"));
             continue;
         };
@@ -327,13 +361,30 @@ pub fn presenting(dev: &mut Device, image: *mut Image, width: u32) {
         return;
     }
     let n = PRESENTS.fetch_add(1, Relaxed) + 1;
-    if n == FRAME - WARM {
+    if n + WARM == START {
         log!("vulkan: frame capture - command buffers begun from now on keep a trace");
-    } else if n == FRAME - 1 {
-        log!("vulkan: F{FRAME} - the trace of everything submitted from here to present {FRAME} \
-              (image ids: I<n>; draws name their shaders by dump number, vertex/fragment)");
-    } else if n == FRAME {
-        ARMED.store(false, Relaxed);
+    }
+    if n < START {
+        return;
+    }
+    let chosen = {
+        let _held = STATE.lock.hold();
+        let inner = unsafe { &mut *STATE.inner.get() };
+        let heavy = inner.ops >= HEAVY || n >= LAST;
+        if heavy {
+            ARMED.store(false, Relaxed);
+            AT.store(n, Relaxed);
+            log!("vulkan: FC - the frame ending with present {n}: {} draws and dispatches in {} command \
+                  buffers (image ids: I<n>; draws name their shaders by dump number, vertex/fragment)",
+                 inner.ops, inner.frame.len());
+            emit(inner);
+        } else {
+            inner.frame.clear();
+        }
+        inner.ops = 0;
+        heavy
+    };
+    if chosen {
         capture(dev, image);
     }
 }
@@ -343,9 +394,9 @@ fn capture(dev: &mut Device, presented: *mut Image) {
     let start = unsafe { crate::device::GetTickCount() };
     let (lines, dropped) = (LINES.load(Relaxed).min(MAX_LINES), DROPPED.load(Relaxed));
     let cut = if dropped > 0 { alloc::format!(" - TRUNCATED, {dropped} lines not written") } else { String::new() };
-    log!("vulkan: F{FRAME} - end of the trace: {} command buffers, {lines} lines{cut}", BUFFERS.load(Relaxed));
+    log!("vulkan: FC - end of the trace: {} command buffers, {lines} lines{cut}", BUFFERS.load(Relaxed));
     if wait_for(dev.last, u64::MAX) != Waited::Reached {
-        log!("vulkan: F{FRAME} - the device was lost before the frame finished; nothing read");
+        log!("vulkan: FC - the device was lost before the frame finished; nothing read");
         PENDING.store(false, Relaxed);
         return;
     }
@@ -354,16 +405,16 @@ fn capture(dev: &mut Device, presented: *mut Image) {
     if let Some(p) = unsafe { presented.as_ref() } {
         if !inner.seen.contains(&p.id) {
             inner.seen.push(p.id);
-            log!("vulkan: F{FRAME} presented {}", describe(p.id, p));
+            log!("vulkan: FC presented {}", describe(p.id, p));
         }
         if !inner.targets.iter().any(|t| t.0 == p.id) {
             inner.targets.push((p.id, presented));
         }
-        log!("vulkan: F{FRAME} - the image presented is I{}", p.id);
+        log!("vulkan: FC - the image presented is I{}", p.id);
     }
     let skipped = inner.targets.len().saturating_sub(MAX_IMAGES);
     if skipped > 0 {
-        log!("vulkan: F{FRAME} - {} images written to, the first {MAX_IMAGES} read: {skipped} not", inner.targets.len());
+        log!("vulkan: FC - {} images written to, the first {MAX_IMAGES} read: {skipped} not", inner.targets.len());
     }
     unsafe { crate::CreateDirectoryW(wide("\\FRAMES").as_ptr(), core::ptr::null_mut()) };
     let mut written = 0;
@@ -376,7 +427,7 @@ fn capture(dev: &mut Device, presented: *mut Image) {
     inner.targets.clear();
     PENDING.store(false, Relaxed);
     let ms = unsafe { crate::device::GetTickCount() }.wrapping_sub(start);
-    log!("vulkan: F{FRAME} - {written} of {n} images written to \\FRAMES in {ms} ms");
+    log!("vulkan: FC - {written} of {n} images written to \\FRAMES in {ms} ms");
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -407,7 +458,7 @@ fn copy_out(dev: &mut Device, image: &Image, row_bytes: u32, rows: u32) -> Optio
     match submit_words(dev, &w).map(|seq| wait_for(seq, 10_000_000_000)) {
         Some(Waited::Reached) => Some((cpu, pitch)),
         _ => {
-            log!("vulkan: F{FRAME} - the copy engine's copy of an image did not finish");
+            log!("vulkan: FC - the copy engine's copy of an image did not finish");
             unsafe { muninn_gpu(op::FREE, cpu, 0) };
             None
         }
@@ -453,40 +504,40 @@ fn read(dev: &mut Device, id: u32, image: &Image) -> bool {
     let name = name_of(image.format);
     let head = alloc::format!("I{id} {name} {}x{}", l.width, l.height);
     let Some(d) = decoder(image.format) else {
-        log!("vulkan: F{FRAME} {head}: not read - a format the capture does not decode");
+        log!("vulkan: FC {head}: not read - a format the capture does not decode");
         return false;
     };
     let (w, h) = (l.width, l.height);
     let el = d.bytes;
     let row_bytes = w * el;
     if w > MAX_SIDE || h > MAX_SIDE || row_bytes as u64 * h as u64 > MAX_BYTES {
-        log!("vulkan: F{FRAME} {head}: not read - larger than {MAX_SIDE}x{MAX_SIDE} or 64 MiB");
+        log!("vulkan: FC {head}: not read - larger than {MAX_SIDE}x{MAX_SIDE} or 64 MiB");
         return false;
     }
     if image.gpu == 0 {
-        log!("vulkan: F{FRAME} {head}: not read - no memory bound");
+        log!("vulkan: FC {head}: not read - no memory bound");
         return false;
     }
     let copy = copy_out(dev, image, row_bytes, h);
     if copy.is_none() && image.cpu == 0 {
-        log!("vulkan: F{FRAME} {head}: not read - no program address and no copy engine copy");
+        log!("vulkan: FC {head}: not read - no program address and no copy engine copy");
         return false;
     }
     let t = Tiled::of_level(l, 0);
     let band_len = if l.linear || image.cpu == 0 { 0 } else { t.band_bytes() as usize };
     let (Some(mut band), Some(mut row), Some(mut out)) = (bytes(band_len), bytes(row_bytes as usize), bytes(0)) else {
-        log!("vulkan: F{FRAME} {head}: not read - no heap for its rows");
+        log!("vulkan: FC {head}: not read - no heap for its rows");
         free(copy);
         return false;
     };
     if out.try_reserve_exact(CHUNK + w as usize * 4).is_err() {
-        log!("vulkan: F{FRAME} {head}: not read - no heap for its rows");
+        log!("vulkan: FC {head}: not read - no heap for its rows");
         free(copy);
         return false;
     }
-    let path = alloc::format!("\\FRAMES\\F{FRAME}-I{id}-{name}.BMP");
+    let path = alloc::format!("\\FRAMES\\FC-I{id}-{name}.BMP");
     let Some(mut file) = File::create(&path) else {
-        log!("vulkan: F{FRAME} {head}: {path} could not be made");
+        log!("vulkan: FC {head}: {path} could not be made");
         free(copy);
         return false;
     };
@@ -544,8 +595,8 @@ fn read(dev: &mut Device, id: u32, image: &Image) -> bool {
         _ => String::from("no copy engine copy to check against"),
     };
     let status = if ok { "" } else { " - THE FILE WAS NOT WRITTEN WHOLE" };
-    log!("vulkan: F{FRAME} {head}{layers} -> {path}{status}; {check}");
-    log!("vulkan: F{FRAME} I{id} numbers: {}", stats.summary(&d));
+    log!("vulkan: FC {head}{layers} -> {path}{status}; {check}");
+    log!("vulkan: FC I{id} numbers: {}", stats.summary(&d));
     ok
 }
 
