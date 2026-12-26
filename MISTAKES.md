@@ -3926,3 +3926,17 @@ the card, and only then free - the order `free` always had - and keep
 the frames if the card cannot be told. Error paths are read less often
 than the path that works; they are where the rules the working path
 follows get left out.
+
+## 2026-12-25: a screenshot that panicked the kernel
+
+The screenshot capture copied a frame with an allocation that may fail,
+then, writing it, built the file in a second buffer with one that may
+not. At 640x480 nobody noticed. M&M's first 2560x1440 frame needed two
+fourteen-megabyte buffers at once in the kernel's heap; the second did
+not fit and the kernel panicked mid-game. A diagnostic took the machine
+down. The first version had also spent the whole boot's budget on the
+test programs, overwriting its own files, so it never reached the one
+program it was built for. Now one buffer, header first, reserved with
+try_reserve; no room means no picture and a line in the log. Anything
+the kernel allocates on behalf of a program's data - whose size the
+program sets - has to be able to fail.

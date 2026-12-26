@@ -23,14 +23,21 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// A frame waiting to be written: its name and its rows, top first, four
-/// bytes a pixel in the surface's own order (blue, green, red, alpha -
-/// BMP's own).
+/// A frame waiting to be written: its name and the whole file - header,
+/// then rows top first, four bytes a pixel in the surface's own order
+/// (blue, green, red, alpha: BMP's own).
+///
+/// One buffer, made in the capture with an allocation that may fail. The
+/// first version copied the pixels in the capture and the header and the
+/// pixels again into a second buffer when writing: at 2560x1440 that is
+/// two fourteen-megabyte allocations, and the second - an ordinary one,
+/// which may not fail - did not fit in the kernel's heap. The kernel
+/// panicked on M&M's first full-size frame (2026-12-25).
 struct Shot {
     name: String,
     width: usize,
     height: usize,
-    pixels: Vec<u8>,
+    file: Vec<u8>,
 }
 
 /// One frame at a time: a frame due while another waits is skipped, not
@@ -78,30 +85,31 @@ pub fn capture(owner: u64, k: usize, n: u64, base: usize, len: usize, stride: us
     if pending.is_some() {
         return;
     }
-    let mut pixels = Vec::new();
-    if pixels.try_reserve_exact(width * height * 4).is_err() {
+    let mut file = Vec::new();
+    if file.try_reserve_exact(54 + width * height * 4).is_err() {
+        crate::log_println!("  picture of the screen: no room for a {}x{} frame - not taken", width, height);
         return;
     }
+    file.extend_from_slice(&header(width, height));
     for y in 0..height {
         let row = base + y * stride * 4;
         for x in 0..width {
             let v = unsafe { core::ptr::read_volatile((row + x * 4) as *const u32) };
-            pixels.extend_from_slice(&v.to_le_bytes());
+            file.extend_from_slice(&v.to_le_bytes());
         }
     }
     LAST[k].store(crate::time::cycles(), Ordering::Relaxed);
     KEPT.fetch_add(1, Ordering::Relaxed);
-    *pending = Some(Shot { name: alloc::format!("SHOT-P{owner}-{k}-{n:05}.BMP"), width, height, pixels });
+    *pending = Some(Shot { name: alloc::format!("SHOT-P{owner}-{k}-{n:05}.BMP"), width, height, file });
 }
 
-/// A 32-bit top-down BMP of `width` x `height` pixels already in
-/// blue-green-red-alpha order: the fourteen-byte file header, the
-/// forty-byte BITMAPINFOHEADER (a negative height for rows top first),
-/// then the pixels. Alpha is carried; a frame whose alpha is zero shows
-/// that too.
-pub fn bmp(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
+/// The 54 bytes in front of a 32-bit top-down BMP of `width` x `height`:
+/// the fourteen-byte file header and the forty-byte BITMAPINFOHEADER (a
+/// negative height for rows top first). Alpha is carried; a frame whose
+/// alpha is zero shows that too.
+pub fn header(width: usize, height: usize) -> [u8; 54] {
     let data = width * height * 4;
-    let mut out = Vec::with_capacity(54 + data);
+    let mut out = Vec::with_capacity(54);
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&((54 + data) as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -117,8 +125,9 @@ pub fn bmp(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&2835u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&pixels[..data.min(pixels.len())]);
-    out
+    let mut h = [0u8; 54];
+    h.copy_from_slice(&out);
+    h
 }
 
 /// Write the waiting frame, if there is one and the disk is free.
@@ -128,9 +137,7 @@ pub fn save_pending() {
         None => return,
     };
     let Some(shot) = shot else { return };
-    let file = bmp(shot.width, shot.height, &shot.pixels);
-    drop(shot.pixels);
-    match crate::vfs::write(&shot.name, &file) {
+    match crate::vfs::write(&shot.name, &shot.file) {
         Some(vol) => crate::log_println!("  picture of the screen: {} on {}, {}x{}",
                                          shot.name, vol, shot.width, shot.height),
         None => crate::log_println!("  picture of the screen: {} could not be written", shot.name),
@@ -141,7 +148,8 @@ pub fn save_pending() {
 /// pixels where a BMP reader looks for them.
 pub fn bmp_is_right() -> bool {
     let px = [1u8, 2, 3, 4, 5, 6, 7, 8];
-    let f = bmp(2, 1, &px);
+    let mut f = Vec::from(header(2, 1));
+    f.extend_from_slice(&px);
     f.len() == 62
         && &f[0..2] == b"BM"
         && u32::from_le_bytes([f[2], f[3], f[4], f[5]]) == 62
