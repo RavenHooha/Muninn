@@ -288,6 +288,12 @@ def main():
         n = len(os.listdir(dumps))
         shutil.rmtree(dumps)
         print(f"  {'DUMPS':<16} cleared, {n} files from the last boot")
+    # And the frame the Vulkan driver captured, the same way.
+    frames = os.path.join(stick, "FRAMES")
+    if os.path.isdir(frames):
+        n = len(os.listdir(frames))
+        shutil.rmtree(frames)
+        print(f"  {'FRAMES':<16} cleared, {n} files from the last boot")
 
     # The one file nothing builds. Written rather than copied, from the
     # same bytes the image packer uses, because the copy here was

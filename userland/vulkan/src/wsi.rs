@@ -169,6 +169,7 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     let fifo = info.present_mode != vk::PresentModeKHR::MAILBOX;
     log!("vulkan: a swapchain of {} images, {}x{}, {}", count, width, height,
          if fifo { "FIFO" } else { "mailbox" });
+    crate::capture::swapchain_made(width);
     let extent = vk::Extent2D { width, height };
     unsafe { *out = handle(Swapchain { window, hwnd: surface.hwnd, extent, fifo, images }) };
     vk::Result::SUCCESS
@@ -239,6 +240,11 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
         let r = match unsafe { object::<_, Swapchain>(s) } {
             Some(sc) if out_of_date(sc) => vk::Result::ERROR_OUT_OF_DATE_KHR,
             Some(sc) => {
+                // The frame capture's count, and its frame read back
+                // while the image is still the program's.
+                if let Some(&img) = sc.images.get(image as usize) {
+                    crate::capture::presenting(dev, vk::Handle::as_raw(img) as *mut Image, sc.extent.width);
+                }
                 // The fence of the last submission: the kernel waits for
                 // it before the image is shown.
                 let packed = (dev.last as u64) << 32 | if sc.fifo { 0 } else { 0x100 } | image;

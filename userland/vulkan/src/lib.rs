@@ -28,6 +28,7 @@
 
 extern crate alloc;
 
+mod capture;
 mod cmd;
 mod descriptor;
 mod device;
@@ -36,6 +37,7 @@ mod image;
 mod instance;
 mod mem;
 mod pipeline;
+mod pixels;
 mod plan;
 mod query;
 mod shared_check;

@@ -368,6 +368,10 @@ pub unsafe extern "system" fn vkDestroyPipelineLayout(_d: vk::Device, l: vk::Pip
 /// says so (None).
 pub struct Pipeline {
     pub vs: (u64, u32, u32),
+    /// The vertex, geometry and fragment shaders' dump numbers (u32::MAX
+    /// for none, or NVK's capture): how the frame capture's trace names
+    /// a draw's shaders.
+    pub dumps: [u32; 3],
     /// The geometry shader, if the pipeline has one.
     pub gs: Option<(u64, u32, u32)>,
     /// The last stage before the rasterizer (the geometry shader, or
@@ -795,6 +799,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     let mut vs = None;
     let mut fs = None;
     let mut gs = None;
+    let mut dumps = [u32::MAX; 3];
     let (mut vs_layer, mut gs_layer) = (false, false);
     let mut draw_params = false;
     let mut early_z = false;
@@ -820,6 +825,9 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         // the instructions.
         crate::note_code(va, c.code.len(), 128, c.dump, stage.stage.as_raw());
         let shader = (va, c.registers, shaders::prefetch(c.code.len()));
+        let k = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY].iter()
+            .position(|s| *s == stage.stage).unwrap_or(2);
+        dumps[k] = c.dump;
         if stage.stage == vk::ShaderStageFlags::VERTEX {
             draw_params = reads_draw_params(&module.spirv);
             vs_layer = c.writes_layer;
@@ -907,7 +915,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     // The layer comes from the last stage before the rasterizer: with a
     // geometry shader, a layer the vertex shader writes is its input.
     let writes_layer = if gs.is_some() { gs_layer } else { vs_layer };
-    Ok(Pipeline { vs, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, colors,
+    Ok(Pipeline { vs, dumps, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, colors,
                   blend, dynamic_constants, viewport, scissor, cull, depth, depth_dynamic, clamp, clip })
 }
 

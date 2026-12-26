@@ -147,6 +147,21 @@ def main():
         to = os.path.join(RUNS, f"{stamp}-dumps")
         shutil.copytree(dumps, to)
         print(f"runs/{os.path.basename(to)}/  ({len(os.listdir(to))} files)")
+    # The frame the Vulkan driver captured (userland/vulkan/src/capture.rs):
+    # every image one frame drew into, as BMPs in \FRAMES, each with a PNG
+    # beside it like the shots. The trace and each image's numbers are in
+    # the log.
+    frames = os.path.join(stick, "FRAMES")
+    if os.path.isdir(frames):
+        to = os.path.join(RUNS, f"{stamp}-frames")
+        shutil.copytree(frames, to)
+        pictures = sorted(n for n in os.listdir(to) if n.upper().endswith(".BMP"))
+        for n in pictures:
+            png = bmp_to_png(os.path.join(to, n))
+            if png:
+                with open(os.path.join(to, n[:-4] + ".png"), "wb") as f:
+                    f.write(png)
+        print(f"runs/{os.path.basename(to)}/  ({len(pictures)} image(s) of one frame)")
     for line in summarise(text):
         print(f"  {line}")
 

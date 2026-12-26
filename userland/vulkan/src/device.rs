@@ -679,7 +679,7 @@ impl Semaphore {
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn Sleep(ms: u32);
-    fn GetTickCount() -> u32;
+    pub(crate) fn GetTickCount() -> u32;
     fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32;
 }
 
@@ -1017,6 +1017,7 @@ fn submit(dev: &mut Device, work: Vec<Work<'_>>, fence: vk::Fence) -> vk::Result
                 return vk::Result::ERROR_DEVICE_LOST;
             }
         }
+        crate::capture::submitted(&w.buffers);
         let mut pieces: Vec<Piece<'_>> = Vec::new();
         pieces.push(Piece::Words(&head));
         for b in &w.buffers {

@@ -167,6 +167,13 @@ pub struct CommandBuffer {
     /// The 64-bit count of compute invocations of the pipeline
     /// statistics query active now, if it asks for that statistic.
     stats_cs: Option<u64>,
+    /// The sets bound at each binding point (graphics, compute), for the
+    /// frame capture's trace to find the storage images a draw or a
+    /// dispatch may write (`storage_written`).
+    bound: [[*const DescriptorSet; draw::SETS]; 2],
+    /// The frame capture's record of what this command buffer was asked,
+    /// kept only when it began close to the frame captured (capture.rs).
+    trace: Option<Box<crate::capture::Trace>>,
 }
 
 /// What a pass renders into.
@@ -212,6 +219,26 @@ impl CommandBuffer {
             uploads: Uploads::default(), dispatched: false,
             shadow: None, state: unsafe { (*device).state },
             inserts: Vec::new(), stats_cs: None,
+            bound: [[core::ptr::null(); draw::SETS]; 2], trace: None,
+        }
+    }
+
+    /// The frame capture's trace of this command buffer, if it keeps one.
+    pub fn trace(&self) -> Option<&crate::capture::Trace> {
+        self.trace.as_deref()
+    }
+
+    /// A line of the trace, if there is one: made only then.
+    fn note(&mut self, line: impl FnOnce() -> alloc::string::String) {
+        if let Some(t) = self.trace.as_deref_mut() {
+            t.line(line());
+        }
+    }
+
+    /// An image the trace names; `written` if the command writes it.
+    fn note_image(&mut self, image: *const Image, written: bool) {
+        if let Some(t) = self.trace.as_deref_mut() {
+            t.image(image, written);
         }
     }
 
@@ -351,6 +378,9 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
                 s.forget();
             }
             *b = CommandBuffer { words, marks, inserts, shadow, uploads, ..CommandBuffer::new(b.device) };
+            if crate::capture::recording() {
+                b.trace = Some(Box::default());
+            }
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -379,6 +409,7 @@ pub unsafe extern "system" fn vkResetCommandBuffer(
         b.marks.clear();
         b.inserts.clear();
         b.stats_cs = None;
+        b.trace = None;
         b.uploads.rewind();
         if let Some(s) = &mut b.shadow {
             s.forget();
@@ -649,6 +680,7 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
     }
     let has_stencil = stencil_at.is_some() && depth.is_some_and(|d| d.image().info.zeta.is_some_and(|z| z.stencil));
     if colors.iter().all(|c| c.is_none()) && depth.is_none() {
+        b.note(|| alloc::string::String::from("begin - no attachment drawn here, nothing bound"));
         return;
     }
     let dev = unsafe { &*b.device };
@@ -701,6 +733,13 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         layers,
     };
     b.pass = Some(pass);
+    if b.trace.is_some() {
+        let line = trace_begin(info, &infos, &colors, depth.as_ref(), &pass);
+        b.note(|| line);
+        for a in colors.iter().flatten().map(|c| c.0).chain(depth) {
+            b.note_image(a.image, true);
+        }
+    }
     for (i, c) in colors.iter().enumerate() {
         if let (Some((a, load)), true) = (c, shadowed & (1 << i) != 0) {
             if *load == vk::AttachmentLoadOp::LOAD || *load == vk::AttachmentLoadOp::NONE_EXT {
@@ -733,11 +772,58 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
     }
 }
 
+/// A pass's line in the frame capture's trace: the render area and
+/// layers, then each colour attachment - its image, the format seen, the
+/// level's extent, level, layers, load and store ops and clear value -
+/// and the depth and stencil attachment the same way.
+#[inline(never)]
+fn trace_begin(info: &vk::RenderingInfo<'_>, infos: &[&vk::RenderingAttachmentInfo<'_>],
+               colors: &[Option<(Attach, vk::AttachmentLoadOp)>; MAX_TARGETS], depth: Option<&Attach>,
+               pass: &Pass) -> alloc::string::String {
+    use crate::capture::{color_value, float, load_name, store_name, subresource};
+    let a = info.render_area;
+    let mut line = alloc::format!("begin {}x{}+{}+{} layers {}", a.extent.width, a.extent.height, a.offset.x,
+                                  a.offset.y, pass.layers);
+    for (i, ai) in infos.iter().enumerate() {
+        let Some((at, _)) = colors[i] else {
+            if ai.image_view != vk::ImageView::null() {
+                line.push_str(&alloc::format!("; c{i} not drawn here"));
+            }
+            continue;
+        };
+        line.push_str(&alloc::format!("; c{i} {} {}/{}", subresource(at.image(), at.format, at.level, at.layer, at.layers),
+                                      load_name(ai.load_op), store_name(ai.store_op)));
+        if ai.load_op == vk::AttachmentLoadOp::CLEAR {
+            line.push(' ');
+            line.push_str(&color_value(at.format, unsafe { &ai.clear_value.color.uint32 }));
+        }
+        if pass.shadowed & (1 << i) != 0 {
+            line.push_str(" via its tiled shadow");
+        }
+    }
+    if let Some(d) = depth {
+        line.push_str(&alloc::format!("; ds {}", subresource(d.image(), d.format, d.level, d.layer, d.layers)));
+        let sides = [("depth", unsafe { info.p_depth_attachment.as_ref() }, pass.has_depth),
+                     ("stencil", unsafe { info.p_stencil_attachment.as_ref() }, pass.has_stencil)];
+        for (what, ai, on) in sides {
+            let Some(ai) = ai.filter(|ai| on && ai.image_view != vk::ImageView::null()) else { continue };
+            line.push_str(&alloc::format!(" {what} {}/{}", load_name(ai.load_op), store_name(ai.store_op)));
+            if ai.load_op == vk::AttachmentLoadOp::CLEAR {
+                let v = unsafe { ai.clear_value.depth_stencil };
+                line.push_str(&if what == "depth" { alloc::format!(" {}", float(v.depth)) }
+                               else { alloc::format!(" {}", v.stencil) });
+            }
+        }
+    }
+    line
+}
+
 /// Rendering ends: each colour image drawn through its shadow gets the
 /// render area back, if its store op stores.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdEndRendering(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
+    b.note(|| alloc::string::String::from("end"));
     if let Some(pass) = b.pass.take() {
         for (i, c) in pass.colors.iter().enumerate() {
             if let (Some(a), true) = (c, pass.shadowed & pass.store & (1 << i) != 0) {
@@ -773,6 +859,15 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
 ) {
     let (Some(b), Some(image)) = (unsafe { buffer(cb) }, unsafe { object::<_, Image>(image) }) else { return };
     let value = unsafe { *color };
+    if b.trace.is_some() {
+        for r in unsafe { slice(ranges, count) } {
+            let (levels, layers) = range_of(image, r);
+            b.note(|| alloc::format!("clear I{} {} levels {}..{} layers {}..{} {}", image.id,
+                                     crate::pixels::name_of(image.format), levels.start, levels.end, layers.start,
+                                     layers.end, crate::capture::color_value(image.format, unsafe { &value.uint32 })));
+        }
+        b.note_image(image, true);
+    }
     if image.info.target.is_none() {
         let Some(packed) = pack_clear(image.format, &value) else {
             log!("vulkan: a clear of format {} - neither a colour target nor packed here", image.format.as_raw());
@@ -906,6 +1001,16 @@ pub unsafe extern "system" fn vkCmdClearDepthStencilImage(
         return;
     };
     let v = unsafe { *value };
+    if b.trace.is_some() {
+        for r in unsafe { slice(ranges, count) } {
+            let (levels, layers) = range_of(image, r);
+            b.note(|| alloc::format!("clear I{} {} levels {}..{} layers {}..{} aspects {:#x} depth {} stencil {}",
+                                     image.id, crate::pixels::name_of(image.format), levels.start, levels.end,
+                                     layers.start, layers.end, r.aspect_mask.as_raw(),
+                                     crate::capture::float(v.depth), v.stencil));
+        }
+        b.note_image(image, true);
+    }
     for r in unsafe { slice(ranges, count) } {
         let c = zdepth::Clear {
             rgba: None,
@@ -955,6 +1060,23 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
         if a.aspect_mask.contains(vk::ImageAspectFlags::STENCIL) && pass.has_stencil {
             zs.stencil = Some(unsafe { a.clear_value.depth_stencil.stencil });
         }
+    }
+    if b.trace.is_some() {
+        let mut line = alloc::format!("clear attachments, {rects} rects");
+        for c in &colors {
+            if let (Some(rgba), Some(a)) = (c.rgba, pass.colors.get(c.target as usize).copied().flatten()) {
+                line.push_str(&alloc::format!("; c{} I{} {}", c.target, a.image().id,
+                                              crate::capture::color_value(a.format, &rgba)));
+                b.note_image(a.image, true);
+            }
+        }
+        if let (Some(d), true) = (pass.depth, zs.depth.is_some() || zs.stencil.is_some()) {
+            let depth = zs.depth.map(crate::capture::float).unwrap_or_else(|| "-".into());
+            let stencil = zs.stencil.map(|v| alloc::format!("{v}")).unwrap_or_else(|| "-".into());
+            line.push_str(&alloc::format!("; ds I{} depth {depth} stencil {stencil}", d.image().id));
+            b.note_image(d.image, true);
+        }
+        b.note(|| line);
     }
     if let Some(first) = colors.first_mut() {
         first.depth = zs.depth;
@@ -1371,6 +1493,9 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
             null_buffers: b.null_buffers,
         }),
     };
+    if b.trace.is_some() {
+        trace_draw(b, pipeline, &d, indirect.as_ref());
+    }
     if let Some(ind) = indirect {
         draw_indirect(b, &d, pipeline.draw_params, ind);
         dev.draws.fetch_add(ind.count as u64, Relaxed);
@@ -1410,6 +1535,59 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
     }
     dev.draws.fetch_add(1, Relaxed);
     dev.draw_words.fetch_add((b.words.len() - before) as u64, Relaxed);
+}
+
+/// A draw's line in the frame capture's trace: its shaders by dump
+/// number (vertex/fragment, or vertex/geometry/fragment), what it draws,
+/// and the storage images its sets name.
+#[inline(never)]
+fn trace_draw(b: &mut CommandBuffer, pipeline: &Pipeline, d: &draw::Draw<'_>, indirect: Option<&Indirect>) {
+    let n = |k: usize| match pipeline.dumps[k] {
+        u32::MAX => alloc::string::String::from("-"),
+        v => alloc::format!("{v}"),
+    };
+    let shaders = if pipeline.gs.is_some() { alloc::format!("{}/{}/{}", n(0), n(1), n(2)) }
+                  else { alloc::format!("{}/{}", n(0), n(2)) };
+    let instances = alloc::format!("{} instances from {}", d.instances.0, d.instances.1);
+    let what = match (indirect, &d.index) {
+        (Some(ind), i) => alloc::format!("indirect{}, {} draws, stride {}", if i.is_some() { " indexed" } else { "" },
+                                         ind.count, ind.stride),
+        (None, Some(i)) => alloc::format!("{} indices from {} base vertex {}, {instances}", i.count, i.first,
+                                          i.base_vertex),
+        (None, None) => alloc::format!("{} vertices from {}, {instances}", d.vertex_count, d.first_vertex),
+    };
+    let storage = storage_written(b, false);
+    let mut line = alloc::format!("draw p{shaders} {what}");
+    for &img in &storage {
+        line.push_str(&alloc::format!(" storage I{}", unsafe { (*img).id }));
+        b.note_image(img, true);
+    }
+    b.note(|| line);
+}
+
+/// The storage images the sets bound at a binding point name: what a
+/// draw or dispatch may write. Read as the command is recorded, which is
+/// when DXVK has written its sets.
+fn storage_written(b: &CommandBuffer, compute: bool) -> Vec<*mut Image> {
+    let mut out = Vec::new();
+    for &set in &b.bound[compute as usize] {
+        let Some(set) = (unsafe { set.as_ref() }) else { continue };
+        for slot in set.shape.slots.iter().filter(|s| s.kind == vk::DescriptorType::STORAGE_IMAGE) {
+            for e in 0..slot.count.min(256) {
+                let at = slot.offset as u64 + 4 * e as u64;
+                if at + 4 > set.shape.bytes as u64 {
+                    break;
+                }
+                let tic = unsafe { core::ptr::read_volatile((set.cpu + at) as *const u32) };
+                if let Some(img) = crate::capture::storage_image(tic) {
+                    if !out.contains(&img) {
+                        out.push(img);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A draw, said in full in the log: everything the card is told, and
@@ -1674,9 +1852,11 @@ fn bind_sets(b: &mut CommandBuffer, layout: vk::PipelineLayout, first: u32, sets
         let (bound_sets, _, _) = targets(b, compute);
         let Some(set) = (unsafe { object::<_, DescriptorSet>(*s) }) else {
             bound_sets[n] = (0, 0);
+            b.bound[compute as usize][n] = core::ptr::null();
             continue;
         };
         bound_sets[n] = (set.gpu, set.shape.bytes);
+        b.bound[compute as usize][n] = set;
         // Every dynamic descriptor of the set takes the next offset, in
         // binding order - storage buffers too, so a uniform buffer after
         // one gets its own.
@@ -1894,6 +2074,18 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3], indirect: Option<u64
             b.emit(&report::host_add_u64(at, n));
         }
     }
+    if b.trace.is_some() {
+        let storage = storage_written(b, true);
+        let grid = if indirect.is_some() { alloc::string::String::from("indirect") }
+                   else { alloc::format!("{}x{}x{}", groups[0], groups[1], groups[2]) };
+        let dump = if p.dump == u32::MAX { alloc::string::String::from("-") } else { alloc::format!("{}", p.dump) };
+        let mut line = alloc::format!("dispatch p{dump} {grid}");
+        for &img in &storage {
+            line.push_str(&alloc::format!(" storage I{}", unsafe { (*img).id }));
+            b.note_image(img, true);
+        }
+        b.note(|| line);
+    }
     let pools = Some((dev.tic.mem.1, POOL_ENTRIES - 1, dev.tsc.mem.1, SAMPLER_ENTRIES - 1));
     b.emit(&nvpush::gpfifo::compute::launch(dev.compute, qmd_at.1, pools));
     b.dispatched = true;
@@ -1967,7 +2159,7 @@ fn copy_sides(b: &mut CommandBuffer, src: Side, dst: Side, line_bytes: u32, line
 /// and the element - the copy engine's SET_*_BLOCK_SIZE, WIDTH, HEIGHT,
 /// DEPTH, LAYER and ORIGIN, as NVK's nouveau_copy_rect fills them: a 2D
 /// level's layer is its address, a 3D level's slice is its LAYER.
-fn image_side(image: &Image, level: u32, layer: u32, x: u32, y: u32, z: u32) -> Side {
+pub(crate) fn image_side(image: &Image, level: u32, layer: u32, x: u32, y: u32, z: u32) -> Side {
     let l = &image.layout;
     let el = l.el.bytes;
     if l.linear {
@@ -2011,6 +2203,7 @@ fn buffer_texel(image: &Image, aspect: vk::ImageAspectFlags, to_image: bool) -> 
 const ROW: u64 = 128 * 1024;
 
 fn copy_bytes(b: &mut CommandBuffer, from: u64, to: u64, size: u64) {
+    b.note(|| alloc::string::String::from("buffer copy"));
     let (rows, rest) = (size / ROW, size % ROW);
     if rows > 0 {
         copy(b, from, ROW as u32, to, ROW as u32, ROW as u32, rows as u32);
@@ -2057,6 +2250,7 @@ pub unsafe extern "system" fn vkCmdUpdateBuffer(
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(buf) = (unsafe { object::<_, Buffer>(dst) }) else { return };
     let words = unsafe { core::slice::from_raw_parts(data as *const u32, size as usize / 4) };
+    b.note(|| alloc::string::String::from("buffer update"));
     let gr = unsafe { (*b.device).gr };
     if b.shadowed() {
         b.recorder().inline_write(gr, buf.gpu + offset, words);
@@ -2075,6 +2269,7 @@ pub unsafe extern "system" fn vkCmdFillBuffer(
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(buf) = (unsafe { object::<_, Buffer>(dst) }) else { return };
     let size = if size == vk::WHOLE_SIZE { buf.size.saturating_sub(offset) & !3 } else { size };
+    b.note(|| alloc::string::String::from("buffer fill"));
     fill_words(b, buf.gpu + offset, size, data);
 }
 
@@ -2113,6 +2308,15 @@ fn buffer_image(b: &mut CommandBuffer, buf: &Buffer, image: &Image, r: &vk::Buff
     let count = if three { d } else { layers };
     if w == 0 || h == 0 {
         return;
+    }
+    if b.trace.is_some() {
+        let side = alloc::format!("{} at ({},{},{}) {}x{}x{}", crate::capture::subresource(image, image.format,
+                                  sub.mip_level, sub.base_array_layer, layers), r.image_offset.x, r.image_offset.y,
+                                  r.image_offset.z, r.image_extent.width, r.image_extent.height, r.image_extent.depth);
+        let at = buf.gpu + r.buffer_offset;
+        b.note(|| if to_image { alloc::format!("upload buffer {at:#x} -> {side}") }
+                  else { alloc::format!("download {side} -> buffer {at:#x}") });
+        b.note_image(image, to_image);
     }
     // Whatever the 3D engine drew into the image lands first: the copy
     // engine does not wait for it by itself.
@@ -2194,7 +2398,7 @@ pub unsafe extern "system" fn vkCmdCopyImageToBuffer2(
 /// includes a compressed image and an uncompressed one whose texel is
 /// its block, the extent counted in the source's texels (Vulkan's
 /// size-compatible copies).
-fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy) {
+fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy, what: &str) {
     let el = src.layout.el.bytes;
     if el != dst.layout.el.bytes {
         log!("vulkan: an image copy between element sizes {el} and {}", dst.layout.el.bytes);
@@ -2230,6 +2434,17 @@ fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy
     if w == 0 || h == 0 {
         return;
     }
+    if b.trace.is_some() {
+        use crate::capture::subresource;
+        b.note(|| alloc::format!("{what} {} at ({},{},{}) -> {} at ({},{},{}) {}x{}x{}",
+                                 subresource(src, src.format, s.mip_level, s.base_array_layer, layers),
+                                 r.src_offset.x, r.src_offset.y, r.src_offset.z,
+                                 subresource(dst, dst.format, d.mip_level, d.base_array_layer, layers),
+                                 r.dst_offset.x, r.dst_offset.y, r.dst_offset.z,
+                                 r.extent.width, r.extent.height, r.extent.depth));
+        b.note_image(src, false);
+        b.note_image(dst, true);
+    }
     wait_for_idle(b);
     for k in 0..count {
         let from = if s3 { image_side(src, s.mip_level, 0, sx, sy, sz + k) }
@@ -2250,7 +2465,7 @@ pub unsafe extern "system" fn vkCmdCopyImage(
         return;
     };
     for r in unsafe { slice(regions, count) } {
-        copy_image(b, src, dst, r);
+        copy_image(b, src, dst, r, "copy");
     }
 }
 
@@ -2265,7 +2480,7 @@ pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *cons
             src_subresource: r.src_subresource, src_offset: r.src_offset,
             dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
         };
-        copy_image(b, src, dst, &r1);
+        copy_image(b, src, dst, &r1, "copy");
     }
 }
 
@@ -2285,6 +2500,7 @@ pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *cons
 fn barrier(cb: vk::CommandBuffer) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let (gr, compute) = unsafe { ((*b.device).gr, (*b.device).compute) };
+    b.note(|| alloc::string::String::from("barrier"));
     // After a dispatch: the grids finished and their writes flushed
     // before what follows, whichever engine it is.
     if b.dispatched {
@@ -2660,7 +2876,7 @@ fn resolve(b: &mut CommandBuffer, src: vk::Image, dst: vk::Image, regions: &[vk:
             src_subresource: r.src_subresource, src_offset: r.src_offset,
             dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
         };
-        copy_image(b, src, dst, &c);
+        copy_image(b, src, dst, &c, "resolve");
     }
 }
 

@@ -57,6 +57,13 @@ pub struct Image {
     /// What it was made for: a view made without its own usage list has
     /// this one (VkImageViewUsageCreateInfo absent).
     pub usage: vk::ImageUsageFlags,
+    /// Its number, given when it is made: how the frame capture's trace
+    /// names it (capture.rs).
+    pub id: u32,
+    /// Where the program sees its memory, once bound - the pages behind
+    /// `gpu`, for a depth image seen by the card through an alias too.
+    /// Zero for a swapchain's image, which the program cannot see.
+    pub cpu: u64,
 }
 
 /// A block-linear copy of a linear colour image, drawn into when a depth
@@ -80,7 +87,7 @@ impl Image {
         layout.array_stride = layout.size;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        Some(Image { gpu, format, info, layout, alias: None, shadow: None, usage })
+        Some(Image { gpu, format, info, layout, alias: None, shadow: None, usage, id: crate::capture::new_id(), cpu: 0 })
     }
 
     pub fn width(&self) -> u32 {
@@ -175,7 +182,8 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
                                                 | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT);
         Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
     };
-    Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None, usage: info.usage })
+    Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None, usage: info.usage, id: 0,
+               cpu: 0 })
 }
 
 #[unsafe(no_mangle)]
@@ -185,7 +193,7 @@ pub unsafe extern "system" fn vkCreateImage(
     let info = unsafe { &*info };
     match shape(info) {
         Ok(image) => {
-            unsafe { *out = handle(image) };
+            unsafe { *out = handle(Image { id: crate::capture::new_id(), ..image }) };
             vk::Result::SUCCESS
         }
         Err(why) => {
@@ -209,6 +217,7 @@ fn image_requirements(image: &Image) -> vk::MemoryRequirements {
 pub unsafe extern "system" fn vkDestroyImage(_d: vk::Device, i: vk::Image, _: *const Callbacks) {
     unsafe {
         if let Some(image) = object::<_, Image>(i) {
+            crate::capture::forget(image);
             if let Some(at) = image.alias.take() {
                 muninn_gpu(op::UNALIAS, at, 0);
             }
@@ -282,6 +291,7 @@ pub unsafe extern "system" fn vkBindImageMemory(
         match (object::<_, Image>(i), object::<_, Memory>(m)) {
             (Some(image), Some(mem)) => {
                 image.gpu = mem.gpu + offset;
+                image.cpu = mem.cpu + offset;
                 // A depth format with a kind of its own is drawn and
                 // sampled through the same pages seen with that kind, as
                 // NVK binds it.
@@ -653,6 +663,9 @@ pub unsafe extern "system" fn vkCreateImageView(
             log!("vulkan: the texture header pool is full ({POOL_ENTRIES})");
             return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
         }
+        if let Some(s) = storage {
+            crate::capture::storage_view(s, image);
+        }
     }
     unsafe {
         *out = handle(ImageView { image, tic, storage, device: dev, format: info.format, level, layer,
@@ -667,6 +680,9 @@ pub unsafe extern "system" fn vkDestroyImageView(_d: vk::Device, v: vk::ImageVie
         if let Some(view) = object::<_, ImageView>(v) {
             if let Some(dev) = view.device.as_mut() {
                 let _held = dev.lock.hold();
+                if let Some(s) = view.storage {
+                    crate::capture::storage_view_gone(s);
+                }
                 for i in [view.tic, view.storage].into_iter().flatten() {
                     dev.tic.free(i);
                 }
