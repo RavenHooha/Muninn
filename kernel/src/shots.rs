@@ -6,8 +6,13 @@
 //! its message drew right (2026-12-25), and three pixels cannot say how.
 //! So a whole frame is copied at chosen presents - the first, the
 //! thirtieth, the three-hundredth, then one every thirty seconds - and
-//! written as `SHOT-<surface>-<present>.BMP`, which `tools/collect.py`
-//! files beside the boot log.
+//! written as `SHOT-P<process>-<surface>-<present>.BMP`, which
+//! `tools/collect.py` files beside the boot log.
+//!
+//! Each process has its own budget and its own names. The first version
+//! had one budget for the boot and names by surface alone: the test
+//! programs that run before M&M - each drawing surface 0 - spent all
+//! twenty-four and wrote over each other's files, and M&M got none.
 //!
 //! The copy is made in the present, from memory the kernel already has
 //! mapped, because the image is only the program's until the next
@@ -32,9 +37,11 @@ struct Shot {
 /// queued, so a burst cannot take memory the program needs.
 static PENDING: spin::Mutex<Option<Shot>> = spin::Mutex::new(None);
 
-/// Frames kept this boot, and the most there may be: at 2560x1440 each
-/// is fourteen megabytes on the stick.
+/// Frames kept for the process now presenting, and the most one process
+/// may have: at 2560x1440 each is fourteen megabytes on the stick. A
+/// present from another process starts a new count (`OWNER`).
 static KEPT: AtomicUsize = AtomicUsize::new(0);
+static OWNER: AtomicU64 = AtomicU64::new(u64::MAX);
 const MOST: usize = 24;
 
 /// When the last timed frame was taken, per surface.
@@ -42,8 +49,15 @@ static LAST: [AtomicU64; crate::window::SURFACES] =
     [const { AtomicU64::new(0) }; crate::window::SURFACES];
 const EVERY_MS: u64 = 30_000;
 
-/// Whether present `n` of surface `k` is one to keep.
-pub fn due(k: usize, n: u64) -> bool {
+/// Whether present `n` of surface `k`, by process `owner`, is one to
+/// keep.
+pub fn due(owner: u64, k: usize, n: u64) -> bool {
+    if OWNER.swap(owner, Ordering::Relaxed) != owner {
+        KEPT.store(0, Ordering::Relaxed);
+        if let Some(l) = LAST.get(k) {
+            l.store(0, Ordering::Relaxed);
+        }
+    }
     if KEPT.load(Ordering::Relaxed) >= MOST || k >= LAST.len() {
         return false;
     }
@@ -56,7 +70,7 @@ pub fn due(k: usize, n: u64) -> bool {
 
 /// Copy the frame at `base` (`stride` pixels a row, `len` bytes) for
 /// writing later. Nothing if a frame is already waiting.
-pub fn capture(k: usize, n: u64, base: usize, len: usize, stride: usize, width: usize, height: usize) {
+pub fn capture(owner: u64, k: usize, n: u64, base: usize, len: usize, stride: usize, width: usize, height: usize) {
     if width == 0 || height == 0 || stride < width || height.saturating_mul(stride).saturating_mul(4) > len {
         return;
     }
@@ -77,7 +91,7 @@ pub fn capture(k: usize, n: u64, base: usize, len: usize, stride: usize, width: 
     }
     LAST[k].store(crate::time::cycles(), Ordering::Relaxed);
     KEPT.fetch_add(1, Ordering::Relaxed);
-    *pending = Some(Shot { name: alloc::format!("SHOT-{k}-{n:05}.BMP"), width, height, pixels });
+    *pending = Some(Shot { name: alloc::format!("SHOT-P{owner}-{k}-{n:05}.BMP"), width, height, pixels });
 }
 
 /// A 32-bit top-down BMP of `width` x `height` pixels already in
