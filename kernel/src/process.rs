@@ -441,6 +441,18 @@ impl Process {
         modules.iter().find(|m| m.holds(at)).copied()
     }
 
+    /// Whether any image of this process overlaps `from..to`: what an
+    /// unmap or a reprotect must count as a change to the images.
+    pub fn images_overlap(&self, from: u64, to: u64) -> bool {
+        let program = (crate::user::PE_BASE, crate::user::PE_BASE + self.image_size as u64);
+        if from < program.1 && program.0 < to {
+            return true;
+        }
+        // Unknown counts as overlapping.
+        let Some(modules) = self.modules.try_lock() else { return true };
+        modules.iter().any(|m| m.base != 0 && from < m.base + m.size as u64 && m.base < to)
+    }
+
     /// The image an address is in, as the three things a walk needs of
     /// it: its bytes, where its function table is in them, and its base.
     /// None for an address in no image, or in one without a table.
@@ -453,8 +465,23 @@ impl Process {
         if m.functions_size < 12 || m.size == 0 {
             return None;
         }
-        if !crate::user::readable(m.base, m.size as u64) {
-            return None;
+        // Checked whole once, and again only after memory over an image
+        // was unmapped or reprotected. `try_lock`: a report on a stuck
+        // program may ask while the program holds it, and checking
+        // again is only slower.
+        let changed = self.images_changed.load(core::sync::atomic::Ordering::Acquire);
+        let known = self.images_checked.try_lock()
+            .is_some_and(|c| c.iter().any(|&(base, at)| base == m.base && at == changed));
+        if !known {
+            if !crate::user::readable(m.base, m.size as u64) {
+                return None;
+            }
+            if let Some(mut c) = self.images_checked.try_lock() {
+                let slot = c.iter().position(|e| e.0 == m.base).or_else(|| c.iter().position(|e| e.0 == 0));
+                if let Some(i) = slot {
+                    c[i] = (m.base, changed);
+                }
+            }
         }
         let image = unsafe { core::slice::from_raw_parts(m.base as *const u8, m.size as usize) };
         let table = m.functions_rva as usize..(m.functions_rva + m.functions_size) as usize;
@@ -653,6 +680,17 @@ pub struct Process {
     /// the walk. That workaround is still right, because a throw really
     /// does come from the program, but it was standing in for this.
     pub modules: spin::Mutex<[Module; MAX_MODULES]>,
+    /// The images `image_for` has found readable whole, by base, each
+    /// with the `images_changed` count it was checked at. Checking is a
+    /// walk of every page - UnityPlayer.dll's 7,700, GameAssembly.dll's
+    /// more - and an unwind asks it of every frame: Unity's main thread
+    /// spent 83% of its time there, capturing a stack for each line its
+    /// log wrote (2026-12-27).
+    pub images_checked: spin::Mutex<[(u64, u64); MAX_MODULES]>,
+    /// Bumped whenever memory is unmapped or reprotected over an image
+    /// (vm.rs `tell_everyone`), or an image is placed: what makes a
+    /// check above stale.
+    pub images_changed: AtomicU64,
     /// The same libraries by name, with their exports, for lookups at
     /// run time. `modules` is what the unwinder walks; this is what
     /// `GetProcAddress` reads.
@@ -843,6 +881,8 @@ impl Process {
             dispatching_threads: spin::Mutex::new(alloc::vec::Vec::new()),
             descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
             modules: spin::Mutex::new([Module::NONE; MAX_MODULES]),
+            images_checked: spin::Mutex::new([(0, 0); MAX_MODULES]),
+            images_changed: AtomicU64::new(0),
             libraries: spin::Mutex::new(alloc::vec::Vec::new()),
             unresolved: spin::Mutex::new(alloc::vec::Vec::new()),
             dispatcher: AtomicU64::new(0),

@@ -447,6 +447,10 @@ fn present_in(from: u64, to: u64) -> u64 {
 /// Every core told that `[from, to)` changed. A few pages one at a time;
 /// more than that, everything cached under the process's tag.
 fn tell_everyone(p: &Process, from: u64, to: u64, tables_freed: bool) {
+    // An image `image_for` checked may not be all there any more.
+    if p.images_overlap(from, to) {
+        p.images_changed.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
     let pages = (to - from) / PAGE;
     // A page table given back may still be cached by a core as the table
     // for addresses this range never touched, so that takes everything

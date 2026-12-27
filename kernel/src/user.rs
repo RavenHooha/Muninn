@@ -2488,6 +2488,7 @@ pub unsafe fn place_libraries(libs: &[Library]) {
             }
         }
         drop(modules);
+        process.images_changed.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let mut libraries = process.libraries.lock();
         for lib in libs.iter() {
             libraries.push(crate::process::Loaded {
