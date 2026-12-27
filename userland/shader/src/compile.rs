@@ -6453,8 +6453,11 @@ fn stall(out: &mut Vec<Instr>, last: usize, delay: u64) {
 
 fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
     let mut out: Vec<Instr> = Vec::new();
-    // Per register: the scoreboard a pending long write or read holds,
-    // and when a fixed-latency write is ready; per predicate, when it is.
+    // Per register: the scoreboard a pending long write holds, the
+    // scoreboards of every pending long read of it (a mask - two LDCs
+    // indexed by one register each hold one until they have read it, and
+    // an overwrite waits for both), and when a fixed-latency write is
+    // ready; per predicate, when it is.
     let mut write_bar: BTreeMap<u8, u8> = BTreeMap::new();
     let mut read_bar: BTreeMap<u8, u8> = BTreeMap::new();
     let mut ready: BTreeMap<u8, (u64, Class)> = BTreeMap::new();
@@ -6509,8 +6512,8 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
                 }
             }
             for r in &dsts {
-                if let Some(b) = read_bar.get(r) {
-                    wait |= 1 << b;
+                if let Some(readers) = read_bar.get(r) {
+                    wait |= readers;
                 }
             }
         }
@@ -6523,7 +6526,10 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
             if wait & (1 << b) != 0 {
                 busy[b as usize] = false;
                 write_bar.retain(|_, x| *x != b);
-                read_bar.retain(|_, x| *x != b);
+                read_bar.retain(|_, readers| {
+                    *readers &= !(1 << b);
+                    *readers != 0
+                });
             }
         }
         // A free scoreboard; with all six busy, the one set longest ago
@@ -6535,7 +6541,10 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
                     let b = (0..6u8).min_by_key(|b| since[*b as usize]).unwrap_or(0);
                     *wait |= 1 << b;
                     write_bar.retain(|_, x| *x != b);
-                    read_bar.retain(|_, x| *x != b);
+                    read_bar.retain(|_, readers| {
+                        *readers &= !(1 << b);
+                        *readers != 0
+                    });
                     b
                 }
             };
@@ -6584,9 +6593,16 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
         if let Some(p) = pdst {
             ready_p.insert(p, earliest);
         }
+        // Added to what the register's earlier readers hold, not in place
+        // of it. In place of it, the second of two LDCs indexed by R13 took
+        // the register over, the MOV that next wrote R13 waited for that
+        // one only, and the first LDC - not yet having read its index -
+        // read the MOV's 0x6a instead: an LDC.64 at an odd address, and
+        // HDRP's first frame on the card faulted with "Misaligned
+        // Address" (2026-12-26).
         if let Some(b) = rd {
             for r in &srcs {
-                read_bar.insert(*r, b);
+                *read_bar.entry(*r).or_insert(0) |= 1 << b;
             }
         }
         set_by_prev = Some((wr, rd));
@@ -7296,6 +7312,42 @@ mod division_tests {
                 q = q.wrapping_add(((q as u32) >> 31) as i32);
                 assert_eq!(q, n.wrapping_div(d), "{n} / {d}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_scoreboard_tests {
+    use super::schedule;
+    use crate::encode::{Mem, Op, Src};
+
+    /// The shape HDRP's compute shader faulted on: two LDCs indexed by
+    /// one register, each holding a read scoreboard, then a write to the
+    /// register. The write must wait for both reads, not just the last.
+    #[test]
+    fn an_overwrite_waits_for_every_pending_read() {
+        let r13 = 13u8;
+        let ops = [
+            Op::Mov { dst: r13, src: Src::Imm(0xb0) },
+            Op::Ldc { dst: 26, cb: 6, offset: 0, mem: Mem::B64, index: r13 },
+            Op::Ldc { dst: 28, cb: 6, offset: 8, mem: Mem::B64, index: r13 },
+            Op::Mov { dst: r13, src: Src::Imm(0x6a) },
+            Op::IMad { dst: 30, a: Src::R(26), b: Src::R(28), c: Src::R(13), signed: false },
+            Op::Exit,
+        ];
+        let out = schedule(&ops).unwrap();
+        let ldcs: alloc::vec::Vec<u8> = out.iter()
+            .filter(|i| matches!(i.op, Op::Ldc { .. }))
+            .map(|i| i.deps.rd.expect("an LDC whose index is overwritten holds a read scoreboard"))
+            .collect();
+        assert_eq!(ldcs.len(), 2);
+        assert_ne!(ldcs[0], ldcs[1]);
+        let write = out.iter()
+            .find(|i| matches!(i.op, Op::Mov { dst: 13, src: Src::Imm(0x6a) }))
+            .unwrap();
+        for b in ldcs {
+            assert!(write.deps.wait & (1 << b) != 0,
+                    "the write to R13 waits {:#08b}, not for read scoreboard {b}", write.deps.wait);
         }
     }
 }

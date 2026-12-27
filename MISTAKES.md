@@ -3940,3 +3940,11 @@ program it was built for. Now one buffer, header first, reserved with
 try_reserve; no room means no picture and a line in the log. Anything
 the kernel allocates on behalf of a program's data - whose size the
 program sets - has to be able to fail.
+
+The scheduler kept one read scoreboard per register. Two LDCs indexed by
+R13 each took one; the second replaced the first in the table, so the
+MOV that next wrote R13 waited only for the second. The first, still to
+read its index, read the MOV's 0x6a and made an LDC.64 at an odd
+address - HDRP's first frame faulted "Misaligned Address". NAK's rule
+was right in needs_read_scoreboard and lost in the bookkeeping. A table
+keyed by register holds every pending reader, not the latest one.
