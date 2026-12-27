@@ -1414,9 +1414,9 @@ pub fn vram_boot() {
         // What the card's BAR1 is, said once, and one more try after a
         // re-bind - for the boot that follows to decide from.
         bar1_report(&card);
-        if bar1_rebind(&card) {
+        if bar1_limit(&card) && bar1_rebind(&card) {
             built = bar1_build(&card);
-            crate::log_println!("  gpu: BAR1 after a re-bind: {}", match &built { Ok(_) => "maps the pool", Err(w) => w });
+            crate::log_println!("  gpu: BAR1 with its limit set: {}", match &built { Ok(_) => "maps the pool", Err(w) => w });
         }
     }
     match built {
@@ -1477,6 +1477,47 @@ fn bar1_report(card: &crate::nvidia::Card) {
             }
         }
     }
+}
+
+/// An instance block's address limit, dwords 130 and 131.
+fn limit_words(card: &crate::nvidia::Card, inst: u64) -> Option<(u32, u32)> {
+    use crate::gsp::regs::pramin;
+    Some((pramin::read(card, inst + 130 * 4)?, pramin::read(card, inst + 131 * 4)?))
+}
+
+/// BAR1's address limit set when the firmware left it zero - the
+/// instance block's dwords 130-131 - to the BAR's size less one, in the
+/// encoding the working instance blocks show: the kernel channel's and
+/// BAR2's, both the firmware's, read first and said. True when it was
+/// written and read back.
+fn bar1_limit(card: &crate::nvidia::Card) -> bool {
+    use crate::gsp::regs::pramin;
+    let block = card.read(PBUS_BAR1_BLOCK);
+    if block >> 31 == 0 || (block >> 28) & 3 != 0 {
+        return false;
+    }
+    let inst = ((block & 0x0fff_ffff) as u64) << 12;
+    let kch = crate::thread::hold(&KCH).as_ref().map(|k| k.instance_at);
+    let theirs = kch.and_then(|at| limit_words(card, at));
+    let bar2 = card.read(0x1714);
+    let bar2_words = ((bar2 >> 28) & 3 == 0 && bar2 >> 31 != 0)
+        .then(|| limit_words(card, ((bar2 & 0x0fff_ffff) as u64) << 12)).flatten();
+    let ours = limit_words(card, inst);
+    crate::log_println!("  gpu: address limits (dwords 130, 131): the kernel channel's {:x?}, BAR2's {:x?} (block {:#010x}), \
+        BAR1's {:x?}", theirs, bar2_words, bar2, ours);
+    if ours != Some((0, 0)) {
+        return false;
+    }
+    // The low twelve bits as the working ones have them; bits 31:12 and
+    // the high word from the limit.
+    let Some((lo, _)) = theirs.filter(|&(lo, hi)| lo != 0 || hi != 0) else { return false };
+    let Some((_, _, len)) = crate::nvidia::bar1() else { return false };
+    let limit = len - 1;
+    let want = ((limit as u32 & 0xffff_f000) | (lo & 0xfff), (limit >> 32) as u32);
+    let ok = pramin::write(card, inst + 130 * 4, &want.0.to_le_bytes())
+        && pramin::write(card, inst + 131 * 4, &want.1.to_le_bytes());
+    crate::log_println!("  gpu: BAR1's limit written {:#x} {:#x}: {}", want.0, want.1, if ok { "read back" } else { "DID NOT read back" });
+    ok
 }
 
 /// BAR1's instance block bound again - the same value written back,
