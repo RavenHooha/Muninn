@@ -2602,6 +2602,9 @@ impl Profiled {
 impl Drop for Profiled {
     fn drop(&mut self) {
         use crate::profile::What;
+        if matches!(self.what, What::Draw | What::Dispatch) {
+            crate::profile::counted();
+        }
         let Some(b) = (unsafe { buffer(self.cb) }) else { return };
         if !b.profile {
             return;

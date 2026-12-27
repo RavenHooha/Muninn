@@ -1,8 +1,9 @@
 //! One frame's cost on the card, command by command: where a game's
 //! frame time goes, so the next fix is chosen by measurement.
 //!
-//! For a few frames around the `AT`th present (to a swapchain at least
-//! `MIN_WIDTH` wide), every command buffer begun carries a timestamp
+//! For a few frames around the `AT`th heavy present - one to a swapchain
+//! at least `MIN_WIDTH` wide after at least `HEAVY` draws and dispatches
+//! were recorded - every command buffer begun carries a timestamp
 //! after each draw, dispatch, copy, clear, barrier and pass boundary
 //! (cmd.rs `Profiled`), and one at its start. Each timestamp is the 3D
 //! engine's report release with the time (nanoseconds), into a page of
@@ -28,12 +29,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 /// The profile's switch: one frame of a game's, once.
 pub const ON: bool = true;
 
-/// The present the profiled frames end at, the frames recorded before
-/// it, and the presents after it when the timestamps are read: by then
-/// every recorded frame is long done on the card.
-const AT: u32 = 300;
+/// The heavy present the profiled frames end at, the frames recorded
+/// before it, and the heavy presents after it when the timestamps are
+/// read: by then every recorded frame is long done on the card. Counting
+/// every present, the 300th was still HDRPTest's splash screen - three
+/// draws - once its start took seconds, not minutes (2026-12-27).
+const AT: u32 = 60;
 const WINDOW: u32 = 4;
 const REPORT_AFTER: u32 = 10;
+
+/// The draws and dispatches a frame needs to count: more than any splash
+/// or loading screen.
+const HEAVY: u32 = 50;
 
 /// The narrowest swapchain whose presents count: the test programs'
 /// windows are smaller.
@@ -85,7 +92,10 @@ struct Label {
     frame: u32,
 }
 
+/// Heavy presents so far, and the draws and dispatches recorded since
+/// the last present.
 static PRESENTS: AtomicU32 = AtomicU32::new(0);
+static OPS: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
 
 struct Inner {
@@ -116,6 +126,13 @@ pub fn recording() -> bool {
     p + WINDOW >= AT && p <= AT
 }
 
+/// A draw or dispatch recorded, profiled or not: what makes a frame heavy.
+pub fn counted() {
+    if ON && !DONE.load(Relaxed) {
+        OPS.fetch_add(1, Relaxed);
+    }
+}
+
 /// A mark's slot: the card address its timestamp is released to, or
 /// none (no memory, or every slot taken).
 pub fn slot(what: What, a: u32, b: u32) -> Option<u64> {
@@ -141,7 +158,7 @@ pub fn slot(what: What, a: u32, b: u32) -> Option<u64> {
         }
         inner.cpu = cpu;
         inner.gpu = gpu;
-        log!("vulkan: profile - recording the frames up to present {AT}");
+        log!("vulkan: profile - recording the frames up to heavy present {AT}");
     }
     let k = inner.labels.len();
     if k >= SLOTS {
@@ -154,6 +171,9 @@ pub fn slot(what: What, a: u32, b: u32) -> Option<u64> {
 /// A present, to a swapchain `width` wide.
 pub fn presented(width: u32) {
     if !ON || width < MIN_WIDTH || DONE.load(Relaxed) {
+        return;
+    }
+    if OPS.swap(0, Relaxed) < HEAVY {
         return;
     }
     let p = PRESENTS.fetch_add(1, Relaxed) + 1;
@@ -207,7 +227,7 @@ fn report() {
     for w in ours.windows(2) {
         costs.push((w[1].0 - w[0].0, w[1].1));
     }
-    log!("vulkan: profile - frame {frame} (presents counted): {} marks, {} us on the card from first to last",
+    log!("vulkan: profile - frame {frame} (heavy presents counted): {} marks, {} us on the card from first to last",
          ours.len(), us(span));
     // By kind.
     let kinds = [What::Begin, What::Draw, What::Dispatch, What::Copy, What::Clear, What::Barrier,
