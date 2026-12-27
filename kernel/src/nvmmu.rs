@@ -290,6 +290,10 @@ pub const BIG_WALK: [Level; 5] = [
 /// known to exist rather than the one that is larger.
 pub const BIG_PAGE: u64 = 64 * 1024;
 
+/// What one dual directory entry covers, and the size of the page it
+/// is when it is a leaf.
+pub const TWO_MEG: u64 = 2 * 1024 * 1024;
+
 /// Whether an address can be mapped with a two-megabyte page.
 ///
 /// The dual directory's entries can themselves be leaves - the format
@@ -298,7 +302,6 @@ pub const BIG_PAGE: u64 = 64 * 1024;
 /// megabytes, which for a framebuffer is the difference between a
 /// handful of entries and a thousand.
 pub fn two_meg_possible(va: u64, physical: u64, bytes: u64) -> bool {
-    const TWO_MEG: u64 = 2 * 1024 * 1024;
     va % TWO_MEG == 0 && physical % TWO_MEG == 0 && bytes >= TWO_MEG
 }
 
@@ -376,8 +379,18 @@ pub struct Table {
 
 /// A whole hierarchy under construction.
 pub struct Builder {
-    /// Which page size the leaves use.
+    /// Which page size the leaves use everywhere: big when set.
     pub big: bool,
+    /// Where the leaves are big when `big` is not set: a 2 MiB-aligned
+    /// range of the card's address space - the window programs' VRAM is
+    /// placed in - whose 2 MiB regions take 64 KiB leaves, or are one
+    /// 2 MiB page each. Everything outside it takes 4 KiB leaves. One
+    /// 2 MiB region is only ever one of the two, so a dual directory
+    /// entry carries a big-table pointer or a small-table pointer and
+    /// never both: nothing depends on how the unit falls through from
+    /// an invalid big entry to a small table, which nothing published
+    /// specifies.
+    pub big_window: Option<(u64, u64)>,
     pub tables: Vec<Table>,
     /// How many entries were refused because something above them
     /// could not be allocated.
@@ -392,7 +405,23 @@ pub struct Builder {
 
 impl Builder {
     pub fn new(big: bool) -> Builder {
-        Builder { big, tables: Vec::new(), refused: 0, index: BTreeMap::new() }
+        Builder { big, big_window: None, tables: Vec::new(), refused: 0, index: BTreeMap::new() }
+    }
+
+    /// Small leaves, except in `[lo, hi)` - 2 MiB-aligned at both ends,
+    /// or refused - where they are big.
+    pub fn with_big_window(lo: u64, hi: u64) -> Option<Builder> {
+        if lo % TWO_MEG != 0 || hi % TWO_MEG != 0 || hi <= lo {
+            return None;
+        }
+        let mut b = Builder::new(false);
+        b.big_window = Some((lo, hi));
+        Some(b)
+    }
+
+    /// Whether the leaves at `va` are big.
+    pub fn big_at(&self, va: u64) -> bool {
+        self.big || self.big_window.is_some_and(|(lo, hi)| va >= lo && va < hi)
     }
 
     /// The table at `level` responsible for addresses whose higher
@@ -402,18 +431,26 @@ impl Builder {
     }
 
     fn covers(&self, level: usize, va: u64) -> u64 {
-        let walk = self.walk();
+        let walk = self.walk(va);
         let above = walk[level].shift + walk[level].bits;
         if above >= 64 { 0 } else { va >> above << above }
     }
 
-    fn walk(&self) -> &'static [Level; 5] {
-        if self.big { &BIG_WALK } else { &SMALL_WALK }
+    /// The walk for `va`. The two walks agree above the leaf, so every
+    /// directory is the same table whichever leaf size is under it.
+    fn walk(&self, va: u64) -> &'static [Level; 5] {
+        if self.big_at(va) { &BIG_WALK } else { &SMALL_WALK }
     }
 
-    /// The page size the leaves of this hierarchy map.
+    /// The page size the leaves of this hierarchy map, outside any big
+    /// window.
     pub fn page(&self) -> u64 {
         if self.big { BIG_PAGE } else { SMALL_PAGE }
+    }
+
+    /// The leaf page size at `va`.
+    pub fn page_at(&self, va: u64) -> u64 {
+        if self.big_at(va) { BIG_PAGE } else { SMALL_PAGE }
     }
 
     /// Find or make the table at `level` responsible for `va`.
@@ -428,7 +465,7 @@ impl Builder {
         va: u64,
         place: &mut dyn FnMut(usize, u64) -> Option<u64>,
     ) -> Option<usize> {
-        let walk = self.walk();
+        let walk = self.walk(va);
         // Everything above this level's index is what identifies the
         // table: two addresses share a table exactly when their higher
         // indices agree.
@@ -492,11 +529,39 @@ impl Builder {
         kind: u64,
         place: &mut dyn FnMut(usize, u64) -> Option<u64>,
     ) -> bool {
-        if va % self.page() != 0 || physical % self.page() != 0 {
+        self.map_leaf(va, physical, aperture, writable, true, privileged, kind, place)
+    }
+
+    /// The same with the leaf's VOL bit given. Volatile - not cached in
+    /// the card's L2 - is what system memory the processor also writes
+    /// needs; the card's own memory is mapped without it, or every
+    /// access the card makes to it misses the cache it has.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_leaf(
+        &mut self,
+        va: u64,
+        physical: u64,
+        aperture: Aperture,
+        writable: bool,
+        volatile: bool,
+        privileged: bool,
+        kind: u64,
+        place: &mut dyn FnMut(usize, u64) -> Option<u64>,
+    ) -> bool {
+        let page = self.page_at(va);
+        if va % page != 0 || physical % page != 0 {
             self.refused += 1;
             return false;
         }
-        let depth = self.walk().len();
+        // A region that is one 2 MiB page has no leaf table to put a
+        // smaller page in.
+        if self.huge_at(va) {
+            self.refused += 1;
+            return false;
+        }
+        let walk = self.walk(va);
+        let big = self.big_at(va);
+        let depth = walk.len();
         // Allocate the whole chain first. Any failure leaves the
         // tables that were made in place - they are still correct,
         // merely unreferenced - and reports rather than half-maps.
@@ -511,25 +576,31 @@ impl Builder {
             }
         }
 
-        // The leaf.
+        // The leaf. Its table must be the size this walk's leaf is - a
+        // small table found where a big one belongs means two page
+        // sizes in one region, which is refused rather than written.
         let leaf = chain[depth - 1];
-        let index = self.walk()[depth - 1].index(va);
+        if self.tables[leaf].entries.len() != walk[depth - 1].entries() {
+            self.refused += 1;
+            return false;
+        }
+        let index = walk[depth - 1].index(va);
         self.tables[leaf].entries[index] =
-            entry(physical, aperture, writable, true, privileged, kind);
+            entry(physical, aperture, writable, volatile, privileged, kind);
         self.tables[leaf].dirty = true;
 
         // And the directories above it, each pointing at the next.
         for level in (0..depth - 1).rev() {
             let (here, below) = (chain[level], chain[level + 1]);
             let target = self.tables[below].at;
-            let index = self.walk()[level].index(va);
+            let index = walk[level].index(va);
             // The level above the leaves holds dual entries: a
             // big-page pointer and a small-page pointer in sixteen
             // bytes. Which half is written depends on the leaf size,
             // and writing the wrong one produces a table the card
             // walks into and finds nothing.
-            if self.walk()[level].entry == 16 {
-                let (low, high) = if self.big {
+            if walk[level].entry == 16 {
+                let (low, high) = if big {
                     dual_directory(Some((target, Aperture::SystemCoherent)), None)
                 } else {
                     dual_directory(None, Some((target, Aperture::SystemCoherent)))
@@ -563,7 +634,15 @@ impl Builder {
     /// page each and are reused by whatever is mapped near here next.
     /// False when nothing was ever mapped there.
     pub fn unmap(&mut self, va: u64) -> bool {
-        let walk = self.walk();
+        if self.huge_at(va) {
+            let Some(t) = self.find(3, self.covers(3, va)) else { return false };
+            let slot = SMALL_WALK[3].index(va) * 2;
+            self.tables[t].entries[slot] = INVALID;
+            self.tables[t].entries[slot + 1] = INVALID;
+            self.tables[t].dirty = true;
+            return true;
+        }
+        let walk = self.walk(va);
         let level = walk.len() - 1;
         let Some(t) = self.find(level, self.covers(level, va)) else {
             return false;
@@ -571,6 +650,71 @@ impl Builder {
         let index = walk[level].index(va);
         self.tables[t].entries[index] = INVALID;
         self.tables[t].dirty = true;
+        true
+    }
+
+    /// Whether `va`'s 2 MiB region is mapped as one 2 MiB page.
+    pub fn huge_at(&self, va: u64) -> bool {
+        let Some(t) = self.find(3, self.covers(3, va)) else { return false };
+        let slot = SMALL_WALK[3].index(va) * 2;
+        self.tables[t].entries.get(slot).is_some_and(|e| e & 1 != 0)
+    }
+
+    /// Map one 2 MiB page: the dual directory entry is itself the leaf.
+    /// The format allows a PTE at that level (RM's GP10x format sets
+    /// `bPageTable` on it): bit zero set - which is what makes it a
+    /// PTE and not a pointer - the PTE's fields in the low quadword, a
+    /// 2 MiB-aligned address, and the high quadword zero.
+    ///
+    /// Only inside the big window, both addresses 2 MiB-aligned, and
+    /// only where no leaf table is under the entry: a region is one
+    /// 2 MiB page or a table of 64 KiB ones. Turning a pointer into a
+    /// PTE or back needs an invalidate of every level, which is the
+    /// caller's, as every invalidate is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_huge(
+        &mut self,
+        va: u64,
+        physical: u64,
+        aperture: Aperture,
+        writable: bool,
+        volatile: bool,
+        privileged: bool,
+        kind: u64,
+        place: &mut dyn FnMut(usize, u64) -> Option<u64>,
+    ) -> bool {
+        if va % TWO_MEG != 0 || physical % TWO_MEG != 0 || self.big || !self.big_at(va) {
+            self.refused += 1;
+            return false;
+        }
+        let mut chain = [0usize; 4];
+        for (level, slot) in chain.iter_mut().enumerate() {
+            match self.table_for(level, va, place) {
+                Some(i) => *slot = i,
+                None => {
+                    self.refused += 1;
+                    return false;
+                }
+            }
+        }
+        let slot = SMALL_WALK[3].index(va) * 2;
+        let (low, high) = (self.tables[chain[3]].entries[slot], self.tables[chain[3]].entries[slot + 1]);
+        let pointer = low & 1 == 0 && ((low >> 1) & 3 != 0 || (high >> 1) & 3 != 0);
+        if pointer {
+            self.refused += 1;
+            return false;
+        }
+        self.tables[chain[3]].entries[slot] =
+            entry(physical, aperture, writable, volatile, privileged, kind);
+        self.tables[chain[3]].entries[slot + 1] = INVALID;
+        self.tables[chain[3]].dirty = true;
+        for level in (0..3).rev() {
+            let (here, below) = (chain[level], chain[level + 1]);
+            let target = self.tables[below].at;
+            let index = SMALL_WALK[level].index(va);
+            self.tables[here].entries[index] = directory(target, Aperture::SystemCoherent);
+            self.tables[here].dirty = true;
+        }
         true
     }
 
@@ -659,7 +803,8 @@ impl Builder {
     /// the code that built them - so a mistake in the builder does not
     /// also appear here.
     pub fn resolve(&self, va: u64) -> Option<u64> {
-        let walk = self.walk();
+        let walk = self.walk(va);
+        let big = self.big_at(va);
         let mut level = 0;
         loop {
             let above = walk[level].shift + walk[level].bits;
@@ -667,9 +812,14 @@ impl Builder {
             let t = self.tables.iter().find(|t| t.level == level && t.covers == covers)?;
             let index = walk[level].index(va);
             if level == walk.len() - 1 {
+                // A leaf table of the other size here is not one this
+                // walk reads.
+                if t.entries.len() != walk[level].entries() {
+                    return None;
+                }
                 let e = *t.entries.get(index)?;
                 let (page, _) = decode(e)?;
-                return Some(page + (va % self.page()));
+                return Some(page + (va % self.page_at(va)));
             }
             // A directory entry is valid when its aperture is not
             // INVALID - there is no valid bit in any PDE form, and the
@@ -683,8 +833,22 @@ impl Builder {
             // the high half - for the small one.
             let half = if walk[level].entry == 16 {
                 let slot = index * 2;
-                if self.big {
-                    *t.entries.get(slot)?
+                // Bit zero of the low half: this entry is a 2 MiB page.
+                // Only where 2 MiB pages may be, and with the high half
+                // empty, or it is not something this builder makes.
+                let low = *t.entries.get(slot)?;
+                if low & 1 != 0 {
+                    if !big || self.big || *t.entries.get(slot + 1)? != INVALID {
+                        return None;
+                    }
+                    let (page, _) = decode(low)?;
+                    if page % TWO_MEG != 0 {
+                        return None;
+                    }
+                    return Some(page + va % TWO_MEG);
+                }
+                if big {
+                    low
                 } else {
                     *t.entries.get(slot + 1)?
                 }
@@ -702,7 +866,7 @@ impl Builder {
             // half: 53:4 for a dual entry's big pointer (shifted by 8,
             // so a 256-byte-aligned big page table fits), 53:8 for the
             // small pointer and the single form (shifted by 12).
-            let named = if walk[level].entry == 16 && self.big {
+            let named = if walk[level].entry == 16 && big {
                 0b1110 | (((1u64 << 50) - 1) << 4)
             } else {
                 0b1110 | (((1u64 << 46) - 1) << 8)

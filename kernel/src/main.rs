@@ -1552,6 +1552,7 @@ fn devices(
             a_program_s_card_window_is_its_own_and_comes_back();
             the_page_table_entries_are_packed_right();
             a_page_table_resolves_what_was_put_in_it();
+            a_big_window_holds_big_and_two_megabyte_pages();
             the_card_s_message_queues_add_up();
             the_processor_s_registers_are_where_the_headers_say();
             the_booter_s_descriptor_adds_up();
@@ -3538,6 +3539,106 @@ fn a_page_table_resolves_what_was_put_in_it() {
     }
     check::record("a page table resolves what was put in it", trouble.is_empty(),
         "five pages in three neighbourhoods, both page sizes, walked back by a separate reader");
+}
+
+/// One hierarchy with 4 KiB leaves outside a window and 64 KiB leaves or
+/// 2 MiB pages inside it - how a program's space will hold its system
+/// memory and its VRAM side by side. Each kind resolves to what was put
+/// in; the two sizes never share a 2 MiB region; a 2 MiB page refuses a
+/// small page inside it and a table refuses to become a 2 MiB page;
+/// the VOL bit is what was asked for; unmapping takes each kind away.
+fn a_big_window_holds_big_and_two_megabyte_pages() {
+    use nvmmu::{Aperture, Builder, KIND_GENERIC, TWO_MEG};
+    let mut trouble = alloc::vec::Vec::new();
+    let mut next = 0x40_0000u64;
+    let mut place = |size: usize, align: u64| -> Option<u64> {
+        next = next.div_ceil(align) * align;
+        let at = next;
+        next += size as u64;
+        Some(at)
+    };
+    const LO: u64 = 0x18_0000_0000;
+    const HI: u64 = 0x1C_0000_0000;
+    if Builder::with_big_window(LO + 0x1000, HI).is_some() {
+        trouble.push(alloc::string::String::from("a window not 2 MiB-aligned was accepted"));
+    }
+    let Some(mut b) = Builder::with_big_window(LO, HI) else {
+        check::record("a big window holds big and 2 MiB pages", false, "the window was refused");
+        return;
+    };
+    let small = 0x10_0000_0000u64;
+    let big = LO + 0x40_0000; // a 2 MiB region of 64 KiB pages
+    let huge = LO + 0x80_0000; // the next region but one, one 2 MiB page
+    let v = Aperture::Video;
+    let s = Aperture::SystemCoherent;
+    if !b.map_leaf(small, 0x9000_0000, s, true, true, false, KIND_GENERIC, &mut place) {
+        trouble.push(alloc::string::String::from("a small page outside the window was refused"));
+    }
+    if !(b.map_leaf(big, 0x1_0001_0000, v, true, false, false, KIND_GENERIC, &mut place)
+         && b.map_leaf(big + 0x1_0000, 0x1_0002_0000, v, true, false, false, KIND_GENERIC, &mut place)) {
+        trouble.push(alloc::string::String::from("big pages inside the window were refused"));
+    }
+    if !b.map_huge(huge, 0x1_0040_0000, v, true, false, false, KIND_GENERIC, &mut place) {
+        trouble.push(alloc::string::String::from("a 2 MiB page inside the window was refused"));
+    }
+    let refused = [
+        ("a 4 KiB-aligned page inside the window", b.map_leaf(big + 0x1000, 0x1_0003_0000, v, true, false, false, KIND_GENERIC, &mut place)),
+        ("a page inside a 2 MiB page", b.map_leaf(huge + 0x1_0000, 0x1_0005_0000, v, true, false, false, KIND_GENERIC, &mut place)),
+        ("a 2 MiB page over a table of big pages", b.map_huge(big, 0x1_0060_0000, v, true, false, false, KIND_GENERIC, &mut place)),
+        ("a 2 MiB page outside the window", b.map_huge(0x12_0000_0000, 0x1_0080_0000, v, true, false, false, KIND_GENERIC, &mut place)),
+        ("a 2 MiB page at a misaligned physical address", b.map_huge(huge + TWO_MEG, 0x1_0041_0000, v, true, false, false, KIND_GENERIC, &mut place)),
+    ];
+    for (what, accepted) in refused {
+        if accepted {
+            trouble.push(alloc::format!("{what} was accepted"));
+        }
+    }
+    for (va, phys) in [(small + 0x10, 0x9000_0010u64), (big + 0x123, 0x1_0001_0123), (big + 0x1_ff00, 0x1_0002_ff00),
+                       (huge, 0x1_0040_0000), (huge + 0x1f_fff0, 0x1_005f_fff0)] {
+        match b.resolve(va) {
+            Some(got) if got == phys => {}
+            other => trouble.push(alloc::format!("{va:#x} resolved to {other:x?}, wanted {phys:#x}")),
+        }
+    }
+    for va in [big + 0x2_0000, huge + TWO_MEG, small + 0x1000] {
+        if b.resolve(va).is_some() {
+            trouble.push(alloc::format!("{va:#x}, never mapped, resolved"));
+        }
+    }
+    // The entries themselves: the dual entry over the big region has a
+    // big pointer and no small one, the 2 MiB entry is a PTE with VOL
+    // clear and the high half empty, and the small leaf kept VOL.
+    let dual = |b: &Builder, va: u64| -> Option<(u64, u64)> {
+        let t = b.tables.iter().find(|t| t.level == 3 && t.covers == va >> 29 << 29)?;
+        let slot = ((va >> 21) & 0xff) as usize * 2;
+        Some((t.entries[slot], t.entries[slot + 1]))
+    };
+    match dual(&b, big) {
+        Some((low, high)) if (low >> 1) & 3 != 0 && low & 1 == 0 && high == 0 => {}
+        other => trouble.push(alloc::format!("the big region's dual entry is {other:x?}")),
+    }
+    match dual(&b, huge) {
+        Some((low, 0)) if low & 1 == 1 && (low >> 3) & 1 == 0 => {}
+        other => trouble.push(alloc::format!("the 2 MiB entry is {other:x?}")),
+    }
+    let leaf_vol = b.tables.iter().filter(|t| t.level == 4 && t.entries.len() == 512)
+        .flat_map(|t| t.entries.iter()).any(|e| e & 1 == 1 && (e >> 3) & 1 == 1);
+    if !leaf_vol {
+        trouble.push(alloc::string::String::from("the small page lost its VOL bit"));
+    }
+    if !(b.unmap(huge) && b.resolve(huge).is_none() && b.unmap(big) && b.resolve(big).is_none()
+         && b.resolve(big + 0x1_0000) == Some(0x1_0002_0000)) {
+        trouble.push(alloc::string::String::from("unmapping a 2 MiB page and a big page went wrong"));
+    }
+    // A region whose 2 MiB page is gone takes one again.
+    if !b.map_huge(huge, 0x1_0040_0000, v, true, false, false, KIND_GENERIC, &mut place) {
+        trouble.push(alloc::string::String::from("a 2 MiB page could not be mapped again after unmapping"));
+    }
+    for t in &trouble {
+        serial_println!("         WRONG: {}", t);
+    }
+    check::record("a big window holds big and 2 MiB pages", trouble.is_empty(),
+        "4 KiB outside, 64 KiB and 2 MiB inside, never two sizes in a region, VOL as asked, unmapped");
 }
 
 /// That the ring arithmetic for talking to the graphics card's own
