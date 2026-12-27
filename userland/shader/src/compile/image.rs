@@ -342,7 +342,7 @@ impl Alloc {
         } else {
             let r = self.take(op.dst_regs() as usize)?;
             for (k, v) in dst.iter().enumerate() {
-                self.reg.insert(*v, r + k as u8);
+                self.assign(*v, r + k as u8);
             }
             r
         };

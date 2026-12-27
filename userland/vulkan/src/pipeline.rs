@@ -79,6 +79,13 @@ struct Made {
     sites: Vec<u32>,
 }
 
+/// Whether each compiled shader is written to the stick (`dump`). Off:
+/// three files a shader on the stick's FAT took 0.6 s each, 79 of
+/// HDRPTest's 173 seconds of start (2026-12-27). On when a shader is
+/// being hunted; the corpora on the build machine hold what earlier
+/// boots wrote.
+const DUMP_FILES: bool = false;
+
 /// Shaders compiled so far: each one's dump number.
 static DUMPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -252,7 +259,9 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             let n = DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let compiled_ms = unsafe { crate::device::GetTickCount() }.wrapping_sub(began);
             let bytes = c.bytes();
-            dump(n, module, layout, spec, &bytes);
+            if DUMP_FILES {
+                dump(n, module, layout, spec, &bytes);
+            }
             // What a pipeline's start costs, split: the compile, and the
             // dump's three files on the stick (a game's startup is
             // hundreds of these, 2026-12-27).

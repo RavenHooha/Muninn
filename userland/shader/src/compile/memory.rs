@@ -837,7 +837,7 @@ impl Alloc {
                 let p = pred.map(|(p, n)| (self.pred_reg(p), n));
                 let base = self.take(dst.len())?;
                 for (k, v) in dst.iter().enumerate() {
-                    self.reg.insert(*v, base + k as u8);
+                    self.assign(*v, base + k as u8);
                 }
                 self.out.push(Op::Ldg { dst: base, addr: a, offset: *offset, mem: mem_of(dst.len()), pred: p });
                 self.done(temps, dst);
@@ -861,7 +861,7 @@ impl Alloc {
                 // is zero, written first.
                 let r = if self.last_use.contains_key(dst) {
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     if g.is_some() {
                         self.out.push(Op::Mov { dst: r, src: Src::Zero });
                     }
@@ -876,7 +876,7 @@ impl Alloc {
                 let a = addr.map(|x| self.reg[&x]).unwrap_or(255);
                 let base = self.take(dst.len())?;
                 for (k, v) in dst.iter().enumerate() {
-                    self.reg.insert(*v, base + k as u8);
+                    self.assign(*v, base + k as u8);
                 }
                 self.out.push(Op::Lds { dst: base, addr: a, offset: *offset, mem: mem_of(dst.len()) });
                 self.done(temps, dst);
@@ -894,7 +894,7 @@ impl Alloc {
                 let c = match cmp { Some(c) => Some(self.reg_of(*c, &mut temps)?), None => None };
                 let r = if self.last_use.contains_key(dst) {
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     r
                 } else {
                     255
@@ -904,7 +904,7 @@ impl Alloc {
             }
             Ir::S2R { dst, sr } => {
                 let r = self.take(1)?;
-                self.reg.insert(*dst, r);
+                self.assign(*dst, r);
                 self.out.push(Op::S2R { dst: r, sr: *sr });
                 self.done(temps, &[*dst]);
             }
@@ -918,8 +918,8 @@ impl Alloc {
                 }
                 self.release_dead(at, &uses(i));
                 let r = self.take(2)?;
-                self.reg.insert(dst[0], r);
-                self.reg.insert(dst[1], r + 1);
+                self.assign(dst[0], r);
+                self.assign(dst[1], r + 1);
                 self.out.push(Op::IMadWide { dst: r, a: sa, b: sb, c: cr, signed: false });
             }
             Ir::Bar => self.out.push(Op::Bar),

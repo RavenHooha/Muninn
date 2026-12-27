@@ -3948,3 +3948,15 @@ read its index, read the MOV's 0x6a and made an LDC.64 at an odd
 address - HDRP's first frame faulted "Misaligned Address". NAK's rule
 was right in needs_read_scoreboard and lost in the bookkeeping. A table
 keyed by register holds every pending reader, not the latest one.
+
+The frame capture and the shader dumps, both tools for chasing M&M's
+black frames, stayed on for HDRPTest. The capture held the render
+thread for over a minute writing a frame's images to the stick and the
+window stayed blank; the dumps cost 0.6 s a shader, 79 seconds of the
+start. A hunting tool is switched off when the hunt ends.
+
+The register allocator's sweep scanned every value it had ever placed
+before each instruction: quadratic, unseen on test shaders, seven
+seconds on one of HDRP's twelve-thousand-instruction ones and 94 of the
+start. Now a queue by last use. Speed has to be measured on the real
+program's shaders, not the small ones the tests carry.

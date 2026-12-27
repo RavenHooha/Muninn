@@ -23,7 +23,8 @@
 use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, SuDim, SuOp, TexDim, TexOp};
 use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use core::cmp::Reverse;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -5011,6 +5012,8 @@ fn split(a: Val, b: Val) -> Option<(Val, Val)> {
 // ---- register allocation and instruction selection -----------------------
 
 struct Alloc {
+    /// Each value's register: set only through `assign` (and `preg`
+    /// through `assign_pred`), which `sweep` depends on.
     reg: BTreeMap<V, u8>,
     used: [bool; 255],
     last_use: BTreeMap<V, usize>,
@@ -5024,6 +5027,12 @@ struct Alloc {
     /// Predicate values' registers, P0..P6.
     preg: BTreeMap<V, u8>,
     pused: [bool; 7],
+    /// Every value given a register or predicate, by the position of its
+    /// last use, soonest first: what `sweep` gives back. It scanned every
+    /// value ever placed before each instruction, which on a game's
+    /// twelve-thousand-instruction shader was seven seconds of a
+    /// pipeline's start (2026-12-27).
+    expiry: BinaryHeap<Reverse<(usize, V)>>,
 }
 
 fn uses(ir: &Ir) -> Vec<V> {
@@ -5630,12 +5639,25 @@ impl Alloc {
     /// Every value whose life ended before `at` given back - including
     /// those whose last need was a block end, not a read.
     fn sweep(&mut self, at: usize) {
-        let ended: Vec<V> = self.reg.keys().chain(self.preg.keys()).copied()
-            .filter(|v| self.last_use.get(v).copied().unwrap_or(0) < at)
-            .collect();
-        for v in ended {
+        while let Some(&Reverse((last, v))) = self.expiry.peek() {
+            if last >= at {
+                break;
+            }
+            self.expiry.pop();
             self.free(v);
         }
+    }
+
+    /// A value's register, noted for `sweep`.
+    fn assign(&mut self, v: V, r: u8) {
+        self.reg.insert(v, r);
+        self.expiry.push(Reverse((self.last_use.get(&v).copied().unwrap_or(0), v)));
+    }
+
+    /// A value's predicate, noted for `sweep`.
+    fn assign_pred(&mut self, v: V, p: u8) {
+        self.preg.insert(v, p);
+        self.expiry.push(Reverse((self.last_use.get(&v).copied().unwrap_or(0), v)));
     }
 
     /// A parallel move into fixed registers: a move goes once no other
@@ -5712,7 +5734,7 @@ impl Alloc {
                 for v in vs {
                     if !self.reg.contains_key(&v) {
                         let r = self.take(1)?;
-                        self.reg.insert(v, r);
+                        self.assign(v, r);
                     }
                 }
             }
@@ -5737,7 +5759,7 @@ impl Alloc {
                     self.release_dead(at, &read);
                     let p = (0..7u8).find(|p| !self.pused[*p as usize]).ok_or("out of predicates")?;
                     self.pused[p as usize] = true;
-                    self.preg.insert(*dst, p);
+                    self.assign_pred(*dst, p);
                     self.out.push(match cmp {
                         Cmp::F(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c, abs: false },
                         Cmp::FAbs(c) => Op::FSetP { dst: p, a: sa, b: sb, cmp: *c, abs: true },
@@ -5749,7 +5771,7 @@ impl Alloc {
                     self.release_dead(at, &read);
                     let p = (0..7u8).find(|p| !self.pused[*p as usize]).ok_or("out of predicates")?;
                     self.pused[p as usize] = true;
-                    self.preg.insert(*dst, p);
+                    self.assign_pred(*dst, p);
                     self.out.push(Op::PLop3 { dst: p, a: pa, b: pb, lut: *lut });
                 }
                 Ir::Sel { dst, cond, a, b } => {
@@ -5776,14 +5798,14 @@ impl Alloc {
                     }
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Sel { dst: r, a: sa, b: sb, cond: (p, not) });
                 }
                 Ir::IMnMx { dst, a, b, max, signed } => {
                     let (sa, sb) = (self.src(*a), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::IMnMx { dst: r, a: sa, b: sb, max: *max, signed: *signed });
                 }
                 Ir::Copy { moves } => {
@@ -5799,7 +5821,7 @@ impl Alloc {
                             Some(r) => *r,
                             None => {
                                 let r = self.take(1)?;
-                                self.reg.insert(*d, r);
+                                self.assign(*d, r);
                                 r
                             }
                         };
@@ -5812,20 +5834,20 @@ impl Alloc {
                     let v = vtx.map(|x| self.reg[&x]).unwrap_or(255);
                     let base = self.take(dst.len())?;
                     for (k, d) in dst.iter().enumerate() {
-                        self.reg.insert(*d, base + k as u8);
+                        self.assign(*d, base + k as u8);
                     }
                     self.out.push(Op::ALd { dst: base, addr: *addr, comps: dst.len() as u8, output: false, vtx: v });
                 }
                 Ir::Isberd { dst, src } => {
                     let s = self.reg[src];
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Isberd { dst: r, src: s });
                 }
                 Ir::Emit { dst, handle, cut } => {
                     let h = self.reg[handle];
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Out { dst: r, handle: h, cut: *cut });
                 }
                 Ir::OutFinal { handle } => {
@@ -5834,21 +5856,21 @@ impl Alloc {
                 }
                 Ir::Ipa { dst, addr, freq } => {
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Ipa { dst: r, addr: *addr, freq: *freq });
                 }
                 Ir::MuFu { dst, op, src } => {
                     let s = self.src(*src);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::MuFu { dst: r, op: *op, src: s });
                 }
                 Ir::Mov { dst, src } => {
                     let s = self.src(*src);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     // A copy that lands where its source was is nothing.
                     if s != Src::R(r) {
                         self.out.push(Op::Mov { dst: r, src: s });
@@ -5858,21 +5880,21 @@ impl Alloc {
                     let (sa, sb) = (self.src(*a), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::FMnMx { dst: r, a: sa, b: sb, max: *max });
                 }
                 Ir::FMul { dst, a, b, rnd, ftz } => {
                     let (sa, sb) = (self.src(*a), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::FMul { dst: r, a: sa, b: sb, rnd: *rnd, ftz: *ftz });
                 }
                 Ir::FAdd { dst, a, b, sat } => {
                     let (sa, sb) = (self.src(*a), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::FAdd { dst: r, a: sa, b: sb, rnd: Round::NearestEven, ftz: false, sat: *sat });
                 }
                 Ir::FFma { dst, a, b, c } => {
@@ -5894,14 +5916,14 @@ impl Alloc {
                     }
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::FFma { dst: r, a: sa, b: sb, c: sc, rnd: Round::NearestEven, ftz: false });
                 }
                 Ir::ShfR { dst, x, by, right, signed } => {
                     let (sx, sb) = (self.reg[x], self.reg[by]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::ShfR { dst: r, x: sx, by: sb, right: *right, signed: *signed });
                 }
                 Ir::Lop3 { dst, a, b, c, lut } => {
@@ -5932,14 +5954,14 @@ impl Alloc {
                     }
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Lop3 { dst: r, a: sa, b: sb, c: sc, lut });
                 }
                 Ir::Shfl { dst, src, lane, c, mode } => {
                     let s = self.reg[src];
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Shfl { dst: r, src: s, lane: *lane, c: *c, mode: *mode });
                 }
                 Ir::IMulHi { dst, a, b, signed } => {
@@ -5950,20 +5972,20 @@ impl Alloc {
                     let pair = self.take(2)?;
                     self.out.push(Op::IMadWide { dst: pair, a: sa, b: sb, c: 255, signed: *signed });
                     self.used[pair as usize] = false;
-                    self.reg.insert(*dst, pair + 1);
+                    self.assign(*dst, pair + 1);
                 }
                 Ir::FSwzAdd { dst, a, b, ops } => {
                     let (sa, sb) = (self.reg[a], self.reg[b]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::FSwzAdd { dst: r, a: sa, b: sb, ops: *ops });
                 }
                 Ir::Cvt { dst, src, to_float, signed, frnd } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(if let Some(mode) = frnd {
                         Op::FRnd { dst: r, src: s, mode: *mode }
                     } else if *to_float {
@@ -5976,21 +5998,21 @@ impl Alloc {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::F2F16 { dst: r, src: s, high: *high });
                 }
                 Ir::F2FP { dst, a, b } => {
                     let (sa, sb) = (Src::R(self.reg[a]), self.src(*b));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::F2FP { dst: r, a: sa, b: sb });
                 }
                 Ir::Shf { dst, x, by, right, signed } => {
                     let sx = self.reg[x];
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Shf { dst: r, x: sx, by: *by, right: *right, signed: *signed });
                 }
                 Ir::IMad { dst, a, b, c } => {
@@ -6010,7 +6032,7 @@ impl Alloc {
                     }
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::IMad { dst: r, a: sa, b: sb, c: sc, signed: false });
                 }
                 Ir::Ldc { dst, cb, offset, mem, index } => {
@@ -6023,7 +6045,7 @@ impl Alloc {
                     };
                     let base = self.take(dst.len())?;
                     for (k, v) in dst.iter().enumerate() {
-                        self.reg.insert(*v, base + k as u8);
+                        self.assign(*v, base + k as u8);
                     }
                     self.out.push(Op::Ldc { dst: base, cb: *cb, offset: *offset, mem: *mem, index });
                     for v in dst {
@@ -6102,7 +6124,7 @@ impl Alloc {
                     let d0 = self.take(n.min(2))?;
                     let d1 = if n > 2 { self.take(n - 2)? } else { 255 };
                     for (k, v) in dst.iter().enumerate() {
-                        self.reg.insert(*v, if k < 2 { d0 + k as u8 } else { d1 + k as u8 - 2 });
+                        self.assign(*v, if k < 2 { d0 + k as u8 } else { d1 + k as u8 - 2 });
                     }
                     for r in temps {
                         self.used[r as usize] = false;
@@ -6128,35 +6150,35 @@ impl Alloc {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::PopC { dst: r, src: s });
                 }
                 Ir::BRev { dst, src } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::BRev { dst: r, src: s });
                 }
                 Ir::IAbs { dst, src } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::IAbs { dst: r, src: s });
                 }
                 Ir::Flo { dst, src, signed, shift } => {
                     let s = Src::R(self.reg[src]);
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::Flo { dst: r, src: s, signed: *signed, shift: *shift });
                 }
                 Ir::BMsk { dst, pos, width } => {
                     let (p, w) = (Src::R(self.reg[pos]), Src::R(self.reg[width]));
                     self.release_dead(at, &read);
                     let r = self.take(1)?;
-                    self.reg.insert(*dst, r);
+                    self.assign(*dst, r);
                     self.out.push(Op::BMsk { dst: r, pos: p, width: w });
                 }
                 Ir::Out { vals } => {
@@ -6809,6 +6831,7 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     let mut a = Alloc {
         reg: BTreeMap::new(), used, last_use, out: Vec::new(), highest: 0,
         freed: BTreeSet::new(), early, preg: BTreeMap::new(), pused: [false; 7],
+        expiry: BinaryHeap::new(),
     };
     a.run(&l.ir)?;
     let instrs = schedule(&a.out)?;
