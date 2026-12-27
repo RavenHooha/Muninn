@@ -1414,10 +1414,6 @@ pub fn vram_boot() {
         // What the card's BAR1 is, said once, and one more try after a
         // re-bind - for the boot that follows to decide from.
         bar1_report(&card);
-        if bar1_limit(&card) && bar1_rebind(&card) {
-            built = bar1_build(&card);
-            crate::log_println!("  gpu: BAR1 with its limit set: {}", match &built { Ok(_) => "maps the pool", Err(w) => w });
-        }
     }
     match built {
         Ok(bytes) => {
@@ -1433,11 +1429,51 @@ pub fn vram_boot() {
 }
 
 /// `NV_PBUS_BAR1_BLOCK` (0x1704: pointer 27:0 shifted by 12, target
-/// 29:28, mode bit 31 virtual) and `NV_PBUS_BIND_STATUS` (0x1710: BAR1
-/// pending bit 0, outstanding bit 1) - register facts as nouveau's
-/// gf100/gm107 BAR code uses them.
+/// 29:28, mode bit 31 virtual) - read for the report. The block this
+/// generation binds through is `NV_VIRTUAL_FUNCTION_PRIV_BAR1_BLOCK`,
+/// 0xF40 in the virtual-function space at 0xB80000, with its
+/// `PRIV_BIND_STATUS` at 0xF50 (BAR1 pending bit 0, outstanding bit 1):
+/// NVIDIA's published tu102 dev_vm.h and dev_bus.h, MIT.
 const PBUS_BAR1_BLOCK: u64 = 0x1704;
-const PBUS_BIND_STATUS: u64 = 0x1710;
+const VF_BAR1_BLOCK: u64 = 0xB8_0F40;
+const VF_BIND_STATUS: u64 = 0xB8_0F50;
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB` (0x30A0: ADDR 31:4 is
+/// the address shifted by 12, APERTURE bit 1, video 0), `_UPPER_PDB`
+/// (0x30A4: ADDR 19:0, the address's bits 59:40) and `_INVALIDATE`
+/// (0x30B0: ALL_VA bit 0, HUBTLB_ONLY bit 2, INVAL_SCOPE 16:15 with
+/// NON_LINK_TLBS 2, TRIGGER bit 31, which clears when it is done) - the
+/// same headers, and ga100's for the scope.
+const VF_MMU_INVALIDATE_PDB: u64 = 0xB8_30A0;
+const VF_MMU_INVALIDATE_UPPER_PDB: u64 = 0xB8_30A4;
+const VF_MMU_INVALIDATE: u64 = 0xB8_30B0;
+const INVALIDATE_HUB_BAR1: u32 = (1 << 31) | (2 << 15) | (1 << 2) | 1;
+
+/// The hub TLB's translations under page directory `root` (in the
+/// card's memory) dropped, through the MMU's own invalidate registers:
+/// any trigger before it waited out, the directory named, the trigger
+/// written and waited for. True when it finished.
+fn hub_invalidate(card: &crate::nvidia::Card, root: u64) -> bool {
+    let idle = |ms: u64| {
+        let began = crate::time::cycles();
+        while crate::time::ms_since(began) < ms {
+            if card.read(VF_MMU_INVALIDATE) & (1 << 31) == 0 {
+                return true;
+            }
+        }
+        false
+    };
+    if !idle(100) {
+        crate::log_println!("  gpu: the MMU's invalidate was busy before BAR1's ({:#x})", card.read(VF_MMU_INVALIDATE));
+        return false;
+    }
+    card.write(VF_MMU_INVALIDATE_PDB, (((root >> 12) as u32) << 4) & 0xffff_fff0);
+    card.write(VF_MMU_INVALIDATE_UPPER_PDB, ((root >> 40) as u32) & 0xf_ffff);
+    card.write(VF_MMU_INVALIDATE, INVALIDATE_HUB_BAR1);
+    let done = idle(100);
+    crate::log_println!("  gpu: the hub's TLB invalidated for BAR1's directory {:#x}: {}", root,
+        if done { "done" } else { "DID NOT FINISH" });
+    done
+}
 
 /// BAR1's instance block and what it names, the walk at a pool address
 /// and the firmware's own mapping at BAR1 offset 0 read both ways.
@@ -1445,8 +1481,9 @@ fn bar1_report(card: &crate::nvidia::Card) {
     use crate::gsp::regs::pramin;
     let block = card.read(PBUS_BAR1_BLOCK);
     let inst = ((block & 0x0fff_ffff) as u64) << 12;
-    crate::log_println!("  gpu: BAR1 block {:#010x}: instance block at {:#x}, target {}, mode {}", block, inst,
-        (block >> 28) & 3, if block >> 31 != 0 { "virtual" } else { "physical" });
+    crate::log_println!("  gpu: BAR1 block {:#010x} (the virtual-function one {:#010x}): instance block at {:#x}, \
+        target {}, mode {}", block, card.read(VF_BAR1_BLOCK), inst, (block >> 28) & 3,
+        if block >> 31 != 0 { "virtual" } else { "physical" });
     if (block >> 28) & 3 == 0 {
         let w: Vec<Option<u32>> = (128..132).map(|d| pramin::read(card, inst + d * 4)).collect();
         crate::log_println!("    page directory {:x?} {:x?}, address limit {:x?} {:x?} (dwords 128-131)", w[0], w[1], w[2], w[3]);
@@ -1479,64 +1516,39 @@ fn bar1_report(card: &crate::nvidia::Card) {
     }
 }
 
-/// An instance block's address limit, dwords 130 and 131.
-fn limit_words(card: &crate::nvidia::Card, inst: u64) -> Option<(u32, u32)> {
-    use crate::gsp::regs::pramin;
-    Some((pramin::read(card, inst + 130 * 4)?, pramin::read(card, inst + 131 * 4)?))
-}
-
-/// BAR1's address limit set when the firmware left it zero - the
-/// instance block's dwords 130-131 - to the BAR's size less one, in the
-/// encoding the working instance blocks show: the kernel channel's and
-/// BAR2's, both the firmware's, read first and said. True when it was
-/// written and read back.
-fn bar1_limit(card: &crate::nvidia::Card) -> bool {
-    use crate::gsp::regs::pramin;
-    let block = card.read(PBUS_BAR1_BLOCK);
-    if block >> 31 == 0 || (block >> 28) & 3 != 0 {
-        return false;
-    }
-    let inst = ((block & 0x0fff_ffff) as u64) << 12;
-    let kch = crate::thread::hold(&KCH).as_ref().map(|k| k.instance_at);
-    let theirs = kch.and_then(|at| limit_words(card, at));
-    let bar2 = card.read(0x1714);
-    let bar2_words = ((bar2 >> 28) & 3 == 0 && bar2 >> 31 != 0)
-        .then(|| limit_words(card, ((bar2 & 0x0fff_ffff) as u64) << 12)).flatten();
-    let ours = limit_words(card, inst);
-    crate::log_println!("  gpu: address limits (dwords 130, 131): the kernel channel's {:x?}, BAR2's {:x?} (block {:#010x}), \
-        BAR1's {:x?}", theirs, bar2_words, bar2, ours);
-    if ours != Some((0, 0)) {
-        return false;
-    }
-    // The low twelve bits as the working ones have them; bits 31:12 and
-    // the high word from the limit.
-    let Some((lo, _)) = theirs.filter(|&(lo, hi)| lo != 0 || hi != 0) else { return false };
-    let Some((_, _, len)) = crate::nvidia::bar1() else { return false };
-    let limit = len - 1;
-    let want = ((limit as u32 & 0xffff_f000) | (lo & 0xfff), (limit >> 32) as u32);
-    let ok = pramin::write(card, inst + 130 * 4, &want.0.to_le_bytes())
-        && pramin::write(card, inst + 131 * 4, &want.1.to_le_bytes());
-    crate::log_println!("  gpu: BAR1's limit written {:#x} {:#x}: {}", want.0, want.1, if ok { "read back" } else { "DID NOT read back" });
-    ok
-}
-
 /// BAR1's instance block bound again - the same value written back,
 /// then the bind waited for - as a bind is what flushes BAR1's
 /// translations. True when it finished.
 fn bar1_rebind(card: &crate::nvidia::Card) -> bool {
-    let block = card.read(PBUS_BAR1_BLOCK);
-    if block >> 31 == 0 || block == 0xffff_ffff || block & 0xfff0_0000 == 0xbad0_0000 {
+    let block = card.read(VF_BAR1_BLOCK);
+    if block >> 31 == 0 || (block >> 28) & 3 != 0 || block & 0xfff0_0000 == 0xbad0_0000 {
+        crate::log_println!("  gpu: BAR1's block reads {:#010x} - not a virtual BAR1 in video memory; not re-bound", block);
         return false;
     }
-    card.write(PBUS_BAR1_BLOCK, block);
-    let began = crate::time::cycles();
-    while crate::time::ms_since(began) < 100 {
-        if card.read(PBUS_BIND_STATUS) & 3 == 0 {
-            crate::log_println!("  gpu: BAR1 re-bound ({:#010x}) in {} us", block, crate::time::us_since(began));
-            return true;
+    let idle = |ms: u64| {
+        let began = crate::time::cycles();
+        while crate::time::ms_since(began) < ms {
+            let st = card.read(VF_BIND_STATUS);
+            if st & 0xfff0_0000 != 0xbad0_0000 && st & 3 == 0 {
+                return true;
+            }
         }
+        false
+    };
+    // Nothing of ours in flight to BAR1 when it is bound: the processor's
+    // write-combining drained first.
+    unsafe { core::arch::x86_64::_mm_mfence() };
+    if !idle(100) {
+        crate::log_println!("  gpu: BAR1 was mid-bind before ours (status {:#x})", card.read(VF_BIND_STATUS));
+        return false;
     }
-    crate::log_println!("  gpu: BAR1 re-bind did not finish in 100 ms (status {:#x})", card.read(PBUS_BIND_STATUS));
+    let began = crate::time::cycles();
+    card.write(VF_BAR1_BLOCK, block);
+    if idle(100) {
+        crate::log_println!("  gpu: BAR1 re-bound ({:#010x}) in {} us", block, crate::time::us_since(began));
+        return true;
+    }
+    crate::log_println!("  gpu: BAR1 re-bind did not finish in 100 ms (status {:#x})", card.read(VF_BIND_STATUS));
     false
 }
 
@@ -1625,6 +1637,16 @@ fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
         }
     }
     invalidate_pdb(root, PDB_VID_MEM).map_err(|_| "the BAR1 directory could not be invalidated")?;
+    // BAR1 translates through the hub's TLB, which the invalidate from a
+    // channel need not reach on this generation: BAR1 bound again through
+    // its own block register, then the hub TLB told through the MMU's
+    // invalidate registers - the order a GA106 bring-up elsewhere needed.
+    if !bar1_rebind(card) {
+        return Err("BAR1 could not be bound again");
+    }
+    if !hub_invalidate(card, root) {
+        return Err("the hub's TLB could not be invalidated for BAR1");
+    }
     // Three free 64 KiB places: the first, middle and last of the gaps.
     let gaps: Vec<(u64, u64)> = crate::commands::vram_gaps().into_iter()
         .filter(|&(a, b)| b >= 0x20000 && a + b <= hi).collect();
