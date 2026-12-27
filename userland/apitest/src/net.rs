@@ -73,6 +73,7 @@ unsafe extern "system" {
     fn GetAdaptersAddresses(family: u32, flags: u32, reserved: *mut c_void, adapters: *mut u8, size: *mut u32) -> u32;
     fn GetIfEntry(row: *mut u8) -> u32;
     fn GetNetworkParams(info: *mut u8, size: *mut u32) -> u32;
+    fn GetIpAddrTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -114,6 +115,7 @@ const NO_ERROR: u32 = 0;
 const ERROR_INVALID_DATA: u32 = 13;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_DATA: u32 = 232;
 const GAA_FLAG_INCLUDE_PREFIX: u32 = 0x10;
 const GAA_FLAG_INCLUDE_GATEWAYS: u32 = 0x80;
@@ -406,7 +408,7 @@ unsafe fn wide_eq_ignoring_case(p: *const u16, s: &[u8]) -> bool {
 }
 
 unsafe fn adapters() {
-    section(b"iphlpapi: GetAdaptersAddresses, GetIfEntry, GetNetworkParams");
+    section(b"iphlpapi: GetAdaptersAddresses, GetIfEntry, GetNetworkParams, GetIpAddrTable");
     unsafe {
         let buffer = &raw mut ADAPTERS as *mut u8;
         let room = 8 * 1024u32;
@@ -486,6 +488,30 @@ unsafe fn adapters() {
             check_val(r == NO_ERROR && read32(row.add(512)) == first_index && same_mac
                       && read32(row.add(520)) == first_mtu && read32(row.add(516)) == 6,
                       b"  for the adapter's index: its row - the same hardware address and MTU, Ethernet", r as u64);
+        }
+
+        // GetIpAddrTable: a count and 24-byte rows. At most the one
+        // card's address, on the interface GetAdaptersAddresses named.
+        check(GetIpAddrTable(buffer, core::ptr::null_mut(), 0) == ERROR_INVALID_PARAMETER,
+              b"GetIpAddrTable with no size pointer: ERROR_INVALID_PARAMETER");
+        let mut size = 0u32;
+        let r = GetIpAddrTable(core::ptr::null_mut(), &mut size, 1);
+        check_val(r == ERROR_INSUFFICIENT_BUFFER && (size == 4 || size == 28),
+                  b"  asking the size: ERROR_INSUFFICIENT_BUFFER and room for a count and none or one row", size as u64);
+        let needed = size;
+        let mut short = needed - 1;
+        check(GetIpAddrTable(buffer, &mut short, 1) == ERROR_INSUFFICIENT_BUFFER && short == needed,
+              b"  one byte short: ERROR_INSUFFICIENT_BUFFER, and the same size again");
+        let mut size = room;
+        let r = GetIpAddrTable(buffer, &mut size, 1);
+        let rows = read32(buffer);
+        check_val(r == NO_ERROR && rows == (needed - 4) / 24, b"  with room: NO_ERROR and as many rows as it asked room for", r as u64);
+        if r == NO_ERROR && rows == 1 {
+            let row = buffer.add(4);
+            let kind = (row.add(22) as *const u16).read_unaligned();
+            check(read32(row) != 0 && (first_index == 0 || read32(row.add(4)) == first_index)
+                  && read32(row.add(12)) == 1 && read32(row.add(16)) == 65535 && (kind == 1 || kind == 8),
+                  b"  the row: an address, the adapter's index, broadcast 1, reassembly 65535, primary or disconnected");
         }
 
         let fixed = &raw mut FIXED as *mut u8;

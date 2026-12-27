@@ -1451,6 +1451,75 @@ pub unsafe extern "C" fn wcsftime(
     }
 }
 
+// ---- invalid parameters -----------------------------------------------------
+
+/// The handler `_set_invalid_parameter_handler` installed, as an address;
+/// zero for none.
+static INVALID_PARAMETER_HANDLER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// An invalid parameter handler: the expression, function and file (wide,
+/// and null in a release runtime, which is the only kind there is here),
+/// the line, and a reserved word.
+type InvalidParameterHandler = unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+
+/// Installs the process's invalid parameter handler and returns the one
+/// it replaces; null puts back the default, which ends the process.
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_invalid_parameter_handler(handler: usize) -> usize {
+    INVALID_PARAMETER_HANDLER.swap(handler, core::sync::atomic::Ordering::AcqRel)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _get_invalid_parameter_handler() -> usize {
+    INVALID_PARAMETER_HANDLER.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// What a CRT function given an argument it cannot accept calls before it
+/// fails with EINVAL: the installed handler, which may return - and then
+/// so does this, and the caller fails - or, with none installed, the
+/// default, which ends the process the way the Microsoft runtime does.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _invalid_parameter(
+    expression: *const u16, function: *const u16, file: *const u16, line: u32, reserved: usize,
+) {
+    let handler = _get_invalid_parameter_handler();
+    if handler == 0 {
+        unsafe { _invoke_watson(expression, function, file, line, reserved) }
+    }
+    let handler: InvalidParameterHandler = unsafe { core::mem::transmute(handler) };
+    unsafe { handler(expression, function, file, line, reserved) }
+}
+
+/// The same with nothing to say about where, which is how inline code
+/// in the C++ library and in binaries built against the UCRT calls it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _invalid_parameter_noinfo() {
+    let none = core::ptr::null();
+    unsafe { _invalid_parameter(none, none, none, 0, 0) }
+}
+
+/// For a caller with no way to fail: the handler runs, and if it returns
+/// the process ends anyway.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    let none = core::ptr::null();
+    unsafe {
+        _invalid_parameter(none, none, none, 0, 0);
+        _invoke_watson(none, none, none, 0, 0)
+    }
+}
+
+/// The default handler's end: the Microsoft runtime fails fast with
+/// FAST_FAIL_INVALID_ARG, and a process that fails fast exits with
+/// STATUS_STACK_BUFFER_OVERRUN, so that is the code here too - a parent
+/// reading it sees what it would on Windows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _invoke_watson(
+    _expression: *const u16, _function: *const u16, _file: *const u16, _line: u32, _reserved: usize,
+) -> ! {
+    unsafe { ExitProcess(0xC000_0409) }
+}
+
 // ---- assertions -----------------------------------------------------------
 
 /// What `assert` calls when its condition is false: the message the

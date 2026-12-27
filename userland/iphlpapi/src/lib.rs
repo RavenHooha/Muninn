@@ -6,6 +6,8 @@
 //! behind its `Ping` class, and `if_nametoindex` for IPv6 scope ids.
 //! Monsters & Memories' GameAssembly.dll adds three that describe the
 //! network: `GetAdaptersAddresses`, `GetIfEntry` and `GetNetworkParams`.
+//! A development build of the Unity player also calls `GetIpAddrTable`,
+//! listing the machine's addresses for the profiler to find it by.
 //!
 //! - Muninn's kernel answers pings and can send one itself (the shell's
 //!   `ping`), but gives programs no way to: no system call sends an echo
@@ -19,7 +21,7 @@
 //!   is no interface's. Windows names interfaces by NDIS name
 //!   ("ethernet_32768"); Muninn gives its interfaces none, so no name a
 //!   program could pass names one.
-//! - The three that describe the network answer from the kernel's own
+//! - The four that describe the network answer from the kernel's own
 //!   stack, through SYS_NETINFO: whether there is a card and its link is
 //!   up, its hardware address and MTU, and the address, mask, gateway
 //!   and resolver DHCP gave. There is one card or none. There is no
@@ -46,6 +48,7 @@ const ERROR_INVALID_DATA: u32 = 13;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_DATA: u32 = 232;
 const NO_ERROR: u32 = 0;
 const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
@@ -490,6 +493,57 @@ pub unsafe extern "system" fn GetNetworkParams(info: *mut u8, size: *mut u32) ->
             put_dotted(info.add(280), resolver);
         }
         put32(info.add(320), 1); // NodeType: BROADCAST_NODETYPE
+    }
+    NO_ERROR
+}
+
+/// MIB_IPADDRROW: address, interface index, mask, broadcast, largest
+/// reassembled datagram, a reserved half-word and the address's type.
+const IPADDRROW: usize = 24;
+
+/// `GetIpAddrTable`: the machine's IPv4 addresses, as a MIB_IPADDRTABLE
+/// - a count, then one row per address.
+///
+/// The card's address is the only one, and only once DHCP has given it
+/// one; there is no loopback interface (see the top of this file), so
+/// with no card or no address the table is empty, which is a table and
+/// not an error. The row's broadcast member is 1: Windows documents that
+/// the proper value is not returned there and puts the low bit of the
+/// broadcast address, which is 1 for every ordinary subnet. The largest
+/// reassembled datagram is 65535, the most IPv4 can carry. A card whose
+/// link is down marks its address MIB_IPADDR_DISCONNECTED, as Windows
+/// does, and otherwise MIB_IPADDR_PRIMARY. With one row there is nothing
+/// for `order` to sort.
+///
+/// Too small a buffer - or none - gets ERROR_INSUFFICIENT_BUFFER and the
+/// size needed, which is this function's answer where the newer
+/// functions here give ERROR_BUFFER_OVERFLOW.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetIpAddrTable(table: *mut u8, size: *mut u32, _order: i32) -> u32 {
+    if size.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let net = network().filter(|n| n.ours != [0; 4]);
+    let rows = net.is_some() as usize;
+    let needed = 4 + rows * IPADDRROW;
+    unsafe {
+        if table.is_null() || (*size as usize) < needed {
+            *size = needed as u32;
+            return ERROR_INSUFFICIENT_BUFFER;
+        }
+        clear(table, needed);
+        put32(table, rows as u32);
+        if let Some(net) = net {
+            let row = table.add(4);
+            put_bytes(row, &net.ours);
+            put32(row.add(4), INDEX);
+            put_bytes(row.add(8), &net.mask);
+            put32(row.add(12), 1);
+            put32(row.add(16), 65535);
+            // MIB_IPADDR_PRIMARY, or MIB_IPADDR_DISCONNECTED.
+            let kind: u16 = if net.link_up { 0x0001 } else { 0x0008 };
+            (row.add(22) as *mut u16).write_unaligned(kind);
+        }
     }
     NO_ERROR
 }

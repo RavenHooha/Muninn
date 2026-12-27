@@ -43,6 +43,16 @@ unsafe extern "C" {
     );
     fn toupper(c: i32) -> i32;
     fn isdigit(c: i32) -> i32;
+    fn _set_invalid_parameter_handler(handler: usize) -> usize;
+    fn _get_invalid_parameter_handler() -> usize;
+    fn _invalid_parameter_noinfo();
+}
+
+/// How many times the invalid parameter handler below has run.
+static mut HANDLED: u32 = 0;
+
+unsafe extern "C" fn count_invalid_parameter(_e: *const u16, _f: *const u16, _file: *const u16, _line: u32, _r: usize) {
+    unsafe { HANDLED += 1 };
 }
 
 /// The linker wants this the moment a float appears, and this program
@@ -243,6 +253,23 @@ pub extern "win64" fn start() -> ! {
             if cut != -1 {
                 FAILURES += 1;
                 say(out, b"  WRONG _vsnprintf when it does not fit\n");
+            }
+        }
+
+        // The invalid parameter handler: none installed at first, the one
+        // installed is the one called - and returning from it returns
+        // from `_invalid_parameter_noinfo` - and installing another hands
+        // back the one it replaced. (With none installed the default ends
+        // the process, which this program cannot watch from inside.)
+        {
+            let ours = count_invalid_parameter as *const () as usize;
+            let before = _set_invalid_parameter_handler(ours);
+            _invalid_parameter_noinfo();
+            let got = _get_invalid_parameter_handler();
+            let back = _set_invalid_parameter_handler(before);
+            if before != 0 || HANDLED != 1 || got != ours || back != ours {
+                FAILURES += 1;
+                say(out, b"  WRONG invalid parameter handler: installed, called once, handed back\n");
             }
         }
 
