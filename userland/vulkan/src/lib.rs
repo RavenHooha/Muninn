@@ -91,6 +91,16 @@ pub(crate) mod op {
     pub const NOTE_CODE: u64 = 15;
     /// How much card memory to report as the heap, in bytes.
     pub const HEAP: u64 = 16;
+    /// A program's VRAM (VRAM.md, memory type 0), named by card address:
+    /// take `a` bytes (the answer is the card address); give back the
+    /// allocation at `a` (`b` bit 0: no courtesy wait); see `b`'s
+    /// {bytes, kind} of it from card address `a` again with that kind;
+    /// and {heap, this program's, the pool's free} written to `a`,
+    /// refused when the kernel offers programs no VRAM.
+    pub const VRAM_MEMORY: u64 = 18;
+    pub const VRAM_FREE: u64 = 19;
+    pub const VRAM_ALIAS: u64 = 20;
+    pub const VRAM_INFO: u64 = 21;
 }
 
 /// Tell the kernel the code at card address `va` is `bytes` long with

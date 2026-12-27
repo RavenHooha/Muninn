@@ -3634,6 +3634,17 @@ fn a_big_window_holds_big_and_two_megabyte_pages() {
     if !b.map_huge(huge, 0x1_0040_0000, v, true, false, false, KIND_GENERIC, &mut place) {
         trouble.push(alloc::string::String::from("a 2 MiB page could not be mapped again after unmapping"));
     }
+    // And a region whose 64 KiB pages are all gone takes a 2 MiB page -
+    // the directory still points at their emptied table - but not while
+    // one of them is live.
+    if b.map_huge(big, 0x1_0060_0000, v, true, false, false, KIND_GENERIC, &mut place) {
+        trouble.push(alloc::string::String::from("a 2 MiB page replaced a table with a live page in it"));
+    }
+    b.unmap(big + 0x1_0000);
+    if !(b.map_huge(big, 0x1_0060_0000, v, true, false, false, KIND_GENERIC, &mut place)
+         && b.resolve(big + 0x123) == Some(0x1_0060_0123)) {
+        trouble.push(alloc::string::String::from("a 2 MiB page was refused over an emptied table of 64 KiB pages"));
+    }
     for t in &trouble {
         serial_println!("         WRONG: {}", t);
     }

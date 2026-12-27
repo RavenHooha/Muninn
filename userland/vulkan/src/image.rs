@@ -206,9 +206,15 @@ pub unsafe extern "system" fn vkCreateImage(
     }
 }
 
+/// Any memory type; a depth image with a kind of its own aligned to the
+/// 64 KiB its alias needs when the memory is the card's - the alias is
+/// mapped in 64 KiB pages.
 fn image_requirements(image: &Image) -> vk::MemoryRequirements {
     let l = &image.layout;
-    vk::MemoryRequirements { size: l.size.max(1), alignment: l.align as u64, memory_type_bits: 1 }
+    let zeta = image.info.zeta.is_some_and(|z| z.kind != KIND_GENERIC);
+    let alignment = if zeta { (l.align as u64).max(0x1_0000) } else { l.align as u64 };
+    vk::MemoryRequirements { size: l.size.max(1), alignment,
+                             memory_type_bits: crate::instance::all_memory_types() }
 }
 
 /// An image goes: its alias and its shadow with it - each waits, in the
@@ -291,7 +297,9 @@ pub unsafe extern "system" fn vkBindImageMemory(
         match (object::<_, Image>(i), object::<_, Memory>(m)) {
             (Some(image), Some(mem)) => {
                 image.gpu = mem.gpu + offset;
-                image.cpu = mem.cpu + offset;
+                // The card's own memory has no program view: 0, which the
+                // frame capture reads as "copy it out through the card".
+                image.cpu = if mem.vram { 0 } else { mem.cpu + offset };
                 // A depth format with a kind of its own is drawn and
                 // sampled through the same pages seen with that kind, as
                 // NVK binds it.
@@ -299,7 +307,12 @@ pub unsafe extern "system" fn vkBindImageMemory(
                     if let Some(old) = image.alias.take() {
                         muninn_gpu(op::UNALIAS, old, 0);
                     }
-                    match card_alias(mem.cpu + offset, image.layout.size, z.kind) {
+                    let alias = if mem.vram {
+                        crate::device::vram_alias(mem.gpu + offset, image.layout.size, z.kind)
+                    } else {
+                        card_alias(mem.cpu + offset, image.layout.size, z.kind)
+                    };
+                    match alias {
                         Some(at) => {
                             image.gpu = at;
                             image.alias = Some(at);

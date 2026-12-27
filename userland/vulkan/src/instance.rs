@@ -619,10 +619,72 @@ pub(crate) fn heap_bytes() -> u64 {
     }
 }
 
-/// One heap, one type: memory both the program and the card see. It is
-/// system memory today; when buffers move into the card's own, a second
-/// type joins this one and nothing a program wrote has to change.
+/// How much of the card's own memory programs may have (`SYS_GPU` op 21),
+/// asked once: None when the kernel offers none - its scrub of the pool
+/// did not run, or the card does not walk the page size it needs.
+pub(crate) fn vram_heap() -> Option<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // 0 not asked, 1 none, else the heap.
+    static HEAP: AtomicU64 = AtomicU64::new(0);
+    match HEAP.load(Relaxed) {
+        0 => {
+            let mut out = [0u64; 3];
+            let asked = unsafe { crate::muninn_gpu(crate::op::VRAM_INFO, out.as_mut_ptr() as u64, 0) };
+            let heap = if asked == crate::REFUSED || out[0] < (64 << 20) { 1 } else { out[0] };
+            HEAP.store(heap, Relaxed);
+            (heap > 1).then_some(heap)
+        }
+        1 => None,
+        known => Some(known),
+    }
+}
+
+/// Whether memory type `index` is the card's own memory: type 1, when
+/// there is one.
+pub(crate) fn is_vram_type(index: u32) -> bool {
+    index == 1 && vram_heap().is_some()
+}
+
+/// Every memory type there is, as a requirements mask.
+pub(crate) fn all_memory_types() -> u32 {
+    if vram_heap().is_some() { 0b11 } else { 0b1 }
+}
+
+/// The memory types, as NVK reports a discrete card's (VRAM.md):
+///
+/// - with the card's own memory offered: type 0 HOST_VISIBLE,
+///   HOST_COHERENT, HOST_CACHED on heap 1, system memory, not
+///   DEVICE_LOCAL - while it said DEVICE_LOCAL, DXVK put everything in
+///   system memory believing it was the card's, and every texture read
+///   and render target write crossed the bus - and type 1 DEVICE_LOCAL
+///   on heap 0, the card's memory: images, render targets, buffers the
+///   program never maps. Neither type's flags are a subset of the
+///   other's, so the specification leaves their order free; host-visible
+///   first keeps every program that maps type 0 working, as programs
+///   written against the one type did;
+/// - without: one type on one heap, memory both the program and the card
+///   see, system memory, as before.
 fn memory() -> vk::PhysicalDeviceMemoryProperties {
+    if let Some(vram) = vram_heap() {
+        let mut m = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 2,
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        m.memory_types[0] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            heap_index: 1,
+        };
+        m.memory_types[1] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            heap_index: 0,
+        };
+        m.memory_heaps[0] = vk::MemoryHeap { size: vram, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: heap_bytes(), flags: vk::MemoryHeapFlags::empty() };
+        return m;
+    }
     let mut m = vk::PhysicalDeviceMemoryProperties {
         memory_type_count: 1,
         memory_heap_count: 1,

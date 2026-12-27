@@ -700,7 +700,15 @@ impl Builder {
         let slot = SMALL_WALK[3].index(va) * 2;
         let (low, high) = (self.tables[chain[3]].entries[slot], self.tables[chain[3]].entries[slot + 1]);
         let pointer = low & 1 == 0 && ((low >> 1) & 3 != 0 || (high >> 1) & 3 != 0);
-        if pointer {
+        // A pointer is in the way only while a page under it is live:
+        // `unmap` clears leaves and leaves the directory pointing at the
+        // emptied table, so a region whose 64 KiB pages were all freed
+        // still holds a big-table pointer - and the next allocation to
+        // land there as a 2 MiB page was refused. An empty big table is
+        // replaced; the invalidate after the map covers every level.
+        let live = |b: &Self| b.find(4, b.covers(4, va))
+            .is_some_and(|t| b.tables[t].entries.iter().any(|e| *e != INVALID));
+        if pointer && ((high >> 1) & 3 != 0 || live(self)) {
             self.refused += 1;
             return false;
         }

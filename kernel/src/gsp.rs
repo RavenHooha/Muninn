@@ -1820,10 +1820,13 @@ pub mod alloc {
         /// bits at shift 47, so one entry covers 2^47.
         pub const TOP_PDE_COVERAGE: u64 = 1 << 47;
 
-        /// Everything zero but the index and the flags: no size or
-        /// base asked for, and a big page size of zero which the header
-        /// says means the system default - 64 KiB on this part,
-        /// matching `nvmmu::BIG_PAGE`.
+        /// Everything zero but the index, the flags and the big page
+        /// size: no size or base asked for, and 64 KiB big pages asked
+        /// for by name - `nvmmu::BIG_PAGE`, which the page tables are
+        /// built for. Zero would mean the system default, which RM
+        /// accepts as either 64 or 128 KiB (`bigPageShift == 16 ||
+        /// bigPageShift == 17`, kern_gmmu_fmt_gp10x.c); the instance
+        /// block's big-page bit is read back at boot to be sure.
         ///
         /// The flags are the caller's because they are the design
         /// decision: zero makes an address space whose page tables the
@@ -1844,6 +1847,7 @@ pub mod alloc {
             }
             out[INDEX..INDEX + 4].copy_from_slice(&NEW.to_le_bytes());
             out[FLAGS..FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
+            out[BIG_PAGE_SIZE..BIG_PAGE_SIZE + 4].copy_from_slice(&0x1_0000u32.to_le_bytes());
             Some(BYTES)
         }
 

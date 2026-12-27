@@ -5786,6 +5786,9 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
         });
         crate::println!("  no goodbye yet: the desktop holds the card, \
             and poweroff says it.");
+        // The kernel's own channel, and the card's free memory scrubbed
+        // with it before any program can be handed some.
+        crate::gpu::vram_boot();
     } else {
         // And then say goodbye, which this driver has never done.
         say_goodbye(card, block_at, &plan, &mut link, regions_at,
@@ -7009,16 +7012,61 @@ impl FbCarve {
 static VRAM: spin::Mutex<Option<crate::gpuvm::Space>> = spin::Mutex::new(None);
 
 /// Take `bytes` of the card's memory, aligned. None before the desktop's
-/// boot has run, or when nothing large enough is free.
+/// boot has run, or when nothing large enough is free. Whatever the
+/// scrubber has finished with rejoins the pool first.
 pub fn vram_take(bytes: u64, align: u64, what: &'static str) -> Option<u64> {
+    crate::gpu::reap();
     VRAM.lock().as_mut()?.reserve(bytes, align, what)
 }
 
 /// Give back what `vram_take` returned. The caller owes the card's
 /// silence first: no page table may still point here, no engine still be
 /// working in it.
+///
+/// Once the boot's scrub has run, nothing comes back as it is: it is
+/// filled with zeros by the kernel's channel and rejoins the pool when
+/// the fill is done (`gpu::quarantine`), so whatever its last owner left
+/// - a program's pixels, a context image, an instance block - never
+/// reaches the next. A fill that cannot be queued keeps the memory out
+/// of the pool for good. Before the scrub has run - nothing has ever
+/// handed a program VRAM, and what the boot's own users took they
+/// zeroed themselves - it goes straight back.
 pub fn vram_give(at: u64) -> bool {
+    if crate::gpu::scrubbing() {
+        // The handle `vram_take` gave and nothing inside it: a fill from
+        // an address in the middle for the whole length would run into
+        // the next owner's memory.
+        let bytes = VRAM.lock().as_ref().and_then(|h| h.whose(at).filter(|a| a.gpu == at).map(|a| a.bytes));
+        return match bytes {
+            Some(b) => crate::gpu::quarantine(at, b),
+            None => false,
+        };
+    }
+    vram_give_now(at)
+}
+
+/// Back into the pool at once: memory known to be clean (the scrubber's,
+/// once its fill is done), or the kernel channel's own instance block,
+/// which nothing else will see before poweroff.
+pub fn vram_give_now(at: u64) -> bool {
     VRAM.lock().as_mut().and_then(|h| h.release(at)).is_some()
+}
+
+/// Exactly `[at, at + bytes)` taken, if all of it is free: for fencing off
+/// a range the scrubber may still be writing.
+pub fn vram_take_at(at: u64, bytes: u64, what: &'static str) -> Option<u64> {
+    VRAM.lock().as_mut()?.reserve_at(at, bytes, what)
+}
+
+/// The pool's size and what of it is free, in bytes.
+pub fn vram_sizes() -> (u64, u64) {
+    VRAM.lock().as_ref().map(|h| (h.limit - h.base, h.gaps().iter().map(|g| g.1).sum())).unwrap_or((0, 0))
+}
+
+/// The pool's free ranges, (start, bytes), 4 KiB-aligned: what the boot's
+/// scrub fills.
+pub fn vram_gaps() -> alloc::vec::Vec<(u64, u64)> {
+    VRAM.lock().as_ref().map(|h| h.gaps()).unwrap_or_default()
 }
 
 /// `gpu memory`: the heap's state, then a take, a write and readback at
@@ -7058,6 +7106,14 @@ fn gpu_memory(card: &crate::nvidia::Card) {
         {:#010x} at its end, read back {:x?} - {}", at, head, tail, got,
         if ok_write && ok_read { "the memory is ours" } else { "WRONG" });
     let gave = vram_give(at);
+    // Given back through the scrubber: back in the pool once its fill is
+    // done.
+    let began = crate::time::cycles();
+    while crate::gpu::scrubbing() && VRAM.lock().as_ref().is_some_and(|h| h.whose(at).is_some())
+          && crate::time::us_since(began) < 1_000_000 {
+        crate::gpu::reap();
+        core::hint::spin_loop();
+    }
     let again = vram_take(BYTES, 0x10000, "the memory test, again");
     let same = again == Some(at);
     crate::println!("  gave it back ({}), took again: {:x?} - {}",
@@ -7114,6 +7170,16 @@ pub(crate) fn with_firmware_within<R>(ms: u64, f: impl FnOnce(&mut Firmware) -> 
     let rpc = held.as_mut()?;
     let mut fw = Firmware { card: &card, rpc, plan: crate::gsp::shared::plan() };
     Some(f(&mut fw))
+}
+
+/// The root of BAR1's address space, as the firmware reports it
+/// (`bar1PdeBase`): a page of the card's memory. Under GSP the host owns
+/// what hangs below it. 0 until the static info has been read.
+static BAR1_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn bar1_root() -> Option<u64> {
+    let v = BAR1_ROOT.load(core::sync::atomic::Ordering::Acquire);
+    (v != 0).then_some(v)
 }
 
 /// The card the desktop holds, as a register window anything may read
@@ -17427,6 +17493,7 @@ fn ask_what_it_is(card: &crate::nvidia::Card, block_at: u64,
                                        sc::long(&reply, sc::BAR2_PDE_BASE)) {
         crate::println!("    its page directories: bar1 at {:#x}, bar2 at {:#x}",
             bar1, bar2);
+        BAR1_ROOT.store(bar1, core::sync::atomic::Ordering::Release);
     }
     if let (Some(v), Some(d)) = (sc::word(&reply, sc::VBIOS_SUB_VENDOR),
                                  sc::word(&reply, sc::VBIOS_SUB_DEVICE)) {

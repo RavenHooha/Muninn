@@ -105,6 +105,9 @@ unsafe extern "system" {
     fn vkCmdDraw(c: vk::CommandBuffer, vertices: u32, instances: u32, first: u32, first_instance: u32);
     fn vkQueueSubmit(q: vk::Queue, n: u32, s: *const vk::SubmitInfo<'_>, fence: vk::Fence) -> vk::Result;
     fn vkQueueWaitIdle(q: vk::Queue) -> vk::Result;
+    fn vkGetPhysicalDeviceMemoryProperties(p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceMemoryProperties);
+    fn vkCmdCopyBuffer(c: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, n: u32, r: *const vk::BufferCopy);
+    fn vkCmdFillBuffer(c: vk::CommandBuffer, b: vk::Buffer, offset: u64, size: u64, value: u32);
     fn vkCreateImage(d: vk::Device, info: *const vk::ImageCreateInfo<'_>, cb: Cb, out: *mut vk::Image) -> vk::Result;
     fn vkGetImageMemoryRequirements(d: vk::Device, i: vk::Image, out: *mut vk::MemoryRequirements);
     fn vkBindImageMemory(d: vk::Device, i: vk::Image, m: vk::DeviceMemory, offset: u64) -> vk::Result;
@@ -826,6 +829,99 @@ pub extern "win64" fn start() -> ! {
             }
             say(if near { b"\n" } else { b" - WRONG\n" });
         }
+        // ---- the card's own memory ------------------------------------
+        // When the driver offers a DEVICE_LOCAL type with no host view:
+        // a pattern copied from host memory into it and back, through
+        // 4 MiB and 64 KiB more - two 2 MiB pages and a 64 KiB one in the
+        // kernel's tables - and its first 256 bytes filled by the copy
+        // engine in between. What comes back is the pattern, the fill at
+        // the front.
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        vkGetPhysicalDeviceMemoryProperties(physical, &mut props);
+        let vram_type = (0..props.memory_type_count).find(|&i| {
+            let f = props.memory_types[i as usize].property_flags;
+            f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) && !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        });
+        match vram_type {
+            None => say(b"  vram: the driver offers no device-local memory of its own - not tried\n"),
+            Some(t) => {
+                const BYTES: u64 = (4 << 20) + (64 << 10);
+                let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+                let mk = |code: u32| -> vk::Buffer {
+                    let mut b = vk::Buffer::null();
+                    check(vkCreateBuffer(device, &vk::BufferCreateInfo { size: BYTES, usage, ..Default::default() },
+                                         null, &mut b), code, b"vkCreateBuffer");
+                    b
+                };
+                let (host_in, vram, host_out) = (mk(60), mk(61), mk(62));
+                let mut req = vk::MemoryRequirements::default();
+                vkGetBufferMemoryRequirements(device, vram, &mut req);
+                let mut vmem = vk::DeviceMemory::null();
+                check(vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+                    allocation_size: req.size, memory_type_index: t, ..Default::default() }, null, &mut vmem),
+                      63, b"vkAllocateMemory (vram)");
+                check(vkBindBufferMemory(device, vram, vmem, 0), 64, b"vkBindBufferMemory (vram)");
+                let mut mapped: *mut c_void = core::ptr::null_mut();
+                let refused = vkMapMemory(device, vmem, 0, BYTES, vk::MemoryMapFlags::empty(), &mut mapped)
+                    != vk::Result::SUCCESS;
+                let host = |b: vk::Buffer, code: u32| -> *mut u32 {
+                    let mut r = vk::MemoryRequirements::default();
+                    vkGetBufferMemoryRequirements(device, b, &mut r);
+                    let m = memory_for(device, &r, code);
+                    check(vkBindBufferMemory(device, b, m, 0), code + 1, b"vkBindBufferMemory");
+                    let mut p: *mut c_void = core::ptr::null_mut();
+                    check(vkMapMemory(device, m, 0, BYTES, vk::MemoryMapFlags::empty(), &mut p), code + 2,
+                          b"vkMapMemory");
+                    p as *mut u32
+                };
+                let (inw, outw) = (host(host_in, 65), host(host_out, 68));
+                let n = (BYTES / 4) as usize;
+                for i in 0..n {
+                    inw.add(i).write_volatile((i as u32).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0000);
+                    outw.add(i).write_volatile(SENTINEL);
+                }
+                let mut c2 = vk::CommandBuffer::null();
+                check(vkAllocateCommandBuffers(device, &vk::CommandBufferAllocateInfo {
+                    command_pool: pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1,
+                    ..Default::default() }, &mut c2), 71, b"vkAllocateCommandBuffers");
+                check(vkBeginCommandBuffer(c2, &vk::CommandBufferBeginInfo::default()), 72, b"vkBeginCommandBuffer");
+                let whole = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: BYTES };
+                let tb = vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE, ..Default::default() };
+                vkCmdCopyBuffer(c2, host_in, vram, 1, &whole);
+                vkCmdPipelineBarrier(c2, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                                     vk::DependencyFlags::empty(), 1, &tb, 0, core::ptr::null(), 0, core::ptr::null());
+                vkCmdFillBuffer(c2, vram, 0, 256, 0x1122_3344);
+                vkCmdPipelineBarrier(c2, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                                     vk::DependencyFlags::empty(), 1, &tb, 0, core::ptr::null(), 0, core::ptr::null());
+                vkCmdCopyBuffer(c2, vram, host_out, 1, &whole);
+                submit(device, queue, c2);
+                let mut wrong = 0u32;
+                let mut first_wrong = u32::MAX;
+                for i in 0..n {
+                    let want = if i < 64 { 0x1122_3344 } else { (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0000 };
+                    if outw.add(i).read_volatile() != want {
+                        if wrong == 0 { first_wrong = i as u32; }
+                        wrong += 1;
+                    }
+                }
+                say(b"  vram: type ");
+                number(t as u64);
+                say(b", 4 MiB + 64 KiB into the card's memory and back, the first 256 bytes filled there: ");
+                if wrong == 0 {
+                    say(b"every word right");
+                } else {
+                    number(wrong as u64);
+                    say(b" word(s) wrong, the first at word ");
+                    number(first_wrong as u64);
+                    right = false;
+                }
+                say(if refused { b"; mapping it refused, as it must be\n" as &[u8] }
+                    else { b"; mapping it was ALLOWED - WRONG\n" });
+                right &= refused;
+            }
+        }
+
         vkDestroyDevice(device, null);
         if right {
             say(b"  every compute and storage buffer value as worked out by hand\n");

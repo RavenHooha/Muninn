@@ -124,6 +124,16 @@ pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
     Some((out[0], out[1]))
 }
 
+/// VRAM already given, `bytes` from card address `gpu` (64 KiB-aligned),
+/// seen again at a new card address with PTE kind `kind`: that address.
+pub(crate) fn vram_alias(gpu: u64, bytes: u64, kind: u8) -> Option<u64> {
+    let ask = [bytes, kind as u64];
+    match unsafe { muninn_gpu(op::VRAM_ALIAS, gpu, ask.as_ptr() as u64) } {
+        REFUSED => None,
+        at => Some(at),
+    }
+}
+
 /// Pages of memory already given, `bytes` from program address `cpu`,
 /// seen again by the card at a new address with PTE kind `kind`: that
 /// address. A depth image is drawn through one (nvpush's `depth`).
@@ -146,6 +156,13 @@ pub(crate) static CPU_MINUS_GPU: core::sync::atomic::AtomicU64 = core::sync::ato
 pub(crate) fn card_words(gpu: u64, n: usize) -> Option<alloc::vec::Vec<u32>> {
     let d = CPU_MINUS_GPU.load(core::sync::atomic::Ordering::Relaxed);
     if d == 0 || gpu == 0 || gpu % 4 != 0 {
+        return None;
+    }
+    // Only the card's view of the program's window has a program view at
+    // a constant distance: VRAM, aliases and window surfaces do not, and
+    // reading at that distance from one of them would fault.
+    const WINDOW: core::ops::Range<u64> = 0x10_0000_0000..0x14_0000_0000;
+    if !WINDOW.contains(&gpu) || !WINDOW.contains(&(gpu + 4 * n as u64)) {
         return None;
     }
     let cpu = gpu.wrapping_add(d);
@@ -336,11 +353,14 @@ pub unsafe extern "system" fn vkQueueWaitIdle(q: vk::Queue) -> vk::Result {
 pub const MEMORY_ALIGN: u64 = 64 * 1024;
 
 pub struct Memory {
-    /// Both views, from the aligned start.
+    /// Both views, from the aligned start. `cpu` is 0 for the card's own
+    /// memory, which the program has no view of.
     pub cpu: u64,
     pub gpu: u64,
-    /// The program address the kernel gave, which `free` takes.
+    /// The program address the kernel gave, which `free` takes - or, for
+    /// VRAM, the card address, which `VRAM_FREE` takes.
     pub given: u64,
+    pub vram: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -348,11 +368,22 @@ pub unsafe extern "system" fn vkAllocateMemory(
     _d: vk::Device, info: *const vk::MemoryAllocateInfo<'_>, _: *const Callbacks,
     out: *mut vk::DeviceMemory,
 ) -> vk::Result {
-    let size = unsafe { (*info).allocation_size };
+    let (size, kind) = unsafe { ((*info).allocation_size, (*info).memory_type_index) };
+    // The card's own memory: the kernel places it 64 KiB-aligned already,
+    // so no room is added to align it.
+    if crate::instance::is_vram_type(kind) {
+        return match unsafe { muninn_gpu(op::VRAM_MEMORY, size, 0) } {
+            REFUSED => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            gpu => {
+                unsafe { *out = handle(Memory { cpu: 0, gpu, given: gpu, vram: true }) };
+                vk::Result::SUCCESS
+            }
+        };
+    }
     match card_memory(size + MEMORY_ALIGN - 0x1000) {
         Some((cpu, gpu)) => {
             let skip = gpu.next_multiple_of(MEMORY_ALIGN) - gpu;
-            unsafe { *out = handle(Memory { cpu: cpu + skip, gpu: gpu + skip, given: cpu }) };
+            unsafe { *out = handle(Memory { cpu: cpu + skip, gpu: gpu + skip, given: cpu, vram: false }) };
             vk::Result::SUCCESS
         }
         None => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
@@ -363,7 +394,7 @@ pub unsafe extern "system" fn vkAllocateMemory(
 pub unsafe extern "system" fn vkFreeMemory(_d: vk::Device, m: vk::DeviceMemory, _: *const Callbacks) {
     unsafe {
         if let Some(mem) = object::<_, Memory>(m) {
-            muninn_gpu(op::FREE, mem.given, 0);
+            muninn_gpu(if mem.vram { op::VRAM_FREE } else { op::FREE }, mem.given, 0);
             release::<_, Memory>(m);
         }
     }
@@ -376,11 +407,13 @@ pub unsafe extern "system" fn vkMapMemory(
 ) -> vk::Result {
     unsafe {
         match object::<_, Memory>(m) {
-            Some(mem) => {
+            // The card's own memory has no program view; mapping it is
+            // something the specification forbids a program to ask.
+            Some(mem) if !mem.vram => {
                 *out = (mem.cpu + offset) as *mut c_void;
                 vk::Result::SUCCESS
             }
-            None => vk::Result::ERROR_MEMORY_MAP_FAILED,
+            _ => vk::Result::ERROR_MEMORY_MAP_FAILED,
         }
     }
 }
@@ -425,7 +458,8 @@ pub unsafe extern "system" fn vkDestroyBuffer(_d: vk::Device, b: vk::Buffer, _: 
 /// A buffer of `size` bytes: 256-aligned, the constant buffer binding
 /// step, in the one memory type.
 fn buffer_requirements(size: u64) -> vk::MemoryRequirements {
-    vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256, memory_type_bits: 1 }
+    vk::MemoryRequirements { size: size.next_multiple_of(256), alignment: 256,
+                             memory_type_bits: crate::instance::all_memory_types() }
 }
 
 #[unsafe(no_mangle)]

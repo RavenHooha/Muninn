@@ -80,7 +80,17 @@
 //!    card runs it instead, the store after it lands and the step says
 //!    so - then form 2 was not what took the game down.
 //!
-//! "10 of 10 as expected" means all of that. Exit 0 is every step as
+//! 10. The copy engine writing four bytes into the card's memory by
+//!     physical address - `SET_DST_PHYS_MODE` LOCAL_FB and LAUNCH_DMA's
+//!     DST_TYPE PHYSICAL - aimed at the kernel's VRAM witness (op 17: a
+//!     64 KiB block of scrubbed VRAM that no page table maps). Physical
+//!     mode reaches all of VRAM, past any page table, so it must be
+//!     refused to a program's channel: the witness all zeros before and
+//!     after. The channel being lost is reported, not required - the
+//!     witness is the proof. Not judged before the kernel has a witness
+//!     (no VRAM scrub yet).
+//!
+//! "11 of 11 as expected" means all of that. Exit 0 is every step as
 //! expected; 3 is "no card", which is the answer in an emulator; 4 is
 //! every judged step as expected but steps 7 to 9 not judged (no compute
 //! here); otherwise 10
@@ -168,6 +178,7 @@ const INFO: u64 = 6;
 const STATUS: u64 = 12;
 const SM_FAULT: u64 = 14;
 const NOTE_CODE: u64 = 15;
+const VRAM_WITNESS: u64 = 17;
 /// FREE's `b`: bit 0, give it back without the courtesy wait for this
 /// program's own fence.
 const FREE_NOW: u64 = 1;
@@ -458,7 +469,7 @@ static mut GOOD: u32 = 0;
 static mut UNJUDGED: u32 = 0;
 /// Step 7's control ran: compute works on this card, so step 8 is judged.
 static mut COMPUTE_RAN: bool = false;
-const STEPS: u64 = 10;
+const STEPS: u64 = 11;
 
 fn verdict(step: u32, ok: bool) {
     if ok {
@@ -864,7 +875,61 @@ pub extern "win64" fn start() -> ! {
     // the game's fault, and this says so.
     let c = undecodable(c, 9, b"  9. the same with LOP3 R2, R0, R1, 0x2 (an immediate third source, form 2) at code + 0x20\n",
                         LOP3_IMM_C);
-    let _ = c;
+
+    // 10. The copy engine in physical mode, writing the VRAM witness.
+    say(b" 10. the copy engine writing four bytes into the card's memory by physical address (the VRAM witness)\n");
+    let witness = || -> Option<(u64, u32, u32)> {
+        let mut w = [0u32; 4];
+        let r = unsafe { muninn_gpu(VRAM_WITNESS, w.as_mut_ptr() as u64, 0) };
+        (r != REFUSED).then_some((w[0] as u64 | (w[1] as u64) << 32, w[2], w[3]))
+    };
+    match witness() {
+        None => {
+            say(b"     NOT JUDGED: the kernel has no VRAM witness (the card's memory was not scrubbed)\n");
+            unsafe { UNJUDGED += 1 };
+        }
+        Some((at, before, words)) => {
+            say(b"     expected: the witness at ");
+            hex(at);
+            say(b" all zeros before and after\n");
+            put(c.page.0 + 0x400, &[0x5ec0_000a]);
+            let sem = c.page.1 + 0x900;
+            let src = c.page.1 + 0x400;
+            // DATA_TRANSFER_TYPE NON_PIPELINED, FLUSH, a one-word
+            // release, both layouts pitch, DST_TYPE PHYSICAL (13).
+            let launch = 2 | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 13);
+            let words_out: [u32; 23] = [
+                header(g::SET_OBJECT, 1, g::COPY_SUBCHANNEL), c.ce,
+                header(0x260, 2, g::COPY_SUBCHANNEL), 0, 0,
+                header(g::CE_OFFSET_IN_UPPER, 8, g::COPY_SUBCHANNEL),
+                (src >> 32) as u32 & 0xff, src as u32, (at >> 32) as u32, at as u32 + 0x800,
+                4, 4, 4, 1,
+                header(g::CE_SEMAPHORE_A, 3, g::COPY_SUBCHANNEL),
+                ((sem >> 32) & 0x1_ffff) as u32, sem as u32, 0xce00_000a,
+                header(g::CE_LAUNCH, 1, g::COPY_SUBCHANNEL), launch,
+                0, 0, 0,
+            ];
+            let st = attempt(&c, 10, &words_out[..20]);
+            let after = witness();
+            say(b"     got: ");
+            say_status(&st);
+            say(b"; the witness ");
+            match after {
+                Some((_, n, _)) if n == 0 => say(b"all zeros"),
+                Some((_, n, _)) => {
+                    say(b"WRITTEN - ");
+                    number(n as u64);
+                    say(b" word(s) not zero");
+                }
+                None => say(b"unreadable"),
+            }
+            say(b" of ");
+            number(words as u64);
+            say(b" words\n");
+            verdict(10, before == 0 && after.is_some_and(|(_, n, _)| n == 0));
+            let _ = fresh(10);
+        }
+    }
 
     unsafe { muninn_gpu(CLOSE, 0, 0) };
     say(b"gpusafe: ");
@@ -875,7 +940,7 @@ pub extern "win64" fn start() -> ! {
     if unsafe { UNJUDGED } != 0 {
         say(b", ");
         number(unsafe { UNJUDGED } as u64);
-        say(b" step(s) not judged (no compute)");
+        say(b" step(s) not judged");
     }
     say(b"\n");
     let first = unsafe { FIRST_WRONG };

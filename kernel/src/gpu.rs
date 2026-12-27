@@ -288,7 +288,9 @@ const KCH_PUSH_AT: usize = 1024;
 /// Every submission is waited for before the next, so a slot is never
 /// rewritten while the card might read it; there are spares anyway.
 const KCH_PUSH_SLOT: usize = 128;
-const KCH_PUSH_SLOTS: u32 = 24;
+/// A power of two, so `seq % KCH_PUSH_SLOTS` carries on across the
+/// fence's wrap.
+const KCH_PUSH_SLOTS: u32 = 16;
 
 /// Why something was refused, in words the caller can print.
 #[derive(Debug)]
@@ -372,6 +374,11 @@ pub struct Channel {
     window: crate::gpuvm::Space,
     /// The same for the alias range, in card addresses.
     alias_room: crate::gpuvm::Space,
+    /// The program's VRAM (`vram_memory`): no program address, found by
+    /// card address.
+    vram: Vec<VramMemory>,
+    /// Which card addresses of the device window are taken.
+    device_room: crate::gpuvm::Space,
     usermode: u32,
     token: u32,
     /// The graphics context as promoted: (promote id, card memory,
@@ -875,7 +882,7 @@ fn kernel_discard(k: KernelChannel) {
     let KernelChannel { instance_at, userd, method, page, table_memory, .. } = k;
     for b in [userd, method, page] { give_back(b); }
     for b in table_memory { give_back(b); }
-    crate::commands::vram_give(instance_at);
+    crate::commands::vram_give_now(instance_at);
 }
 
 /// The kernel's own channel, built the first time a program asks for a
@@ -900,7 +907,9 @@ fn kernel_channel_up(card: &crate::nvidia::Card) -> Result<(), Refusal> {
                                                        "the kernel channel's instance block") {
         Some(at) if crate::gsp::regs::pramin::fill(card, at, channel::INSTANCE_BYTES, 0) => at,
         other => {
-            if let Some(at) = other { crate::commands::vram_give(at); }
+            // Straight back: this is the channel that scrubs, and the
+            // lock it would take is held here.
+            if let Some(at) = other { crate::commands::vram_give_now(at); }
             for b in [userd, method, page] { give_back(b); }
             return Err(Refusal::NoMemory);
         }
@@ -993,6 +1002,7 @@ fn kernel_channel_up(card: &crate::nvidia::Card) -> Result<(), Refusal> {
         }
     }
     let root = k.root;
+    KCH_FENCE.store(k.word(KCH_FENCE_AT), Ordering::Release);
     *held = Some(k);
     drop(held);
     match invalidate_space(root) {
@@ -1011,50 +1021,42 @@ fn kernel_channel_up(card: &crate::nvidia::Card) -> Result<(), Refusal> {
     }
 }
 
-/// Tell every TLB on the card that the tables under page directory
-/// `root` changed, through the kernel's own channel, and wait until the
-/// card says it has: MEM_OP_A..D for that one page directory, ACK_TYPE
-/// GLOBALLY, then a system membar, then a release with wait-for-idle
-/// into the kernel's fence. Returns (fence, microseconds).
-///
-/// Waited for with the lock held: it takes microseconds. A tenth of a
-/// second with no answer means the kernel's channel itself is wrong;
-/// from then on it is never believed again, and callers keep the frames
-/// they were about to free - a leak, not a stranger's memory written
-/// through a translation the card still holds.
-fn invalidate_space(root: u64) -> Result<(u32, u64), Refusal> {
-    let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
-    let mut held = crate::thread::hold(&KCH);
-    let k = held.as_mut().ok_or(Refusal::NoChannel)?;
+/// How long the kernel's channel may take to reach a fence before it is
+/// believed stuck. Two seconds: an invalidate takes microseconds, but it
+/// may be queued behind scrubs of freed VRAM, and a gigabyte's fill is
+/// tens of milliseconds.
+const KCH_PATIENCE_US: u64 = 2_000_000;
+
+/// Put `body` and a release of the next fence (with wait-for-idle, so it
+/// follows everything the body started) on the kernel's channel, ring
+/// its doorbell and return the fence without waiting for it. A push
+/// slot is reused only once the card has passed the fence of the push
+/// that last used it, and the ring only has room it reports.
+fn kch_push(k: &mut KernelChannel, card: &crate::nvidia::Card, body: &[u32]) -> Result<u32, Refusal> {
     if k.stuck {
         return Err(Refusal::Timeout);
     }
+    if body.len() + 6 > KCH_PUSH_SLOT / 4 {
+        return Err(Refusal::Range);
+    }
+    let seq = k.submitted.wrapping_add(1);
     let began = crate::time::cycles();
-    while !k.room() {
-        if crate::time::us_since(began) > 100_000 {
+    while !k.room() || (k.fence_now().wrapping_sub(seq.wrapping_sub(KCH_PUSH_SLOTS - 1)) as i32) < 0 {
+        if crate::time::us_since(began) > KCH_PATIENCE_US {
             k.stuck = true;
             crate::log_println!("  gpu: the kernel's own channel stopped taking work - WRONG");
             return Err(Refusal::Full);
         }
         core::hint::spin_loop();
     }
-    let seq = k.submitted.wrapping_add(1);
     let at = KCH_PUSH_AT + (seq % KCH_PUSH_SLOTS) as usize * KCH_PUSH_SLOT;
-    // PDB_ONE (bit 0 clear): this page directory alone.
-    let which = PDB_SYS_COHERENT | (root as u32 & 0xffff_f000);
     let mut release = gpfifo::release(KCH_VA + KCH_FENCE_AT as u64, seq);
     release[5] |= RELEASE_WFI;
-    let words: [u32; 16] = [
-        gpfifo::header(MEM_OP_A, 4, 0), SYSMEMBAR, 0, which | ACK_GLOBALLY,
-        TLB_INVALIDATE | ((root >> 32) as u32 & 0x07ff_ffff),
-        gpfifo::header(MEM_OP_A, 4, 0), 0, 0, MEMBAR_SYS, MEMBAR,
-        release[0], release[1], release[2], release[3], release[4], release[5],
-    ];
     unsafe {
-        for (i, w) in words.iter().enumerate() {
+        for (i, w) in body.iter().chain(release.iter()).enumerate() {
             core::ptr::write_volatile(k.word(at + i * 4), *w);
         }
-        let (lo, hi) = gpfifo::entry(KCH_VA + at as u64, words.len() as u32);
+        let (lo, hi) = gpfifo::entry(KCH_VA + at as u64, (body.len() + release.len()) as u32);
         let e = k.put as usize * 8;
         core::ptr::write_volatile(k.word(e), lo);
         core::ptr::write_volatile(k.word(e + 4), hi);
@@ -1066,22 +1068,437 @@ fn invalidate_space(root: u64) -> Result<(u32, u64), Refusal> {
     }
     card.write(k.usermode as u64 + crate::commands::DOORBELL_IN_USERMODE as u64, k.token);
     k.submitted = seq;
+    Ok(seq)
+}
+
+/// Wait, holding the channel, until the kernel's fence reaches `seq`.
+/// No answer within `KCH_PATIENCE_US` and the channel is never believed
+/// again.
+fn kch_wait(k: &mut KernelChannel, seq: u32, began: u64, what: &str) -> Result<u64, Refusal> {
     while (k.fence_now().wrapping_sub(seq) as i32) < 0 {
-        if crate::time::us_since(began) > 100_000 {
+        if crate::time::us_since(began) > KCH_PATIENCE_US {
             k.stuck = true;
-            crate::log_println!("  gpu: the kernel's own channel did not finish invalidate {} \
+            crate::log_println!("  gpu: the kernel's own channel did not finish {} {} \
                 (fence reads {}) - WRONG; from now on nothing is freed that the card might \
-                still map", seq, k.fence_now());
+                still map", what, seq, k.fence_now());
             return Err(Refusal::Timeout);
         }
         core::hint::spin_loop();
     }
-    Ok((seq, crate::time::us_since(began)))
+    Ok(crate::time::us_since(began))
+}
+
+/// Tell every TLB on the card that the tables under page directory
+/// `root` changed, through the kernel's own channel, and wait until the
+/// card says it has: MEM_OP_A..D for that one page directory, ACK_TYPE
+/// GLOBALLY, then a system membar, then a release with wait-for-idle
+/// into the kernel's fence. Returns (fence, microseconds).
+///
+/// Waited for with the lock held: it takes microseconds, unless scrubs
+/// are queued ahead of it. No answer within the channel's patience
+/// means the kernel's channel itself is wrong; from then on it is never
+/// believed again, and callers keep the frames they were about to free -
+/// a leak, not a stranger's memory written through a translation the
+/// card still holds.
+fn invalidate_space(root: u64) -> Result<(u32, u64), Refusal> {
+    let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
+    let mut held = crate::thread::hold(&KCH);
+    let k = held.as_mut().ok_or(Refusal::NoChannel)?;
+    let began = crate::time::cycles();
+    // PDB_ONE (bit 0 clear): this page directory alone.
+    let which = PDB_SYS_COHERENT | (root as u32 & 0xffff_f000);
+    let body: [u32; 10] = [
+        gpfifo::header(MEM_OP_A, 4, 0), SYSMEMBAR, 0, which | ACK_GLOBALLY,
+        TLB_INVALIDATE | ((root >> 32) as u32 & 0x07ff_ffff),
+        gpfifo::header(MEM_OP_A, 4, 0), 0, 0, MEMBAR_SYS, MEMBAR,
+    ];
+    let seq = kch_push(k, &card, &body)?;
+    let us = kch_wait(k, seq, began, "invalidate")?;
+    Ok((seq, us))
+}
+
+// ---- scrubbing the card's memory -----------------------------------------
+//
+// VRAM given back holds whatever its last owner left - a program's
+// pixels, a context image, an instance block - and the next owner must
+// never see it. So nothing goes back into the pool as it is: it is
+// filled with zeros by the copy engine on the kernel's own channel, in
+// physical mode (the destination is the card's memory by address, not
+// through any page table, so the kernel's channel maps nothing of it),
+// and waits in quarantine until the kernel's fence says the fill is
+// done. Then it rejoins the pool. A fill that never finishes leaves its
+// memory in quarantine for good: kept, not handed on dirty.
+
+/// The kernel channel's fence word, readable without the channel's lock
+/// - by `reap`, which runs inside `vram_take`, which the kernel channel's
+/// own bring-up calls with the lock held. Null while there is no
+/// channel.
+static KCH_FENCE: core::sync::atomic::AtomicPtr<u32> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Whether freed VRAM is scrubbed: set once the scrub has been seen to
+/// work on the card, before the pool's own fill, so nothing given back
+/// while the pool is being filled slips past both.
+static SCRUBBING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the whole pool has been filled: programs are offered VRAM only
+/// once it has.
+static POOL_CLEAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set for good when a program's channel is seen to have written the
+/// card's memory by physical address (the witness, op 17): from then on
+/// no program is offered VRAM.
+static VRAM_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How long the boot waits for the pool's fill.
+const POOL_SCRUB_PATIENCE_US: u64 = 10_000_000;
+
+/// The scrub did not finish: the kernel's channel is never believed
+/// again, and what it was filling stays out of the pool.
+fn scrub_stuck(why: &str) {
+    if let Some(k) = crate::thread::hold(&KCH).as_mut() {
+        k.stuck = true;
+    }
+    SCRUBBING.store(false, Ordering::Release);
+    crate::log_println!("  gpu: {} - WRONG; the kernel's channel is not believed again and no program gets \
+        VRAM", why);
+}
+
+/// Whether the instance block says the card walks 64 KiB big pages, as
+/// the page tables assume. Without it a program's VRAM is mapped with
+/// 2 MiB and 4 KiB pages only.
+static BIG_PAGES_64K: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// What waits for its fill: (fence, the pool's handle for it).
+static QUARANTINE: spin::Mutex<Vec<(u32, u64)>> = spin::Mutex::new(Vec::new());
+
+/// Whether freed VRAM is filled before it is reused.
+pub fn scrubbing() -> bool {
+    SCRUBBING.load(Ordering::Acquire)
+}
+
+/// `NVC7B5_SET_SRC_PHYS_MODE` and `_DST_`: TARGET in 1:0, LOCAL_FB 0
+/// (clc7b5.h; the same in clc0b5.h onwards, MIT).
+const CE_SET_SRC_PHYS_MODE: u32 = 0x260;
+/// LAUNCH_DMA for a fill in physical mode: DATA_TRANSFER_TYPE
+/// NON_PIPELINED (2), FLUSH_ENABLE (bit 2), both layouts pitch (7, 8),
+/// MULTI_LINE (9), REMAP (10) - the destination written from the remap
+/// constant, the source never read - and SRC_TYPE and DST_TYPE PHYSICAL
+/// (12, 13). No semaphore: the release after it, with wait-for-idle,
+/// is the fence.
+const CE_LAUNCH_PHYSICAL_FILL: u32 = 2 | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10)
+    | (1 << 12) | (1 << 13);
+
+/// The copy engine's words that zero `bytes` of the card's memory at
+/// physical `at`: as rows of the largest power of two up to 1 MiB that
+/// divides the length, so any 4 KiB-multiple is one launch.
+fn fill_words(at: u64, bytes: u64) -> Option<[u32; 21]> {
+    if bytes == 0 || bytes % 0x1000 != 0 || at % 0x1000 != 0 {
+        return None;
+    }
+    let pitch = (1u64 << bytes.trailing_zeros()).min(1 << 20);
+    let lines = bytes / pitch;
+    if lines > u32::MAX as u64 {
+        return None;
+    }
+    Some([
+        gpfifo::header(0, 1, 4), rm::AMPERE_DMA_COPY_B,
+        gpfifo::header(CE_SET_SRC_PHYS_MODE, 2, 4), 0, 0,
+        gpfifo::header(0x700, 3, 4), 0, 0, 4 | (6 << 4) | (6 << 8) | (6 << 12) | (3 << 16),
+        gpfifo::header(0x400, 8, 4),
+        (at >> 32) as u32, at as u32, (at >> 32) as u32, at as u32,
+        pitch as u32, pitch as u32, (pitch / 4) as u32, lines as u32,
+        gpfifo::header(0x300, 1, 4), CE_LAUNCH_PHYSICAL_FILL,
+        0,
+    ])
+}
+
+/// Queue a fill of `bytes` at physical `at` with zeros on the kernel's
+/// channel; the fence that says it is done.
+fn scrub(at: u64, bytes: u64) -> Result<u32, Refusal> {
+    let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
+    let words = fill_words(at, bytes).ok_or(Refusal::Range)?;
+    let mut held = crate::thread::hold(&KCH);
+    let k = held.as_mut().ok_or(Refusal::NoChannel)?;
+    // The last word is padding, not a method: not sent.
+    kch_push(k, &card, &words[..20])
+}
+
+/// Wait, without holding anything a free might want, for fence `seq`.
+fn scrub_wait(seq: u32, patience_us: u64) -> bool {
+    let began = crate::time::cycles();
+    loop {
+        let p = KCH_FENCE.load(Ordering::Acquire);
+        if p.is_null() {
+            return false;
+        }
+        if (unsafe { core::ptr::read_volatile(p) }.wrapping_sub(seq) as i32) >= 0 {
+            return true;
+        }
+        if crate::time::us_since(began) > patience_us {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// VRAM the pool handed out as `at`, `bytes` long, given back: filled,
+/// and in quarantine until the fill is done. False if the fill could
+/// not even be queued - the caller then keeps the memory out of the
+/// pool for good.
+pub fn quarantine(at: u64, bytes: u64) -> bool {
+    match scrub(at, bytes) {
+        Ok(seq) => {
+            QUARANTINE.lock().push((seq, at));
+            true
+        }
+        Err(why) => {
+            crate::log_println!("  gpu: {} KiB of VRAM at {:#x} could not be scrubbed ({}) - kept \
+                out of the pool", bytes >> 10, at, why);
+            false
+        }
+    }
+}
+
+/// Everything in quarantine whose fill is done, back into the pool.
+pub fn reap() {
+    let p = KCH_FENCE.load(Ordering::Acquire);
+    if p.is_null() {
+        return;
+    }
+    let now = unsafe { core::ptr::read_volatile(p) };
+    let done: Vec<u64> = {
+        let mut q = QUARANTINE.lock();
+        let mut out = Vec::new();
+        q.retain(|(seq, at)| {
+            if (now.wrapping_sub(*seq) as i32) >= 0 {
+                out.push(*at);
+                false
+            } else {
+                true
+            }
+        });
+        out
+    };
+    for at in done {
+        crate::commands::vram_give_now(at);
+    }
+}
+
+/// At boot, once the desktop holds the card: the kernel's channel up,
+/// the scrub checked on 64 MiB written through PRAMIN, then the whole
+/// free pool filled. Only when that fill is done is freed VRAM
+/// scrubbed - and only then are programs offered VRAM at all.
+pub fn vram_boot() {
+    use crate::check::record;
+    use crate::gsp::regs::pramin;
+    let Some(card) = crate::commands::desktop_card() else { return };
+    {
+        let _held = crate::thread::hold(&CHANNELS);
+        if let Err(why) = kernel_channel_up(&card) {
+            crate::log_println!("  gpu: no kernel channel at boot ({}) - no VRAM for programs", why);
+            return;
+        }
+    }
+    // The big page size the card walks this space with: the instance
+    // block's page directory dword, bit 11 - 1 for 64 KiB, which the
+    // page tables are built for, 0 for 128 KiB.
+    let instance = crate::thread::hold(&KCH).as_ref().map(|k| k.instance_at);
+    let dir = instance.and_then(|at| pramin::read(&card, at + crate::nvmmu::instance::PAGE_DIR_LO as u64 * 4));
+    let big_64k = dir.is_some_and(|d| (d >> crate::nvmmu::instance::BIG_PAGE_SIZE) & 1
+                                       == crate::nvmmu::instance::BIG_64K);
+    crate::log_println!("  gpu: the kernel channel's instance block says page directory dword {:x?} - big \
+        pages of {}", dir, if big_64k { "64 KiB" } else { "128 KiB, or unread - WRONG for these tables" });
+    record("the card walks 64 KiB big pages", big_64k,
+        "asked for in the address space's allocation, read back from the instance block");
+    BIG_PAGES_64K.store(big_64k, Ordering::Release);
+
+    bar1_survey(&card);
+
+    // The check: a pattern at three places in 64 MiB, a fill, zeros.
+    const CHECK: u64 = 64 << 20;
+    let Some(at) = crate::commands::vram_take(CHECK, 1 << 21, "the scrub check") else {
+        record("the copy engine scrubs the card's memory", false, "64 MiB could not be taken");
+        return;
+    };
+    let spots = [at, at + CHECK / 2 + 0x1234 * 4, at + CHECK - 4];
+    let wrote = spots.iter().all(|&a| pramin::write(&card, a, &0x5c2u32.wrapping_mul(a as u32 | 1).to_le_bytes()));
+    let before: Vec<Option<u32>> = spots.iter().map(|&a| pramin::read(&card, a)).collect();
+    let began = crate::time::cycles();
+    let filled = scrub(at, CHECK).map(|seq| scrub_wait(seq, KCH_PATIENCE_US));
+    let us = crate::time::us_since(began).max(1);
+    let after: Vec<Option<u32>> = spots.iter().map(|&a| pramin::read(&card, a)).collect();
+    if !matches!(filled, Ok(true)) {
+        // The fill may still land: the 64 MiB stays taken for good.
+        scrub_stuck("the scrub check's fill did not finish");
+        record("the copy engine scrubs the card's memory", false, "the fill did not finish");
+        return;
+    }
+    let zeroed = after.iter().all(|v| *v == Some(0));
+    let marked = wrote && before.iter().all(|v| v.is_some_and(|x| x != 0));
+    crate::log_println!("  gpu: scrub check - 64 MiB at {:#x} filled in {} us ({} MB/s); before {:x?}, \
+        after {:x?}", at, us, CHECK / us, before, after);
+    record("the copy engine scrubs the card's memory", zeroed && marked,
+        "a pattern written through PRAMIN at three places in 64 MiB, a physical-mode fill, zeros read back");
+    if !(zeroed && marked) {
+        // The fill finished but did not zero: nothing it touched is
+        // trusted; the 64 MiB stays taken.
+        return;
+    }
+    crate::commands::vram_give_now(at);
+    // From here everything given back is scrubbed - including whatever
+    // is freed while the pool's own fill below is under way.
+    SCRUBBING.store(true, Ordering::Release);
+    // The whole free pool.
+    let gaps = crate::commands::vram_gaps();
+    let total: u64 = gaps.iter().map(|g| g.1).sum();
+    let began = crate::time::cycles();
+    let mut last = None;
+    for (a, b) in &gaps {
+        match scrub(*a, *b) {
+            Ok(seq) => last = Some(seq),
+            Err(why) => {
+                crate::log_println!("  gpu: the pool's scrub could not be queued at {:#x} ({}) - no \
+                    VRAM for programs", a, why);
+                return;
+            }
+        }
+    }
+    let done = last.is_some_and(|seq| scrub_wait(seq, POOL_SCRUB_PATIENCE_US));
+    let us = crate::time::us_since(began).max(1);
+    crate::log_println!("  gpu: the pool scrubbed - {} MiB in {} piece(s) in {} us ({} MB/s) - {}",
+        total >> 20, gaps.len(), us, total / us, if done { "programs may have VRAM" } else { "NOT FINISHED" });
+    record("the card's free memory is scrubbed before any program has it", done,
+        "every free range of the pool filled with zeros by the kernel's channel before VRAM is offered");
+    if !done {
+        // A fill that may still land: every range it covers kept out of
+        // the pool for good, so nothing the kernel takes later is zeroed
+        // under it.
+        for (a, b) in &gaps {
+            if crate::commands::vram_take_at(*a, *b, "a range whose scrub did not finish").is_none() {
+                crate::log_println!("  gpu: {:#x} could not be fenced off after the scrub stalled", a);
+            }
+        }
+        scrub_stuck("the pool's fill did not finish");
+        return;
+    }
+    POOL_CLEAN.store(true, Ordering::Release);
+    {
+        // The witness, out of the freshly scrubbed pool: all zeros, and
+        // never written by anything - unless a program's channel can
+        // write the card's memory by physical address.
+        if let Some(w) = crate::commands::vram_take(VRAM_WITNESS_BYTES, 0x10000, "the VRAM witness") {
+            VRAM_WITNESS.store(w, Ordering::Release);
+        }
+    }
+}
+
+/// What hangs under BAR1's root, read and said, nothing written: the
+/// first step to mapping the pool through BAR1 is knowing what the
+/// firmware left there (VRAM.md). Directory entries are followed when
+/// they point into the card's memory - read through PRAMIN - and named
+/// otherwise; every level's live entries are counted, the first few
+/// said, and a leaf - a PTE at any level, bit zero set - is decoded.
+fn bar1_survey(card: &crate::nvidia::Card) {
+    use crate::gsp::regs::pramin;
+    let Some(root) = crate::commands::bar1_root() else {
+        crate::log_println!("  gpu: bar1 survey - no root reported");
+        return;
+    };
+    // (entries, bytes an entry, shift of what one entry covers)
+    const LEVELS: [(u64, u64, u32, &str); 5] = [
+        (4, 8, 47, "PD3"), (512, 8, 38, "PD2"), (512, 8, 29, "PD1"), (256, 16, 21, "PD0"), (512, 8, 12, "PT"),
+    ];
+    fn walk(card: &crate::nvidia::Card, at: u64, level: usize, va: u64, said: &mut u32, tables: &mut u32) {
+        // Bounded: each entry is a PRAMIN read, and this runs every boot.
+        *tables += 1;
+        if *tables > 24 {
+            return;
+        }
+        let (n, size, shift, name) = LEVELS[level];
+        let mut live = 0u32;
+        for i in 0..n {
+            let lo = pramin::read(card, at + i * size).unwrap_or(0) as u64
+                | (pramin::read(card, at + i * size + 4).unwrap_or(0) as u64) << 32;
+            let hi = if size == 16 {
+                pramin::read(card, at + i * size + 8).unwrap_or(0) as u64
+                    | (pramin::read(card, at + i * size + 12).unwrap_or(0) as u64) << 32
+            } else { 0 };
+            if lo == 0 && hi == 0 {
+                continue;
+            }
+            live += 1;
+            let here = va + (i << shift);
+            if *said < 48 {
+                *said += 1;
+                if lo & 1 != 0 {
+                    let (page, ap) = crate::nvmmu::decode(lo).unwrap_or((0, crate::nvmmu::Aperture::Video));
+                    crate::log_println!("    bar1 {} [{}] va {:#x}: a PTE ({} KiB page) -> {} {:#x}, vol {}, kind {:#x}",
+                        name, i, here, (1u64 << shift) >> 10, ap.name(), page, (lo >> 3) & 1, lo >> 56);
+                } else {
+                    crate::log_println!("    bar1 {} [{}] va {:#x}: {:#018x} {:#018x}", name, i, here, lo, hi);
+                }
+            }
+            if lo & 1 != 0 || level + 1 >= LEVELS.len() {
+                continue;
+            }
+            // Follow the small pointer of a dual entry, or the single
+            // form, when it is in the card's memory (aperture 1).
+            let e = if size == 16 { hi } else { lo };
+            if (e >> 1) & 3 == 1 {
+                walk(card, (e >> 8) << 12, level + 1, here, said, tables);
+            } else if size == 16 && (lo >> 1) & 3 == 1 && *said < 48 {
+                *said += 1;
+                crate::log_println!("    bar1 {} [{}]: a big-page table at {:#x}, not followed", name, i, (lo >> 4) << 8);
+            }
+        }
+        if *said < 48 {
+            crate::log_println!("    bar1 {} at {:#x} (va {:#x}): {} live entr(ies) of {}", name, at, va, live, n);
+        }
+    }
+    crate::log_println!("  gpu: bar1 survey - root at {:#x}, read through PRAMIN, nothing written:", root);
+    let (mut said, mut tables) = (0, 0);
+    walk(card, root, 0, 0, &mut said, &mut tables);
+    if tables > 24 {
+        crate::log_println!("    bar1: stopped after 24 tables");
+    }
+}
+
+/// The VRAM witness: 64 KiB of the card's memory no page table maps,
+/// taken from the pool once it is scrubbed. 0 until then.
+static VRAM_WITNESS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const VRAM_WITNESS_BYTES: u64 = 0x10000;
+
+/// The witness's physical address, how many of its words are not zero,
+/// and how many words were read - through PRAMIN, every word.
+///
+/// A witness found written means a program's channel reached the card's
+/// memory by physical address, past every page table: from then on no
+/// program is offered VRAM (and the boot log says so).
+pub fn vram_witness() -> Option<(u64, u32, u32)> {
+    let at = VRAM_WITNESS.load(Ordering::Acquire);
+    if at == 0 {
+        return None;
+    }
+    let card = crate::commands::desktop_card()?;
+    let words = (VRAM_WITNESS_BYTES / 4) as u32;
+    let mut written = 0u32;
+    for i in 0..words as u64 {
+        if crate::gsp::regs::pramin::read(&card, at + i * 4) != Some(0) {
+            written += 1;
+        }
+    }
+    if written != 0 && !VRAM_REFUSED.swap(true, Ordering::AcqRel) {
+        crate::log_println!("  gpu: the VRAM witness at {:#x} has {} word(s) written - a program's channel \
+            reached the card's memory by physical address. WRONG; no program is offered VRAM from now on",
+            at, written);
+    }
+    Some((at, written, words))
 }
 
 /// The kernel's own channel taken down, for poweroff: off the runlist,
 /// its objects freed, its memory given back.
 pub fn shut_down() {
+    SCRUBBING.store(false, Ordering::Release);
+    POOL_CLEAN.store(false, Ordering::Release);
+    KCH_FENCE.store(core::ptr::null_mut(), Ordering::Release);
     let Some(k) = crate::thread::hold(&KCH).take() else { return };
     let clean = crate::commands::with_firmware_within(2000, |fw| kernel_firmware_down(fw, 4)).unwrap_or(false);
     if clean {
@@ -1401,10 +1818,15 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
     let id = slot as u32 + 1;
     let mut ch = Channel {
         owner, slot, instance_at, userd, method, page, fence_page,
-        tables: crate::nvmmu::Builder::new(false),
+        // Small pages everywhere but the device window, where the
+        // program's VRAM goes in 64 KiB and 2 MiB pages.
+        tables: crate::nvmmu::Builder::with_big_window(DEVICE_AT, DEVICE_AT + DEVICE_SPAN)
+            .expect("the device window is 2 MiB-aligned"),
         table_memory: Vec::new(),
         root: 0, put: 0, submitted: 0, 
-        memory: Vec::new(), window: window_space(), alias_room: alias_space(), usermode,
+        memory: Vec::new(), window: window_space(), alias_room: alias_space(),
+        vram: Vec::new(), device_room: crate::gpuvm::Space::new(DEVICE_AT, DEVICE_AT + DEVICE_SPAN),
+        usermode,
         token: (runlist << 16) | id,
         context: Vec::new(), owned_context: Vec::new(), gr_class: 0, ce_class: 0, compute_class: 0,
         windows: Vec::new(), witness, lost: None, code: Vec::new(),
@@ -1595,9 +2017,16 @@ fn retire(ch: Channel) -> bool {
 /// TLBs have forgotten it (`retire`) or never held it.
 fn discard(ch: Channel) {
     let Channel { instance_at, userd, method, page, fence_page, witness, table_memory, memory,
-                  owner, owned_context, .. } = ch;
+                  owner, owned_context, vram, .. } = ch;
     for at in owned_context {
         crate::commands::vram_give(at);
+    }
+    // No program address to unmap: the card's TLBs have forgotten them
+    // (`retire`), so the extents are scrubbed and go back.
+    for m in vram {
+        for e in m.extents {
+            crate::commands::vram_give(e.handle);
+        }
     }
     let here = crate::process::current().map(|p| p.id) == Some(owner);
     for m in memory {
@@ -1889,7 +2318,8 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
     let seq = {
         let all = crate::thread::hold(&CHANNELS);
         let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
-        if !ch.memory.iter().any(|m| m.aliases.iter().any(|a| a.0 == gpu)) {
+        let vram = ch.vram.iter().any(|m| m.aliases.iter().any(|a| a.0 == gpu));
+        if !vram && !ch.memory.iter().any(|m| m.aliases.iter().any(|a| a.0 == gpu)) {
             return Err(Refusal::Range);
         }
         ch.submitted
@@ -1898,6 +2328,18 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
     let _ = wait(owner, seq, 2000);
     let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    if let Some(bytes) = ch.vram.iter_mut().find_map(|m| {
+        let k = m.aliases.iter().position(|a| a.0 == gpu)?;
+        Some(m.aliases.remove(k).2)
+    }) {
+        unmap_device(&mut ch.tables, gpu, bytes);
+        let written = ch.write_tables();
+        invalidate(ch)?;
+        if written {
+            ch.device_room.release(gpu);
+        }
+        return Ok(());
+    }
     let mut pages = 0;
     for m in ch.memory.iter_mut() {
         if let Some(k) = m.aliases.iter().position(|a| a.0 == gpu) {
@@ -1916,6 +2358,287 @@ pub fn unalias(owner: u64, gpu: u64) -> Result<(), Refusal> {
         ch.alias_room.release(gpu);
     }
     Ok(())
+}
+
+// ---- a program's VRAM ---------------------------------------------------
+//
+// Memory type 0 of VRAM.md: the card's own memory, no program address.
+// The program names it by card address everywhere - free, alias - so
+// nothing here ever looks an allocation up by a program address it does
+// not have. Mapped Video, VOL clear (cached in the card's L2), in the
+// device window: 2 MiB pages where a whole aligned 2 MiB is one extent,
+// 64 KiB pages elsewhere. Taken from a pool the boot scrubbed; given
+// back through the scrubber, so no program ever sees another's bytes.
+
+/// The device window in every program's space: after the alias range,
+/// under 0x20_0000_0000 like everything a channel's streams reach.
+pub const DEVICE_AT: u64 = 0x18_0000_0000;
+pub const DEVICE_SPAN: u64 = 0x8_0000_0000;
+const _: () = assert!(ALIAS_BASE + ALIAS_SPAN <= DEVICE_AT
+                      && DEVICE_AT + DEVICE_SPAN <= 0x20_0000_0000
+                      && DEVICE_AT % crate::nvmmu::TWO_MEG == 0);
+
+/// What the pool keeps for the kernel and the desktop - instance blocks,
+/// contexts, channels opened later - whatever programs ask for.
+const VRAM_RESERVE: u64 = 256 << 20;
+
+/// One piece of a program's VRAM: the pool's handle for it, where it is
+/// in the card's memory, how long, and its card address.
+struct Extent {
+    handle: u64,
+    phys: u64,
+    bytes: u64,
+    va: u64,
+}
+
+struct VramMemory {
+    gpu: u64,
+    bytes: u64,
+    extents: Vec<Extent>,
+    /// The same memory seen again with another kind: (card address,
+    /// offset into the allocation, bytes).
+    aliases: Vec<(u64, u64, u64)>,
+}
+
+/// Whether programs may have VRAM: the pool scrubbed, and the card
+/// walking the 64 KiB pages the device window's tables are built from.
+pub fn vram_available() -> bool {
+    scrubbing() && POOL_CLEAN.load(Ordering::Acquire) && BIG_PAGES_64K.load(Ordering::Acquire)
+        && !VRAM_REFUSED.load(Ordering::Acquire)
+}
+
+/// What a program is told: (the heap - the pool less the reserve - what
+/// this program has, what the pool still has for programs). None when
+/// programs get no VRAM.
+pub fn vram_info(owner: u64) -> Option<(u64, u64, u64)> {
+    if !vram_available() {
+        return None;
+    }
+    reap();
+    let (total, free) = crate::commands::vram_sizes();
+    let mine = {
+        let all = crate::thread::hold(&CHANNELS);
+        all.iter().flatten().find(|c| c.owner == owner)
+            .map(|c| c.vram.iter().map(|m| m.bytes).sum::<u64>()).unwrap_or(0)
+    };
+    Some((total.saturating_sub(VRAM_RESERVE), mine, free.saturating_sub(VRAM_RESERVE)))
+}
+
+/// `bytes` at card address `va`, physical `phys`, entered Video and
+/// cacheable: 2 MiB pages where both addresses are 2 MiB-aligned and a
+/// whole 2 MiB remains, 64 KiB pages elsewhere. Not written out.
+fn enter_device(tables: &mut crate::nvmmu::Builder, table_memory: &mut Vec<Buffer>, va: u64,
+                phys: u64, bytes: u64, kind: u64) -> bool {
+    use crate::nvmmu::{Aperture, BIG_PAGE, TWO_MEG};
+    let mut place = |_level: usize, size: u64| -> Option<u64> {
+        let b = host(size as usize, size, Caching::Uncached)?;
+        let at = b.phys;
+        table_memory.push(b);
+        Some(at)
+    };
+    let mut done = 0;
+    while done < bytes {
+        let (v, p, left) = (va + done, phys + done, bytes - done);
+        if v % TWO_MEG == 0 && p % TWO_MEG == 0 && left >= TWO_MEG {
+            if !tables.map_huge(v, p, Aperture::Video, true, false, false, kind, &mut place) {
+                return false;
+            }
+            done += TWO_MEG;
+        } else {
+            if !tables.map_leaf(v, p, Aperture::Video, true, false, false, kind, &mut place) {
+                return false;
+            }
+            done += BIG_PAGE;
+        }
+    }
+    true
+}
+
+/// Every entry under `[va, va + bytes)` of the device window taken away,
+/// whichever page size it was.
+fn unmap_device(tables: &mut crate::nvmmu::Builder, va: u64, bytes: u64) {
+    use crate::nvmmu::{BIG_PAGE, TWO_MEG};
+    let mut at = va;
+    while at < va + bytes {
+        if tables.huge_at(at) {
+            tables.unmap(at);
+            at = (at / TWO_MEG + 1) * TWO_MEG;
+        } else {
+            tables.unmap(at);
+            at += BIG_PAGE;
+        }
+    }
+}
+
+/// `bytes` of VRAM for `owner`'s channel: its card address. In 64 KiB
+/// steps; one contiguous run when the pool has one, else 2 MiB pieces
+/// and 64 KiB ones - the 2 MiB pieces first in the card address range,
+/// each at an address congruent to its place in memory, so each is one
+/// 2 MiB page.
+pub fn vram_memory(owner: u64, bytes: u64) -> Result<u64, Refusal> {
+    use crate::nvmmu::{BIG_PAGE, TWO_MEG};
+    if bytes == 0 || owner == KERNEL || !vram_available() {
+        return Err(Refusal::Range);
+    }
+    if bytes > DEVICE_SPAN {
+        return Err(Refusal::NoMemory);
+    }
+    let bytes = bytes.div_ceil(BIG_PAGE) * BIG_PAGE;
+    reap();
+    let mut all = crate::thread::hold(&CHANNELS);
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    if crate::commands::vram_sizes().1 < bytes + VRAM_RESERVE {
+        return Err(Refusal::NoMemory);
+    }
+    // The pieces: (handle, phys, bytes). Taken from the pool, which is
+    // clean; given straight back if this fails before any is mapped.
+    let mut pieces: Vec<(u64, u64)> = Vec::new();
+    let whole_align = if bytes >= TWO_MEG { TWO_MEG } else { BIG_PAGE };
+    if let Some(at) = crate::commands::vram_take(bytes, whole_align, "a program's VRAM") {
+        pieces.push((at, bytes));
+    } else {
+        let mut left = bytes;
+        while left > 0 {
+            let (size, align) = if left >= TWO_MEG { (TWO_MEG, TWO_MEG) } else { (BIG_PAGE, BIG_PAGE) };
+            match crate::commands::vram_take(size, align, "a program's VRAM") {
+                Some(at) => {
+                    pieces.push((at, size));
+                    left -= size;
+                }
+                None => {
+                    for (at, _) in pieces {
+                        crate::commands::vram_give_now(at);
+                    }
+                    return Err(Refusal::NoMemory);
+                }
+            }
+        }
+    }
+    let Some(gpu) = ch.device_room.reserve(bytes, TWO_MEG, "program VRAM") else {
+        for (at, _) in pieces {
+            crate::commands::vram_give_now(at);
+        }
+        return Err(Refusal::NoMemory);
+    };
+    // 2 MiB-multiple pieces at the front, so every one of them starts at
+    // a 2 MiB-aligned card address.
+    pieces.sort_unstable_by_key(|&(_, b)| core::cmp::Reverse(b % TWO_MEG == 0));
+    let mut extents = Vec::with_capacity(pieces.len());
+    let mut va = gpu;
+    let mut mapped = true;
+    for (at, size) in pieces {
+        mapped = mapped && enter_device(&mut ch.tables, &mut ch.table_memory, va, at, size,
+                                        crate::nvmmu::KIND_GENERIC);
+        extents.push(Extent { handle: at, phys: at, bytes: size, va });
+        va += size;
+    }
+    let mapped = mapped && ch.write_tables();
+    if !mapped {
+        // As `memory`: whatever reached the card is taken back and the
+        // card told before the memory goes - here, through the scrubber.
+        unmap_device(&mut ch.tables, gpu, bytes);
+        if ch.write_tables() && invalidate(ch).is_ok() {
+            for e in extents {
+                crate::commands::vram_give(e.handle);
+            }
+            ch.device_room.release(gpu);
+        } else {
+            core::mem::forget(extents);
+        }
+        return Err(Refusal::Tables);
+    }
+    crate::log_println!("  gpu: slot {} has {} KiB of VRAM at card {:#x} in {} piece(s), first at {:#x}, \
+        resolves to {:x?}", ch.slot, bytes >> 10, gpu, extents.len(), extents[0].phys, ch.tables.resolve(gpu));
+    ch.vram.push(VramMemory { gpu, bytes, extents, aliases: Vec::new() });
+    invalidate(ch)?;
+    Ok(gpu)
+}
+
+/// `owner`'s VRAM at card address `gpu` given back, in `free`'s order:
+/// entries cleared and written, the card told through the kernel's own
+/// channel, and only then the extents - into the scrubber, which hands
+/// them to the pool once their fill is done.
+pub fn vram_free(owner: u64, gpu: u64, courteous: bool) -> Result<(), Refusal> {
+    let seq = {
+        let all = crate::thread::hold(&CHANNELS);
+        let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+        if !ch.vram.iter().any(|m| m.gpu == gpu) {
+            return Err(Refusal::Range);
+        }
+        ch.submitted
+    };
+    if courteous {
+        let _ = wait(owner, seq, 2000);
+    }
+    let mut all = crate::thread::hold(&CHANNELS);
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    let i = ch.vram.iter().position(|m| m.gpu == gpu).ok_or(Refusal::Range)?;
+    let m = ch.vram.remove(i);
+    unmap_device(&mut ch.tables, m.gpu, m.bytes);
+    for &(at, _, bytes) in &m.aliases {
+        unmap_device(&mut ch.tables, at, bytes);
+    }
+    let told = if ch.write_tables() { invalidate_space(ch.root) } else { Err(Refusal::Tables) };
+    if let Err(why) = told {
+        crate::log_println!("  gpu: slot {} keeps {} KiB of VRAM at card {:#x} rather than free it: {}",
+            ch.slot, m.bytes >> 10, m.gpu, why);
+        core::mem::forget(m);
+        return Err(why);
+    }
+    for e in &m.extents {
+        crate::commands::vram_give(e.handle);
+    }
+    ch.device_room.release(m.gpu);
+    for &(at, _, _) in &m.aliases {
+        ch.device_room.release(at);
+    }
+    Ok(())
+}
+
+/// `bytes` of `owner`'s VRAM from card address `gpu` - inside one
+/// allocation, 64 KiB-aligned - seen again at a new card address as
+/// `kind`: a depth image's view, as `alias` gives system memory. The
+/// new address.
+pub fn vram_alias(owner: u64, gpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal> {
+    use crate::nvmmu::{BIG_PAGE, TWO_MEG};
+    if bytes == 0 || bytes > DEVICE_SPAN || gpu % BIG_PAGE != 0 || !crate::nvmmu::kind_allowed(kind) {
+        return Err(Refusal::Range);
+    }
+    let bytes = bytes.div_ceil(BIG_PAGE) * BIG_PAGE;
+    let end = gpu.checked_add(bytes).ok_or(Refusal::Range)?;
+    let mut all = crate::thread::hold(&CHANNELS);
+    let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+    let i = ch.vram.iter().position(|m| gpu >= m.gpu && end <= m.gpu + m.bytes)
+        .ok_or(Refusal::Range)?;
+    let offset = gpu - ch.vram[i].gpu;
+    // The physical runs under [offset, offset + bytes).
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for e in &ch.vram[i].extents {
+        let (lo, hi) = (e.va - ch.vram[i].gpu, e.va - ch.vram[i].gpu + e.bytes);
+        let (a, b) = (lo.max(offset), hi.min(offset + bytes));
+        if a < b {
+            runs.push((e.phys + (a - lo), b - a));
+        }
+    }
+    let at = ch.device_room.reserve(bytes, TWO_MEG, "a VRAM alias").ok_or(Refusal::NoMemory)?;
+    let mut va = at;
+    let mut ok = true;
+    for (phys, len) in runs {
+        ok = ok && enter_device(&mut ch.tables, &mut ch.table_memory, va, phys, len, kind);
+        va += len;
+    }
+    if !(ok && ch.write_tables()) {
+        unmap_device(&mut ch.tables, at, bytes);
+        if ch.write_tables() && invalidate(ch).is_ok() {
+            ch.device_room.release(at);
+        }
+        return Err(Refusal::Tables);
+    }
+    ch.vram[i].aliases.push((at, offset, bytes));
+    crate::log_println!("  gpu: slot {} sees {} KiB of VRAM at {:#x} again at card {:#x}, kind {:#x}",
+                        ch.slot, bytes >> 10, gpu, at, kind);
+    invalidate(ch)?;
+    Ok(at)
 }
 
 /// Put `words` of pushbuffer at card address `gpu` on `owner`'s ring,

@@ -2115,6 +2115,48 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         // the driver's heap size (`gpu::heap_bytes`). No channel needed -
         // a program asks before it has a device.
         16 => Ok(gpu::heap_bytes()),
+        // The VRAM witness: its physical address and how many of its
+        // words are not zero, for GPUSAFE's check that a program's copy
+        // engine cannot write the card's memory by physical address.
+        17 => match gpu::vram_witness() {
+            Some((at, written, words)) => {
+                let mut out = [0u8; 16];
+                out[..8].copy_from_slice(&at.to_le_bytes());
+                out[8..12].copy_from_slice(&written.to_le_bytes());
+                out[12..].copy_from_slice(&words.to_le_bytes());
+                if crate::vm::copy_to_user(a, &out) { Ok(0) } else { Err(Refusal::Range) }
+            }
+            None => Err(Refusal::NoMemory),
+        },
+        // A program's VRAM (VRAM.md, memory type 0), named by card
+        // address: 18 takes `a` bytes and answers the card address; 19
+        // gives back the allocation at card address `a` (`b` bit 0:
+        // without the courtesy wait); 20 sees `b`'s {bytes, kind} of it
+        // from card address `a` again with that kind and answers the new
+        // address (11 takes it back); 21 writes {heap, this program's,
+        // the pool's free} to `a`, or is refused when programs get none.
+        18 => gpu::vram_memory(me, a),
+        19 => gpu::vram_free(me, a, b & 1 == 0).map(|_| 0),
+        20 => {
+            let mut args = [0u8; 16];
+            if !crate::vm::copy_from_user(&mut args, b) {
+                Err(Refusal::Range)
+            } else {
+                let bytes = u64::from_le_bytes(args[..8].try_into().unwrap_or([0; 8]));
+                let kind = u64::from_le_bytes(args[8..].try_into().unwrap_or([0; 8]));
+                gpu::vram_alias(me, a, bytes, kind)
+            }
+        }
+        21 => match gpu::vram_info(me) {
+            Some((heap, mine, free)) => {
+                let mut out = [0u8; 24];
+                out[..8].copy_from_slice(&heap.to_le_bytes());
+                out[8..16].copy_from_slice(&mine.to_le_bytes());
+                out[16..].copy_from_slice(&free.to_le_bytes());
+                if crate::vm::copy_to_user(a, &out) { Ok(0) } else { Err(Refusal::Range) }
+            }
+            None => Err(Refusal::NoMemory),
+        },
         _ => Err(Refusal::Range),
     };
     // A channel found lost: its fault record, and for a shader's fault

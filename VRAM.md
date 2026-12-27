@@ -1,6 +1,25 @@
 # Programs' memory in the card's own
 
-Status: design, 2026-12-26. Not built.
+Status: 2026-12-27 - types 0 and 2 built (as types 1 and 0, see "As
+built"), not yet run on the card. BAR1 and the DeviceMapped type not
+built: the boot surveys BAR1's tables first.
+
+## As built
+
+- The ABI is new ops, not placement bits on op 1, so nothing written
+  against op 1, 2 or 10 changes: 18 takes VRAM and answers its card
+  address, 19 frees by card address, 20 aliases a VRAM range with a
+  depth kind, 21 answers {heap, this program's, the pool's free} - or
+  is refused when programs get none (the scrub did not run, or the card
+  does not walk 64 KiB big pages). 17 is GPUSAFE's VRAM witness.
+- The driver's types are 0 HOST_VISIBLE|HOST_COHERENT|HOST_CACHED on the
+  system heap and 1 DEVICE_LOCAL on the VRAM heap. Neither's flags are a
+  subset of the other's, so the specification leaves the order free;
+  host-visible first keeps every program that maps type 0 working.
+- Big-page size asked for (0x10000) and read back; the kernel channel
+  is built at boot; the pool scrubbed; quarantine on every give.
+- Pieces: one contiguous run if the pool has one, else 2 MiB pieces and
+  64 KiB ones; the dedicated small-piece blocks below are not built yet.
 
 ## Why
 

@@ -210,6 +210,39 @@ impl Space {
         true
     }
 
+    /// Exactly `[at, at + bytes)`, if it is all free.
+    pub fn reserve_at(&mut self, at: u64, bytes: u64, what: &'static str) -> Option<u64> {
+        let end = at.checked_add(bytes)?;
+        if bytes == 0 || at < self.base || end > self.limit || at % PAGE != 0 || bytes % PAGE != 0 {
+            return None;
+        }
+        let i = self.taken.iter().position(|a| a.gpu >= at).unwrap_or(self.taken.len());
+        let clear_before = i == 0 || self.taken[i - 1].gpu + self.taken[i - 1].bytes <= at;
+        let clear_after = i == self.taken.len() || self.taken[i].gpu >= end;
+        if !(clear_before && clear_after) {
+            return None;
+        }
+        self.taken.insert(i, Area { gpu: at, bytes, placement: Placement::System, pages: Vec::new(), what });
+        Some(at)
+    }
+
+    /// The free ranges between what is reserved, (start, bytes), in
+    /// address order.
+    pub fn gaps(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut at = self.base;
+        for a in self.taken.iter() {
+            if a.gpu > at {
+                out.push((at, a.gpu - at));
+            }
+            at = at.max(a.gpu + a.bytes);
+        }
+        if self.limit > at {
+            out.push((at, self.limit - at));
+        }
+        out
+    }
+
     /// Release a range.
     ///
     /// # What this does not do
