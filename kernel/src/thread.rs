@@ -744,6 +744,36 @@ pub fn has_list(cpu: usize) -> bool {
     cpu < crate::percpu::MAX_CPUS && !unsafe { (*(&raw const THREADS))[cpu] }.is_null()
 }
 
+/// The core holding the fewest live program threads (threads with a
+/// process attached), the lowest-numbered on a tie: where a program's
+/// new thread goes when it named no core. Read without locks, as
+/// `threads_of` reads - a snapshot, which is all a placement needs.
+///
+/// Every thread a program made used to go on its creator's core, and
+/// nothing migrates: HDRPTest's 37 threads - Unity's main, render and
+/// job threads, DXVK's - shared core 0 while fifteen cores idled, and
+/// its main thread spent 94% of its time ready with no core
+/// (2026-12-27).
+pub fn quietest_core() -> usize {
+    use core::sync::atomic::Ordering;
+    let mut best = (usize::MAX, crate::percpu::core_index());
+    for cpu in 0..crate::percpu::MAX_CPUS {
+        let at = unsafe { (*(&raw const THREADS))[cpu] };
+        if at.is_null() {
+            continue;
+        }
+        let t = unsafe { &*at };
+        let used = t.used.load(Ordering::Acquire).min(PER_CORE);
+        let n = t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| {
+            !th.done.load(Ordering::Acquire) && !unsafe { core::ptr::read_volatile(&raw const th.process) }.is_null()
+        })).count();
+        if n < best.0 {
+            best = (n, cpu);
+        }
+    }
+    best.1
+}
+
 /// How many cores have a list, and so could be given a thread.
 pub fn cores_ready() -> usize {
     (0..crate::percpu::MAX_CPUS)

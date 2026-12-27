@@ -3024,12 +3024,13 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
     }));
 
     // On the core the program asked for, if it asked and that core can
-    // take a thread; on this one otherwise, beside the rest of the
-    // process. A thread lives where it starts - nothing migrates - so
-    // the asking is all the say a program has.
+    // take a thread; otherwise on the core with the fewest program
+    // threads. A thread lives where it starts - nothing migrates - so
+    // where it starts is where its share of the machine is decided:
+    // beside its creator, a game's every thread shared one core.
     let cpu = match core {
         Some(cpu) if cpu < crate::percpu::MAX_CPUS && crate::thread::has_list(cpu) => cpu,
-        _ => crate::percpu::core_index(),
+        _ => crate::thread::quietest_core(),
     };
     let which = crate::thread::spawn_held_on(
         cpu,
