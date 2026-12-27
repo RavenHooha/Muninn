@@ -35,6 +35,10 @@ const AUTORUN_LIMIT: u64 = 120;
 /// line up to the last half minute.
 const SAVE_EVERY_MS: u64 = 30_000;
 
+/// How long a program runs before its processor profile is taken
+/// (cpuprof.rs): past a game's loading, into its steady frames.
+const PROFILE_AT_MS: u64 = 45_000;
+
 /// What a command is given and what it may use.
 pub struct Ctx<'a> {
     pub mapper: &'a mut x86_64::structures::paging::OffsetPageTable<'static>,
@@ -493,12 +497,15 @@ fn start_and_watch(name: &str, line: &str, seconds: u64) {
 fn watch(name: &str, thread: crate::thread::Handle, seconds: u64) -> Option<u64> {
     let began = crate::time::cycles();
     let mut next_save = SAVE_EVERY_MS;
+    let mut profile: Option<crate::cpuprof::Profile> = None;
+    let mut profiled = false;
     loop {
         if crate::thread::finished(thread) {
             return Some(crate::thread::status(thread));
         }
+        let step = if profile.is_some() { crate::cpuprof::EVERY_MS } else { 50 };
         crate::thread::arm(crate::thread::Wait::Until(
-            crate::time::cycles() + crate::time::ms(50)));
+            crate::time::cycles() + crate::time::ms(step)));
         crate::thread::sleep();
         crate::thread::disarm();
         // A picture of the screen a present copied, written here and not
@@ -507,6 +514,17 @@ fn watch(name: &str, thread: crate::thread::Handle, seconds: u64) -> Option<u64>
         let ran = crate::time::ms_since(began);
         if ran >= seconds * 1000 {
             break;
+        }
+        // Once, a program that runs this long: where its processor time
+        // goes, thread by thread.
+        if !profiled && ran >= PROFILE_AT_MS {
+            let pr = profile.get_or_insert_with(crate::cpuprof::Profile::new);
+            crate::process::with_running(thread, |p| pr.sample(p));
+            if pr.taken() >= crate::cpuprof::SAMPLES {
+                crate::process::with_running(thread, |p| pr.report(p));
+                profile = None;
+                profiled = true;
+            }
         }
         if ran >= next_save {
             next_save += SAVE_EVERY_MS;
