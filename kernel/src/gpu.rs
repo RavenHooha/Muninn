@@ -1409,7 +1409,16 @@ pub fn vram_boot() {
             VRAM_WITNESS.store(w, Ordering::Release);
         }
     }
-    let built = bar1_build(&card);
+    let mut built = bar1_build(&card);
+    if built.is_err() {
+        // What the card's BAR1 is, said once, and one more try after a
+        // re-bind - for the boot that follows to decide from.
+        bar1_report(&card);
+        if bar1_rebind(&card) {
+            built = bar1_build(&card);
+            crate::log_println!("  gpu: BAR1 after a re-bind: {}", match &built { Ok(_) => "maps the pool", Err(w) => w });
+        }
+    }
     match built {
         Ok(bytes) => {
             BAR1_READY.store(true, Ordering::Release);
@@ -1422,6 +1431,77 @@ pub fn vram_boot() {
         "our BAR1 tables under the firmware's root, the pool at offset = card address in 2 MiB pages; a word \
          written through PRAMIN read through BAR1 and one written through BAR1 read through PRAMIN");
 }
+
+/// `NV_PBUS_BAR1_BLOCK` (0x1704: pointer 27:0 shifted by 12, target
+/// 29:28, mode bit 31 virtual) and `NV_PBUS_BIND_STATUS` (0x1710: BAR1
+/// pending bit 0, outstanding bit 1) - register facts as nouveau's
+/// gf100/gm107 BAR code uses them.
+const PBUS_BAR1_BLOCK: u64 = 0x1704;
+const PBUS_BIND_STATUS: u64 = 0x1710;
+
+/// BAR1's instance block and what it names, the walk at a pool address
+/// and the firmware's own mapping at BAR1 offset 0 read both ways.
+fn bar1_report(card: &crate::nvidia::Card) {
+    use crate::gsp::regs::pramin;
+    let block = card.read(PBUS_BAR1_BLOCK);
+    let inst = ((block & 0x0fff_ffff) as u64) << 12;
+    crate::log_println!("  gpu: BAR1 block {:#010x}: instance block at {:#x}, target {}, mode {}", block, inst,
+        (block >> 28) & 3, if block >> 31 != 0 { "virtual" } else { "physical" });
+    if (block >> 28) & 3 == 0 {
+        let w: Vec<Option<u32>> = (128..132).map(|d| pramin::read(card, inst + d * 4)).collect();
+        crate::log_println!("    page directory {:x?} {:x?}, address limit {:x?} {:x?} (dwords 128-131)", w[0], w[1], w[2], w[3]);
+    }
+    let rd64 = |at: u64| -> Option<u64> {
+        Some(pramin::read(card, at)? as u64 | (pramin::read(card, at + 4)? as u64) << 32)
+    };
+    if let Some(root) = crate::commands::bar1_root() {
+        let follow = |e: u64| -> Option<u64> { (e & 1 == 0 && (e >> 1) & 3 == 1).then_some(((e >> 8) & 0x1ff_ffff) << 12) };
+        let pd2 = rd64(root).and_then(follow);
+        let pd1 = pd2.and_then(rd64).and_then(follow);
+        let pd0 = pd1.and_then(rd64).and_then(follow);
+        let at = 0x1920000u64;
+        let e = pd0.and_then(|t| Some((rd64(t + ((at >> 21) & 0xff) * 16)?, rd64(t + ((at >> 21) & 0xff) * 16 + 8)?)));
+        crate::log_println!("    walk: PD2 {:x?} PD1 {:x?} PD0 {:x?}; PD0 entry for {:#x}: {:x?}", pd2, pd1, pd0, at, e);
+        // The firmware's own: PD0[0]'s big-page table, its first entry.
+        if let Some(t) = pd0 {
+            if let Some(big) = rd64(t).filter(|e| (e >> 1) & 3 == 1).map(|e| (e >> 4) << 8) {
+                let first = rd64(big);
+                let page = first.and_then(crate::nvmmu::decode);
+                crate::log_println!("    the firmware's BAR1 0..64 KiB: big entry {:x?} -> {:x?} ({})", first,
+                    page.map(|p| p.0), page.map_or("none", |p| p.1.name()));
+                if let (Some((phys, crate::nvmmu::Aperture::Video)), Some((_, v, _))) = (page, crate::nvidia::bar1()) {
+                    let through_bar1 = unsafe { core::ptr::read_volatile(v as *const u32) };
+                    crate::log_println!("    BAR1 offset 0 reads {:#x}; PRAMIN at {:#x} reads {:x?}", through_bar1, phys,
+                        pramin::read(card, phys));
+                }
+            }
+        }
+    }
+}
+
+/// BAR1's instance block bound again - the same value written back,
+/// then the bind waited for - as a bind is what flushes BAR1's
+/// translations. True when it finished.
+fn bar1_rebind(card: &crate::nvidia::Card) -> bool {
+    let block = card.read(PBUS_BAR1_BLOCK);
+    if block >> 31 == 0 || block == 0xffff_ffff || block & 0xfff0_0000 == 0xbad0_0000 {
+        return false;
+    }
+    card.write(PBUS_BAR1_BLOCK, block);
+    let began = crate::time::cycles();
+    while crate::time::ms_since(began) < 100 {
+        if card.read(PBUS_BIND_STATUS) & 3 == 0 {
+            crate::log_println!("  gpu: BAR1 re-bound ({:#010x}) in {} us", block, crate::time::us_since(began));
+            return true;
+        }
+    }
+    crate::log_println!("  gpu: BAR1 re-bind did not finish in 100 ms (status {:#x})", card.read(PBUS_BIND_STATUS));
+    false
+}
+
+/// The PD0 tables `bar1_build` took from the pool: the kernel's for
+/// good, and the only pool memory a BAR1 directory entry may point at.
+static BAR1_TABLES: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
 
 /// Whether BAR1 maps the pool (`bar1_build` passed): what VRAM a
 /// program's processor writes needs.
@@ -1458,10 +1538,12 @@ fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
     let wr64 = |at: u64, v: u64| -> bool { pramin::write(card, at, &v.to_le_bytes()) };
     // A directory entry's table in the card's memory: not a PTE (bit 0),
     // aperture 1, the video address field alone (bits 32:8) - and never
-    // inside the pool, whose memory programs are given.
+    // inside the pool, whose memory programs are given, unless it is a
+    // table this function took from the pool itself.
+    let ours = crate::thread::hold(&BAR1_TABLES).clone();
     let follow = |e: u64| -> Option<u64> {
         let t = ((e >> 8) & 0x1ff_ffff) << 12;
-        (e & 1 == 0 && (e >> 1) & 3 == 1 && !(lo..hi).contains(&t)).then_some(t)
+        (e & 1 == 0 && (e >> 1) & 3 == 1 && (!(lo..hi).contains(&t) || ours.contains(&t))).then_some(t)
     };
     let pd2 = follow(rd64(root).ok_or("PD3 unreadable")?).ok_or("PD3[0] is not a table in the card's memory")?;
     let pd1 = follow(rd64(pd2).ok_or("PD2 unreadable")?).ok_or("PD2[0] is not a table in the card's memory")?;
@@ -1472,6 +1554,7 @@ fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
             Some(t) => (t, false),
             None if e == 0 => {
                 let t = crate::commands::vram_take(4096, 4096, "a BAR1 table").ok_or("no room for a BAR1 table")?;
+                crate::thread::hold(&BAR1_TABLES).push(t);
                 if !pramin::fill(card, t, 4096, 0) {
                     return Err("a new BAR1 table could not be zeroed");
                 }
