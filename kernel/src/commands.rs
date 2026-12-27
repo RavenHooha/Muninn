@@ -11899,9 +11899,12 @@ mod desc {
         "two texture descriptors share an address");
 }
 
-/// How solid the chrome is, and the text behind it: a constant the
-/// blend unit carries, rather than anything the pixels know. Slight,
-/// because a terminal that is hard to read is a worse terminal.
+/// How solid the chrome is, and a terminal's text behind it: a
+/// constant the blend unit carries, rather than anything the pixels
+/// know. Slight, because a terminal that is hard to read is a worse
+/// terminal. A program's window is drawn solid: its pixels are the
+/// program's picture, and a game with the desktop showing through it
+/// is a wrong picture, not a style.
 const CHROME_ALPHA: f32 = 0.92;
 const CONTENT_ALPHA: f32 = 0.88;
 const PANE_MIN_W: i32 = 320;
@@ -12434,9 +12437,10 @@ fn the_resident_desktop(rig: &mut Rig) {
                     Blend::Alpha, 12,
                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             }
+            let content = if p.session >= 10 { Blend::Off } else { Blend::Constant(CONTENT_ALPHA) };
             push.extend_from_slice(&rig.textured_stream(
                 at + shared_page::PANE_CONTENT, desc,
-                Blend::Constant(CONTENT_ALPHA), 6,
+                content, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             // The title text, blended over the strip.
             let label = match p.session as usize {
