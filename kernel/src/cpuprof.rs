@@ -3,19 +3,25 @@
 //! The card's profile (the Vulkan driver's profile.rs) said HDRPTest's
 //! frame is 12 ms of card work in 77 ms: the rest is the processor's, and
 //! nothing said whose (2026-12-27). This says it, from outside the
-//! program, the way `hang` says where a stuck one is - and with the same
-//! parts: every thread's glimpse, the system call or interruption its
-//! landing stack holds, and a walk of its stack named against each
-//! image's own unwind tables.
+//! program, from kernel memory alone: every thread's glimpse and the
+//! system call or interruption its landing stack holds.
 //!
 //! A sample, every `EVERY_MS` for `SAMPLES` samples, notes for each
 //! thread what it is doing - running in ring 3, ready for a core, inside
 //! a system call (which), or asleep on a wait (what kind) - and the
-//! first `DEPTH` functions of its stack: where it runs, or who asked for
-//! the call or the wait. A running thread's frame is from its last way
-//! into the kernel, a timer tick ago, which is where it is to within a
-//! tick. Then the log gets each thread's share of a core over the
-//! window and its commonest states with their stacks.
+//! program address of it: where it runs, or where it made the call. A
+//! running thread's address is from its last way into the kernel, a
+//! timer tick ago, which is where it is to within a tick. Then the log
+//! gets each thread's share of a core over the window and its commonest
+//! states and addresses, named by image and offset - for the build
+//! machine to name by function.
+//!
+//! The first version walked each thread's stack, which meant borrowing
+//! the program's address space a hundred times a second while the
+//! program ran. A program thread unmapping memory waits for every core
+//! with that space loaded; HDRPTest froze at the first samples and a core
+//! stopped answering (2026-12-27). Nothing here touches the program's
+//! memory.
 
 use crate::process::Process;
 use crate::thread::{Glimpse, Wait};
@@ -26,11 +32,12 @@ use alloc::vec::Vec;
 pub const SAMPLES: u32 = 500;
 pub const EVERY_MS: u64 = 10;
 
-/// Functions of each stack kept.
-const DEPTH: usize = 4;
+/// Addresses are kept to this granularity: a function's hot loop, not
+/// each instruction of it.
+const GRAIN: u64 = 0x40;
 
 /// States shown for each thread, and threads shown.
-const STATES: usize = 6;
+const STATES: usize = 8;
 const THREADS: usize = 16;
 
 /// What a thread was doing.
@@ -45,7 +52,7 @@ enum State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     state: State,
-    stack: [u64; DEPTH],
+    at: u64,
 }
 
 struct Thread {
@@ -86,18 +93,6 @@ fn wait_name(k: u8) -> &'static str {
     }
 }
 
-/// The function holding `at` - its first byte, by its image's unwind
-/// table - or the address itself where no table says.
-fn function_of(p: &Process, at: u64) -> u64 {
-    if let Some((image, table, base)) = p.image_for(at) {
-        let rva = at.wrapping_sub(base) as u32;
-        if let Some(f) = crate::unwind::function_for(image, table, rva) {
-            return base + f.begin as u64;
-        }
-    }
-    at
-}
-
 impl Profile {
     pub fn new() -> Profile {
         Profile { threads: Vec::new(), began: crate::time::cycles(), taken: 0 }
@@ -109,19 +104,13 @@ impl Profile {
 
     /// One sample of every thread of `p`. Called with `p` running.
     pub fn sample(&mut self, p: &Process) {
-        let glimpses = crate::thread::threads_of(p);
-        let me = p as *const Process as *mut Process;
-        unsafe {
-            crate::user::borrow_space(me, || {
-                for g in &glimpses {
-                    self.note(p, g);
-                }
-            });
+        for g in &crate::thread::threads_of(p) {
+            self.note(g);
         }
         self.taken += 1;
     }
 
-    fn note(&mut self, p: &Process, g: &Glimpse) {
+    fn note(&mut self, g: &Glimpse) {
         let (state, frame) = match crate::syscall::entered(g.landing_top) {
             Some(crate::syscall::Entered::Call { number, frame, .. }) => {
                 let s = match (g.waiting, g.asleep) {
@@ -136,24 +125,8 @@ impl Profile {
             }
             None => (State::Ready, None),
         };
-        let mut stack = [0u64; DEPTH];
-        if let Some(frame) = frame {
-            crate::unwind::walk_images(
-                |at| p.image_for(at),
-                |at| (crate::user::PE_SHIM..crate::user::HEAP).contains(&at),
-                frame,
-                DEPTH - 1,
-                |n, f, _| {
-                    if n < DEPTH {
-                        // Past the first frame an address is a return
-                        // address, named by the call before it.
-                        let at = if n == 0 { f.rip } else { f.rip.wrapping_sub(1) };
-                        stack[n] = function_of(p, at);
-                    }
-                },
-            );
-        }
-        let key = Key { state, stack };
+        let at = frame.map(|f| f.rip & !(GRAIN - 1)).unwrap_or(0);
+        let key = Key { state, at };
         let t = match self.threads.iter_mut().position(|t| t.handle == g.handle) {
             Some(i) => &mut self.threads[i],
             None => {
@@ -179,11 +152,9 @@ impl Profile {
         crate::log_println!("  processor profile of {}: {} samples over {} ms, {} thread(s)",
                             p.name(), self.taken, window / hz_ms, self.threads.len());
         self.threads.sort_unstable_by(|a, b| (b.ran_last - b.ran_first).cmp(&(a.ran_last - a.ran_first)));
-        let me = p as *const Process as *mut Process;
-        let threads = &mut self.threads;
-        unsafe {
-            crate::user::borrow_space(me, || {
-                for t in threads.iter_mut().take(THREADS) {
+        {
+            {
+                for t in self.threads.iter_mut().take(THREADS) {
                     let ran = t.ran_last - t.ran_first;
                     crate::log_println!("  thread {} \"{}\": {} ms on a core ({}%), {} samples",
                                         t.handle, t.name, ran / hz_ms, ran * 100 / window.max(1), t.samples);
@@ -195,13 +166,11 @@ impl Profile {
                             State::Call(c) => alloc::format!("in call {} ({})", c, crate::syscall::call_name(c)),
                             State::Waiting(k) => alloc::format!("waiting for {}", wait_name(k)),
                         };
-                        crate::log_println!("    {:>3}%  {}", n * 100 / t.samples.max(1), what);
-                        for &f in key.stack.iter().take_while(|f| **f != 0) {
-                            crate::log_println!("            {}", p.place(f));
-                        }
+                        let place = if key.at == 0 { String::from("-") } else { p.place(key.at) };
+                        crate::log_println!("    {:>3}%  {}  at {}", n * 100 / t.samples.max(1), what, place);
                     }
                 }
-            });
+            }
         }
     }
 }
