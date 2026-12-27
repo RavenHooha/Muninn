@@ -411,6 +411,40 @@ pub unsafe fn enable_write_combining() {
     }
 }
 
+/// The same attribute table on a core started after the first: every
+/// core must agree on what each PAT index means, or a page that is
+/// write-combining on one core is write-back on another - BAR1's
+/// program views among them, whose stores would then sit in a cache and
+/// land whenever evicted (2026-12-27). This core alone: nothing else is
+/// told, because nothing else has this core's cached state.
+///
+/// # Safety
+/// Once per core, early, before it maps or touches anything by index 4.
+pub unsafe fn write_combining_on_this_core() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    use x86_64::registers::model_specific::Msr;
+    unsafe {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let cr0 = Cr0::read();
+            Cr0::write(cr0 | Cr0Flags::CACHE_DISABLE);
+            core::arch::asm!("wbinvd", options(nostack));
+            let cr4 = Cr4::read();
+            let had_global = cr4.contains(Cr4Flags::PAGE_GLOBAL);
+            if had_global {
+                Cr4::write(cr4 & !Cr4Flags::PAGE_GLOBAL);
+            }
+            crate::tlb::everything_here();
+            Msr::new(IA32_PAT).write(PAT_WITH_WC);
+            crate::tlb::everything_here();
+            core::arch::asm!("wbinvd", options(nostack));
+            if had_global {
+                Cr4::write(cr4);
+            }
+            Cr0::write(cr0);
+        });
+    }
+}
+
 /// Points a mapped range at the write-combining attribute, in place.
 ///
 /// Walks to whichever entry actually maps each page rather than assuming

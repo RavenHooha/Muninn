@@ -7058,6 +7058,11 @@ pub fn vram_take_at(at: u64, bytes: u64, what: &'static str) -> Option<u64> {
     VRAM.lock().as_mut()?.reserve_at(at, bytes, what)
 }
 
+/// The pool's bounds, [base, limit): what BAR1 maps (gpu.rs `bar1_build`).
+pub fn vram_bounds() -> Option<(u64, u64)> {
+    VRAM.lock().as_ref().map(|h| (h.base, h.limit))
+}
+
 /// The pool's size and what of it is free, in bytes.
 pub fn vram_sizes() -> (u64, u64) {
     VRAM.lock().as_ref().map(|h| (h.limit - h.base, h.gaps().iter().map(|g| g.1).sum())).unwrap_or((0, 0))

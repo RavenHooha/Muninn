@@ -202,6 +202,9 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     // and permission to take an interrupt at all.
     crate::apic::enable_on_this_core();
     crate::tlb::enable_on_this_core();
+    // The attribute table the first core set: index 4 write-combining
+    // here too.
+    unsafe { crate::memory::write_combining_on_this_core() };
     // A list of its own, with whatever is executing as its first thread,
     // so this core can switch away from this loop and back to it.
     crate::thread::init();

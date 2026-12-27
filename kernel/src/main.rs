@@ -3903,7 +3903,11 @@ fn a_large_window_maps(
     };
 
     let mut frames = memory::GlobalFrames;
-    let Some(a) = aperture::map(phys, size, aperture::Caching::Uncached,
+    // Write-combining when the window is prefetchable memory (the
+    // graphics card's BAR1 here, which its driver maps write-combining -
+    // one cache type per page); uncached when it may be registers.
+    let caching = if d.bar_prefetchable(n) { aperture::Caching::WriteCombining } else { aperture::Caching::Uncached };
+    let Some(a) = aperture::map(phys, size, caching,
                                 mapper, &mut frames)
     else {
         check::record("a large device window maps", false,

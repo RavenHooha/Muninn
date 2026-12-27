@@ -539,7 +539,10 @@ pub mod regs {
         /// Point the window at a 64 KiB-aligned offset in the card's
         /// memory. Returns where in BAR0 that offset now appears.
         pub fn aim(card: &crate::nvidia::Card, offset: u64) -> Option<u64> {
-            if offset % STRIDE != 0 {
+            // Past bit 39 the base would spill into TARGET (25:24) and aim
+            // the window at system memory, which the readback below,
+            // comparing 23:0, would not notice.
+            if offset % STRIDE != 0 || offset >= 1 << 40 {
                 return None;
             }
             card.write(CONTROL, ((offset >> 16) as u32) | TARGET_VIDEO);

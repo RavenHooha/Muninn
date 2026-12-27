@@ -80,6 +80,8 @@ unsafe extern "system" {
     fn vkAllocateMemory(d: vk::Device, info: *const vk::MemoryAllocateInfo<'_>, cb: Cb,
                         out: *mut vk::DeviceMemory) -> vk::Result;
     fn vkBindBufferMemory(d: vk::Device, b: vk::Buffer, m: vk::DeviceMemory, offset: u64) -> vk::Result;
+    fn vkFreeMemory(d: vk::Device, m: vk::DeviceMemory, cb: Cb);
+    fn vkDestroyBuffer(d: vk::Device, b: vk::Buffer, cb: Cb);
     fn vkMapMemory(d: vk::Device, m: vk::DeviceMemory, offset: u64, size: u64, flags: vk::MemoryMapFlags,
                    out: *mut *mut c_void) -> vk::Result;
     fn vkCreateCommandPool(d: vk::Device, info: *const vk::CommandPoolCreateInfo<'_>, cb: Cb,
@@ -919,6 +921,124 @@ pub extern "win64" fn start() -> ! {
                 say(if refused { b"; mapping it refused, as it must be\n" as &[u8] }
                     else { b"; mapping it was ALLOWED - WRONG\n" });
                 right &= refused;
+            }
+        }
+        // ---- the card's memory the program writes (type 2) -----------
+        // When the driver also offers DEVICE_LOCAL and HOST_VISIBLE
+        // memory beside its own (VRAM.md, BAR1): a pattern written by the
+        // processor through the mapping - 2 MiB and 64 KiB more, both
+        // page sizes - copied out by the card into host memory; then the
+        // card fills its first 256 bytes and the processor reads them
+        // back through the mapping. Both directions, every word.
+        let seen_type = vram_type.and_then(|_| (0..props.memory_type_count).find(|&i| {
+            let f = props.memory_types[i as usize].property_flags;
+            f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
+        }));
+        match seen_type {
+            None => say(b"  vram seen: the driver offers no device-local memory the processor maps - not tried\n"),
+            Some(t) => {
+                const BYTES: u64 = (2 << 20) + (64 << 10);
+                let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+                let mk = |code: u32| -> vk::Buffer {
+                    let mut b = vk::Buffer::null();
+                    check(vkCreateBuffer(device, &vk::BufferCreateInfo { size: BYTES, usage, ..Default::default() },
+                                         null, &mut b), code, b"vkCreateBuffer");
+                    b
+                };
+                let (seen, host_out) = (mk(80), mk(81));
+                let mut req = vk::MemoryRequirements::default();
+                vkGetBufferMemoryRequirements(device, seen, &mut req);
+                let mut smem = vk::DeviceMemory::null();
+                check(vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+                    allocation_size: req.size, memory_type_index: t, ..Default::default() }, null, &mut smem),
+                      82, b"vkAllocateMemory (vram seen)");
+                check(vkBindBufferMemory(device, seen, smem, 0), 83, b"vkBindBufferMemory (vram seen)");
+                let mut sp: *mut c_void = core::ptr::null_mut();
+                check(vkMapMemory(device, smem, 0, BYTES, vk::MemoryMapFlags::empty(), &mut sp), 84,
+                      b"vkMapMemory (vram seen)");
+                let sw = sp as *mut u32;
+                let mut r = vk::MemoryRequirements::default();
+                vkGetBufferMemoryRequirements(device, host_out, &mut r);
+                let om = memory_for(device, &r, 85);
+                check(vkBindBufferMemory(device, host_out, om, 0), 86, b"vkBindBufferMemory");
+                let mut op: *mut c_void = core::ptr::null_mut();
+                check(vkMapMemory(device, om, 0, BYTES, vk::MemoryMapFlags::empty(), &mut op), 87, b"vkMapMemory");
+                let outw = op as *mut u32;
+                let n = (BYTES / 4) as usize;
+                let pattern = |i: usize| (i as u32).wrapping_mul(0x85eb_ca6b) ^ 0xc0de_0000;
+                for i in 0..n {
+                    sw.add(i).write_volatile(pattern(i));
+                    outw.add(i).write_volatile(SENTINEL);
+                }
+                let mut c3 = vk::CommandBuffer::null();
+                check(vkAllocateCommandBuffers(device, &vk::CommandBufferAllocateInfo {
+                    command_pool: pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1,
+                    ..Default::default() }, &mut c3), 88, b"vkAllocateCommandBuffers");
+                check(vkBeginCommandBuffer(c3, &vk::CommandBufferBeginInfo::default()), 89, b"vkBeginCommandBuffer");
+                let whole = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: BYTES };
+                let tb = vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE, ..Default::default() };
+                vkCmdCopyBuffer(c3, seen, host_out, 1, &whole);
+                vkCmdPipelineBarrier(c3, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                                     vk::DependencyFlags::empty(), 1, &tb, 0, core::ptr::null(), 0, core::ptr::null());
+                vkCmdFillBuffer(c3, seen, 0, 256, 0x5566_7788);
+                submit(device, queue, c3);
+                let mut wrong = 0u32;
+                let mut first_wrong = u32::MAX;
+                for i in 0..n {
+                    if outw.add(i).read_volatile() != pattern(i) {
+                        if wrong == 0 { first_wrong = i as u32; }
+                        wrong += 1;
+                    }
+                }
+                let mut back_wrong = 0u32;
+                for i in 0..64 {
+                    if sw.add(i).read_volatile() != 0x5566_7788 { back_wrong += 1; }
+                }
+                for i in [64usize, 1000, n / 2, n - 1] {
+                    if sw.add(i).read_volatile() != pattern(i) { back_wrong += 1; }
+                }
+                say(b"  vram seen: type ");
+                number(t as u64);
+                say(b", 2 MiB + 64 KiB written by the processor and copied out by the card: ");
+                if wrong == 0 {
+                    say(b"every word right");
+                } else {
+                    number(wrong as u64);
+                    say(b" word(s) wrong, the first at word ");
+                    number(first_wrong as u64);
+                    right = false;
+                }
+                say(b"; the card's fill read back by the processor: ");
+                if back_wrong == 0 {
+                    say(b"right\n");
+                } else {
+                    number(back_wrong as u64);
+                    say(b" word(s) WRONG\n");
+                    right = false;
+                }
+                // Given back and taken again: the processor's view must
+                // be gone from the program with the memory, and the range
+                // reusable - a view left behind would map memory another
+                // program is given, and block the next mapping here.
+                vkDestroyBuffer(device, seen, null);
+                vkFreeMemory(device, smem, null);
+                let mut again = vk::DeviceMemory::null();
+                let took = vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+                    allocation_size: req.size, memory_type_index: t, ..Default::default() }, null, &mut again)
+                    == vk::Result::SUCCESS;
+                let mut ap: *mut c_void = core::ptr::null_mut();
+                let mapped = took && vkMapMemory(device, again, 0, BYTES, vk::MemoryMapFlags::empty(), &mut ap)
+                    == vk::Result::SUCCESS;
+                let fine = mapped && {
+                    let w = ap as *mut u32;
+                    w.write_volatile(0x0bad_cafe);
+                    w.add(n - 1).write_volatile(0x600d_f00d);
+                    w.read_volatile() == 0x0bad_cafe && w.add(n - 1).read_volatile() == 0x600d_f00d
+                };
+                say(if fine { b"  vram seen: freed, taken again, written and read: right\n" as &[u8] }
+                    else { b"  vram seen: freed and taken again - WRONG (not taken, not mapped, or not read back)\n" });
+                right &= fine;
             }
         }
 

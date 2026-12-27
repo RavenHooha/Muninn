@@ -102,6 +102,11 @@ pub(crate) mod op {
     pub const VRAM_FREE: u64 = 19;
     pub const VRAM_ALIAS: u64 = 20;
     pub const VRAM_INFO: u64 = 21;
+    /// VRAM the program writes through BAR1 (memory type 2): {processor
+    /// address, card address} written to the second argument; and
+    /// whether it is offered.
+    pub const VRAM_SEEN: u64 = 22;
+    pub const VRAM_SEEN_OFFERED: u64 = 23;
 }
 
 /// Tell the kernel the code at card address `va` is `bytes` long with

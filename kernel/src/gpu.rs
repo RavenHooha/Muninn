@@ -745,6 +745,20 @@ fn firmware_down(fw: &mut crate::commands::Firmware, slot: usize, reached: u8, c
 /// fence release into the channel's fence page - and ring the doorbell.
 /// The caller has checked there is room. Returns the fence.
 fn ring(ch: &mut Channel, card: &crate::nvidia::Card, user: &[Segment]) -> u32 {
+    // What the program wrote through BAR1 is in the card before the work
+    // that reads it: this core's write-combining buffers drained and the
+    // read held behind them (mfence - sfence orders only stores, and the
+    // read could pass), then the read through BAR1, which cannot complete
+    // ahead of the posted writes before it on the link (VRAM.md,
+    // Coherence).
+    if let Some(m) = ch.vram.iter().find(|m| m.cpu != 0) {
+        if let Some((_, bar_virt, _)) = crate::nvidia::bar1() {
+            unsafe {
+                core::arch::x86_64::_mm_mfence();
+                let _ = core::ptr::read_volatile((bar_virt + m.extents[0].phys) as *const u32);
+            }
+        }
+    }
     let seq = ch.submitted.wrapping_add(1);
     let slot_at = KPUSH_AT + (seq % KPUSH_SLOTS) as usize * KPUSH_SLOT;
     let slot_va = CHANNEL_VA + slot_at as u64;
@@ -1101,12 +1115,19 @@ fn kch_wait(k: &mut KernelChannel, seq: u32, began: u64, what: &str) -> Result<u
 /// a leak, not a stranger's memory written through a translation the
 /// card still holds.
 fn invalidate_space(root: u64) -> Result<(u32, u64), Refusal> {
+    invalidate_pdb(root, PDB_SYS_COHERENT)
+}
+
+/// The same for a page directory in the card's own memory: BAR1's.
+const PDB_VID_MEM: u32 = 0;
+
+fn invalidate_pdb(root: u64, aperture: u32) -> Result<(u32, u64), Refusal> {
     let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
     let mut held = crate::thread::hold(&KCH);
     let k = held.as_mut().ok_or(Refusal::NoChannel)?;
     let began = crate::time::cycles();
     // PDB_ONE (bit 0 clear): this page directory alone.
-    let which = PDB_SYS_COHERENT | (root as u32 & 0xffff_f000);
+    let which = aperture | (root as u32 & 0xffff_f000);
     let body: [u32; 10] = [
         gpfifo::header(MEM_OP_A, 4, 0), SYSMEMBAR, 0, which | ACK_GLOBALLY,
         TLB_INVALIDATE | ((root >> 32) as u32 & 0x07ff_ffff),
@@ -1388,6 +1409,141 @@ pub fn vram_boot() {
             VRAM_WITNESS.store(w, Ordering::Release);
         }
     }
+    let built = bar1_build(&card);
+    match built {
+        Ok(bytes) => {
+            BAR1_READY.store(true, Ordering::Release);
+            crate::log_println!("  gpu: BAR1 maps the pool - {} MiB at offset = card address, checked both ways \
+                at three places - programs may have VRAM the processor writes", bytes >> 20);
+        }
+        Err(why) => crate::log_println!("  gpu: BAR1 does not map the pool ({}) - no VRAM the processor writes", why),
+    }
+    record("BAR1 maps the card's memory pool", built.is_ok(),
+        "our BAR1 tables under the firmware's root, the pool at offset = card address in 2 MiB pages; a word \
+         written through PRAMIN read through BAR1 and one written through BAR1 read through PRAMIN");
+}
+
+/// Whether BAR1 maps the pool (`bar1_build` passed): what VRAM a
+/// program's processor writes needs.
+static BAR1_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn bar1_ready() -> bool {
+    BAR1_READY.load(Ordering::Acquire) && vram_available()
+}
+
+/// BAR1's tables built by the kernel under the root the firmware names
+/// (VRAM.md, BAR1): the pool mapped at BAR1 offset = card address with
+/// 2 MiB pages (Video, cached in L2, generic kind), every entry written
+/// through PRAMIN and read back, the firmware's own entries left alone
+/// and any live entry where the pool goes refused. New PD0 tables come
+/// out of the pool and stay the kernel's. Then the BAR1 page directory
+/// is invalidated through the kernel's channel, and at three free places
+/// in the pool a word written through PRAMIN is read through BAR1 and
+/// one written through BAR1 is read through PRAMIN - zeros put back.
+/// The bytes mapped.
+fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
+    use crate::gsp::regs::pramin;
+    use crate::nvmmu::{self, Aperture, TWO_MEG};
+    const PD1_COVERS: u32 = 29;
+    let root = crate::commands::bar1_root().ok_or("no BAR1 root reported")?;
+    let (_, bar_virt, bar_len) = crate::nvidia::bar1().ok_or("BAR1 is not mapped")?;
+    let (lo, hi) = crate::commands::vram_bounds().ok_or("no pool")?;
+    let (from, to) = (lo & !(TWO_MEG - 1), hi.div_ceil(TWO_MEG) * TWO_MEG);
+    if to > bar_len || to > 1 << 38 {
+        return Err("the pool reaches past BAR1");
+    }
+    let rd64 = |at: u64| -> Option<u64> {
+        Some(pramin::read(card, at)? as u64 | (pramin::read(card, at + 4)? as u64) << 32)
+    };
+    let wr64 = |at: u64, v: u64| -> bool { pramin::write(card, at, &v.to_le_bytes()) };
+    // A directory entry's table in the card's memory: not a PTE (bit 0),
+    // aperture 1, the video address field alone (bits 32:8) - and never
+    // inside the pool, whose memory programs are given.
+    let follow = |e: u64| -> Option<u64> {
+        let t = ((e >> 8) & 0x1ff_ffff) << 12;
+        (e & 1 == 0 && (e >> 1) & 3 == 1 && !(lo..hi).contains(&t)).then_some(t)
+    };
+    let pd2 = follow(rd64(root).ok_or("PD3 unreadable")?).ok_or("PD3[0] is not a table in the card's memory")?;
+    let pd1 = follow(rd64(pd2).ok_or("PD2 unreadable")?).ok_or("PD2[0] is not a table in the card's memory")?;
+    for k in (from >> PD1_COVERS)..=((to - 1) >> PD1_COVERS) {
+        let pd1e = pd1 + k * 8;
+        let e = rd64(pd1e).ok_or("PD1 unreadable")?;
+        let (pd0, fresh) = match follow(e) {
+            Some(t) => (t, false),
+            None if e == 0 => {
+                let t = crate::commands::vram_take(4096, 4096, "a BAR1 table").ok_or("no room for a BAR1 table")?;
+                if !pramin::fill(card, t, 4096, 0) {
+                    return Err("a new BAR1 table could not be zeroed");
+                }
+                (t, true)
+            }
+            None => return Err("a PD1 entry that is neither empty nor a table in the card's memory"),
+        };
+        let base = k << PD1_COVERS;
+        let mut r = from.max(base);
+        while r < to.min(base + (1 << PD1_COVERS)) {
+            let at = pd0 + ((r >> 21) & 0xff) * 16;
+            let want = nvmmu::entry(r, Aperture::Video, true, false, false, nvmmu::KIND_GENERIC);
+            let (now_lo, now_hi) = (rd64(at).ok_or("PD0 unreadable")?, rd64(at + 8).ok_or("PD0 unreadable")?);
+            if !(now_lo == want && now_hi == 0) {
+                if now_lo != 0 || now_hi != 0 {
+                    return Err("BAR1 already maps part of where the pool goes");
+                }
+                if !(wr64(at + 8, 0) && wr64(at, want)) {
+                    return Err("a BAR1 entry did not read back");
+                }
+            }
+            r += TWO_MEG;
+        }
+        // The table is full before anything points at it.
+        if fresh && !wr64(pd1e, nvmmu::directory(pd0, Aperture::Video)) {
+            return Err("a PD1 entry did not read back");
+        }
+    }
+    invalidate_pdb(root, PDB_VID_MEM).map_err(|_| "the BAR1 directory could not be invalidated")?;
+    // Three free 64 KiB places: the first, middle and last of the gaps.
+    let gaps: Vec<(u64, u64)> = crate::commands::vram_gaps().into_iter()
+        .filter(|&(a, b)| b >= 0x20000 && a + b <= hi).collect();
+    if gaps.is_empty() {
+        return Err("no free place to check BAR1 at");
+    }
+    let spots = [gaps[0].0, gaps[gaps.len() / 2].0, gaps[gaps.len() - 1].0 + gaps[gaps.len() - 1].1 - 0x20000];
+    for (n, spot) in spots.iter().enumerate() {
+        let at = (spot + 0xffff) & !0xffff;
+        let Some(held) = crate::commands::vram_take_at(at, 0x10000, "the BAR1 check") else {
+            return Err("a place to check BAR1 at was taken");
+        };
+        let a = 0x5ba1_0000 | n as u32;
+        let b = 0xb1a5_0000 | n as u32;
+        let through = |off: u64| (bar_virt + at + off) as *mut u32;
+        let ok = pramin::write(card, at + 0x100, &a.to_le_bytes())
+            && unsafe { core::ptr::read_volatile(through(0x100)) } == a
+            && {
+                unsafe {
+                    core::ptr::write_volatile(through(0x200), b);
+                    core::arch::x86_64::_mm_mfence();
+                    // A read through BAR1 behind the posted write: it
+                    // cannot complete before the write has landed.
+                    let _ = core::ptr::read_volatile(through(0x200));
+                }
+                pramin::read(card, at + 0x200) == Some(b)
+            };
+        let clean = pramin::write(card, at + 0x100, &0u32.to_le_bytes())
+            && pramin::write(card, at + 0x200, &0u32.to_le_bytes());
+        if clean {
+            crate::commands::vram_give_now(held);
+        }
+        if !ok {
+            crate::log_println!("  gpu: BAR1 at {:#x}: through PRAMIN {:#x} reads {:#x} through BAR1; through BAR1 \
+                {:#x} reads {:x?} through PRAMIN", at, a, unsafe { core::ptr::read_volatile(through(0x100)) }, b,
+                pramin::read(card, at + 0x200));
+            return Err("a word did not travel between PRAMIN and BAR1");
+        }
+        if !clean {
+            return Err("a BAR1 check's words could not be put back");
+        }
+    }
+    Ok(to - from)
 }
 
 /// What hangs under BAR1's root, read and said, nothing written: the
@@ -2021,14 +2177,19 @@ fn discard(ch: Channel) {
     for at in owned_context {
         crate::commands::vram_give(at);
     }
-    // No program address to unmap: the card's TLBs have forgotten them
-    // (`retire`), so the extents are scrubbed and go back.
+    // The card's TLBs have forgotten them (`retire`). A processor view is
+    // unmapped when this is the owner's own thread; otherwise the owner
+    // is ending - unregistered, no thread of it left to run - and its
+    // tables go with it, as its system memory's views do below.
+    let here = crate::process::current().map(|p| p.id) == Some(owner);
     for m in vram {
+        if here && m.cpu != 0 {
+            unsafe { crate::user::unmap_device_view(m.cpu, m.bytes / 0x1000) };
+        }
         for e in m.extents {
             crate::commands::vram_give(e.handle);
         }
     }
-    let here = crate::process::current().map(|p| p.id) == Some(owner);
     for m in memory {
         if here {
             unsafe { crate::user::unmap_view(m.cpu, m.frames.len() as u64) };
@@ -2394,6 +2555,9 @@ struct Extent {
 struct VramMemory {
     gpu: u64,
     bytes: u64,
+    /// Where the program's processor sees it, through BAR1 (memory type
+    /// 2, DEVICE_LOCAL and HOST_VISIBLE); zero for none.
+    cpu: u64,
     extents: Vec<Extent>,
     /// The same memory seen again with another kind: (card address,
     /// offset into the allocation, bytes).
@@ -2476,10 +2640,19 @@ fn unmap_device(tables: &mut crate::nvmmu::Builder, va: u64, bytes: u64) {
 /// each at an address congruent to its place in memory, so each is one
 /// 2 MiB page.
 pub fn vram_memory(owner: u64, bytes: u64) -> Result<u64, Refusal> {
+    vram_memory_placed(owner, bytes, false).map(|(gpu, _)| gpu)
+}
+
+/// The same, and with `seen` also mapped into the owner at a processor
+/// address through BAR1 - write-combining, its own extents only - for
+/// memory the program writes and the card reads (VRAM.md, BAR1). Called
+/// on the owner's thread. (card address, processor address or zero).
+pub fn vram_memory_placed(owner: u64, bytes: u64, seen: bool) -> Result<(u64, u64), Refusal> {
     use crate::nvmmu::{BIG_PAGE, TWO_MEG};
-    if bytes == 0 || owner == KERNEL || !vram_available() {
+    if bytes == 0 || owner == KERNEL || !vram_available() || (seen && !bar1_ready()) {
         return Err(Refusal::Range);
     }
+    let bar1 = if seen { Some(crate::nvidia::bar1().ok_or(Refusal::Range)?.0) } else { None };
     if bytes > DEVICE_SPAN {
         return Err(Refusal::NoMemory);
     }
@@ -2547,11 +2720,44 @@ pub fn vram_memory(owner: u64, bytes: u64) -> Result<u64, Refusal> {
         }
         return Err(Refusal::Tables);
     }
+    // The processor's view: each extent's BAR1 pages - BAR1 offset is
+    // the card address by construction (`bar1_build`) - at the same
+    // offsets from a range of the program's window. Undone whole, with
+    // the card's mapping, if any page will not map.
+    let mut cpu = 0;
+    if let Some(bar1) = bar1 {
+        let ok = match ch.window.reserve(bytes, BIG_PAGE, "program VRAM, seen by the processor") {
+            Some(at) => {
+                cpu = at;
+                extents.iter().all(|e| unsafe {
+                    crate::user::map_device_at(bar1 + e.phys, e.bytes / 0x1000, at + (e.va - gpu))
+                })
+            }
+            None => false,
+        };
+        if !ok {
+            if cpu != 0 {
+                unsafe { crate::user::unmap_device_view(cpu, bytes / 0x1000) };
+                ch.window.release(cpu);
+            }
+            unmap_device(&mut ch.tables, gpu, bytes);
+            if ch.write_tables() && invalidate(ch).is_ok() {
+                for e in extents {
+                    crate::commands::vram_give(e.handle);
+                }
+                ch.device_room.release(gpu);
+            } else {
+                core::mem::forget(extents);
+            }
+            return Err(Refusal::NoMemory);
+        }
+    }
     crate::log_println!("  gpu: slot {} has {} KiB of VRAM at card {:#x} in {} piece(s), first at {:#x}, \
-        resolves to {:x?}", ch.slot, bytes >> 10, gpu, extents.len(), extents[0].phys, ch.tables.resolve(gpu));
-    ch.vram.push(VramMemory { gpu, bytes, extents, aliases: Vec::new() });
+        resolves to {:x?}{}", ch.slot, bytes >> 10, gpu, extents.len(), extents[0].phys, ch.tables.resolve(gpu),
+        if cpu != 0 { alloc::format!(", seen by the processor at {:#x}", cpu) } else { alloc::string::String::new() });
+    ch.vram.push(VramMemory { gpu, bytes, cpu, extents, aliases: Vec::new() });
     invalidate(ch)?;
-    Ok(gpu)
+    Ok((gpu, cpu))
 }
 
 /// `owner`'s VRAM at card address `gpu` given back, in `free`'s order:
@@ -2584,6 +2790,13 @@ pub fn vram_free(owner: u64, gpu: u64, courteous: bool) -> Result<(), Refusal> {
             ch.slot, m.bytes >> 10, m.gpu, why);
         core::mem::forget(m);
         return Err(why);
+    }
+    // The processor's view gone from the owner's tables, every core told,
+    // before the extents can be scrubbed and given to anyone else. This
+    // is the owner's own call, so its tables are the ones active.
+    if m.cpu != 0 {
+        unsafe { crate::user::unmap_device_view(m.cpu, m.bytes / 0x1000) };
+        ch.window.release(m.cpu);
     }
     for e in &m.extents {
         crate::commands::vram_give(e.handle);

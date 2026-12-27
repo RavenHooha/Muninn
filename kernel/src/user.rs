@@ -3883,6 +3883,54 @@ pub unsafe fn map_frames_at(
     true
 }
 
+/// A device's pages - a window of BAR1, the card's memory - into this
+/// process at `at`: write-combining, user, writable, not executable, and
+/// marked shared, so the process ending never hands them to the frame
+/// allocator (they are not RAM). Called on the owner's thread, its
+/// tables active. False when a page could not be mapped; the caller
+/// takes back what was.
+pub unsafe fn map_device_at(phys: u64, pages: u64, at: u64) -> bool {
+    use x86_64::structures::paging::{Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | crate::process::SHARED;
+    unsafe {
+        let mut m = crate::memory::page_table(crate::memory::phys_offset());
+        for i in 0..pages {
+            let page = Page::<Size4KiB>::containing_address(x86_64::VirtAddr::new(at + i * 0x1000));
+            let frame = PhysFrame::<Size4KiB>::containing_address(x86_64::PhysAddr::new(phys + i * 0x1000));
+            match m.map_to_with_table_flags(page, frame, flags, AddressSpace::parent_flags(),
+                                            &mut crate::memory::GlobalFrames) {
+                Ok(flush) => flush.flush(),
+                Err(_) => return false,
+            }
+        }
+        // Uncached as entered, then write-combining: the attribute the
+        // kernel's own BAR1 mapping has (nvidia.rs `open`).
+        crate::memory::mark_write_combining(crate::memory::phys_offset(), x86_64::VirtAddr::new(at),
+                                            (pages * 0x1000) as usize);
+    }
+    true
+}
+
+/// A device view `map_device_at` made, taken away: its pages put back
+/// to the plain attribute first - a 4 KiB entry with bit 7 set, which is
+/// what write-combining is at that level, is refused by the page-table
+/// walker as a huge frame, and the unmap would quietly do nothing, the
+/// program keeping its view of memory scrubbed and given to someone
+/// else - then unmapped, every core told.
+pub unsafe fn unmap_device_view(at: u64, pages: u64) {
+    unsafe {
+        crate::memory::unmark_write_combining(crate::memory::phys_offset(), x86_64::VirtAddr::new(at),
+                                              (pages * 0x1000) as usize);
+        unmap_view(at, pages);
+    }
+}
+
 /// Pages of this process's views taken away, and every core told before
 /// anything else can be given their frames.
 pub unsafe fn unmap_view(at: u64, pages: u64) {

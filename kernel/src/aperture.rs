@@ -90,7 +90,8 @@ impl Caching {
     }
 }
 
-static TAKEN: spin::Mutex<[Option<(u64, u64)>; SLOTS]> = spin::Mutex::new([None; SLOTS]);
+/// Each window mapped: (physical, virtual, write-combining).
+static TAKEN: spin::Mutex<[Option<(u64, u64, bool)>; SLOTS]> = spin::Mutex::new([None; SLOTS]);
 
 /// A device window, mapped.
 #[derive(Clone, Copy)]
@@ -161,8 +162,12 @@ where
         return None;
     }
     let mut taken = TAKEN.lock();
-    if let Some((_, virt)) = taken.iter().flatten().find(|(p, _)| *p == phys) {
-        return Some(Aperture { phys, virt: *virt, len, entries: 0, huge: 0, giant: 0 });
+    // The first mapping again - but only with the caching it was made
+    // with: a second view of the same window under another memory type
+    // is an alias the processor does not define.
+    let wc = matches!(how, Caching::WriteCombining);
+    if let Some(&(_, virt, was)) = taken.iter().flatten().find(|(p, _, _)| *p == phys) {
+        return (was == wc).then_some(Aperture { phys, virt, len, entries: 0, huge: 0, giant: 0 });
     }
     let slot = taken.iter().position(|e| e.is_none())?;
     let base = WINDOW + slot as u64 * STRIDE;
@@ -240,7 +245,7 @@ where
         }
     }
 
-    taken[slot] = Some((phys, base));
+    taken[slot] = Some((phys, base, wc));
     Some(Aperture {
         phys, virt: base, len,
         entries: small + huge + giant,

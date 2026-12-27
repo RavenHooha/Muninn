@@ -2147,6 +2147,25 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
                 gpu::vram_alias(me, a, bytes, kind)
             }
         }
+        // VRAM the program's processor writes (memory type 2): 22 takes
+        // `a` bytes and writes {processor address, card address} to `b`
+        // (freed with 19, by card address); 23 answers 1 when BAR1 maps
+        // the pool and such memory can be had.
+        22 => match gpu::vram_memory_placed(me, a, true) {
+            Ok((gpu, cpu)) => {
+                let mut out = [0u8; 16];
+                out[..8].copy_from_slice(&cpu.to_le_bytes());
+                out[8..].copy_from_slice(&gpu.to_le_bytes());
+                if crate::vm::copy_to_user(b, &out) {
+                    Ok(0)
+                } else {
+                    let _ = gpu::vram_free(me, gpu, false);
+                    Err(Refusal::Range)
+                }
+            }
+            Err(e) => Err(e),
+        },
+        23 => if gpu::bar1_ready() { Ok(1) } else { Err(Refusal::NoMemory) },
         21 => match gpu::vram_info(me) {
             Some((heap, mine, free)) => {
                 let mut out = [0u8; 24];

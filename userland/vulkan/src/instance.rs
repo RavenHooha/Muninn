@@ -641,15 +641,41 @@ pub(crate) fn vram_heap() -> Option<u64> {
     }
 }
 
-/// Whether memory type `index` is the card's own memory: type 1, when
-/// there is one.
+/// Whether the kernel offers VRAM the program's processor writes
+/// (`SYS_GPU` op 23: BAR1 maps the pool), asked once.
+pub(crate) fn seen_vram() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    // 0 not asked, 1 no, 2 yes.
+    static SEEN: AtomicU8 = AtomicU8::new(0);
+    match SEEN.load(Relaxed) {
+        0 => {
+            let yes = vram_heap().is_some()
+                && unsafe { crate::muninn_gpu(crate::op::VRAM_SEEN_OFFERED, 0, 0) } == 1;
+            SEEN.store(if yes { 2 } else { 1 }, Relaxed);
+            yes
+        }
+        v => v == 2,
+    }
+}
+
+/// Whether memory type `index` is the card's own memory: type 1, and
+/// type 2 when the processor may see it too.
 pub(crate) fn is_vram_type(index: u32) -> bool {
-    index == 1 && vram_heap().is_some()
+    (index == 1 && vram_heap().is_some()) || is_seen_vram_type(index)
+}
+
+/// Whether memory type `index` is VRAM the processor writes: type 2.
+pub(crate) fn is_seen_vram_type(index: u32) -> bool {
+    index == 2 && seen_vram()
 }
 
 /// Every memory type there is, as a requirements mask.
 pub(crate) fn all_memory_types() -> u32 {
-    if vram_heap().is_some() { 0b11 } else { 0b1 }
+    match (vram_heap().is_some(), seen_vram()) {
+        (true, true) => 0b111,
+        (true, false) => 0b11,
+        _ => 0b1,
+    }
 }
 
 /// The memory types, as NVK reports a discrete card's (VRAM.md):
@@ -669,10 +695,22 @@ pub(crate) fn all_memory_types() -> u32 {
 fn memory() -> vk::PhysicalDeviceMemoryProperties {
     if let Some(vram) = vram_heap() {
         let mut m = vk::PhysicalDeviceMemoryProperties {
-            memory_type_count: 2,
+            memory_type_count: if seen_vram() { 3 } else { 2 },
             memory_heap_count: 2,
             ..Default::default()
         };
+        // Type 2: the card's memory the program also writes, through BAR1
+        // write-combining - DXVK's constant buffers and other per-frame
+        // data, which the card then reads at its own speed. After type 1,
+        // whose flags are a strict subset of its own.
+        if seen_vram() {
+            m.memory_types[2] = vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+                heap_index: 0,
+            };
+        }
         m.memory_types[0] = vk::MemoryType {
             property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT

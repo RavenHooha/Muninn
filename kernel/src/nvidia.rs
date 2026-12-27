@@ -255,7 +255,29 @@ where
     // whatever it said the first time, for ever.
     let regs = aperture::map(phys, size, Caching::Uncached, mapper, frames)?;
     let boot0 = regs.read32(BOOT_0);
+    // BAR1, the window onto the card's memory, write-combining: what the
+    // kernel checks its BAR1 tables through, and what a program's
+    // CPU-visible VRAM is mapped from (VRAM.md, BAR1). Write-combining
+    // here as everywhere it is mapped, so no page has two cache types.
+    if let (Some(p1), Some(s1)) = (d.bar(1), d.bar_size(1)) {
+        if let Some(a) = aperture::map(p1, s1, Caching::WriteCombining, mapper, frames) {
+            BAR1_PHYS.store(a.phys, core::sync::atomic::Ordering::Release);
+            BAR1_VIRT.store(a.virt, core::sync::atomic::Ordering::Release);
+            BAR1_LEN.store(a.len, core::sync::atomic::Ordering::Release);
+        }
+    }
     Some(Card { regs, boot0 })
+}
+
+static BAR1_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BAR1_VIRT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BAR1_LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The card's BAR1 as mapped at open: (physical, kernel address, bytes).
+pub fn bar1() -> Option<(u64, u64, u64)> {
+    use core::sync::atomic::Ordering::Acquire;
+    let (p, v, l) = (BAR1_PHYS.load(Acquire), BAR1_VIRT.load(Acquire), BAR1_LEN.load(Acquire));
+    (p != 0 && v != 0 && l != 0).then_some((p, v, l))
 }
 
 impl Card {

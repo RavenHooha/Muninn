@@ -308,6 +308,12 @@ fn here(ask: Ask, tags: u64) {
     }
 }
 
+/// Everything this core has cached, under every tag - this core alone,
+/// for a core setting itself up before anyone could ask it anything.
+pub fn everything_here() {
+    here(Ask::Everything, 0);
+}
+
 /// Tells every other core, and waits for them.
 fn everywhere(ask: Ask) {
     let tags = {

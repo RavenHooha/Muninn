@@ -371,6 +371,19 @@ pub unsafe extern "system" fn vkAllocateMemory(
     let (size, kind) = unsafe { ((*info).allocation_size, (*info).memory_type_index) };
     // The card's own memory: the kernel places it 64 KiB-aligned already,
     // so no room is added to align it.
+    // VRAM the processor writes: both views from the kernel, the
+    // processor's through BAR1.
+    if crate::instance::is_seen_vram_type(kind) {
+        let mut views = [0u64; 2];
+        return match unsafe { muninn_gpu(op::VRAM_SEEN, size, views.as_mut_ptr() as u64) } {
+            REFUSED => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            _ => {
+                let [cpu, gpu] = views;
+                unsafe { *out = handle(Memory { cpu, gpu, given: gpu, vram: true }) };
+                vk::Result::SUCCESS
+            }
+        };
+    }
     if crate::instance::is_vram_type(kind) {
         return match unsafe { muninn_gpu(op::VRAM_MEMORY, size, 0) } {
             REFUSED => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
@@ -407,9 +420,10 @@ pub unsafe extern "system" fn vkMapMemory(
 ) -> vk::Result {
     unsafe {
         match object::<_, Memory>(m) {
-            // The card's own memory has no program view; mapping it is
-            // something the specification forbids a program to ask.
-            Some(mem) if !mem.vram => {
+            // The card's own memory has no program view unless it is
+            // type 2's; mapping one without is something the
+            // specification forbids a program to ask.
+            Some(mem) if mem.cpu != 0 => {
                 *out = (mem.cpu + offset) as *mut c_void;
                 vk::Result::SUCCESS
             }
@@ -862,6 +876,9 @@ fn submit_slot(dev: &mut Device, words: &[u32]) -> Option<u32> {
         unsafe { core::ptr::write_volatile((cpu as *mut u32).add(i), *w) };
     }
     let at = if words.is_empty() { 0 } else { gpu };
+    // What the program wrote to type 2 through write-combining out of
+    // this core's buffers before the card is told (VRAM.md, Coherence).
+    unsafe { core::arch::x86_64::_mm_sfence() };
     let seq = unsafe { muninn_gpu(op::SUBMIT, at, words.len() as u64) };
     if seq == REFUSED {
         // Lost or not, the submission did not happen; asking says which
@@ -971,6 +988,9 @@ fn submit_segments(dev: &mut Device, pieces: &[Piece<'_>]) -> Option<u32> {
                 // or the device is lost.
                 let mut r;
                 loop {
+                    // What the program wrote to type 2 through write-combining out of
+                    // this core's buffers before the card is told (VRAM.md, Coherence).
+                    unsafe { core::arch::x86_64::_mm_sfence() };
                     r = unsafe { muninn_gpu(op::SUBMIT_LIST, segments.as_ptr() as u64, segments.len() as u64) };
                     if r != RING_FULL || lost() {
                         break;

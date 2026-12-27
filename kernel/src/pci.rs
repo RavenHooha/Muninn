@@ -153,6 +153,13 @@ impl Device {
         }
     }
 
+    /// Whether a memory window is prefetchable (bit 3): memory, which may
+    /// be mapped write-combining, rather than registers, which may not.
+    pub fn bar_prefetchable(&self, n: u8) -> bool {
+        let lo = self.at.read(0x10 + n * 4);
+        lo & 1 == 0 && lo & 0x8 != 0
+    }
+
     /// Whether a window's address is sixty-four bits wide, and so
     /// takes the slot above it as well.
     ///

@@ -1,8 +1,9 @@
 # Programs' memory in the card's own
 
 Status: 2026-12-27 - types 0 and 2 built (as types 1 and 0, see "As
-built"), not yet run on the card. BAR1 and the DeviceMapped type not
-built: the boot surveys BAR1's tables first.
+built") and run on the card: HDRPTest 4.7 -> 13 fps on VRAM alone, 48
+with the fixes after it. BAR1 and the DeviceMapped type (as type 2)
+built, not yet run on the card.
 
 ## As built
 
@@ -20,6 +21,35 @@ built: the boot surveys BAR1's tables first.
   is built at boot; the pool scrubbed; quarantine on every give.
 - Pieces: one contiguous run if the pool has one, else 2 MiB pieces and
   64 KiB ones; the dedicated small-piece blocks below are not built yet.
+- **BAR1** (`gpu.rs bar1_build`): the firmware's PD3[0] -> PD2[0] -> PD1
+  kept, PD0[0] (its big-page table for BAR1 0..2 MiB) left alone; the
+  pool mapped at BAR1 offset = VRAM address in 2 MiB PTEs from
+  align_down(base) to align_up(limit) - so the 1 MiB below the pool and
+  the 32 KiB above it are in BAR1 too, reached only by the kernel's own
+  view; a program maps only its own extents. New PD0 tables come out of
+  the pool, kept. Any live entry where the pool goes refuses the build.
+  The BAR1 PDB is invalidated through the kernel channel (MEM_OP, PDB
+  aperture VID_MEM), then three free places are checked PRAMIN -> BAR1
+  and BAR1 -> PRAMIN. Fails: no type 2.
+- **Type 2** is DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT on the VRAM heap,
+  after type 1 (whose flags are a strict subset). Op 22 takes it and
+  answers {processor address, card address}; op 23 says whether it is
+  offered. The processor view is 4 KiB pages of BAR1, write-combining,
+  shared, in the channel's window; `unmap_device_view` puts the
+  attribute back before unmapping (a 4 KiB entry with bit 7 set is a
+  "huge frame" to the page-table walker, which then unmaps nothing).
+- Every core programs the PAT (`write_combining_on_this_core` in
+  `ap_main`): only the first did, so index 4 was write-back on the rest.
+- Submit: the driver issues `sfence` before SUBMIT/SUBMIT_LIST; the
+  kernel's `ring` does `mfence` and a read through BAR1 before the
+  doorbell when the channel has type 2. Writes another thread made are
+  drained by that thread's own fences and locked instructions - as on
+  Linux and Windows, the program's own synchronisation covers it.
+- Reviewed before the card: the unmap that did nothing, the PAT on the
+  other cores, PRAMIN aimed past bit 39, directory entries followed
+  unmasked, sfence where mfence was meant, a second mapping of a window
+  under another cache type, and the aperture check mapping a register
+  BAR write-combining - all fixed.
 
 ## Why
 
