@@ -515,7 +515,16 @@ unsafe fn set_attribute(phys_offset: VirtAddr, start: VirtAddr, len: usize, wc: 
                 // Clear the two legacy bits as well. They select entries
                 // 0-3, and leaving one set would pick a different row of
                 // the table than the one just programmed.
-                let mut bits = entry.flags().bits()
+                //
+                // On the raw entry: a huge page's attribute bit is bit 12,
+                // which the page-table type counts as address, not flag -
+                // through `set_addr` and `from_bits_truncate` it was
+                // dropped, the legacy bits cleared, and every 2 MiB and
+                // 1 GiB page asked for write-combining came out write-back:
+                // BAR1's kernel view cached, its reads stale
+                // (2026-12-27).
+                let raw = entry as *mut PageTableEntry as *mut u64;
+                let mut bits = unsafe { core::ptr::read_volatile(raw) }
                     & !(F::WRITE_THROUGH.bits() | F::NO_CACHE.bits());
                 if level == 3 {
                     bits &= !BIT7;
@@ -523,8 +532,7 @@ unsafe fn set_attribute(phys_offset: VirtAddr, start: VirtAddr, len: usize, wc: 
                     bits &= !BIT12;
                 }
                 let want = if level == 3 { wc_low } else { wc_huge };
-                let addr = entry.addr();
-                entry.set_addr(addr, F::from_bits_truncate(bits | want));
+                unsafe { core::ptr::write_volatile(raw, bits | want) };
                 changed += 1;
                 step = match level {
                     1 => 1 << 30,
