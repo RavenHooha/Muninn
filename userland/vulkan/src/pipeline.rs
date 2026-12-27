@@ -239,6 +239,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
         ..shader::Options::default()
     };
     let checked = shader::Options { shared_check: check, ..plain };
+    let began = unsafe { crate::device::GetTickCount() };
     let compiled = match shader::compile_options(&module.spirv, &bind, spec, checked) {
         Err(why) if check => {
             log!("vulkan: a compute shader not compiled with the shared memory check ({why}); compiled without it");
@@ -249,10 +250,15 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     let why = match compiled {
         Ok(c) => {
             let n = DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            log!("vulkan: compiled a {:?} shader: {} instructions, {} registers (dump {n})",
-                 c.stage, c.code.len() / 4, c.registers);
+            let compiled_ms = unsafe { crate::device::GetTickCount() }.wrapping_sub(began);
             let bytes = c.bytes();
             dump(n, module, layout, spec, &bytes);
+            // What a pipeline's start costs, split: the compile, and the
+            // dump's three files on the stick (a game's startup is
+            // hundreds of these, 2026-12-27).
+            let dumped_ms = unsafe { crate::device::GetTickCount() }.wrapping_sub(began).wrapping_sub(compiled_ms);
+            log!("vulkan: compiled a {:?} shader: {} instructions, {} registers (dump {n}) in {compiled_ms} ms, \
+                  dumped in {dumped_ms} ms", c.stage, c.code.len() / 4, c.registers);
             return Ok(Made { code: bytes, registers: c.registers, compute: c.compute, writes_layer: c.writes_layer,
                              color_outputs: c.color_outputs, dump: n, sites: c.shared_sites });
         }

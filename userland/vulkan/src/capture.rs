@@ -57,7 +57,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 /// The capture's switch. On while M&M's frames come out black and the
 /// pass that makes them so is unknown; off, nothing is recorded, nothing
 /// read, and the only cost is an image's number when it is made.
-pub const ON: bool = true;
+///
+/// Off unless a frame is being hunted: writing a frame's images to the
+/// stick held HDRPTest's render thread for over a minute, and one
+/// read-back never came back, so the window stayed blank (2026-12-27).
+pub const ON: bool = false;
 
 /// Which frame: the first heavy one - at least `HEAVY` draws and
 /// dispatches - ending with a present from `START` on, counting presents

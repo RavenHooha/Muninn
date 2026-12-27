@@ -1417,7 +1417,7 @@ fn serve(r: &mut Regs) {
     let took = crate::time::ms_since(began);
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
-                         | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED);
+                         | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }
