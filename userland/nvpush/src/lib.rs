@@ -738,7 +738,12 @@ pub mod gpfifo {
         /// Encoding' (2026-12-23); graphics never dropped the instruction
         /// cache - only a QMD did. Now each command buffer starts by
         /// dropping it.
-        pub const INVALIDATE_INSTRUCTION_AND_CONSTANT: u32 = 1 | (1 << 12);
+        ///
+        /// And bit 4, GLOBAL_DATA: shaders that write no buffer load
+        /// through the SM's L1 (LDG.E.CONSTANT), so what the processor
+        /// rewrote between submissions must not be met in a line kept
+        /// from the last one (2026-12-27).
+        pub const INVALIDATE_INSTRUCTION_AND_CONSTANT: u32 = 1 | (1 << 4) | (1 << 12);
         /// `INVALIDATE_SHADER_CACHES` (0x021c, clc797.h), which waits for
         /// the engine to idle first, with DATA (4) and FLUSH_DATA (2):
         /// what the shaders stored - storage buffers, storage images,

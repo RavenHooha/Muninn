@@ -174,8 +174,10 @@ pub struct CommandBuffer {
     /// The frame capture's record of what this command buffer was asked,
     /// kept only when it began close to the frame captured (capture.rs).
     trace: Option<Box<crate::capture::Trace>>,
-    /// Whether this command buffer carries the frame profile's marks.
+    /// Whether this command buffer carries the frame profile's marks,
+    /// and the last dispatch's groups (zero for an indirect one).
     profile: bool,
+    grid: u32,
 }
 
 /// What a pass renders into.
@@ -221,7 +223,7 @@ impl CommandBuffer {
             uploads: Uploads::default(), dispatched: false,
             shadow: None, state: unsafe { (*device).state },
             inserts: Vec::new(), stats_cs: None,
-            bound: [[core::ptr::null(); draw::SETS]; 2], trace: None, profile: false,
+            bound: [[core::ptr::null(); draw::SETS]; 2], trace: None, profile: false, grid: 0,
         }
     }
 
@@ -385,7 +387,7 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             }
             if crate::profile::recording() {
                 b.profile = true;
-                profile_mark(b, crate::profile::What::Begin, 0, 0);
+                profile_mark(b, crate::profile::What::Begin, 0, 0, 0);
             }
             vk::Result::SUCCESS
         }
@@ -2027,6 +2029,7 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3], indirect: Option<u64
     if groups.contains(&0) {
         return;
     }
+    b.grid = if indirect.is_some() { 0 } else { groups.iter().fold(1u32, |n, g| n.saturating_mul(*g)) };
     let dev = unsafe { &*b.device };
     let (Some(root), Some(qmd_at)) = (b.uploads.take(GRID_SLOT0_BYTES as u64), b.uploads.take(256)) else {
         log!("vulkan: no card memory for a dispatch's QMD");
@@ -2577,13 +2580,35 @@ fn compute_first(b: &CommandBuffer, stages: vk::PipelineStageFlags2) -> bool {
 
 /// The frame profile's mark: a timestamp once the work before it is
 /// done - the grids too, when this command buffer has dispatched.
-fn profile_mark(b: &mut CommandBuffer, what: crate::profile::What, x: u32, y: u32) {
-    let Some(va) = crate::profile::slot(what, x, y) else { return };
+fn profile_mark(b: &mut CommandBuffer, what: crate::profile::What, x: u32, y: u32, z: u32) {
+    let Some(va) = crate::profile::slot(what, x, y, z) else { return };
     let dev = unsafe { &*b.device };
     if b.dispatched {
         b.emit(&nvpush::gpfifo::compute::barrier(dev.compute));
     }
     gr_words(b, &report::timestamp(dev.gr, va, crate::plan::at::ALL));
+}
+
+/// Where a dispatch's buffers are, for the profile: its constant buffers
+/// in system memory and in VRAM, then the buffer addresses its sets name
+/// (each 16-byte descriptor whose first eight bytes fall in the program's
+/// system memory window or its VRAM window), a byte each.
+fn placement(sets: &[(u64, u32)], buffers: &[(u64, u32)]) -> u32 {
+    const SYSTEM: core::ops::Range<u64> = 0x10_0000_0000..0x14_0000_0000;
+    const VRAM: core::ops::Range<u64> = 0x18_0000_0000..0x20_0000_0000;
+    let mut n = [0u32; 4];
+    for &(va, _) in buffers {
+        if SYSTEM.contains(&va) { n[0] += 1 } else if VRAM.contains(&va) { n[1] += 1 }
+    }
+    for &(va, bytes) in sets {
+        let Some(words) = (va != 0).then(|| crate::device::card_words(va, (bytes.min(4096) / 4) as usize)).flatten()
+        else { continue };
+        for e in words.chunks_exact(4) {
+            let q = e[0] as u64 | (e[1] as u64) << 32;
+            if SYSTEM.contains(&q) { n[2] += 1 } else if VRAM.contains(&q) { n[3] += 1 }
+        }
+    }
+    n[0].min(255) | n[1].min(255) << 8 | n[2].min(255) << 16 | n[3].min(255) << 24
 }
 
 /// A command's profile mark, made when the command's entry point
@@ -2609,18 +2634,18 @@ impl Drop for Profiled {
         if !b.profile {
             return;
         }
-        let (x, y) = match self.what {
+        let (x, y, z) = match self.what {
             What::Draw => match unsafe { b.pipeline.as_ref() } {
-                Some(p) => (p.dumps[0], p.dumps[2]),
-                None => (u32::MAX, u32::MAX),
+                Some(p) => (p.dumps[0], p.dumps[2], 0),
+                None => (u32::MAX, u32::MAX, 0),
             },
             What::Dispatch => match unsafe { b.compute.pipeline.as_ref() } {
-                Some(p) => (p.dump, 0),
-                None => (u32::MAX, 0),
+                Some(p) => (p.dump, placement(&b.compute.sets, &b.compute.buffers), b.grid),
+                None => (u32::MAX, 0, b.grid),
             },
-            _ => (0, 0),
+            _ => (0, 0, 0),
         };
-        profile_mark(b, self.what, x, y);
+        profile_mark(b, self.what, x, y, z);
     }
 }
 

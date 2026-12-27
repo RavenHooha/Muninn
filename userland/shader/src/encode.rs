@@ -356,7 +356,10 @@ pub enum Op {
     /// `dst`. Read only where `pred` (a predicate register, negated or
     /// not) holds; elsewhere the registers get zeros - NAK's
     /// load_global_nv, which bounds-checked buffers lower to.
-    Ldg { dst: u8, addr: u8, offset: i32, mem: Mem, pred: Option<(u8, bool)> },
+    /// `constant`: the read-only path (LDG.E.CONSTANT), cached in the
+    /// SM's L1 - for a shader that writes no buffer memory; otherwise
+    /// strong at GPU scope (LDG.E.STRONG.GPU), which goes to L2 each time.
+    Ldg { dst: u8, addr: u8, offset: i32, mem: Mem, pred: Option<(u8, bool)>, constant: bool },
     /// STG: `mem` from registers `data..` to global memory, the thread
     /// guarded by `guard`.
     Stg { addr: u8, offset: i32, data: u8, mem: Mem, guard: Option<(u8, bool)> },
@@ -966,7 +969,7 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
         // predicate (PT at 83:81); type 75:73, order 80:77 strong GPU
         // (7 on SM80+), eviction 86:84 normal; the offset in 63:40;
         // bit 91, UGPR mode.
-        Op::Ldg { dst, addr, offset, mem, pred } => {
+        Op::Ldg { dst, addr, offset, mem, pred, constant } => {
             e.set(0, 12, 0x981);
             e.set(16, 8, dst as u64);
             e.set(24, 8, addr as u64);
@@ -978,7 +981,9 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.bit(67, not);
             e.set(81, 3, PT as u64);
             e.set(73, 3, mem as u64);
-            e.set(77, 4, 0x7);
+            // The memory order, SM80's four bits (NAK set_mem_order):
+            // 0x4 constant, 0x7 strong at GPU scope.
+            e.set(77, 4, if constant { 0x4 } else { 0x7 });
             e.set(84, 3, 1);
             e.set(40, 24, (offset as u32 & 0xff_ffff) as u64);
             e.bit(91, true);

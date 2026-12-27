@@ -5027,6 +5027,13 @@ struct Alloc {
     /// Predicate values' registers, P0..P6.
     preg: BTreeMap<V, u8>,
     pused: [bool; 7],
+    /// Whether global loads take the read-only path: the shader writes
+    /// no buffer memory (no STG, no global atomic), so nothing it loads
+    /// can change under it during the grid or draw - NIR's
+    /// ACCESS_CAN_REORDER, which NAK compiles as MemOrder::Constant.
+    /// Strong loads went to L2 every time: HDRP's lighting grid, 214
+    /// loads a light, took 57 ms of a 73 ms frame (2026-12-27).
+    constant_loads: bool,
     /// Every value given a register or predicate, by the position of its
     /// last use, soonest first: what `sweep` gives back. It scanned every
     /// value ever placed before each instruction, which on a game's
@@ -6802,6 +6809,9 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     // see: every access left is one the code holds, in order. Its words
     // are in the push constants' constant buffer, which the layout must
     // have.
+    // Before the shared memory check adds its record's stores, which
+    // write a buffer no load of the shader's reads.
+    let constant_loads = !l.ir.iter().any(|i| matches!(i, Ir::Stg { .. } | Ir::AtomG { .. }));
     let sites = if opts.shared_check && stage == Stage::Compute {
         let (cb, _) = bind(0, 0, Kind::Push).ok_or("the shared memory check, and no push constants' constant buffer")?;
         shared_check::instrument(&mut l.ir, cb, shared_limit(l.shared_bytes), m.local_size)
@@ -6831,7 +6841,7 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     let mut a = Alloc {
         reg: BTreeMap::new(), used, last_use, out: Vec::new(), highest: 0,
         freed: BTreeSet::new(), early, preg: BTreeMap::new(), pused: [false; 7],
-        expiry: BinaryHeap::new(),
+        expiry: BinaryHeap::new(), constant_loads,
     };
     a.run(&l.ir)?;
     let instrs = schedule(&a.out)?;

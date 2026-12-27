@@ -60,7 +60,7 @@ fn ldg_bounded_by_a_predicate() {
     // 67; fault predicate PT 83:81; B128 (6) at 75:73; order, eviction;
     // offset 63:40; UGPR mode 91.
     assert_eq!(
-        op(Op::Ldg { dst: 4, addr: 2, offset: 0x10, mem: Mem::B128, pred: Some((1, false)) }),
+        op(Op::Ldg { dst: 4, addr: 2, offset: 0x10, mem: Mem::B128, pred: Some((1, false)), constant: false }),
         word(&[(0, 12, 0x981), (12, 3, PT), (16, 8, 4), (24, 8, 2), (90, 1, 1), (32, 6, URZ), (72, 1, 1),
                (64, 3, 6), (81, 3, PT), (73, 3, 6), (77, 4, STRONG_GPU), (84, 3, NORMAL),
                (40, 24, 0x10), (91, 1, 1)]),
@@ -68,15 +68,22 @@ fn ldg_bounded_by_a_predicate() {
     // No predicate is PT, encoded 0; a negated one sets 67; a negative
     // offset is 24-bit two's complement.
     assert_eq!(
-        op(Op::Ldg { dst: 9, addr: 6, offset: -8, mem: Mem::B32, pred: Some((3, true)) }),
+        op(Op::Ldg { dst: 9, addr: 6, offset: -8, mem: Mem::B32, pred: Some((3, true)), constant: false }),
         word(&[(0, 12, 0x981), (12, 3, PT), (16, 8, 9), (24, 8, 6), (90, 1, 1), (32, 6, URZ), (72, 1, 1),
                (64, 3, 4), (67, 1, 1), (81, 3, PT), (73, 3, 4), (77, 4, STRONG_GPU), (84, 3, NORMAL),
                (40, 24, 0xff_fff8), (91, 1, 1)]),
     );
     assert_eq!(
-        op(Op::Ldg { dst: 0, addr: 2, offset: 0, mem: Mem::B64, pred: None }),
+        op(Op::Ldg { dst: 0, addr: 2, offset: 0, mem: Mem::B64, pred: None, constant: false }),
         word(&[(0, 12, 0x981), (12, 3, PT), (16, 8, 0), (24, 8, 2), (90, 1, 1), (32, 6, URZ), (72, 1, 1),
                (64, 3, 0), (81, 3, PT), (73, 3, 5), (77, 4, STRONG_GPU), (84, 3, NORMAL), (91, 1, 1)]),
+    );
+    // The read-only path, LDG.E.64.CONSTANT: order 0x4 (NAK set_mem_order
+    // for SM80; nvdisasm reads it back as .CONSTANT).
+    assert_eq!(
+        op(Op::Ldg { dst: 0, addr: 2, offset: 0, mem: Mem::B64, pred: None, constant: true }),
+        word(&[(0, 12, 0x981), (12, 3, PT), (16, 8, 0), (24, 8, 2), (90, 1, 1), (32, 6, URZ), (72, 1, 1),
+               (64, 3, 0), (81, 3, PT), (73, 3, 5), (77, 4, 0x4), (84, 3, NORMAL), (91, 1, 1)]),
     );
 }
 

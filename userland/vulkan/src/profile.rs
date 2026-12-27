@@ -81,14 +81,15 @@ impl What {
     }
 }
 
-/// A mark: what it follows, two numbers that say which (a draw's vertex
-/// and fragment shader dumps, a dispatch's dump), and the present count
-/// when it was recorded.
+/// A mark: what it follows, numbers that say which (a draw's vertex and
+/// fragment shader dumps; a dispatch's dump, where its buffers are - cmd.rs
+/// `placement` - and its groups), and the present count when recorded.
 #[derive(Clone, Copy)]
 struct Label {
     what: What,
     a: u32,
     b: u32,
+    c: u32,
     frame: u32,
 }
 
@@ -135,7 +136,7 @@ pub fn counted() {
 
 /// A mark's slot: the card address its timestamp is released to, or
 /// none (no memory, or every slot taken).
-pub fn slot(what: What, a: u32, b: u32) -> Option<u64> {
+pub fn slot(what: What, a: u32, b: u32, c: u32) -> Option<u64> {
     let _held = STATE.lock.hold();
     let inner = unsafe { &mut *STATE.inner.get() };
     if inner.gpu == 0 {
@@ -164,7 +165,7 @@ pub fn slot(what: What, a: u32, b: u32) -> Option<u64> {
     if k >= SLOTS {
         return None;
     }
-    inner.labels.push(Label { what, a, b, frame: PRESENTS.load(Relaxed) });
+    inner.labels.push(Label { what, a, b, c, frame: PRESENTS.load(Relaxed) });
     Some(inner.gpu + k as u64 * SLOT_BYTES)
 }
 
@@ -245,10 +246,10 @@ fn report() {
         }
     }
     // By pipeline or operation.
-    let mut keys: Vec<((What, u32, u32), u64, u32)> = Vec::new();
+    let mut keys: Vec<((What, u32, u32, u32), u64, u32)> = Vec::new();
     for &(c, k) in &costs {
         let l = inner.labels[k];
-        let key = (l.what, l.a, l.b);
+        let key = (l.what, l.a, l.b, l.c);
         match keys.iter_mut().find(|e| e.0 == key) {
             Some(e) => {
                 e.1 += c;
@@ -259,12 +260,8 @@ fn report() {
     }
     keys.sort_unstable_by(|x, y| y.1.cmp(&x.1));
     log!("vulkan: profile - the most expensive, by pipeline (shader dump numbers) or operation:");
-    for &((what, a, b), ns, n) in keys.iter().take(30) {
-        let which = match what {
-            What::Draw => alloc::format!("draw p{}/{}", dump(a), dump(b)),
-            What::Dispatch => alloc::format!("dispatch p{}", dump(a)),
-            other => alloc::string::String::from(other.name()),
-        };
+    for &((what, a, b, c), ns, n) in keys.iter().take(30) {
+        let which = describe(what, a, b, c);
         log!("  {:>7} us {:>3}%  {:>4} x  {which}", us(ns), ns * 100 / span.max(1), n);
     }
     // The single most expensive marks, in the frame's order.
@@ -275,12 +272,18 @@ fn report() {
     log!("vulkan: profile - the fifteen most expensive single commands, in order:");
     for &(ns, k) in &single {
         let l = inner.labels[k];
-        let which = match l.what {
-            What::Draw => alloc::format!("draw p{}/{}", dump(l.a), dump(l.b)),
-            What::Dispatch => alloc::format!("dispatch p{}", dump(l.a)),
-            other => alloc::string::String::from(other.name()),
-        };
+        let which = describe(l.what, l.a, l.b, l.c);
         log!("  mark {k}: {:>7} us  {which}", us(ns));
+    }
+}
+
+fn describe(what: What, a: u32, b: u32, c: u32) -> alloc::string::String {
+    match what {
+        What::Draw => alloc::format!("draw p{}/{}", dump(a), dump(b)),
+        What::Dispatch => alloc::format!("dispatch p{} ({c} groups; constant buffers {} system, {} VRAM; \
+                                          buffers its sets name {} system, {} VRAM)",
+                                         dump(a), b & 0xff, b >> 8 & 0xff, b >> 16 & 0xff, b >> 24),
+        other => alloc::string::String::from(other.name()),
     }
 }
 

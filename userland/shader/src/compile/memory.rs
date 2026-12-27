@@ -839,7 +839,8 @@ impl Alloc {
                 for (k, v) in dst.iter().enumerate() {
                     self.assign(*v, base + k as u8);
                 }
-                self.out.push(Op::Ldg { dst: base, addr: a, offset: *offset, mem: mem_of(dst.len()), pred: p });
+                self.out.push(Op::Ldg { dst: base, addr: a, offset: *offset, mem: mem_of(dst.len()), pred: p,
+                                        constant: self.constant_loads });
                 self.done(temps, dst);
             }
             Ir::Stg { addr, offset, vals, pred } => {
