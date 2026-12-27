@@ -232,8 +232,6 @@ impl Drop for Held {
 pub(crate) enum Once {
     DepthCopy,
     Layered,
-    Viewports,
-    Scissors,
     PolygonMode,
     SampleShading,
     InputAttachments,

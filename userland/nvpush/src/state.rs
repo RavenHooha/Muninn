@@ -90,7 +90,8 @@ struct Memo {
     depth: Depth,
     /// The blend state and the colour target count it was sent for.
     blend: (Blend, u32),
-    viewport: [u32; 6],
+    /// Every viewport's six words, and how many were sent.
+    viewport: ([[u32; 6]; draw::VIEWPORTS], u32),
     shaders: [(u64, u32, u32); 3],
     attributes: [u32; draw::ATTRIBUTES],
     streams: [Stream; draw::STREAMS],
@@ -417,16 +418,24 @@ impl Recorder<'_> {
         });
 
         // ---- the viewport ----------------------------------------------
-        let viewport = t.viewport.map(f32::to_bits);
+        let more = &t.more_viewports[..t.more_viewports.len().min(draw::VIEWPORTS - 1)];
+        let mut viewport = ([[0u32; 6]; draw::VIEWPORTS], 1 + more.len() as u32);
+        viewport.0[0] = t.viewport.map(f32::to_bits);
+        for (i, e) in more.iter().enumerate() {
+            viewport.0[i + 1] = e.0.map(f32::to_bits);
+        }
         let same = s.memo.viewport == viewport;
         s.memo.viewport = viewport;
         s.group(out, VIEWPORT, same, |s, out| {
-            let [vx, vy, vw, vh, near, far] = t.viewport;
-            let (half_w, half_h) = (vw / 2.0, vh / 2.0);
-            s.set(out, SET_VIEWPORT_SCALE_X,
-                  &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
-                    (vx + half_w).to_bits(), (vy + half_h).to_bits(), near.to_bits()]);
-            s.set(out, SET_VIEWPORT_CLIP_HORIZONTAL, &draw::viewport_clip(t.viewport));
+            for (i, v) in core::iter::once(t.viewport).chain(more.iter().map(|e| e.0)).enumerate() {
+                let [vx, vy, vw, vh, near, far] = v;
+                let (half_w, half_h) = (vw / 2.0, vh / 2.0);
+                s.set(out, SET_VIEWPORT_SCALE_X + i as u32 * draw::VIEWPORT_STRIDE,
+                      &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
+                        (vx + half_w).to_bits(), (vy + half_h).to_bits(), near.to_bits()]);
+                s.set(out, SET_VIEWPORT_CLIP_HORIZONTAL + i as u32 * draw::VIEWPORT_CLIP_STRIDE,
+                      &draw::viewport_clip(v));
+            }
         });
 
         // ---- the shaders -----------------------------------------------
@@ -516,6 +525,17 @@ impl Recorder<'_> {
             }
             None => {
                 s.set(out, SET_SCISSOR_ENABLE, &[0]);
+            }
+        }
+        for (i, (_, sc)) in t.more_viewports.iter().take(draw::VIEWPORTS - 1).enumerate() {
+            let at = SET_SCISSOR_ENABLE + (i as u32 + 1) * SCISSOR_STRIDE;
+            match *sc {
+                Some([x, y, sw, sh]) => {
+                    s.set(out, at, &[1, x | (x + sw).min(0xffff) << 16, y | (y + sh).min(0xffff) << 16]);
+                }
+                None => {
+                    s.set(out, at, &[0]);
+                }
             }
         }
         if let Some(ix) = &t.index {

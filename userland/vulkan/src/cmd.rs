@@ -134,6 +134,12 @@ pub struct CommandBuffer {
     index: Option<(u64, u32, u32)>,
     viewport: Option<vk::Viewport>,
     scissor: Option<vk::Rect2D>,
+    /// Viewports and scissors 1 to 15, and how many of each are set:
+    /// for a shader that picks its viewport (shaderOutputViewportIndex).
+    more_viewports: [vk::Viewport; draw::VIEWPORTS - 1],
+    more_scissors: [vk::Rect2D; draw::VIEWPORTS - 1],
+    viewport_count: u32,
+    scissor_count: u32,
     /// Dynamic rasterisation state, and the blend constant a pipeline
     /// that leaves it dynamic draws with.
     cull: (vk::CullModeFlags, vk::FrontFace),
@@ -212,6 +218,8 @@ impl CommandBuffer {
         CommandBuffer {
             device, words: Vec::new(), marks: Vec::new(), pipeline: core::ptr::null(), pass: None,
             streams: [(0, 0, 0); draw::STREAMS], index: None, viewport: None, scissor: None,
+            more_viewports: [vk::Viewport::default(); draw::VIEWPORTS - 1],
+            more_scissors: [vk::Rect2D::default(); draw::VIEWPORTS - 1], viewport_count: 0, scissor_count: 0,
             cull: (vk::CullModeFlags::NONE, vk::FrontFace::COUNTER_CLOCKWISE),
             blend_constants: [0.0; 4], ds: DepthStencil::OFF,
             sets: [(0, 0); draw::SETS], buffers: [(0, 0); draw::BUFFERS], null_buffers: 0,
@@ -1202,54 +1210,63 @@ pub unsafe extern "system" fn vkCmdBindIndexBuffer2KHR(
     }
 }
 
-fn set_viewports(cb: vk::CommandBuffer, first: u32, count: u32, viewports: *const vk::Viewport) {
+/// Viewports `first..first + count`; with `exact` (the WithCount call)
+/// the count in use is `count`, otherwise as many as have been set.
+fn set_viewports(cb: vk::CommandBuffer, first: u32, count: u32, viewports: *const vk::Viewport, exact: bool) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
-    if first + count > 1 {
-        once(Once::Viewports, "vulkan: more than one viewport - the first is drawn with, the \
-                               others are not yet");
+    for k in 0..count {
+        let v = unsafe { *viewports.add(k as usize) };
+        match (first + k) as usize {
+            0 => b.viewport = Some(v),
+            i if i < draw::VIEWPORTS => b.more_viewports[i - 1] = v,
+            _ => {}
+        }
     }
-    if first == 0 && count > 0 {
-        b.viewport = Some(unsafe { *viewports });
-    }
+    let end = (first + count).min(draw::VIEWPORTS as u32);
+    b.viewport_count = if exact { end } else { b.viewport_count.max(end) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdSetViewport(
     cb: vk::CommandBuffer, first: u32, count: u32, viewports: *const vk::Viewport,
 ) {
-    set_viewports(cb, first, count, viewports);
+    set_viewports(cb, first, count, viewports, false);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdSetViewportWithCount(
     cb: vk::CommandBuffer, count: u32, viewports: *const vk::Viewport,
 ) {
-    set_viewports(cb, 0, count, viewports);
+    set_viewports(cb, 0, count, viewports, true);
 }
 
-fn set_scissors(cb: vk::CommandBuffer, first: u32, count: u32, rects: *const vk::Rect2D) {
+/// Scissors as `set_viewports` sets viewports.
+fn set_scissors(cb: vk::CommandBuffer, first: u32, count: u32, rects: *const vk::Rect2D, exact: bool) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
-    if first + count > 1 {
-        once(Once::Scissors, "vulkan: more than one scissor - the first is applied, the others \
-                              are not yet");
+    for k in 0..count {
+        let r = unsafe { *rects.add(k as usize) };
+        match (first + k) as usize {
+            0 => b.scissor = Some(r),
+            i if i < draw::VIEWPORTS => b.more_scissors[i - 1] = r,
+            _ => {}
+        }
     }
-    if first == 0 && count > 0 {
-        b.scissor = Some(unsafe { *rects });
-    }
+    let end = (first + count).min(draw::VIEWPORTS as u32);
+    b.scissor_count = if exact { end } else { b.scissor_count.max(end) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdSetScissor(
     cb: vk::CommandBuffer, first: u32, count: u32, rects: *const vk::Rect2D,
 ) {
-    set_scissors(cb, first, count, rects);
+    set_scissors(cb, first, count, rects, false);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdSetScissorWithCount(
     cb: vk::CommandBuffer, count: u32, rects: *const vk::Rect2D,
 ) {
-    set_scissors(cb, 0, count, rects);
+    set_scissors(cb, 0, count, rects, true);
 }
 
 #[unsafe(no_mangle)]
@@ -1429,9 +1446,17 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         clip: pipeline.clip,
         float_depth: zf.is_some_and(|z| z.float),
     };
-    let scissor = b.scissor.or(pipeline.scissor).map(|s| {
-        [s.offset.x.max(0) as u32, s.offset.y.max(0) as u32, s.extent.width, s.extent.height]
-    });
+    let rect = |s: vk::Rect2D| [s.offset.x.max(0) as u32, s.offset.y.max(0) as u32, s.extent.width, s.extent.height];
+    let scissor = b.scissor.or(pipeline.scissor).map(rect);
+    // Viewports past the first, with their scissors (none past the
+    // scissors set): what a shader writing its viewport index draws to.
+    let more_viewports: Vec<([f32; 6], Option<[u32; 4]>)> = (1..b.viewport_count as usize)
+        .map(|i| {
+            let v = b.more_viewports[i - 1];
+            ([v.x, v.y, v.width, v.height, v.min_depth, v.max_depth],
+             (i < b.scissor_count as usize).then(|| rect(b.more_scissors[i - 1])))
+        })
+        .collect();
     // The streams the pipeline describes, up to the last of them.
     // On the heap: a frame past a page would need __chkstk, which the
     // driver has not got, and eight colour targets' state is already in
@@ -1474,6 +1499,7 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
         viewport: [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth],
         depth,
         scissor,
+        more_viewports: &more_viewports,
         zero_va: dev.scratch.1 + ZERO_AT,
         streams: &streams,
         attributes: pipeline.attributes,

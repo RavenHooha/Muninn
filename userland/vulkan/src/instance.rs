@@ -490,12 +490,14 @@ unsafe fn fill_features(mut next: *mut vk::BaseOutStructure<'_>) {
                     // The layer written by a vertex shader (compiled to
                     // RT_ARRAY_INDEX, the draw's SET_RT_LAYER taking it
                     // from the shader, `cmd::pass_targets` binding every
-                    // layer). shaderOutputViewportIndex is not reported:
-                    // the compiler writes VIEWPORT_INDEX, but only the
-                    // first viewport and scissor are programmed (see
-                    // multiViewport), so an index past 0 would draw with
-                    // state nobody set. DXVK takes it as optional.
-                    shader_output_viewport_index: vk::FALSE,
+                    // layer), and the viewport (VIEWPORT_INDEX, every one
+                    // of the sixteen viewports and scissors programmed).
+                    // DXVK needs both for D3D11's
+                    // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer;
+                    // without it HDRP has no volumetric fog, and said so
+                    // in its log every frame, a stack trace a line
+                    // (2026-12-27).
+                    shader_output_viewport_index: t,
                     shader_output_layer: t,
                     ..Default::default()
                 }),

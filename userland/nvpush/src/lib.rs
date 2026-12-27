@@ -587,6 +587,12 @@ pub mod gpfifo {
         /// `SET_VIEWPORT_SCALE_X(0)` - X, Y, Z then OFFSET_X, Y, Z,
         /// six consecutive f32 methods.
         pub const SET_VIEWPORT_SCALE_X: u32 = 0x0a00;
+        /// The stride of `SET_VIEWPORT_SCALE_X(j)` (32) and of
+        /// `SET_VIEWPORT_CLIP_HORIZONTAL(j)` (16), clc797.h.
+        pub const VIEWPORT_STRIDE: u32 = 32;
+        pub const VIEWPORT_CLIP_STRIDE: u32 = 16;
+        /// The most viewports a draw has (maxViewports).
+        pub const VIEWPORTS: usize = 16;
         /// `SET_VIEWPORT_CLIP_HORIZONTAL(0)` - then VERTICAL, MIN_Z,
         /// MAX_Z, four consecutive.
         pub const SET_VIEWPORT_CLIP_HORIZONTAL: u32 = 0x0c00;
@@ -1168,6 +1174,9 @@ t.blend.emit(&mut m);
             pub depth: super::super::depth::Depth,
             /// The scissor rectangle (x, y, width, height); None, off.
             pub scissor: Option<[u32; 4]>,
+            /// Viewports 1 to 15 with their scissors, for a shader that
+            /// writes VIEWPORT_INDEX: each slot programmed as the first.
+            pub more_viewports: &'a [([f32; 6], Option<[u32; 4]>)],
             pub zero_va: u64,
             /// The vertex streams, by binding number; stream 0 is always
             /// set (as nothing when the list is empty), the rest only
@@ -1414,6 +1423,7 @@ t.blend.emit(&mut m);
                 viewport: [0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0],
                 depth: super::super::depth::Depth::OFF,
                 scissor: None,
+                more_viewports: &[],
                 zero_va: t.zero_va,
                 streams: &[Stream {
                     va: t.vertex_buffer_va, bytes: t.vertex_bytes,
@@ -1485,6 +1495,13 @@ t.blend.emit(&mut m);
             if let Some([x, y, sw, sh]) = t.scissor {
                 m(SET_SCISSOR_ENABLE,
                   &[1, x | (x + sw).min(0xffff) << 16, y | (y + sh).min(0xffff) << 16]);
+            }
+            for (i, (_, sc)) in t.more_viewports.iter().take(VIEWPORTS - 1).enumerate() {
+                let at = SET_SCISSOR_ENABLE + (i as u32 + 1) * SCISSOR_STRIDE;
+                match *sc {
+                    Some([x, y, sw, sh]) => m(at, &[1, x | (x + sw).min(0xffff) << 16, y | (y + sh).min(0xffff) << 16]),
+                    None => m(at, &[0]),
+                }
             }
             if let Some(ix) = &t.index {
                 m(SET_INDEX_BUFFER_A, &[(ix.va >> 32) as u32, ix.va as u32]);
@@ -1599,13 +1616,17 @@ t.blend.emit(&mut m);
             t.targets.emit(&mut m);
 
             // ---- the viewport ----------------------------------------
-            let [vx, vy, vw, vh, near, far] = t.viewport;
-            let (half_w, half_h) = (vw / 2.0, vh / 2.0);
-            m(SET_VIEWPORT_SCALE_X,
-              &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
-                (vx + half_w).to_bits(), (vy + half_h).to_bits(),
-                near.to_bits()]);
-            m(SET_VIEWPORT_CLIP_HORIZONTAL, &viewport_clip(t.viewport));
+            let all = core::iter::once(t.viewport)
+                .chain(t.more_viewports.iter().take(VIEWPORTS - 1).map(|e| e.0));
+            for (i, v) in all.enumerate() {
+                let [vx, vy, vw, vh, near, far] = v;
+                let (half_w, half_h) = (vw / 2.0, vh / 2.0);
+                m(SET_VIEWPORT_SCALE_X + i as u32 * VIEWPORT_STRIDE,
+                  &[half_w.to_bits(), half_h.to_bits(), (far - near).to_bits(),
+                    (vx + half_w).to_bits(), (vy + half_h).to_bits(),
+                    near.to_bits()]);
+                m(SET_VIEWPORT_CLIP_HORIZONTAL + i as u32 * VIEWPORT_CLIP_STRIDE, &viewport_clip(v));
+            }
 
             // ---- the shaders -----------------------------------------
             //
@@ -1818,7 +1839,7 @@ t.blend.emit(&mut m);
                     targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, GR_FORMAT_A8R8G8B8, GR_LAYOUT_PITCH, None),
                     blend: crate::blend::Blend::OPAQUE,
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    depth: crate::depth::Depth::OFF, scissor: None, zero_va: 0x20_0000_0d00,
+                    depth: crate::depth::Depth::OFF, scissor: None, more_viewports: &[], zero_va: 0x20_0000_0d00,
                     streams: &[Stream { va: 0x20_0000_0c00, bytes: 36, stride: 12, divisor: 0 }],
                     attributes, vs_va: 0x60_0000_0000, vs_registers: 24, vs_prefetch: 1,
                     fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1, gs: None, layer_from_shader: false,
@@ -1851,6 +1872,48 @@ t.blend.emit(&mut m);
                 std::assert_eq!(draw_stream(&d), without);
             }
 
+            /// A second viewport and scissor, for a shader that writes
+            /// VIEWPORT_INDEX: SET_VIEWPORT_SCALE_X(1) at 0x0a20 and
+            /// SET_VIEWPORT_CLIP_HORIZONTAL(1) at 0x0c10 as the first
+            /// viewport's, SET_SCISSOR_ENABLE(1) at 0x0e10 as its scissor
+            /// - both paths, the plain stream and the shadow's.
+            #[test]
+            fn a_second_viewport_is_programmed_as_the_first() {
+                let more = [([64.0f32, 32.0, 128.0, 96.0, 0.25, 0.75], Some([70u32, 40, 20, 10]))];
+                let d = Draw {
+                    class_engine: 0xc797,
+                    targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, super::super::GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None),
+                    blend: crate::blend::Blend::OPAQUE,
+                    width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
+                    depth: crate::depth::Depth::OFF, scissor: None, more_viewports: &more,
+                    zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
+                    vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
+                    fs_prefetch: 1, gs: None, layer_from_shader: false, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,
+                    vertex_count: 3, instances: (1, 0), index: None,
+                    restart: false, early_z: true, cull: None, front_face: FRONT_FACE_CCW,
+                    semaphore_va: 0, payload: 0, textures: None,
+                };
+                let want_scale = [64.0f32.to_bits(), 48.0f32.to_bits(), 0.5f32.to_bits(),
+                                  128.0f32.to_bits(), 80.0f32.to_bits(), 0.25f32.to_bits()];
+                let want_clip = viewport_clip(more[0].0);
+                let want_scissor = [1, 70 | 90 << 16, 40 | 50 << 16];
+                let mut shadowed = std::vec::Vec::new();
+                let mut shadow = crate::state::Shadow::boxed();
+                crate::state::Recorder { shadow: &mut shadow, out: &mut shadowed }.draw(&d);
+                for s in [draw_stream(&d), shadowed] {
+                    let at = |method: u32, n: u32| -> usize {
+                        s.iter().position(|x| *x == header(method, n, GR_SUBCHANNEL))
+                            .expect("method missing") + 1
+                    };
+                    let i = at(SET_VIEWPORT_SCALE_X + VIEWPORT_STRIDE, 6);
+                    std::assert_eq!(&s[i..i + 6], &want_scale);
+                    let i = at(SET_VIEWPORT_CLIP_HORIZONTAL + VIEWPORT_CLIP_STRIDE, 4);
+                    std::assert_eq!(&s[i..i + 4], &want_clip);
+                    let i = at(SET_SCISSOR_ENABLE + SCISSOR_STRIDE, 3);
+                    std::assert_eq!(&s[i..i + 3], &want_scissor);
+                }
+            }
+
             /// An indexed, instanced, scissored, culled draw: the index
             /// buffer named, then SET_DRAW_CONTROL_A, the instance count,
             /// the first index and the count in one burst (NVK's Turing-on
@@ -1862,7 +1925,7 @@ t.blend.emit(&mut m);
                     targets: crate::depth::Targets::new(ClearTarget { va: 0x40_0000_1000, pitch: 1024, height: 256 }, super::super::GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None),
                     blend: crate::blend::Blend::OPAQUE,
                     width: 256, height: 256, viewport: [0.0, 0.0, 256.0, 256.0, 0.0, 1.0],
-                    depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]),
+                    depth: crate::depth::Depth::OFF, scissor: Some([8, 16, 100, 50]), more_viewports: &[],
                     zero_va: 0, streams: &[], attributes: [ATTRIBUTE_INACTIVE; ATTRIBUTES],
                     vs_va: 0, vs_registers: 24, vs_prefetch: 1, fs_va: 0, fs_registers: 24,
                     fs_prefetch: 1, gs: None, layer_from_shader: false, topology: TRIANGLELIST, draw_topology: 4, first_vertex: 0,

@@ -445,7 +445,7 @@ pub fn record(world: &World, ops: &[Op], check: bool) -> Recorded {
                     || b.sets.iter().chain(b.buffers.iter()).any(|s| s.1 != 0);
                 let d = Draw {
                     class_engine: GR, targets: world.targets_of(b.target), blend: b.blend, width, height,
-                    viewport: b.viewport, depth: b.depth, scissor: b.scissor, zero_va: ZERO, streams: &streams,
+                    viewport: b.viewport, depth: b.depth, scissor: b.scissor, more_viewports: &[], zero_va: ZERO, streams: &streams,
                     attributes: pipe.attributes, vs_va: pipe.vs.0, vs_registers: pipe.vs.1,
                     vs_prefetch: pipe.vs.2, fs_va: pipe.fs.0, fs_registers: pipe.fs.1,
                     fs_prefetch: pipe.fs.2, gs: pipe.gs, layer_from_shader: pipe.layer, topology: pipe.topology.0, draw_topology: pipe.topology.1,
@@ -823,7 +823,7 @@ fn a_stale_shadow_is_caught() {
     let d = Draw {
         class_engine: GR, targets: depth::Targets::new(target, format, gpfifo::GR_LAYOUT_PITCH, None),
         blend: Blend::OPAQUE, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-        depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
+        depth: crate::depth::Depth::OFF, scissor: None, more_viewports: &[], zero_va: ZERO, streams: &streams,
         attributes: w.pipes[0].attributes, vs_va: w.pipes[0].vs.0, vs_registers: w.pipes[0].vs.1,
         vs_prefetch: w.pipes[0].vs.2, fs_va: w.pipes[0].fs.0, fs_registers: w.pipes[0].fs.1,
         fs_prefetch: w.pipes[0].fs.2, gs: None, layer_from_shader: false, topology: w.pipes[0].topology.0,
@@ -869,7 +869,7 @@ fn a_stale_blend_is_caught() {
         let (_, width, height, _) = w.targets[0];
         let d = Draw {
             class_engine: GR, targets: w.targets_of(0), blend: add, width, height,
-            viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0], depth: Depth::OFF, scissor: None, zero_va: ZERO,
+            viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0], depth: Depth::OFF, scissor: None, more_viewports: &[], zero_va: ZERO,
             streams: &streams, attributes: pipe.attributes, vs_va: pipe.vs.0, vs_registers: pipe.vs.1,
             vs_prefetch: pipe.vs.2, fs_va: pipe.fs.0, fs_registers: pipe.fs.1, fs_prefetch: pipe.fs.2, gs: pipe.gs,
             layer_from_shader: pipe.layer, topology: pipe.topology.0, draw_topology: pipe.topology.1,
@@ -903,7 +903,7 @@ fn the_self_check_catches_a_stale_memo() {
     let mut d = Draw {
         class_engine: GR, targets: depth::Targets::new(target, format, gpfifo::GR_LAYOUT_PITCH, None),
         blend: Blend::OPAQUE, width, height, viewport: [0.0, 0.0, 64.0, 64.0, 0.0, 1.0],
-        depth: crate::depth::Depth::OFF, scissor: None, zero_va: ZERO, streams: &streams,
+        depth: crate::depth::Depth::OFF, scissor: None, more_viewports: &[], zero_va: ZERO, streams: &streams,
         attributes: [draw::ATTRIBUTE_INACTIVE; draw::ATTRIBUTES], vs_va: 0, vs_registers: 16,
         vs_prefetch: 1, fs_va: 0, fs_registers: 16, fs_prefetch: 1, gs: None, layer_from_shader: false, topology: 4, draw_topology: 4,
         first_vertex: 0, vertex_count: 3, instances: (1, 0), index: None, restart: false, early_z: false, cull: None,
@@ -1066,7 +1066,7 @@ fn a_repeated_draw_recomputes_nothing() {
             class_engine: GR, targets: world.targets_of(0), blend: Blend::OPAQUE, width, height,
             viewport: [0.0, 0.0, width as f32, height as f32, 0.0, 1.0],
             depth: Depth { test: zeta.is_some(), write: zeta.is_some(), compare: 1, ..Depth::OFF },
-            scissor: Some([0, 0, width, height]), zero_va: ZERO, streams: &streams,
+            scissor: Some([0, 0, width, height]), more_viewports: &[], zero_va: ZERO, streams: &streams,
             attributes: p.attributes, vs_va: p.vs.0, vs_registers: p.vs.1, vs_prefetch: p.vs.2,
             fs_va: p.fs.0, fs_registers: p.fs.1, fs_prefetch: p.fs.2, gs: None, layer_from_shader: false, topology: p.topology.0,
             draw_topology: p.topology.1, first_vertex: 0, vertex_count: 6, instances: (1, 0), index: None,
