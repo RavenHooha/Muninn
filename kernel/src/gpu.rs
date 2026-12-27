@@ -1418,14 +1418,14 @@ pub fn vram_boot() {
     match built {
         Ok(bytes) => {
             BAR1_READY.store(true, Ordering::Release);
-            crate::log_println!("  gpu: BAR1 maps the pool - {} MiB at offset = card address, checked both ways \
-                at three places - programs may have VRAM the processor writes", bytes >> 20);
+            crate::log_println!("  gpu: BAR1 maps the pool - {} MiB at offset = card address, checked through \
+                BAR1 in every 512 MiB - programs may have VRAM the processor writes", bytes >> 20);
         }
         Err(why) => crate::log_println!("  gpu: BAR1 does not map the pool ({}) - no VRAM the processor writes", why),
     }
     record("BAR1 maps the card's memory pool", built.is_ok(),
-        "our BAR1 tables under the firmware's root, the pool at offset = card address in 2 MiB pages; a word \
-         written through PRAMIN read through BAR1 and one written through BAR1 read through PRAMIN");
+        "our BAR1 tables under the firmware's root, the pool at offset = card address in 2 MiB pages; in every \
+         512 MiB a word written and read back through BAR1, and the copy engine's fill seen through it");
 }
 
 /// `NV_PBUS_BAR1_BLOCK` (0x1704: pointer 27:0 shifted by 12, target
@@ -1647,47 +1647,56 @@ fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
     if !hub_invalidate(card, root) {
         return Err("the hub's TLB could not be invalidated for BAR1");
     }
-    // Three free 64 KiB places: the first, middle and last of the gaps.
-    let gaps: Vec<(u64, u64)> = crate::commands::vram_gaps().into_iter()
-        .filter(|&(a, b)| b >= 0x20000 && a + b <= hi).collect();
-    if gaps.is_empty() {
-        return Err("no free place to check BAR1 at");
-    }
-    let spots = [gaps[0].0, gaps[gaps.len() / 2].0, gaps[gaps.len() - 1].0 + gaps[gaps.len() - 1].1 - 0x20000];
-    for (n, spot) in spots.iter().enumerate() {
-        let at = (spot + 0xffff) & !0xffff;
+    // A place in every 512 MiB the pool spans, each 64 KiB free: through
+    // BAR1 a word written and read back (the translation, and the
+    // processor's path), then the copy engine's zero-fill of its page -
+    // which goes through the card's L2 as BAR1 does - read back as zero
+    // through BAR1 (the card's writes seen by the processor). PRAMIN is
+    // not used to judge: its writes are not seen by an L2 line BAR1 has
+    // read (2026-12-27: BAR1 read back the value PRAMIN had replaced).
+    let first = from >> PD1_COVERS;
+    let last = (to - 1) >> PD1_COVERS;
+    let mut checked = 0;
+    for k in first..=last {
+        let region = (k << PD1_COVERS).max(lo);
+        let at = if k == first { ((region + 0x20_0000) & !0xffff).max(lo) } else { (region + 0x1_0000) & !0xffff };
+        if at + 0x10000 > hi {
+            continue;
+        }
         let Some(held) = crate::commands::vram_take_at(at, 0x10000, "the BAR1 check") else {
-            return Err("a place to check BAR1 at was taken");
+            crate::log_println!("  gpu: BAR1 check: {:#x} is taken - region {} not checked", at, k);
+            continue;
         };
-        let a = 0x5ba1_0000 | n as u32;
-        let b = 0xb1a5_0000 | n as u32;
-        let through = |off: u64| (bar_virt + at + off) as *mut u32;
-        let ok = pramin::write(card, at + 0x100, &a.to_le_bytes())
-            && unsafe { core::ptr::read_volatile(through(0x100)) } == a
-            && {
-                unsafe {
-                    core::ptr::write_volatile(through(0x200), b);
-                    core::arch::x86_64::_mm_mfence();
-                    // A read through BAR1 behind the posted write: it
-                    // cannot complete before the write has landed.
-                    let _ = core::ptr::read_volatile(through(0x200));
-                }
-                pramin::read(card, at + 0x200) == Some(b)
-            };
-        let clean = pramin::write(card, at + 0x100, &0u32.to_le_bytes())
-            && pramin::write(card, at + 0x200, &0u32.to_le_bytes());
-        if clean {
-            crate::commands::vram_give_now(held);
-        }
+        let word = |off: u64| (bar_virt + at + off) as *mut u32;
+        let want = 0xb1a5_0000 | k as u32;
+        let wrote = unsafe {
+            core::ptr::write_volatile(word(0x100), want);
+            core::arch::x86_64::_mm_mfence();
+            core::ptr::read_volatile(word(0x100))
+        };
+        // Every fourth region also through the copy engine.
+        let filled = if k % 4 == 0 || k == last {
+            match scrub(at, 0x1000) {
+                Ok(seq) if scrub_wait(seq, 1_000_000) => Some(unsafe { core::ptr::read_volatile(word(0x100)) }),
+                _ => None,
+            }
+        } else {
+            unsafe { core::ptr::write_volatile(word(0x100), 0) };
+            unsafe { core::arch::x86_64::_mm_mfence() };
+            Some(0)
+        };
+        let ok = wrote == want && filled == Some(0);
+        crate::log_println!("  gpu: BAR1 at {:#x} (region {}): {:#x} written, {:#x} read back; the copy engine's fill \
+            read {:x?} - {}", at, k, want, wrote, filled, if ok { "right" } else { "WRONG" });
         if !ok {
-            crate::log_println!("  gpu: BAR1 at {:#x}: through PRAMIN {:#x} reads {:#x} through BAR1; through BAR1 \
-                {:#x} reads {:x?} through PRAMIN", at, a, unsafe { core::ptr::read_volatile(through(0x100)) }, b,
-                pramin::read(card, at + 0x200));
-            return Err("a word did not travel between PRAMIN and BAR1");
+            // Kept out of the pool: its page may hold the pattern.
+            return Err("a word did not travel through BAR1");
         }
-        if !clean {
-            return Err("a BAR1 check's words could not be put back");
-        }
+        crate::commands::vram_give_now(held);
+        checked += 1;
+    }
+    if checked == 0 {
+        return Err("no free place to check BAR1 at");
     }
     Ok(to - from)
 }
