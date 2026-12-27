@@ -174,6 +174,8 @@ pub struct CommandBuffer {
     /// The frame capture's record of what this command buffer was asked,
     /// kept only when it began close to the frame captured (capture.rs).
     trace: Option<Box<crate::capture::Trace>>,
+    /// Whether this command buffer carries the frame profile's marks.
+    profile: bool,
 }
 
 /// What a pass renders into.
@@ -219,7 +221,7 @@ impl CommandBuffer {
             uploads: Uploads::default(), dispatched: false,
             shadow: None, state: unsafe { (*device).state },
             inserts: Vec::new(), stats_cs: None,
-            bound: [[core::ptr::null(); draw::SETS]; 2], trace: None,
+            bound: [[core::ptr::null(); draw::SETS]; 2], trace: None, profile: false,
         }
     }
 
@@ -380,6 +382,10 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             *b = CommandBuffer { words, marks, inserts, shadow, uploads, ..CommandBuffer::new(b.device) };
             if crate::capture::recording() {
                 b.trace = Some(Box::default());
+            }
+            if crate::profile::recording() {
+                b.profile = true;
+                profile_mark(b, crate::profile::What::Begin, 0, 0);
             }
             vk::Result::SUCCESS
         }
@@ -639,6 +645,7 @@ unsafe fn attached(a: Option<&vk::RenderingAttachmentInfo<'_>>) -> Option<(Attac
 pub unsafe extern "system" fn vkCmdBeginRendering(
     cb: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::PassBegin);
     let (Some(b), Some(info)) = (unsafe { buffer(cb) }, unsafe { info.as_ref() }) else { return };
     b.pass = None;
     if info.color_attachment_count as usize > MAX_TARGETS {
@@ -822,6 +829,7 @@ fn trace_begin(info: &vk::RenderingInfo<'_>, infos: &[&vk::RenderingAttachmentIn
 /// render area back, if its store op stores.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdEndRendering(cb: vk::CommandBuffer) {
+    let _profiled = Profiled::new(cb, crate::profile::What::PassEnd);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     b.note(|| alloc::string::String::from("end"));
     if let Some(pass) = b.pass.take() {
@@ -857,6 +865,7 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
     cb: vk::CommandBuffer, image: vk::Image, _layout: vk::ImageLayout, color: *const vk::ClearColorValue,
     count: u32, ranges: *const vk::ImageSubresourceRange,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Clear);
     let (Some(b), Some(image)) = (unsafe { buffer(cb) }, unsafe { object::<_, Image>(image) }) else { return };
     let value = unsafe { *color };
     if b.trace.is_some() {
@@ -995,6 +1004,7 @@ pub unsafe extern "system" fn vkCmdClearDepthStencilImage(
     cb: vk::CommandBuffer, image: vk::Image, _layout: vk::ImageLayout, value: *const vk::ClearDepthStencilValue,
     count: u32, ranges: *const vk::ImageSubresourceRange,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Clear);
     let (Some(b), Some(image)) = (unsafe { buffer(cb) }, unsafe { object::<_, Image>(image) }) else { return };
     let Some(zf) = image.info.zeta else {
         log!("vulkan: a depth clear of format {} - not a depth image here", image.format.as_raw());
@@ -1042,6 +1052,7 @@ pub unsafe extern "system" fn vkCmdClearAttachments(
     cb: vk::CommandBuffer, count: u32, attachments: *const vk::ClearAttachment,
     rects: u32, rect: *const vk::ClearRect,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Clear);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(pass) = b.pass else { return };
     let mut zs = zdepth::Clear::default();
@@ -1663,6 +1674,7 @@ fn describe_draw(n: u64, d: &draw::Draw<'_>, pipeline: &Pipeline) {
 pub unsafe extern "system" fn vkCmdDraw(
     cb: vk::CommandBuffer, vertex_count: u32, instances: u32, first_vertex: u32, first_instance: u32,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Draw);
     if let Some(b) = unsafe { buffer(cb) } {
         if vertex_count > 0 && instances > 0 {
             record_draw(b, first_vertex, vertex_count, (instances, first_instance), None, None);
@@ -1675,6 +1687,7 @@ pub unsafe extern "system" fn vkCmdDrawIndexed(
     cb: vk::CommandBuffer, index_count: u32, instances: u32, first_index: u32, vertex_offset: i32,
     first_instance: u32,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Draw);
     if let Some(b) = unsafe { buffer(cb) } {
         if index_count > 0 && instances > 0 {
             record_draw(b, 0, 0, (instances, first_instance), Some((first_index, index_count, vertex_offset)), None);
@@ -1764,6 +1777,7 @@ fn draw_indirect(b: &mut CommandBuffer, d: &draw::Draw<'_>, params: bool, ind: I
 pub unsafe extern "system" fn vkCmdDrawIndirect(
     cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Draw);
     let (Some(b), Some(buf)) = (unsafe { buffer(cb) }, unsafe { object::<_, Buffer>(buf) }) else { return };
     if count > 0 && buf.gpu != 0 {
         let stride = if count > 1 { stride } else { 16 };
@@ -1775,6 +1789,7 @@ pub unsafe extern "system" fn vkCmdDrawIndirect(
 pub unsafe extern "system" fn vkCmdDrawIndexedIndirect(
     cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Draw);
     let (Some(b), Some(buf)) = (unsafe { buffer(cb) }, unsafe { object::<_, Buffer>(buf) }) else { return };
     if count > 0 && buf.gpu != 0 {
         let stride = if count > 1 { stride } else { 20 };
@@ -2093,6 +2108,7 @@ fn record_dispatch(b: &mut CommandBuffer, groups: [u32; 3], indirect: Option<u64
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdDispatch(cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Dispatch);
     if let Some(b) = unsafe { buffer(cb) } {
         record_dispatch(b, [x, y, z], None);
     }
@@ -2100,6 +2116,7 @@ pub unsafe extern "system" fn vkCmdDispatch(cb: vk::CommandBuffer, x: u32, y: u3
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdDispatchIndirect(cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Dispatch);
     let (Some(b), Some(buf)) = (unsafe { buffer(cb) }, unsafe { object::<_, Buffer>(buf) }) else { return };
     if buf.gpu != 0 {
         record_dispatch(b, [1, 1, 1], Some(buf.gpu + offset));
@@ -2112,6 +2129,7 @@ pub unsafe extern "system" fn vkCmdDispatchIndirect(cb: vk::CommandBuffer, buf: 
 pub unsafe extern "system" fn vkCmdDispatchBase(
     cb: vk::CommandBuffer, bx: u32, by: u32, bz: u32, x: u32, y: u32, z: u32,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Dispatch);
     if [bx, by, bz] != [0, 0, 0] {
         log!("vulkan: a dispatch with a base workgroup ({bx}, {by}, {bz}) - not done; dropped");
         return;
@@ -2218,6 +2236,7 @@ fn copy_bytes(b: &mut CommandBuffer, from: u64, to: u64, size: u64) {
 pub unsafe extern "system" fn vkCmdCopyBuffer(
     cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, count: u32, regions: *const vk::BufferCopy,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let (Some(s), Some(d)) = (unsafe { object::<_, Buffer>(src) }, unsafe { object::<_, Buffer>(dst) }) else {
         return;
@@ -2230,6 +2249,7 @@ pub unsafe extern "system" fn vkCmdCopyBuffer(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdCopyBuffer2(cb: vk::CommandBuffer, info: *const vk::CopyBufferInfo2<'_>) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
     let (Some(s), Some(d)) = (unsafe { object::<_, Buffer>(i.src_buffer) },
@@ -2247,6 +2267,7 @@ pub unsafe extern "system" fn vkCmdCopyBuffer2(cb: vk::CommandBuffer, info: *con
 pub unsafe extern "system" fn vkCmdUpdateBuffer(
     cb: vk::CommandBuffer, dst: vk::Buffer, offset: u64, size: u64, data: *const c_void,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(buf) = (unsafe { object::<_, Buffer>(dst) }) else { return };
     let words = unsafe { core::slice::from_raw_parts(data as *const u32, size as usize / 4) };
@@ -2266,6 +2287,7 @@ pub unsafe extern "system" fn vkCmdUpdateBuffer(
 pub unsafe extern "system" fn vkCmdFillBuffer(
     cb: vk::CommandBuffer, dst: vk::Buffer, offset: u64, size: u64, data: u32,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let Some(buf) = (unsafe { object::<_, Buffer>(dst) }) else { return };
     let size = if size == vk::WHOLE_SIZE { buf.size.saturating_sub(offset) & !3 } else { size };
@@ -2356,6 +2378,7 @@ pub unsafe extern "system" fn vkCmdCopyBufferToImage(
     cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, _layout: vk::ImageLayout,
     count: u32, regions: *const vk::BufferImageCopy,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     if let Some(b) = unsafe { buffer(cb) } {
         buffer_to_image(b, src, dst, unsafe { slice(regions, count) });
     }
@@ -2365,6 +2388,7 @@ pub unsafe extern "system" fn vkCmdCopyBufferToImage(
 pub unsafe extern "system" fn vkCmdCopyBufferToImage2(
     cb: vk::CommandBuffer, info: *const vk::CopyBufferToImageInfo2<'_>,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
     let regions: Vec<vk::BufferImageCopy> =
@@ -2377,6 +2401,7 @@ pub unsafe extern "system" fn vkCmdCopyImageToBuffer(
     cb: vk::CommandBuffer, src: vk::Image, _layout: vk::ImageLayout, dst: vk::Buffer,
     count: u32, regions: *const vk::BufferImageCopy,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     if let Some(b) = unsafe { buffer(cb) } {
         image_to_buffer(b, src, dst, unsafe { slice(regions, count) });
     }
@@ -2386,6 +2411,7 @@ pub unsafe extern "system" fn vkCmdCopyImageToBuffer(
 pub unsafe extern "system" fn vkCmdCopyImageToBuffer2(
     cb: vk::CommandBuffer, info: *const vk::CopyImageToBufferInfo2<'_>,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
     let regions: Vec<vk::BufferImageCopy> =
@@ -2460,6 +2486,7 @@ pub unsafe extern "system" fn vkCmdCopyImage(
     cb: vk::CommandBuffer, src: vk::Image, _sl: vk::ImageLayout, dst: vk::Image, _dl: vk::ImageLayout,
     count: u32, regions: *const vk::ImageCopy,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let (Some(src), Some(dst)) = (unsafe { object::<_, Image>(src) }, unsafe { object::<_, Image>(dst) }) else {
         return;
@@ -2471,6 +2498,7 @@ pub unsafe extern "system" fn vkCmdCopyImage(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *const vk::CopyImageInfo2<'_>) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Copy);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
     let (Some(src), Some(dst)) = (unsafe { object::<_, Image>(i.src_image) },
@@ -2520,6 +2548,7 @@ pub unsafe extern "system" fn vkCmdPipelineBarrier(
     _dep: vk::DependencyFlags, _m: u32, _mb: *const vk::MemoryBarrier<'_>,
     _b: u32, _bb: *const vk::BufferMemoryBarrier<'_>, _i: u32, _ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Barrier);
     barrier(cb);
 }
 
@@ -2528,6 +2557,7 @@ pub unsafe extern "system" fn vkCmdPipelineBarrier(
 /// block-linear, and never compressed by the hardware.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdPipelineBarrier2(cb: vk::CommandBuffer, _info: *const vk::DependencyInfo<'_>) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Barrier);
     barrier(cb);
 }
 
@@ -2543,6 +2573,52 @@ fn location(stages: vk::PipelineStageFlags2) -> u32 {
 /// for where it is recorded.
 fn compute_first(b: &CommandBuffer, stages: vk::PipelineStageFlags2) -> bool {
     b.dispatched && crate::plan::compute_first(stages)
+}
+
+/// The frame profile's mark: a timestamp once the work before it is
+/// done - the grids too, when this command buffer has dispatched.
+fn profile_mark(b: &mut CommandBuffer, what: crate::profile::What, x: u32, y: u32) {
+    let Some(va) = crate::profile::slot(what, x, y) else { return };
+    let dev = unsafe { &*b.device };
+    if b.dispatched {
+        b.emit(&nvpush::gpfifo::compute::barrier(dev.compute));
+    }
+    gr_words(b, &report::timestamp(dev.gr, va, crate::plan::at::ALL));
+}
+
+/// A command's profile mark, made when the command's entry point
+/// returns (whichever way it returns): held first, dropped last.
+struct Profiled {
+    cb: vk::CommandBuffer,
+    what: crate::profile::What,
+}
+
+impl Profiled {
+    fn new(cb: vk::CommandBuffer, what: crate::profile::What) -> Profiled {
+        Profiled { cb, what }
+    }
+}
+
+impl Drop for Profiled {
+    fn drop(&mut self) {
+        use crate::profile::What;
+        let Some(b) = (unsafe { buffer(self.cb) }) else { return };
+        if !b.profile {
+            return;
+        }
+        let (x, y) = match self.what {
+            What::Draw => match unsafe { b.pipeline.as_ref() } {
+                Some(p) => (p.dumps[0], p.dumps[2]),
+                None => (u32::MAX, u32::MAX),
+            },
+            What::Dispatch => match unsafe { b.compute.pipeline.as_ref() } {
+                Some(p) => (p.dump, 0),
+                None => (u32::MAX, 0),
+            },
+            _ => (0, 0),
+        };
+        profile_mark(b, self.what, x, y);
+    }
 }
 
 /// Words for subchannel 0 that the shadow does not track (reports,
@@ -2885,6 +2961,7 @@ pub unsafe extern "system" fn vkCmdResolveImage(
     cb: vk::CommandBuffer, src: vk::Image, _sl: vk::ImageLayout, dst: vk::Image, _dl: vk::ImageLayout,
     count: u32, regions: *const vk::ImageResolve,
 ) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Resolve);
     if let Some(b) = unsafe { buffer(cb) } {
         resolve(b, src, dst, unsafe { slice(regions, count) });
     }
@@ -2892,6 +2969,7 @@ pub unsafe extern "system" fn vkCmdResolveImage(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdResolveImage2(cb: vk::CommandBuffer, info: *const vk::ResolveImageInfo2<'_>) {
+    let _profiled = Profiled::new(cb, crate::profile::What::Resolve);
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let i = unsafe { &*info };
     let regions: Vec<vk::ImageResolve> = unsafe { slice(i.p_regions, i.region_count) }.iter().map(|r| vk::ImageResolve {

@@ -242,6 +242,7 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
             Some(sc) => {
                 // The frame capture's count, and its frame read back
                 // while the image is still the program's.
+                crate::profile::presented(sc.extent.width);
                 if let Some(&img) = sc.images.get(image as usize) {
                     crate::capture::presenting(dev, vk::Handle::as_raw(img) as *mut Image, sc.extent.width);
                 }

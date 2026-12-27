@@ -39,6 +39,7 @@ mod mem;
 mod pipeline;
 mod pixels;
 mod plan;
+mod profile;
 mod query;
 mod shared_check;
 mod wsi;
