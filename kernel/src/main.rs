@@ -38,6 +38,7 @@ pub mod boost;
 pub mod check;
 pub mod commands;
 pub mod context;
+pub mod cooling;
 
 /// The latency sweep's endpoints, so other output can be stated against
 /// what this machine actually does rather than a remembered number.
@@ -668,10 +669,11 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         }
         // On a quick boot too, which is what the laptop does.
         let began = time::cycles();
-        let names = aml::load_everything(phys_offset, rsdp);
+        let mut names = aml::load_everything(phys_offset, rsdp);
         fan::find_gauges(&names);
         idle::find_deeper(&names);
         serial_println!("  the firmware's names loaded in {} us", time::us_since(began));
+        fan::quiet_when_idle(&mut names);
     if full {
         firmware_bytecode(phys_offset, rsdp, &mut mapper, frames);
     }

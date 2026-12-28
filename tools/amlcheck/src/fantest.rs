@@ -4,6 +4,7 @@
 use crate::aml::{Machine, Namespace};
 use crate::fan::{self, Curve, Fan, Mode};
 use crate::asus;
+use crate::cooling::{Boost, Fans, Look};
 use std::collections::BTreeMap;
 
 /// Where the DSDT puts the controller: ERAM, and ERM2 with the curves.
@@ -175,33 +176,63 @@ fn a_curve_handed_over_is_taken_back() {
     assert_eq!(c.bytes[&(ERAM + 0xCA)], 0b0101_0110);
 }
 
+const fn at(processor: u32, card: Option<u32>, power: Option<u64>) -> Look {
+    Look { processor, card, power }
+}
+const DESK: Look = at(71, Some(65), Some(85));
+const GAME: Look = at(95, Some(86), Some(300));
+const BETWEEN: Look = at(85, Some(78), Some(170));
+
 /// Quiet at a desk, the controller's when there is work, quiet again a
 /// while after, and no back and forth in between.
 #[test]
 fn a_curve_gives_way_to_work() {
-    let mut k = fan::Keeper::default();
-    let desk = (71, Some(65), Some(85));
-    let game = (95, Some(86), Some(300));
-    let between = (85, Some(78), Some(170));
-    let mut look = |(p, c, w): (u32, Option<u32>, Option<u64>)| k.look(p, c, w);
-    for _ in 0..100 { assert_eq!(look(desk), None) }
+    let mut k = Fans::default();
+    for _ in 0..100 { assert_eq!(k.look(DESK), None) }
     // One busy moment is not work.
-    assert_eq!(look(game), None);
-    assert_eq!(look(desk), None);
-    assert_eq!(look(game), None);
-    assert_eq!(look(game), Some(false));
-    for _ in 0..100 { assert_eq!(look(game), None) }
-    for _ in 0..100 { assert_eq!(look(between), None) }
-    for _ in 0..14 { assert_eq!(look(desk), None) }
-    assert_eq!(look(between), None);
-    for _ in 0..14 { assert_eq!(look(desk), None) }
-    assert_eq!(look(desk), Some(true));
-    for _ in 0..100 { assert_eq!(look(between), None) }
+    assert_eq!(k.look(GAME), None);
+    assert_eq!(k.look(DESK), None);
+    assert_eq!(k.look(GAME), None);
+    assert_eq!(k.look(GAME), Some(false));
+    for _ in 0..100 { assert_eq!(k.look(GAME), None) }
+    for _ in 0..100 { assert_eq!(k.look(BETWEEN), None) }
+    for _ in 0..14 { assert_eq!(k.look(DESK), None) }
+    assert_eq!(k.look(BETWEEN), None);
+    for _ in 0..14 { assert_eq!(k.look(DESK), None) }
+    assert_eq!(k.look(DESK), Some(true));
+    for _ in 0..100 { assert_eq!(k.look(BETWEEN), None) }
     // Any one of the three is enough, and what cannot be read is no work.
-    for one in [(92, None, None), (50, Some(82), None), (50, None, Some(200))] {
-        let mut k = fan::Keeper::default();
-        assert_eq!((k.look(one.0, one.1, one.2), k.look(one.0, one.1, one.2)), (None, Some(false)));
+    for one in [at(92, None, None), at(50, Some(82), None), at(50, None, Some(200))] {
+        let mut k = Fans::default();
+        assert_eq!((k.look(one), k.look(one)), (None, Some(false)));
     }
+    // At boot it begins as the controller's.
+    let mut k = Fans::new(true);
+    for _ in 0..14 { assert_eq!(k.look(DESK), None) }
+    assert_eq!(k.look(DESK), Some(true));
+}
+
+/// Boost goes when the card has been hot for ten seconds, whatever the
+/// processor says, and is back ten seconds after the card has cooled.
+#[test]
+fn boost_gives_way_to_the_card() {
+    let mut b = Boost::default();
+    let hot = |c| at(80, Some(c), Some(170));
+    for _ in 0..100 { assert_eq!(b.look(at(95, Some(84), Some(400)), true), None) }
+    for _ in 0..4 { assert_eq!(b.look(hot(86), true), None) }
+    assert_eq!(b.look(hot(84), true), None);
+    for _ in 0..4 { assert_eq!(b.look(hot(86), true), None) }
+    assert_eq!(b.look(hot(85), true), Some(false));
+    for _ in 0..100 { assert_eq!(b.look(hot(86), false), None) }
+    for _ in 0..100 { assert_eq!(b.look(hot(76), false), None) }
+    for _ in 0..4 { assert_eq!(b.look(DESK, false), None) }
+    assert_eq!(b.look(DESK, false), Some(true));
+    // No card to read is no card to make room for.
+    let mut b = Boost::default();
+    for _ in 0..100 { assert_eq!(b.look(at(95, None, None), true), None) }
+    let mut b = Boost::default();
+    for _ in 0..4 { assert_eq!(b.look(at(95, None, None), false), None) }
+    assert_eq!(b.look(at(95, None, None), false), Some(true));
 }
 
 #[test]

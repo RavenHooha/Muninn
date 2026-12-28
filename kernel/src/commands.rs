@@ -50,7 +50,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
-    Command { name: "boost", help: "boost [on | off | watch] - whether the processor may run above its rated clock, and how fast it runs; watch, compare the two under a heavy program", run: boost_cmd },
+    Command { name: "boost", help: "boost [auto | on | off] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
     Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
@@ -2494,20 +2494,16 @@ fn boost_cmd(words: &[&str], _ctx: &mut Ctx) {
     match words.first() {
         None => {}
         Some(&w @ ("on" | "off")) => {
-            boost::stop_watch();
+            boost::decide_by_itself(false);
             let (agreed, cores) = boost::set(w == "on");
-            crate::println!("  {} on {} of {} cores", w, agreed, cores);
+            crate::println!("  {} on {} of {} cores, until you say otherwise", w, agreed, cores);
         }
-        Some(&"watch") => {
-            crate::println!("  {}", if boost::start_watch() {
-                "under a heavy program: 75 s on, 75 s off, 75 s on"
-            } else {
-                "one is already under way"
-            });
-            return;
+        Some(&"auto") => {
+            boost::decide_by_itself(true);
+            crate::println!("  on, but for when the card is hot enough to slow itself down");
         }
         Some(_) => {
-            crate::println!("  boost [on | off | watch]");
+            crate::println!("  boost [auto | on | off]");
             return;
         }
     }
@@ -6803,6 +6799,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                         crate::thread::spawn("desktop", desktop_thread);
                     }
                     watch_the_desktop();
+                    crate::cooling::start();
                     crate::println!("    the desktop thread is away; \
                         the channel, its memory and the address space \
                         stay up with it.");

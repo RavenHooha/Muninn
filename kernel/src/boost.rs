@@ -1,11 +1,8 @@
 //! The processor's boost: clocks above the ones it is sold with, taken
 //! whenever there is power and cooling to spare.
 //!
-//! This laptop has one cooler for the processor and the card. Under
-//! HDRPTest the processor sits at 95 degrees and 30 watts while the card,
-//! which is what the frames wait for, slows from 1900 MHz to 1150 to stay
-//! at 87 (2026-12-28). Whether a slower processor makes a faster program
-//! there is a thing to measure, and `boost watch` measures it.
+//! This laptop has one cooler for the processor and the card, and boost
+//! gives way when the card needs it: `cooling.rs` says when and why.
 //!
 //! AMD's manual, volume 2, 17.2 (Core Performance Boost): CPUID says
 //! whether there is any, and one bit of HWCR turns it off, on each core
@@ -80,17 +77,13 @@ pub fn set(on: bool) -> (u32, u32) {
     // Every one of them, however long: one left over would read what the
     // next caller wants and be counted as its own.
     while ANSWERED.load(Ordering::SeqCst) < started {
-        pause(1);
+        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(1)));
+        crate::thread::sleep();
+        crate::thread::disarm();
     }
     let agreed = AGREED.load(Ordering::SeqCst);
     OFF.store(!on, Ordering::Relaxed);
     (agreed, cores)
-}
-
-fn pause(ms: u64) {
-    crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(ms)));
-    crate::thread::sleep();
-    crate::thread::disarm();
 }
 
 /// How fast this core runs flat out, in MHz, over fifty milliseconds.
@@ -109,54 +102,11 @@ pub fn mhz_here() -> Option<u64> {
     Some(crate::time::ms(1) / 1000 * count.ratio() / 100)
 }
 
-static WATCHING: AtomicBool = AtomicBool::new(false);
-static STOP: AtomicBool = AtomicBool::new(false);
-
-/// Somebody else decides now: a watch under way touches nothing more.
-pub fn stop_watch() {
-    STOP.store(true, Ordering::SeqCst);
+/// Whether `cooling.rs` decides, or somebody at the prompt did.
+static BY_ITSELF: AtomicBool = AtomicBool::new(true);
+pub fn by_itself() -> bool {
+    BY_ITSELF.load(Ordering::SeqCst)
 }
-
-/// False if the last one has not ended yet.
-pub fn start_watch() -> bool {
-    if WATCHING.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-    STOP.store(false, Ordering::SeqCst);
-    crate::thread::spawn_with("boost watch", watch, 0);
-    true
-}
-
-/// The same program with it on, off and on again, in one run: 75 seconds
-/// of each from when the card first reaches 80 degrees. The frame rates
-/// are the pacing lines', which say when it is off. The third part is
-/// what makes the second mean anything.
-extern "C" fn watch() -> ! {
-    const PART: u32 = 75;
-    let mut hot = 0;
-    for _ in 0..15 * 60 {
-        pause(1000);
-        if STOP.load(Ordering::SeqCst) {
-            break;
-        }
-        if hot == 0 {
-            let card = crate::commands::desktop_card()
-                .and_then(|c| crate::therm::temperature(crate::needs::Window::open(&c)).tenths);
-            if !card.is_some_and(|t| t >= 800) {
-                continue;
-            }
-        }
-        hot += 1;
-        if hot == PART || hot == 2 * PART {
-            let on = hot != PART;
-            let (agreed, cores) = set(on);
-            crate::log_println!("  boost watch: {} on {} of {} cores", if on { "on" } else { "off" }, agreed, cores);
-        }
-        if hot == 3 * PART {
-            crate::log_println!("  boost watch: done");
-            break;
-        }
-    }
-    WATCHING.store(false, Ordering::SeqCst);
-    crate::thread::finish()
+pub fn decide_by_itself(yes: bool) {
+    BY_ITSELF.store(yes, Ordering::SeqCst);
 }

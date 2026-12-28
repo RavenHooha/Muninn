@@ -284,87 +284,97 @@ pub fn now() -> String {
     s
 }
 
-/// When a curve handed over gives way to the controller's own judgement,
-/// and when it comes back: a curve is for the desk, and under load every
-/// one of them is slower than what it replaced.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Keeper {
-    /// Looks in a row that saw work, and that saw none.
-    heavy: u32,
-    light: u32,
-    /// The controller has it back for now.
-    yielded: bool,
-}
-
-impl Keeper {
-    /// How often it looks.
-    pub const EVERY_MS: u64 = 2000;
-
-    /// One look: degrees and tenths of a watt, None for what cannot be
-    /// read. What to do with the curve, if anything: follow it or not.
-    /// Between the two sets of limits is neither, so that it does not go
-    /// back and forth; coming back takes half a minute, giving way four
-    /// seconds.
-    pub fn look(&mut self, processor: u32, card: Option<u32>, power: Option<u64>) -> Option<bool> {
-        let card_over = |limit| card.is_some_and(|c| c >= limit);
-        let power_over = |limit| power.is_some_and(|p| p >= limit);
-        let heavy = processor >= 92 || card_over(82) || power_over(200);
-        let light = processor < 82 && !card_over(75) && !power_over(150);
-        self.heavy = if heavy { self.heavy + 1 } else { 0 };
-        self.light = if light { self.light + 1 } else { 0 };
-        let now = if self.yielded { self.light < 15 } else { self.heavy >= 2 };
-        (now != self.yielded).then(|| {
-            *self = Keeper { yielded: now, ..Keeper::default() };
-            !now
-        })
-    }
-}
-
-/// Which keeping is the current one: a thread that finds another number
-/// here has been replaced, or told to stop.
+/// Whether this machine has a fan controller this kernel knows.
 #[cfg(target_os = "none")]
-static KEEPING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn known() -> bool {
+    GAUGES.get().is_some()
+}
 
-/// Looks after the curve just handed over, until the next or `hand_back`.
+/// How hot the processor is.
+#[cfg(target_os = "none")]
+pub fn degrees() -> Option<u32> {
+    GAUGES.get().map(|g| g.read(&mut crate::aml::Real::new(crate::memory::phys_offset())).degrees)
+}
+
+/// What was last asked for the fans: the low two bits, and above them a
+/// number that makes every asking a new one.
+#[cfg(target_os = "none")]
+static ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(LEAVE);
+/// Nothing to look after: the controller has them.
+#[cfg(target_os = "none")]
+const LEAVE: u64 = 0;
+/// The curve last handed over, which it follows already.
+#[cfg(target_os = "none")]
+const NOW: u64 = 1;
+/// The same curve, from when there is no work.
+#[cfg(target_os = "none")]
+const LATER: u64 = 2;
+
+#[cfg(target_os = "none")]
+fn ask(what: u64) {
+    use core::sync::atomic::Ordering;
+    let _ = ASKED.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |a| Some((a & !3) + 4 | what));
+}
+
+/// `cooling.rs` looks after the curve just handed over, until the next or
+/// `hand_back`.
 #[cfg(target_os = "none")]
 pub fn keep() {
-    use core::sync::atomic::Ordering;
-    if GAUGES.get().is_some() {
-        let mine = KEEPING.fetch_add(1, Ordering::SeqCst) + 1;
-        crate::thread::spawn_with("fan keeper", keeper, mine);
+    ask(NOW);
+}
+
+/// ASUS's quiet curve, for when this machine has nothing to do: handed
+/// over at boot and not followed until `cooling.rs` sees that.
+#[cfg(target_os = "none")]
+pub fn quiet_when_idle(space: &mut Namespace) {
+    if !known() || space.find("\\_SB.ATKD.WMNB").is_none() {
+        return;
+    }
+    let mut m = crate::aml::Real::new(crate::memory::phys_offset());
+    announce(space, &mut m);
+    let done = follow(space, &mut m, Mode::Silent);
+    hand_back();
+    match done {
+        Ok(_) => {
+            ask(LATER);
+            crate::serial_println!("  cooling: ASUS's quiet curve is with the controller, for when there is nothing to do");
+        }
+        Err(why) => crate::serial_println!("  cooling: the fans stay the controller's: {}", why),
     }
 }
 
+/// What `cooling.rs` remembers of the fans from one look to the next.
 #[cfg(target_os = "none")]
-extern "C" fn keeper() -> ! {
-    use core::sync::atomic::Ordering;
-    let mine = crate::thread::start_arg();
-    let mut m = crate::aml::Real::new(crate::memory::phys_offset());
-    let g = *GAUGES.get().expect("kept only where there is a controller");
-    let mut k = Keeper::default();
-    loop {
-        let until = crate::time::cycles() + crate::time::ms(Keeper::EVERY_MS);
-        crate::thread::arm(crate::thread::Wait::Until(until));
-        crate::thread::sleep();
-        crate::thread::disarm();
-        if KEEPING.load(Ordering::SeqCst) != mine {
-            crate::thread::finish()
+#[derive(Default)]
+pub struct Keeping {
+    asked: u64,
+    fans: crate::cooling::Fans,
+}
+
+#[cfg(target_os = "none")]
+impl Keeping {
+    /// Acts on one look, and says if the curve is followed from now on or
+    /// not any more.
+    pub fn look(&mut self, l: crate::cooling::Look) -> Option<bool> {
+        use core::sync::atomic::Ordering;
+        let g = GAUGES.get()?;
+        let asked = ASKED.load(Ordering::SeqCst);
+        if asked != self.asked {
+            *self = Keeping { asked, fans: crate::cooling::Fans::new(asked & 3 == LATER) };
         }
-        let card = crate::commands::desktop_card()
-            .and_then(|c| crate::therm::temperature(crate::needs::Window::open(&c)).tenths)
-            .map(|t| t as u32 / 10);
-        let power = crate::power::tenths_of_a_watt();
-        let r = g.read(&mut m);
-        let Some(follow) = k.look(r.degrees, card, power) else { continue };
+        if asked & 3 == LEAVE {
+            return None;
+        }
+        let follow = self.fans.look(l)?;
+        let mut m = crate::aml::Real::new(crate::memory::phys_offset());
         g.follow_handed(&mut m, follow);
-        // Told to stop just then: the bit is somebody else's.
-        if KEEPING.load(Ordering::SeqCst) != mine {
+        // Asked for something else just then: that one had cleared it, and
+        // sets it again itself, milliseconds from now, if it wants it.
+        if ASKED.load(Ordering::SeqCst) != asked {
             g.follow_handed(&mut m, false);
-            crate::thread::finish()
+            return None;
         }
-        crate::log_println!("  fan: {} - processor {} C, card {} C, {} W, fans {} and {} rpm",
-            if follow { "quiet again" } else { "work to do, the controller has them back" },
-            r.degrees, card.unwrap_or(0), power.unwrap_or(0) / 10, r.rpm[0], r.rpm[1]);
+        Some(follow)
     }
 }
 
@@ -373,7 +383,7 @@ extern "C" fn keeper() -> ! {
 #[cfg(target_os = "none")]
 pub fn hand_back() -> bool {
     let Some(g) = GAUGES.get() else { return false };
-    KEEPING.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    ask(LEAVE);
     g.follow_handed(&mut crate::aml::Real::new(crate::memory::phys_offset()), false);
     true
 }
