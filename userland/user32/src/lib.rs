@@ -1439,7 +1439,12 @@ pub(crate) unsafe fn next_message(msg: *mut Msg) -> bool {
         // another thread took in: run now, as this thread retrieves.
         hooks::run_pending();
 
-        if QUITTING.load(Ordering::Relaxed) {
+        // A posted quit is handed out once, as Windows does: retrieving it
+        // takes it (a peek that leaves it holds it in PENDING above).
+        // While it stayed set, every fetch was WM_QUIT again - D3DTEST's
+        // `while (PeekMessage(...))` never ended after its 'q', and spun a
+        // core for two minutes until the desktop ended it (2026-12-27).
+        if QUITTING.swap(false, Ordering::Relaxed) {
             (*msg).message = WM_QUIT;
             (*msg).wparam = QUIT_CODE.load(Ordering::Relaxed) as usize;
             return true;

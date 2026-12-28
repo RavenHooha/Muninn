@@ -81,6 +81,7 @@ unsafe extern "system" {
     fn InvalidateRect(window: Handle, rect: *const Rect, erase: i32) -> i32;
     fn ValidateRect(window: Handle, rect: *const Rect) -> i32;
     fn PeekMessageW(msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32) -> i32;
+    fn PostQuitMessage(code: i32);
     fn DefWindowProcW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn SendMessageTimeoutA(
@@ -182,6 +183,7 @@ const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 
 const PM_REMOVE: u32 = 1;
 const WM_PAINT: u32 = 0x000F;
+const WM_QUIT: u32 = 0x0012;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_PRIVATE: u32 = 0x8001;  // WM_APP + 1
@@ -327,6 +329,17 @@ unsafe fn windows_and_messages() {
         ValidateRect(window, &client);
         check(PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) == 0,
               b"validating the whole client rectangle settles it");
+        // A posted quit: looked at and left, it is still there; taken, it
+        // is gone - the next look finds nothing. It used to come back for
+        // ever, and a `while (PeekMessage(...))` loop never ended.
+        PostQuitMessage(3);
+        let looked = PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, 0);
+        check(looked != 0 && msg.message == WM_QUIT && msg.wparam == 3,
+              b"a posted quit is seen by a peek that leaves it, with its code");
+        let taken = PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE);
+        check(taken != 0 && msg.message == WM_QUIT, b"and is still there to be taken");
+        check(PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) == 0,
+              b"a quit taken is gone: the next peek finds nothing");
         set_last_error(0);
         check(refused(ValidateRect(BOGUS, core::ptr::null()) == 0, ERROR_INVALID_WINDOW_HANDLE),
               b"ValidateRect of no window fails with ERROR_INVALID_WINDOW_HANDLE");
