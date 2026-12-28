@@ -685,6 +685,23 @@ impl Recorder<'_> {
         s.always(out, draw::INVALIDATE_TEXTURE_DATA_CACHE, &[0]);
         s.always(out, draw::INVALIDATE_SHADER_CACHES_NO_WFI, &[draw::INVALIDATE_INSTRUCTION_AND_CONSTANT]);
     }
+
+    /// The same, only what `b` asks (`draw::barrier_words`'s order).
+    pub fn barrier_as(&mut self, class_engine: u32, b: draw::Barrier) {
+        let (s, out) = (&mut *self.shadow, &mut *self.out);
+        s.object(out, class_engine);
+        if b.flush_data {
+            s.always(out, draw::INVALIDATE_SHADER_CACHES, &[draw::FLUSH_SHADER_DATA]);
+        } else if b.wait {
+            s.always(out, draw::WAIT_FOR_IDLE, &[0]);
+        }
+        if b.texels {
+            s.always(out, draw::INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, &[0]);
+        }
+        if b.constants {
+            s.always(out, draw::INVALIDATE_SHADER_CACHES_NO_WFI, &[draw::INVALIDATE_INSTRUCTION_AND_CONSTANT]);
+        }
+    }
 }
 
 /// The pools and the constant buffer bindings of a draw that samples.

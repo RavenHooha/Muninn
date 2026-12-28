@@ -455,10 +455,17 @@ impl Lower<'_> {
         self.preds.insert(p);
         match dynoff {
             None => self.ir.push(Ir::SetP { dst: p, a: Val::V(range), b: Val::Imm(end), cmp: Cmp::I(ICmp::Gt, false) }),
+            // The room left past the clamped offset - range - d, which
+            // cannot wrap: d is clamped to the range - against the end:
+            // d + end < range as range - d > end. The room is the same
+            // value for every field read through the same offset, so
+            // value numbering makes it once and each field is one
+            // comparison, not an add and a comparison (223 of each in
+            // HDRP's lighting grid, 2026-12-27).
             Some(d) => {
-                let t = self.value();
-                self.ir.push(Ir::IMad { dst: t, a: Val::V(d), b: Val::Imm(1), c: Val::Imm(end) });
-                self.ir.push(Ir::SetP { dst: p, a: Val::V(t), b: Val::V(range), cmp: Cmp::I(ICmp::Lt, false) });
+                let room = self.value();
+                self.ir.push(Ir::IMad { dst: room, a: Val::V(d), b: Val::Imm(0xffff_ffff), c: Val::V(range) });
+                self.ir.push(Ir::SetP { dst: p, a: Val::V(room), b: Val::Imm(end), cmp: Cmp::I(ICmp::Gt, false) });
             }
         }
         (p, false)

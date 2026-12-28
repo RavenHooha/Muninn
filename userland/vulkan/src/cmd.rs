@@ -2544,51 +2544,152 @@ pub unsafe extern "system" fn vkCmdCopyImage2(cb: vk::CommandBuffer, info: *cons
 
 // ---- barriers ----------------------------------------------------------------
 
+/// A dependency's masks, summed over its barriers: stages before and
+/// after, accesses before and after.
+#[derive(Clone, Copy, Default)]
+struct Dependency {
+    src: vk::PipelineStageFlags2,
+    dst: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_access: vk::AccessFlags2,
+}
+
+impl Dependency {
+    /// Everything before, everything after, every access: the widest
+    /// barrier - for a wait on events, whose masks are not summed here.
+    const EVERYTHING: Dependency = Dependency {
+        src: vk::PipelineStageFlags2::ALL_COMMANDS,
+        dst: vk::PipelineStageFlags2::ALL_COMMANDS,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_access: vk::AccessFlags2::MEMORY_READ,
+    };
+
+    /// Synchronization 2's: every barrier's own masks.
+    fn of(dep: &vk::DependencyInfo<'_>) -> Dependency {
+        let mut d = Dependency::default();
+        for m in unsafe { slice(dep.p_memory_barriers, dep.memory_barrier_count) } {
+            d.add(m.src_stage_mask, m.dst_stage_mask, m.src_access_mask, m.dst_access_mask);
+        }
+        for m in unsafe { slice(dep.p_buffer_memory_barriers, dep.buffer_memory_barrier_count) } {
+            d.add(m.src_stage_mask, m.dst_stage_mask, m.src_access_mask, m.dst_access_mask);
+        }
+        for m in unsafe { slice(dep.p_image_memory_barriers, dep.image_memory_barrier_count) } {
+            d.add(m.src_stage_mask, m.dst_stage_mask, m.src_access_mask, m.dst_access_mask);
+        }
+        d
+    }
+
+    fn add(&mut self, src: vk::PipelineStageFlags2, dst: vk::PipelineStageFlags2, sa: vk::AccessFlags2,
+           da: vk::AccessFlags2) {
+        self.src |= src;
+        self.dst |= dst;
+        self.src_access |= sa;
+        self.dst_access |= da;
+    }
+
+    /// What the engines must do for it: whether the compute engine waits
+    /// for its grids (and flushes what they stored), and the 3D engine's
+    /// part (`draw::Barrier`).
+    ///
+    /// Every barrier used to do all of it - both engines waited, the 3D
+    /// engine's shader stores flushed, its texels, constants and code
+    /// dropped - 163 times in a frame of HDRP's, a sixth of the card's
+    /// time in the profile (2026-12-27). Now: compute waits only after a
+    /// dispatch and when compute is among the stages before; the 3D
+    /// engine waits only when its work (a draw, a clear) is among them,
+    /// flushing shader stores only when a graphics shader may have
+    /// written; texels and constants are dropped only when something
+    /// was written and a graphics stage reads after - a grid drops every
+    /// cache it reads as it starts (its QMD's invalidate bits), so a
+    /// dependency into compute needs none of that.
+    fn needs(&self, dispatched: bool) -> (bool, draw::Barrier) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let graphics = S::ALL_GRAPHICS | S::DRAW_INDIRECT | S::VERTEX_INPUT | S::VERTEX_SHADER
+            | S::TESSELLATION_CONTROL_SHADER | S::TESSELLATION_EVALUATION_SHADER | S::GEOMETRY_SHADER
+            | S::FRAGMENT_SHADER | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS
+            | S::COLOR_ATTACHMENT_OUTPUT | S::INDEX_INPUT | S::VERTEX_ATTRIBUTE_INPUT
+            | S::PRE_RASTERIZATION_SHADERS | S::TRANSFORM_FEEDBACK_EXT | S::CONDITIONAL_RENDERING_EXT;
+        let transfer = S::ALL_TRANSFER | S::COPY | S::BLIT | S::RESOLVE | S::CLEAR;
+        let src_all = self.src.intersects(S::ALL_COMMANDS | S::BOTTOM_OF_PIPE);
+        let dst_gr = self.dst.intersects(S::ALL_COMMANDS | graphics | transfer);
+        let src_compute = src_all || self.src.intersects(S::COMPUTE_SHADER);
+        let src_gr = src_all || self.src.intersects(graphics | transfer);
+        let writes = self.src_access.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::COLOR_ATTACHMENT_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::TRANSFER_WRITE | A::MEMORY_WRITE
+            | A::TRANSFORM_FEEDBACK_WRITE_EXT | A::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT);
+        let shader_writes = self.src_access.intersects(A::SHADER_WRITE | A::SHADER_STORAGE_WRITE | A::MEMORY_WRITE)
+            && (src_all || self.src.intersects(graphics));
+        let texel_reads = self.dst_access.intersects(A::SHADER_READ | A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ
+            | A::INPUT_ATTACHMENT_READ | A::MEMORY_READ | A::VERTEX_ATTRIBUTE_READ | A::INDEX_READ
+            | A::INDIRECT_COMMAND_READ | A::UNIFORM_READ);
+        let constant_reads = self.dst_access.intersects(A::UNIFORM_READ | A::SHADER_READ | A::MEMORY_READ);
+        (dispatched && src_compute, draw::Barrier {
+            wait: src_gr,
+            flush_data: shader_writes,
+            texels: writes && dst_gr && texel_reads,
+            constants: writes && dst_gr && constant_reads,
+        })
+    }
+}
+
 /// The queue runs in order, and every copy is waited for where it was
-/// recorded; what a barrier adds is that what the shaders stored before
-/// it is flushed out of the SMs' L1 and their lines dropped (after a
-/// dispatch on the compute engine, always on the 3D engine - each waits
-/// for its engine to idle first), and that the 3D engine forgets the
-/// texels, constants and code it cached, so a draw, sample, fetch or
-/// surface load after it reads what was written. A grid drops every
-/// cache it reads as it starts (its QMD's invalidate bits). The masks are
-/// not read: every barrier does all of it, which is NVK's work for the
-/// widest one (SHADER_STORAGE_WRITE to SHADER_SAMPLED_READ, UNIFORM_READ,
-/// SHADER_STORAGE_READ).
-fn barrier(cb: vk::CommandBuffer) {
+/// recorded; what a barrier adds, as its masks ask (`Dependency::needs`):
+/// the grids before it finished and their stores flushed, the 3D engine
+/// idle with its shader stores flushed, and its cached texels and
+/// constants dropped, so what reads after reads what was written.
+fn barrier(cb: vk::CommandBuffer, dep: Dependency) {
     let Some(b) = (unsafe { buffer(cb) }) else { return };
     let (gr, compute) = unsafe { ((*b.device).gr, (*b.device).compute) };
-    b.note(|| alloc::string::String::from("barrier"));
-    // After a dispatch: the grids finished and their writes flushed
-    // before what follows, whichever engine it is.
-    if b.dispatched {
+    let (grids, three_d) = dep.needs(b.dispatched);
+    b.note(|| alloc::format!("barrier: grids {grids}, 3D {three_d:?}"));
+    if grids {
         b.emit(&nvpush::gpfifo::compute::barrier(compute));
     }
+    if three_d == draw::Barrier::default() {
+        return;
+    }
     if b.shadowed() {
-        b.recorder().barrier(gr);
+        b.recorder().barrier_as(gr, three_d);
         b.mark();
     } else {
-        b.emit(&draw::invalidate_texture_data(gr));
+        b.emit(&draw::barrier_words(gr, three_d));
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdPipelineBarrier(
     cb: vk::CommandBuffer, _src: vk::PipelineStageFlags, _dst: vk::PipelineStageFlags,
-    _dep: vk::DependencyFlags, _m: u32, _mb: *const vk::MemoryBarrier<'_>,
-    _b: u32, _bb: *const vk::BufferMemoryBarrier<'_>, _i: u32, _ib: *const vk::ImageMemoryBarrier<'_>,
+    _dep: vk::DependencyFlags, m: u32, mb: *const vk::MemoryBarrier<'_>,
+    b: u32, bb: *const vk::BufferMemoryBarrier<'_>, i: u32, ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
     let _profiled = Profiled::new(cb, crate::profile::What::Barrier);
-    barrier(cb);
+    // The original's stages are one pair for every barrier in it; its
+    // flags are the same bits as Synchronization 2's.
+    let (src, dst) = (vk::PipelineStageFlags2::from_raw(_src.as_raw() as u64),
+                      vk::PipelineStageFlags2::from_raw(_dst.as_raw() as u64));
+    let mut d = Dependency { src, dst, ..Default::default() };
+    let access = |a: vk::AccessFlags| vk::AccessFlags2::from_raw(a.as_raw() as u64);
+    for x in unsafe { slice(mb, m) } {
+        d.add(src, dst, access(x.src_access_mask), access(x.dst_access_mask));
+    }
+    for x in unsafe { slice(bb, b) } {
+        d.add(src, dst, access(x.src_access_mask), access(x.dst_access_mask));
+    }
+    for x in unsafe { slice(ib, i) } {
+        d.add(src, dst, access(x.src_access_mask), access(x.dst_access_mask));
+    }
+    barrier(cb, d);
 }
 
 /// Synchronization 2's barrier: the same. Layout transitions change
 /// nothing - every image is memory in one layout, pitch-linear or
 /// block-linear, and never compressed by the hardware.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkCmdPipelineBarrier2(cb: vk::CommandBuffer, _info: *const vk::DependencyInfo<'_>) {
+pub unsafe extern "system" fn vkCmdPipelineBarrier2(cb: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
     let _profiled = Profiled::new(cb, crate::profile::What::Barrier);
-    barrier(cb);
+    let Some(info) = (unsafe { info.as_ref() }) else { return };
+    barrier(cb, Dependency::of(info));
 }
 
 // ---- events --------------------------------------------------------------------
@@ -2789,7 +2890,7 @@ pub unsafe extern "system" fn vkCmdWaitEvents(
     if let Some(b) = unsafe { buffer(cb) } {
         wait_events(b, unsafe { slice(events, count) });
     }
-    barrier(cb);
+    barrier(cb, Dependency::EVERYTHING);
 }
 
 #[unsafe(no_mangle)]
@@ -2799,7 +2900,7 @@ pub unsafe extern "system" fn vkCmdWaitEvents2(
     if let Some(b) = unsafe { buffer(cb) } {
         wait_events(b, unsafe { slice(events, count) });
     }
-    barrier(cb);
+    barrier(cb, Dependency::EVERYTHING);
 }
 
 // ---- queries -------------------------------------------------------------------

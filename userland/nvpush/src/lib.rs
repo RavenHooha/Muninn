@@ -1314,6 +1314,47 @@ t.blend.emit(&mut m);
             ]
         }
 
+        /// What a barrier on the 3D engine does, as a dependency's masks
+        /// ask (vulkan cmd.rs `barrier`).
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Barrier {
+            /// The engine idle first.
+            pub wait: bool,
+            /// Shader stores flushed out of the SMs' L1, their lines
+            /// dropped (INVALIDATE_SHADER_CACHES, which waits for idle).
+            pub flush_data: bool,
+            /// Cached texels dropped.
+            pub texels: bool,
+            /// The constant (and instruction, and global data) caches
+            /// dropped.
+            pub constants: bool,
+        }
+
+        impl Barrier {
+            /// All of it: the widest barrier, what every barrier did.
+            pub const ALL: Barrier = Barrier { wait: true, flush_data: true, texels: true, constants: true };
+        }
+
+        /// A barrier's words: one wait at most - the flushing invalidate
+        /// when there is data to flush, WAIT_FOR_IDLE otherwise - and the
+        /// cache drops after it without waiting again.
+        pub fn barrier_words(class_engine: u32, b: Barrier) -> alloc::vec::Vec<u32> {
+            let mut w = alloc::vec![header(SET_OBJECT, 1, GR_SUBCHANNEL), class_engine];
+            if b.flush_data {
+                w.extend_from_slice(&[header(INVALIDATE_SHADER_CACHES, 1, GR_SUBCHANNEL), FLUSH_SHADER_DATA]);
+            } else if b.wait {
+                w.extend_from_slice(&[header(WAIT_FOR_IDLE, 1, GR_SUBCHANNEL), 0]);
+            }
+            if b.texels {
+                w.extend_from_slice(&[header(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1, GR_SUBCHANNEL), 0]);
+            }
+            if b.constants {
+                w.extend_from_slice(&[header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL),
+                                      INVALIDATE_INSTRUCTION_AND_CONSTANT]);
+            }
+            w
+        }
+
         /// A barrier on the 3D engine: shader stores flushed and their
         /// lines dropped (waiting for idle), then cached texels dropped,
         /// then the instruction and constant caches.
@@ -1870,6 +1911,25 @@ t.blend.emit(&mut m);
                     .unwrap();
                 without.splice(at..at, block);
                 std::assert_eq!(draw_stream(&d), without);
+            }
+
+            /// A barrier's words, as much as its dependency asks: the widest
+            /// waits once (the flushing invalidate) and drops texels and
+            /// constants without waiting again; a plain wait is
+            /// WAIT_FOR_IDLE alone; texels alone wait for nothing.
+            #[test]
+            fn a_barrier_sends_what_it_needs_and_waits_once() {
+                let all = barrier_words(0xc797, Barrier::ALL);
+                std::assert_eq!(all, std::vec![
+                    header(SET_OBJECT, 1, GR_SUBCHANNEL), 0xc797,
+                    header(INVALIDATE_SHADER_CACHES, 1, GR_SUBCHANNEL), FLUSH_SHADER_DATA,
+                    header(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1, GR_SUBCHANNEL), 0,
+                    header(INVALIDATE_SHADER_CACHES_NO_WFI, 1, GR_SUBCHANNEL), INVALIDATE_INSTRUCTION_AND_CONSTANT,
+                ]);
+                let wait = barrier_words(0xc797, Barrier { wait: true, ..Default::default() });
+                std::assert_eq!(&wait[2..], &[header(WAIT_FOR_IDLE, 1, GR_SUBCHANNEL), 0]);
+                let texels = barrier_words(0xc797, Barrier { texels: true, ..Default::default() });
+                std::assert_eq!(&texels[2..], &[header(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1, GR_SUBCHANNEL), 0]);
             }
 
             /// A second viewport and scissor, for a shader that writes
