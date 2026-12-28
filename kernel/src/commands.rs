@@ -3480,24 +3480,30 @@ fn find_however_typed(space: &crate::aml::Namespace, name: &str) -> Option<usize
     })
 }
 
-/// `gpu compress [on | off]`: whether programs started from now on are
+/// `gpu compress [on [group]... | off]`: whether programs started from now on are
 /// offered compressed render targets. One already running keeps what its
-/// images have; a new image of it gets none once this is off.
-fn compress_cmd(word: Option<&str>) {
+/// images have; a new image of it gets none once this is off. Groups after
+/// `on` are the only ones compressed (`compression::GROUPS`).
+fn compress_cmd(words: &[&str]) {
     use crate::compression as cz;
-    match word {
-        Some(w @ ("on" | "off")) => cz::set(w == "on"),
-        None => {}
-        Some(_) => {
-            crate::println!("  gpu compress [on | off]");
+    let bit = |w: &&str| cz::GROUPS.iter().position(|g| g == w).map(|i| 1u32 << i);
+    match words {
+        [] => {}
+        ["off"] => cz::set(false),
+        ["on"] => cz::set(true),
+        ["on", which @ ..] if which.iter().all(|w| bit(w).is_some()) =>
+            cz::set_groups(which.iter().filter_map(bit).fold(0, |a, b| a | b)),
+        _ => {
+            crate::println!("  gpu compress [on [{}]... | off]", cz::GROUPS.join(" | "));
             return;
         }
     }
     let state = match (cz::possible(), cz::is_on()) {
         (None, _) => alloc::string::String::from("not possible here - the boot's `compression:` lines say why"),
         (Some(_), false) => alloc::string::String::from("off"),
-        (Some(t), true) => alloc::format!("on, in steps of {} KiB, colour {} post-L2 compression", t.page >> 10,
-                                          if t.plc { "with" } else { "without" }),
+        (Some(t), true) => alloc::format!("on for {}, in steps of {} KiB, colour {} post-L2 compression",
+            cz::GROUPS.iter().enumerate().filter(|(i, _)| cz::groups() >> i & 1 != 0).map(|(_, g)| *g)
+                .collect::<Vec<_>>().join(", "), t.page >> 10, if t.plc { "with" } else { "without" }),
     };
     crate::log_println!("  gpu: compressed render targets for programs: {}", state);
 }
@@ -3514,7 +3520,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
     // Needs nothing of the card, so it is answered before the card is
     // opened: the switch between two runs of one program.
     if words.first() == Some(&"compress") {
-        compress_cmd(words.get(1).copied());
+        compress_cmd(&words[1..]);
         return;
     }
     // And this holds the card the desktop already opened.
@@ -12131,13 +12137,6 @@ impl Rig {
         }
     }
 
-    /// Says so if the display has run out of pixels since last asked.
-    fn ran_dry(&self, during: &str) {
-        if self.head.is_some_and(|h| crate::gsp::regs::underflow::happened(&self.card, h)) {
-            crate::cardpower::ran_dry(during);
-        }
-    }
-
     /// Copies the finished back buffer to the glass.
     fn present_frame(&mut self, payload: u32) -> bool {
         for &at in &self.present_payloads {
@@ -12593,14 +12592,8 @@ fn the_resident_desktop(rig: &mut Rig) {
     let (mut st_polls, mut st_unreached) = (0u64, 0u64);
     let mut beat_phase = false;
     let mut beats = 0i32;
-    if let Some(h) = rig.head {
-        let (was, now) = crate::gsp::regs::underflow::watch(&rig.card, h);
-        crate::log_println!("  display: head {} watches for running out of pixels, {:#x} -> {:#x}",
-                            h, was, now);
-    }
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
-        rig.ran_dry("between frames");
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The
         // console shell stopped reading the hardware the moment
@@ -13233,12 +13226,10 @@ fn the_resident_desktop(rig: &mut Rig) {
         let t_vblank = crate::time::cycles();
         rig.wait_vblank_sleeping();
         step(9);
-        rig.ran_dry("while a frame was drawn");
         if !rig.present_rect(&damage, payload) {
             desktop_frame_failed(rig, frame, "presented");
             return;
         }
-        rig.ran_dry("while a frame was copied to the glass");
         DESKTOP_FRAMES.fetch_add(1, Ordering::Release);
         crate::cardpower::desktop_drew(&mut burst);
         let compose = crate::time::us_since(t_compose).saturating_sub(crate::time::us_since(t_vblank));

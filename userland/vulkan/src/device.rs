@@ -210,6 +210,8 @@ pub(crate) struct Compression {
     pub page: u64,
     /// Whether colour may have post-L2 compression.
     pub plc: bool,
+    /// Which groups of them, a bit each (`image::group`).
+    pub groups: u32,
 }
 
 /// Whether render targets may be compressed: asked of the kernel once in
@@ -239,7 +241,8 @@ pub(crate) fn compression() -> Option<Compression> {
             Err(first) => first,
         };
     }
-    (answer != 0).then_some(Compression { page: answer as u32 as u64, plc: answer >> 32 & 1 != 0 })
+    (answer != 0).then_some(Compression { page: answer as u32 as u64, plc: answer >> 32 & 1 != 0,
+                                              groups: (answer >> 33) as u32 })
 }
 
 /// Pages of memory already given, `bytes` from program address `cpu`,

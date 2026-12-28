@@ -26,7 +26,7 @@
 //! Compiled on the build machine as well (tools/memcheck), so nothing
 //! here may name the rest of the kernel.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (ctrl2080internal.h,
 /// 535.113.01). Internal: asked of the firmware's own subdevice.
@@ -137,11 +137,19 @@ pub struct Terms {
 /// The terms, once the firmware has been asked and all is well: the page
 /// size, bit 0 for PLC. Zero otherwise.
 static TERMS: AtomicU32 = AtomicU32::new(0);
-/// `gpu compress on | off`: whether programs are offered it. A program
+/// The groups render targets fall into for `gpu compress on <group>...`,
+/// a bit each from the first: a program whose picture is wrong with all
+/// of them compressed is run with one at a time. The Vulkan driver says
+/// which group an image is in (`group`, image.rs).
+pub const GROUPS: [&str; 5] = ["3d", "layers", "depth", "stored", "drawn"];
+pub const ALL: u32 = (1 << GROUPS.len()) - 1;
+
+/// `gpu compress on | off`: which groups programs are offered it for, none
+/// being off. A program
 /// asks once, when it makes its device. Off until asked for: Unity's
 /// HDRPTest had black tiles and smears in its sky with it on, in every
 /// run, and none with it off (2026-12-28).
-static ON: AtomicBool = AtomicBool::new(false);
+static ON: AtomicU32 = AtomicU32::new(0);
 
 pub fn learned(t: Terms) {
     TERMS.store(t.page | t.plc as u32, Ordering::Release);
@@ -157,13 +165,27 @@ pub fn possible() -> Option<Terms> {
 
 /// What programs are offered now.
 pub fn offered() -> Option<Terms> {
-    if ON.load(Ordering::Acquire) { possible() } else { None }
+    if is_on() { possible() } else { None }
+}
+
+/// The answer to a program: the page size, bit 32 for PLC, and from bit 33
+/// the groups it is offered for. Zero for none.
+pub fn answer() -> u64 {
+    offered().map_or(0, |t| t.page as u64 | (t.plc as u64) << 32 | (groups() as u64) << 33)
 }
 
 pub fn set(on: bool) {
-    ON.store(on, Ordering::Release);
+    set_groups(if on { ALL } else { 0 });
+}
+
+pub fn set_groups(groups: u32) {
+    ON.store(groups & ALL, Ordering::Release);
+}
+
+pub fn groups() -> u32 {
+    ON.load(Ordering::Acquire)
 }
 
 pub fn is_on() -> bool {
-    ON.load(Ordering::Acquire)
+    groups() != 0
 }

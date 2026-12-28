@@ -197,7 +197,8 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
                                                 | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT);
         Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
     };
-    let squeezable = compression().filter(|c| may_squeeze(info, &f, &layout, c.page)).map(|c| c.page);
+    let squeezable = compression()
+        .filter(|c| c.groups >> group(info, &f) & 1 != 0 && may_squeeze(info, &f, &layout, c.page)).map(|c| c.page);
     Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None, usage: info.usage, id: 0,
                cpu: 0, squeezable, squeezed: false })
 }
@@ -205,6 +206,23 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
 /// What an image is drawn into through.
 const TARGET_USES: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw());
+
+/// Which of the kernel's groups of render targets an image is in, the
+/// first that fits (`gpu compress on <group>`): 3D; with layers, cubes
+/// included; depth; stored to by shaders as well; only drawn into.
+fn group(info: &vk::ImageCreateInfo<'_>, f: &format::Info) -> u32 {
+    if info.image_type == vk::ImageType::TYPE_3D {
+        0
+    } else if info.array_layers > 1 {
+        1
+    } else if f.zeta.is_some() {
+        2
+    } else if info.usage.contains(vk::ImageUsageFlags::STORAGE) {
+        3
+    } else {
+        4
+    }
+}
 
 /// Whether an image may be compressed: one of optimal tiling that is
 /// drawn into, as NVK chooses (`nvk_image_can_compress`; it takes storage

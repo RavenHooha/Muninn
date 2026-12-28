@@ -200,3 +200,16 @@ before. How to read it:
 The sixth takes a boot with the kind changed. The shaders are built with
 `glslang -V`, those of store.comp and load.comp once with `-DTHREE` and
 once without.
+
+### What it said (2026-12-28, 1c1f3be)
+
+All 111 steps right on the laptop with compression on - every image of
+them logged as compressed, kind 0x9 - and all 111 with it off. So none of
+the first five by itself; what is left is the kind, or something HDRP
+does that is not in the list.
+
+HDRPTest is asked instead, one group of its images at a time:
+`gpu compress on 3d`, `layers`, `depth`, `stored` (2D, written by
+shaders) and `drawn` (2D, only drawn into). The wrong patches of sky are
+smooth and stay where they are from frame to frame, as a few wrong cells
+of a table read with filtering would look; the tables are in `3d`.

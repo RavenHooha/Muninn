@@ -640,7 +640,7 @@ mod table_tests {
 
 #[cfg(test)]
 mod compressed {
-    use super::compression::{learned, offered, possible, set, Config, Terms, BYTES};
+    use super::compression::{answer as told, groups, learned, offered, possible, set, set_groups, Config, Terms, ALL, BYTES};
     use super::nvmmu::{decode, entry, kind_allowed, kind_compressible, Aperture};
 
     /// The firmware's answer as the structure's offsets have it, every
@@ -705,8 +705,12 @@ mod compressed {
         assert_eq!((possible(), offered()), (Some(t), None));
         set(true);
         assert_eq!((possible(), offered()), (Some(t), Some(t)));
+        assert_eq!(told(), 0x4_0000 | 1 << 32 | (ALL as u64) << 33);
+        // One group, and nothing that is not a group.
+        set_groups(0b100 | 1 << 31);
+        assert_eq!((groups(), told() >> 33), (0b100, 0b100));
         set(false);
-        assert_eq!((possible(), offered()), (Some(t), None));
+        assert_eq!((possible(), offered(), told()), (Some(t), None, 0));
     }
 
     /// The tag line is in a compressible video page's entry, in no other,

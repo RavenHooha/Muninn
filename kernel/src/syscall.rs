@@ -2183,10 +2183,11 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
             Err(e) => Err(e),
         },
         // Whether compressed render targets are offered: 0 for no, else
-        // the size they keep to (bits 31:0) and whether colour may use
-        // post-L2 compression (bit 32). Asked once, when a program makes
+        // the size they keep to (bits 31:0), whether colour may use
+        // post-L2 compression (bit 32) and which groups of them (from bit
+        // 33). Asked once, when a program makes
         // its device.
-        24 => Ok(crate::compression::offered().map_or(0, |t| t.page as u64 | (t.plc as u64) << 32)),
+        24 => Ok(crate::compression::answer()),
         23 => if gpu::bar1_ready() { Ok(1) } else { Err(Refusal::NoMemory) },
         21 => match gpu::vram_info(me) {
             Some((heap, mine, free)) => {
