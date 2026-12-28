@@ -39,8 +39,16 @@ def main():
     data = open(tarball, "rb").read()
     got = hashlib.sha256(data).hexdigest()
     if got != SHA256:
-        os.remove(tarball)
-        sys.exit(f"the download's SHA-256 is {got}, not {SHA256} - removed; not using it")
+        # Kept aside, not deleted: on 2026-12-28 a copy that had passed for
+        # days failed here, was removed, and nothing was left to compare.
+        again = open(tarball, "rb").read()
+        same = "the same" if again == data else "different - the read went wrong, not the file"
+        aside = f"{tarball}.wrong-{got[:8]}"
+        os.replace(tarball, aside)
+        with open(aside + ".first-read", "wb") as f:
+            f.write(data)
+        sys.exit(f"the tarball's SHA-256 is {got}, not {SHA256} - not using it; a second read is {same}; "
+                 f"kept as {aside}, the next run downloads afresh")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
         for m in t.getmembers():
             if m.name in WANTED:

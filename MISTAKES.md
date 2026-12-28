@@ -4053,3 +4053,18 @@ not ask what it had followed before. Nothing had measured the fans under
 load before the change. The next boot compared them in one run: 83
 frames a second on the controller's own judgement, 66 on the curve, 81
 once it was taken back. Measure first, then change, then measure.
+
+## 2026-12-28: committed on a suite that had not run
+
+"Completed, exit code 0" was the code of the last command in the line,
+a grep, and the commit was chained after the look at the verdict instead
+of behind it. The suite had stopped before it built anything. Not pushed,
+and run again in full before it was. A commit waits for the verdict to be
+read.
+
+What stopped it: DXVK's tarball, right for six days, no longer matched
+its hash, and fetch.py deleted it - so whether the file had changed or a
+read had gone wrong can never be known. The drive was fenced for the
+whole of the boot between, both repositories and 889 packages with known
+hashes were intact. A thing that fails a check is evidence; it is kept
+now.
