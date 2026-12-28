@@ -175,6 +175,35 @@ fn a_curve_handed_over_is_taken_back() {
     assert_eq!(c.bytes[&(ERAM + 0xCA)], 0b0101_0110);
 }
 
+/// Quiet at a desk, the controller's when there is work, quiet again a
+/// while after, and no back and forth in between.
+#[test]
+fn a_curve_gives_way_to_work() {
+    let mut k = fan::Keeper::default();
+    let desk = (71, Some(65), Some(85));
+    let game = (95, Some(86), Some(300));
+    let between = (85, Some(78), Some(170));
+    let mut look = |(p, c, w): (u32, Option<u32>, Option<u64>)| k.look(p, c, w);
+    for _ in 0..100 { assert_eq!(look(desk), None) }
+    // One busy moment is not work.
+    assert_eq!(look(game), None);
+    assert_eq!(look(desk), None);
+    assert_eq!(look(game), None);
+    assert_eq!(look(game), Some(false));
+    for _ in 0..100 { assert_eq!(look(game), None) }
+    for _ in 0..100 { assert_eq!(look(between), None) }
+    for _ in 0..14 { assert_eq!(look(desk), None) }
+    assert_eq!(look(between), None);
+    for _ in 0..14 { assert_eq!(look(desk), None) }
+    assert_eq!(look(desk), Some(true));
+    for _ in 0..100 { assert_eq!(look(between), None) }
+    // Any one of the three is enough, and what cannot be read is no work.
+    for one in [(92, None, None), (50, Some(82), None), (50, None, Some(200))] {
+        let mut k = fan::Keeper::default();
+        assert_eq!((k.look(one.0, one.1, one.2), k.look(one.0, one.1, one.2)), (None, Some(false)));
+    }
+}
+
 #[test]
 fn the_laptops_c2_is_a_port() {
     let (space, _) = laptop();

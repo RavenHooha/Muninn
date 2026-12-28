@@ -50,7 +50,8 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
-    Command { name: "fan", help: "fan [auto | silent | balanced | turbo | watch] - how hot the processor is and how fast the fans turn; with a mode, hand the controller that curve of ASUS's, which is slower under load than its own judgement even for turbo; auto, leave them to it; watch, compare the two under a heavy program", run: fan_cmd },
+    Command { name: "boost", help: "boost [on | off | watch] - whether the processor may run above its rated clock, and how fast it runs; watch, compare the two under a heavy program", run: boost_cmd },
+    Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
     Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -2484,20 +2485,49 @@ fn idle_cmd(words: &[&str], _ctx: &mut Ctx) {
 }
 
 /// The fans: how they turn, and which of ASUS's curves they follow.
+fn boost_cmd(words: &[&str], _ctx: &mut Ctx) {
+    use crate::boost;
+    if !boost::there() {
+        crate::println!("  this processor has no boost this kernel may touch");
+        return;
+    }
+    match words.first() {
+        None => {}
+        Some(&w @ ("on" | "off")) => {
+            boost::stop_watch();
+            let (agreed, cores) = boost::set(w == "on");
+            crate::println!("  {} on {} of {} cores", w, agreed, cores);
+        }
+        Some(&"watch") => {
+            crate::println!("  {}", if boost::start_watch() {
+                "under a heavy program: 75 s on, 75 s off, 75 s on"
+            } else {
+                "one is already under way"
+            });
+            return;
+        }
+        Some(_) => {
+            crate::println!("  boost [on | off | watch]");
+            return;
+        }
+    }
+    let mhz = boost::mhz_here();
+    crate::println!("  boost is {} here; this core flat out: {} MHz", if boost::on_here() { "on" } else { "off" },
+        mhz.map_or("uncounted".into(), |m| alloc::format!("{}", m)));
+}
+
 fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
     use crate::fan::{self, Fan, Mode};
-    let watch = words.first() == Some(&"watch");
     let wanted = match words.first() {
         Some(&"auto") => {
             crate::println!("  {}", if fan::hand_back() { "the controller runs the fans by its own judgement" }
                 else { "this machine has no fan controller this kernel knows" });
             return;
         }
-        Some(&"watch") => Some(Mode::Turbo),
         Some(w) => match Mode::by_name(w) {
             Some(m) => Some(m),
             None => {
-                crate::println!("  fan [auto | silent | balanced | turbo | watch]");
+                crate::println!("  fan [auto | silent | balanced | turbo]");
                 return;
             }
         },
@@ -2525,25 +2555,20 @@ fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
     }
     fan::announce(&mut space, &mut machine);
     if let Some(mode) = wanted {
-        fan::stop_watch();
+        // Whoever kept the last one stops before this one is written.
+        fan::hand_back();
         match fan::follow(&mut space, &mut machine, mode) {
             Ok(curves) => {
                 for (f, c) in Fan::BOTH.into_iter().zip(&curves) {
                     crate::println!("  {} fan on {}, read back the same: {}", f.name(), mode.name(), c.text());
                 }
+                fan::keep();
+                crate::println!("  until there is heavy work, and again half a minute after it");
             }
             Err(why) => {
                 crate::println!("  the fans were not put on {}: {}", mode.name(), why);
                 return;
             }
-        }
-        // Handed over and not followed: the watcher's one bit away.
-        if watch && fan::hand_back() {
-            crate::println!("  and left to its own judgement again; {}", if fan::start_watch() {
-                "under a heavy program, 75 s of each"
-            } else {
-                "a watch is ending, ask again in a few seconds"
-            });
         }
         return;
     }

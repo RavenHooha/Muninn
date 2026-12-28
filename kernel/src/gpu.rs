@@ -3430,6 +3430,9 @@ fn heat() -> alloc::string::String {
         said.push_str("; ");
         said.push_str(&rest);
     }
+    if crate::boost::is_off() {
+        said.push_str(", boost off");
+    }
     said
 }
 

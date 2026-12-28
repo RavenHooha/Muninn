@@ -14,10 +14,12 @@
 //! controller follows the tables it was handed, for both fans, instead of
 //! its own judgement; nothing in the firmware ever clears it. `fan auto`
 //! does, and that is how this laptop is left: measured in one run of
-//! HDRPTest (`fan watch`, 2026-12-28), its own judgement kept both fans at
-//! 8000 turns and the program at 83 frames a second; ASUS's turbo curve
-//! took the card's fan to 4600 and the frames to 66, and its own judgement
-//! brought both back. That the first eight are temperatures and the rest
+//! HDRPTest (2026-12-28), its own judgement kept both fans at 8000 turns
+//! and the program at 83 frames a second; ASUS's turbo curve took the
+//! card's fan to 4600 and the frames to 66, and its own judgement brought
+//! both back. What it seems to go by for the card (ERM2, byte 0x6C) read
+//! 73 to 75 while the card said 87, and that curve falls from 100 percent
+//! to 59 below 74. That the first eight are temperatures and the rest
 //! percent, and which of 1 and 2 is silent, are facts Linux's asus-wmi
 //! states; the names CSB and CTB in the bytecode agree with the second.
 //!
@@ -282,106 +284,96 @@ pub fn now() -> String {
     s
 }
 
+/// When a curve handed over gives way to the controller's own judgement,
+/// and when it comes back: a curve is for the desk, and under load every
+/// one of them is slower than what it replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keeper {
+    /// Looks in a row that saw work, and that saw none.
+    heavy: u32,
+    light: u32,
+    /// The controller has it back for now.
+    yielded: bool,
+}
+
+impl Keeper {
+    /// How often it looks.
+    pub const EVERY_MS: u64 = 2000;
+
+    /// One look: degrees and tenths of a watt, None for what cannot be
+    /// read. What to do with the curve, if anything: follow it or not.
+    /// Between the two sets of limits is neither, so that it does not go
+    /// back and forth; coming back takes half a minute, giving way four
+    /// seconds.
+    pub fn look(&mut self, processor: u32, card: Option<u32>, power: Option<u64>) -> Option<bool> {
+        let card_over = |limit| card.is_some_and(|c| c >= limit);
+        let power_over = |limit| power.is_some_and(|p| p >= limit);
+        let heavy = processor >= 92 || card_over(82) || power_over(200);
+        let light = processor < 82 && !card_over(75) && !power_over(150);
+        self.heavy = if heavy { self.heavy + 1 } else { 0 };
+        self.light = if light { self.light + 1 } else { 0 };
+        let now = if self.yielded { self.light < 15 } else { self.heavy >= 2 };
+        (now != self.yielded).then(|| {
+            *self = Keeper { yielded: now, ..Keeper::default() };
+            !now
+        })
+    }
+}
+
+/// Which keeping is the current one: a thread that finds another number
+/// here has been replaced, or told to stop.
+#[cfg(target_os = "none")]
+static KEEPING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Looks after the curve just handed over, until the next or `hand_back`.
+#[cfg(target_os = "none")]
+pub fn keep() {
+    use core::sync::atomic::Ordering;
+    if GAUGES.get().is_some() {
+        let mine = KEEPING.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::thread::spawn_with("fan keeper", keeper, mine);
+    }
+}
+
+#[cfg(target_os = "none")]
+extern "C" fn keeper() -> ! {
+    use core::sync::atomic::Ordering;
+    let mine = crate::thread::start_arg();
+    let mut m = crate::aml::Real::new(crate::memory::phys_offset());
+    let g = *GAUGES.get().expect("kept only where there is a controller");
+    let mut k = Keeper::default();
+    loop {
+        let until = crate::time::cycles() + crate::time::ms(Keeper::EVERY_MS);
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+        crate::thread::disarm();
+        if KEEPING.load(Ordering::SeqCst) != mine {
+            crate::thread::finish()
+        }
+        let card = crate::commands::desktop_card()
+            .and_then(|c| crate::therm::temperature(crate::needs::Window::open(&c)).tenths)
+            .map(|t| t as u32 / 10);
+        let power = crate::power::tenths_of_a_watt();
+        let r = g.read(&mut m);
+        let Some(follow) = k.look(r.degrees, card, power) else { continue };
+        g.follow_handed(&mut m, follow);
+        // Told to stop just then: the bit is somebody else's.
+        if KEEPING.load(Ordering::SeqCst) != mine {
+            g.follow_handed(&mut m, false);
+            crate::thread::finish()
+        }
+        crate::log_println!("  fan: {} - processor {} C, card {} C, {} W, fans {} and {} rpm",
+            if follow { "quiet again" } else { "work to do, the controller has them back" },
+            r.degrees, card.unwrap_or(0), power.unwrap_or(0) / 10, r.rpm[0], r.rpm[1]);
+    }
+}
+
 /// Puts the controller back on its own judgement. False on a machine
 /// whose controller this kernel does not know.
 #[cfg(target_os = "none")]
 pub fn hand_back() -> bool {
     let Some(g) = GAUGES.get() else { return false };
-    stop_watch();
+    KEEPING.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     g.follow_handed(&mut crate::aml::Real::new(crate::memory::phys_offset()), false);
     true
-}
-
-/// The controller's two windows, 256 bytes each: ERAM, with everything
-/// the gauges are in, and ERM2, with the curves, 0x800 on.
-#[cfg(target_os = "none")]
-const WINDOWS: [u64; 2] = [0, 0x800];
-
-#[cfg(target_os = "none")]
-static WATCHING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-#[cfg(target_os = "none")]
-static STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Somebody else decides now: a watch under way touches nothing more.
-#[cfg(target_os = "none")]
-pub fn stop_watch() {
-    STOP.store(true, core::sync::atomic::Ordering::SeqCst);
-}
-
-/// False if the last one has not ended yet.
-#[cfg(target_os = "none")]
-pub fn start_watch() -> bool {
-    use core::sync::atomic::Ordering;
-    if WATCHING.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-    STOP.store(false, Ordering::SeqCst);
-    crate::thread::spawn_with("fan watch", watch, 0);
-    true
-}
-
-/// Compares the controller's own judgement with the curve it was last
-/// handed, in one run of a program that heats the card: 75 seconds of
-/// each and back, and every five of them what changed in its memory. The
-/// card's fan slowed from 8000 to 4600 turns under ASUS's turbo curve
-/// with the card at 87 degrees (2026-12-28), where that curve asks for
-/// everything from 74: this is to learn what temperature it goes by.
-#[cfg(target_os = "none")]
-extern "C" fn watch() -> ! {
-    use core::sync::atomic::Ordering;
-    const TURN: u32 = 15;
-    let mut m = crate::aml::Real::new(crate::memory::phys_offset());
-    let g = *GAUGES.get().expect("started only where there is a controller");
-    let base = g.degrees & !0xFF;
-    let mut last: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    // Passes since the card first reached 80 degrees.
-    let mut hot = 0;
-    for _ in 0..12 * 15 {
-        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(5000)));
-        crate::thread::sleep();
-        crate::thread::disarm();
-        if STOP.load(Ordering::SeqCst) {
-            break;
-        }
-        let card = crate::commands::desktop_card()
-            .and_then(|c| crate::therm::temperature(crate::needs::Window::open(&c)).tenths);
-        if hot > 0 || card.is_some_and(|t| t >= 800) {
-            hot += 1;
-        } else {
-            continue;
-        }
-        if hot == TURN + 1 || hot == 2 * TURN + 1 {
-            g.follow_handed(&mut m, hot == TURN + 1);
-            // Stopped just then: whoever stopped it had put it back.
-            if STOP.load(Ordering::SeqCst) {
-                g.follow_handed(&mut m, false);
-                break;
-            }
-        }
-        let mut now = alloc::vec::Vec::with_capacity(512);
-        for w in WINDOWS {
-            for i in 0..256 {
-                now.push(m.read_memory(base + w + i, 1) as u8);
-            }
-            crate::thread::yield_now();
-        }
-        let mut s = String::new();
-        for (i, b) in now.iter().enumerate() {
-            match last.get(i) {
-                None if i % 32 == 0 => s.push_str(&format!("\n    {:03x}: {:02x}", i, b)),
-                None => s.push_str(&format!(" {:02x}", b)),
-                Some(l) if l != b => s.push_str(&format!(" {:03x}:{:02x}", i, b)),
-                Some(_) => {}
-            }
-        }
-        last = now;
-        let r = g.read(&mut m);
-        crate::log_println!("  fan watch {}: {}, card {}, processor {}, fans {} and {};{}", hot,
-            if r.handed { "handed" } else { "own" }, card.unwrap_or(0) / 10, r.degrees, r.rpm[0], r.rpm[1], s);
-    }
-    if !STOP.load(Ordering::SeqCst) {
-        g.follow_handed(&mut m, false);
-    }
-    WATCHING.store(false, Ordering::SeqCst);
-    crate::thread::finish()
 }
