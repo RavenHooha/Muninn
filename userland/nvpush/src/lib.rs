@@ -97,6 +97,20 @@ pub mod gpfifo {
         ]
     }
 
+    /// `SEM_EXECUTE_RELEASE_TIMESTAMP` (25:25) = EN: the release is
+    /// sixteen bytes, the payload and then the card's clock in
+    /// nanoseconds as the second 64-bit half (clc56f.h).
+    pub const EXECUTE_RELEASE_TIMESTAMP: u32 = 1 << 25;
+
+    /// A release that also says when: at the moment the channel's
+    /// method processor reaches it, not waiting for the engines.
+    /// `semaphore_va` is sixteen bytes, sixteen-byte aligned.
+    pub fn release_timed(semaphore_va: u64, payload: u32) -> [u32; 6] {
+        let mut w = release(semaphore_va, payload);
+        w[5] |= EXECUTE_RELEASE_TIMESTAMP;
+        w
+    }
+
     /// A GPFIFO entry: 64 bits naming a pushbuffer segment.
     ///
     /// The low word is the segment's address, bits 31:2, with bit 0 as
@@ -868,6 +882,9 @@ pub mod gpfifo {
             pub vertices: u32,
             pub semaphore_va: u64,
             pub payload: u32,
+            /// The only part of the target it may touch (x, y, width,
+            /// height); None, all of it.
+            pub scissor: Option<[u32; 4]>,
         }
 
         /// The textured quad's stream. The same movements as the
@@ -902,6 +919,9 @@ pub mod gpfifo {
               &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
             for i in 0..16u32 {
                 m(SET_SCISSOR_ENABLE + i * SCISSOR_STRIDE, &[0]);
+            }
+            if let Some([x, y, sw, sh]) = t.scissor {
+                m(SET_SCISSOR_ENABLE, &[1, x | (x + sw) << 16, y | (y + sh) << 16]);
             }
             for s in 1..STREAMS as u32 {
                 m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);
@@ -1017,6 +1037,9 @@ pub mod gpfifo {
             pub vertices: u32,
             pub semaphore_va: u64,
             pub payload: u32,
+            /// The only part of the target it may touch (x, y, width,
+            /// height); None, all of it.
+            pub scissor: Option<[u32; 4]>,
         }
 
         /// The coloured quad's stream: the textured quad's shape
@@ -1049,6 +1072,9 @@ pub mod gpfifo {
               &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
             for i in 0..16u32 {
                 m(SET_SCISSOR_ENABLE + i * SCISSOR_STRIDE, &[0]);
+            }
+            if let Some([x, y, sw, sh]) = t.scissor {
+                m(SET_SCISSOR_ENABLE, &[1, x | (x + sw) << 16, y | (y + sh) << 16]);
             }
             for s in 1..STREAMS as u32 {
                 m(SET_VERTEX_STREAM_A_FORMAT + s * STREAM_STRIDE, &[0]);

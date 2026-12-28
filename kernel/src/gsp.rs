@@ -5385,6 +5385,7 @@ pub fn check_the_layouts() {
                "clamp-to-edge three ways, the sRGB bit, point filters");
 
         let q = gpfifo::draw::TexturedQuad {
+            scissor: None,
             class_engine: 0x0001_c797,
             target: gpfifo::ClearTarget {
                 va: 0x40_0000_0000,
@@ -5558,6 +5559,7 @@ pub fn check_the_layouts() {
     // ---- the coloured quad ------------------------------------------------
     {
         let q = gpfifo::draw::ColouredQuad {
+            scissor: None,
             class_engine: 0x0001_c797,
             target: gpfifo::ClearTarget {
                 va: 0x80_0000_0000,

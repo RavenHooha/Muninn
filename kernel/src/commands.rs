@@ -9184,6 +9184,10 @@ mod shared_page {
     /// The wallpaper image's six (x,y,u,v) vertices - the full
     /// screen, so the sampler reads the picture texel for pixel.
     pub const VERTEX6_AT: u64 = 2816;
+    /// When the card did each part of a desktop frame: `TIMES` releases
+    /// of sixteen bytes, the clock in each one's second half.
+    pub const TIMES_AT: u64 = 2912;
+    pub const TIMES: usize = 5;
     /// The panes' vertices, in their own page: per pane a frame, a
     /// title and an accent quad of six (x,y,r,g,b) each, then a
     /// content quad of six (x,y,u,v) - 456 bytes in a 480-byte slot.
@@ -10173,6 +10177,7 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
     }
 
     let quad = draw::TexturedQuad {
+        scissor: None,
         class_engine: gr_class_engine,
         target: gpfifo::ClearTarget {
             va: rt_va,
@@ -10264,6 +10269,7 @@ fn draw_a_textured_quad(card: &crate::nvidia::Card,
         }
     }
     let pane = draw::TexturedQuad {
+        scissor: None,
         class_engine: gr_class_engine,
         target: gpfifo::ClearTarget {
             va: rt_va,
@@ -10408,6 +10414,7 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
 
     let coloured_quad = |vs: u64, fs: u64, payload: u32| {
         draw::ColouredQuad {
+            scissor: None,
             class_engine: gr_class_engine,
             target: gpfifo::ClearTarget {
                 va: back_va,
@@ -10503,6 +10510,7 @@ fn first_desktop_frame(card: &crate::nvidia::Card, memory: &ChannelMemory,
         }
     }
     let console = draw::TexturedQuad {
+        scissor: None,
         class_engine: gr_class_engine,
         target: gpfifo::ClearTarget {
             va: back_va,
@@ -10980,6 +10988,9 @@ struct Rig {
     head: Option<u64>,
     cx: i32,
     cy: i32,
+    /// The part of the back buffer the streams being built may touch
+    /// (x, y, width, height); None, all of it.
+    clip: Option<[u32; 4]>,
 }
 
 // The raw pointers are into DMA buffers that `ChannelMemory` owns and
@@ -11249,6 +11260,7 @@ impl Rig {
         // reports, the earlier one writes a harmless zero to the same
         // word first.
         let col = |vb_at: u64| draw::ColouredQuad {
+            scissor: None,
             class_engine: gr_class_engine,
             target: gpfifo::ClearTarget {
                 va: back_va,
@@ -11287,6 +11299,7 @@ impl Rig {
         let texq = |vb_at: u64, desc_off: u64,
                     blend: draw::Blend, sem_at: u64| {
             draw::TexturedQuad {
+                scissor: None,
                 class_engine: gr_class_engine,
                 target: gpfifo::ClearTarget {
                     va: back_va,
@@ -11435,6 +11448,7 @@ impl Rig {
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
+            clip: None,
         };
 
         // The wallpaper's one staging copy: fifteen megabytes of
@@ -11590,7 +11604,8 @@ impl Rig {
         let (x1, y1) = (nx(p.x + p.w), ny(p.y + p.h));
         let con_w = self.con_w as f32;
         let con_h = self.con_h as f32;
-        let bottom = bottom_px.clamp(p.h, self.con_h as i32) as f32;
+        // A pane taller than the surface starts at its top.
+        let bottom = bottom_px.clamp(p.h, (self.con_h as i32).max(p.h)) as f32;
         let u1 = (p.w as f32 / con_w).min(1.0);
         let v1 = bottom / con_h;
         let v0 = (bottom - p.h as f32) / con_h;
@@ -11635,6 +11650,7 @@ impl Rig {
                        sem_at: u64) -> Vec<u32> {
         use crate::gsp::gpfifo::{self, draw};
         draw::coloured(&draw::ColouredQuad {
+            scissor: self.clip,
             class_engine: self.gr,
             target: gpfifo::ClearTarget {
                 va: self.back_va,
@@ -11667,6 +11683,7 @@ impl Rig {
                        verts: u32, sem_at: u64) -> Vec<u32> {
         use crate::gsp::gpfifo::{self, draw};
         draw::textured(&draw::TexturedQuad {
+            scissor: self.clip,
             class_engine: self.gr,
             target: gpfifo::ClearTarget {
                 va: self.back_va,
@@ -11703,30 +11720,41 @@ impl Rig {
     /// slots, safe because each retires before the next.
     fn fire(&self, words: &[u32], push_at: u64, sem_at: u64,
             payload: u32) -> bool {
+        self.fire_all(&[(words, push_at)], sem_at, payload)
+    }
+
+    /// The same for several streams in order, on one doorbell. The
+    /// channel shares the engine with the programs': between one
+    /// submission and the next it has nothing to run, the card goes back
+    /// to a game, and the next waits its turn again.
+    fn fire_all(&self, parts: &[(&[u32], u64)], sem_at: u64,
+                payload: u32) -> bool {
         use crate::gsp::gpfifo;
         use core::sync::atomic::{fence, Ordering};
 
-        let (page, offset) = self.page_at(push_at);
-        let push_va = self.shared_va + push_at;
         unsafe {
-            let push = page.add(offset) as *mut u32;
-            for (n, word) in words.iter().enumerate() {
-                core::ptr::write_volatile(push.add(n), *word);
-            }
             core::ptr::write_volatile(
                 self.base.add(sem_at as usize) as *mut u32, 0);
-            let put = core::ptr::read_volatile(
+            let mut put = core::ptr::read_volatile(
                 self.userd.add(gpfifo::GP_PUT) as *const u32);
-            let slot = put % shared_page::RING_ENTRIES;
-            let (lo, hi) = gpfifo::entry(push_va, words.len() as u32);
-            let ring = (self.base.add(shared_page::RING_AT as usize)
-                as *mut u32).add(slot as usize * 2);
-            core::ptr::write_volatile(ring, lo);
-            core::ptr::write_volatile(ring.add(1), hi);
+            for &(words, push_at) in parts {
+                let (page, offset) = self.page_at(push_at);
+                let push = page.add(offset) as *mut u32;
+                for (n, word) in words.iter().enumerate() {
+                    core::ptr::write_volatile(push.add(n), *word);
+                }
+                let slot = put % shared_page::RING_ENTRIES;
+                let (lo, hi) = gpfifo::entry(self.shared_va + push_at,
+                                             words.len() as u32);
+                let ring = (self.base.add(shared_page::RING_AT as usize)
+                    as *mut u32).add(slot as usize * 2);
+                core::ptr::write_volatile(ring, lo);
+                core::ptr::write_volatile(ring.add(1), hi);
+                put = (put + 1) % shared_page::RING_ENTRIES;
+            }
             fence(Ordering::SeqCst);
             core::ptr::write_volatile(
-                self.userd.add(gpfifo::GP_PUT) as *mut u32,
-                (put + 1) % shared_page::RING_ENTRIES);
+                self.userd.add(gpfifo::GP_PUT) as *mut u32, put);
             fence(Ordering::SeqCst);
         }
         self.card.write(self.usermode as u64 + DOORBELL_IN_USERMODE as u64,
@@ -11849,6 +11877,46 @@ impl Rig {
                            shared_page::DANCE_SEMAPHORE_AT, payload);
         self.present = p;
         ok
+    }
+
+    /// Copies `r` of the finished back buffer to the glass, timed: the
+    /// card's clock when the copy's submission is reached and when the
+    /// copy is done.
+    fn present_rect(&self, r: &crate::redraw::Rect, payload: u32) -> bool {
+        use crate::gsp::gpfifo;
+        let at = r.y0 as u64 * self.sc_pitch as u64 + r.x0 as u64 * 4;
+        let done = self.shared_va + shared_page::DANCE_SEMAPHORE_AT;
+        let mut w: Vec<u32> = Vec::with_capacity(48);
+        w.extend_from_slice(&gpfifo::release_timed(self.time_va(3), 1));
+        w.extend_from_slice(&gpfifo::acquire(
+            self.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload));
+        w.extend_from_slice(&gpfifo::ce_blit_rect(
+            self.ce, self.back_va + at, self.sc_va + at, self.sc_pitch,
+            (r.x1 - r.x0) as u32 * 4, (r.y1 - r.y0) as u32, done, payload));
+        w.extend_from_slice(&gpfifo::acquire(done, payload));
+        w.extend_from_slice(&gpfifo::release_timed(self.time_va(4), 1));
+        self.fire(&w, shared_page::PUSH_AT,
+                  shared_page::DANCE_SEMAPHORE_AT, payload)
+    }
+
+    /// Where the card writes the frame's `n`th time.
+    fn time_va(&self, n: usize) -> u64 {
+        self.shared_va + shared_page::TIMES_AT + n as u64 * 16
+    }
+
+    /// The last frame's times on the card, in nanoseconds: copying the
+    /// surfaces in, drawing, and copying to the glass. None if one has
+    /// not landed: the last is written just after the frame is said to
+    /// be done, so this is asked at the start of the next.
+    fn card_times(&self) -> Option<(u64, u64, u64)> {
+        let t: [u64; shared_page::TIMES] = core::array::from_fn(|n| unsafe {
+            core::ptr::read_volatile(self.base.add(
+                shared_page::TIMES_AT as usize + n * 16 + 8) as *const u64)
+        });
+        if t[0] == 0 || t.windows(2).any(|w| w[1] < w[0]) {
+            return None;
+        }
+        Some((t[1] - t[0], t[2] - t[1], t[4] - t[3]))
     }
 }
 
@@ -12033,8 +12101,7 @@ fn step_name(n: u32) -> &'static str {
         3 => "handling the pointer and drags",
         4 => "idle, waiting for something to change",
         5 => "laying out the panes",
-        6 => "waiting for the GPU to draw the background",
-        7 => "waiting for the GPU to draw the panes",
+        6 => "waiting for the GPU to copy the surfaces in and draw the frame",
         8 => "waiting for the vertical blank",
         9 => "presenting the frame",
         _ => "not yet started",
@@ -12227,8 +12294,15 @@ fn the_resident_desktop(rig: &mut Rig) {
     let mut beat = crate::time::cycles();
     // What each staging copy last carried, so an unchanged console or
     // session is not copied again: its staging still holds it.
-    let mut con_staged = u64::MAX;
-    let mut sess_staged = [u64::MAX; crate::terminal::EXTRA];
+    // For a terminal, with the part of it that was copied: the rows and
+    // the width its pane shows.
+    type Staged = Option<(u64, (i32, i32, i32))>;
+    let mut con_staged: Staged = None;
+    let mut sess_staged: [Staged; crate::terminal::EXTRA] = [None; crate::terminal::EXTRA];
+    // What the back buffer holds: the last frame drawn into it. The
+    // next draws only where it differs.
+    let mut drawn: Option<crate::redraw::Look> = None;
+    let screen = crate::redraw::Rect::new(0, 0, rig.sc_w as i32, rig.sc_h as i32);
     // Where the frames' time goes, said in the log every five seconds
     // while frames are being made - never on the glass, where saying it
     // would be damage of its own.
@@ -12236,6 +12310,10 @@ fn the_resident_desktop(rig: &mut Rig) {
     let (mut st_frames, mut st_compose, mut st_compose_max, mut st_vblank,
          mut st_naps, mut st_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut st_copies = 0u64;
+    // And on the card, from its own clock: copying the surfaces in,
+    // drawing, copying to the glass, over how many frames, and how much
+    // of the screen those frames redrew.
+    let (mut st_card, mut st_timed, mut st_pixels) = ((0u64, 0u64, 0u64), 0u64, 0u64);
     // Polls of the pointer, and how many of them reached nobody - the
     // USB stack busy and no disk block serving it either. Said with the
     // frame stats: a pointer that froze while a program wrote files
@@ -12494,17 +12572,205 @@ fn the_resident_desktop(rig: &mut Rig) {
             crate::thread::sleep();
             continue;
         }
+        // What each pane shows and where, compared with the last frame's.
+        // The damage counts are read before the views' ends, so text that
+        // lands between the two is a newer count, and another frame.
+        let gens: [u64; crate::terminal::EXTRA] = core::array::from_fn(
+            |i| crate::terminal::GEN[i].load(Ordering::Acquire));
+        let con_gen = crate::screen::GENERATION.load(Ordering::Acquire);
+        // Whether some terminal could not say where its view ends.
+        let mut unsure = false;
+        let look = crate::redraw::Look {
+            panes: panes.iter().take(shown).map(|p| {
+                use crate::redraw::Rect;
+                let bottom = match p.session as usize {
+                    0 => crate::screen::view_bottom(),
+                    // A window's pixels start at its surface's top-left;
+                    // the crop pins there.
+                    n if n >= 10 => Some(p.h as usize),
+                    n => crate::terminal::view_bottom(n - 1),
+                }.map(|b| b as i32);
+                unsure |= bottom.is_none();
+                let bottom = bottom
+                    // Being written this moment: where it was.
+                    .or_else(|| drawn.as_ref()?.panes.iter()
+                        .find(|q| q.session == p.session).map(|q| q.bottom))
+                    .unwrap_or(rig.con_h as i32);
+                crate::redraw::Shown {
+                    content: Rect::new(p.x, p.y, p.w, p.h),
+                    outer: Rect { x0: p.x - 6, y0: p.y - PANE_TITLE,
+                                  x1: p.x + p.w + 6, y1: p.y + p.h + 6 },
+                    session: p.session,
+                    bottom,
+                    opaque: p.session >= 10,
+                }
+            }).collect(),
+            pointer: if rig.mouse {
+                crate::redraw::Rect::new(rig.cx, rig.cy, 32, 48)
+            } else {
+                crate::redraw::Rect::NONE
+            },
+        };
+        // The count read above may already be the one that writing made,
+        // and then nothing else would bring the compositor back: looked
+        // at again on the next pass.
+        if unsure {
+            last_gen = u64::MAX;
+        }
+        // Background: one staging copy per session on the glass -
+        // the copy engine runs them in order, so only the last
+        // carries the payload the acquire waits on - then the
+        // wallpaper.
+        //
+        // A window's surface is copied only when it changed since the
+        // last copy - its damage count past what was staged. The
+        // staging copy in the card's memory keeps the last frame, so an
+        // unchanged window costs nothing, and a window the card draws
+        // into is never copied while it is being drawn: its program
+        // waits for this copy before drawing again.
+        //
+        // The console and the sessions likewise: copied when their own
+        // damage count moved, the rows and width their pane shows - or
+        // whole, if two panes show one; a window, only its own rectangle.
+        let mut sources: Vec<(u64, u64, u32, u32)> = Vec::new();
+        let mut copied = [false; PANES_MOST];
+        let mut win_copied: [Option<u64>; crate::window::SURFACES] =
+            [None; crate::window::SURFACES];
+        let mut win_reading = [false; crate::window::SURFACES];
+        let mut con_copied: Staged = None;
+        let mut sess_copied: [Staged; crate::terminal::EXTRA] =
+            [None; crate::terminal::EXTRA];
+        let whole = (rig.con_pitch, rig.con_h);
+        // The part of a terminal's surface pane `i` samples - the same
+        // rows its geometry names - as an offset, a width in bytes and a
+        // count of rows; and the key that says it is the same part.
+        let crop = |i: usize| {
+            let q = &look.panes[i];
+            let alone = look.panes.iter().filter(|o| o.session == q.session).count() == 1;
+            let (w, h) = (q.content.x1 - q.content.x0, q.content.y1 - q.content.y0);
+            let (w, h) = (w.min(rig.con_w as i32), h.min(rig.con_h as i32));
+            if !alone || w <= 0 || h <= 0 {
+                return ((-1, -1, -1), 0u64, whole.0, whole.1);
+            }
+            let bottom = q.bottom.clamp(h, rig.con_h as i32);
+            ((bottom, w, h), (bottom - h) as u64 * rig.con_pitch as u64,
+             w as u32 * 4, h as u32)
+        };
+        for (i, p) in panes.iter().take(shown).enumerate() {
+            let pair = match p.session as usize {
+                0 => {
+                    let (key, at, line, lines) = crop(i);
+                    if con_staged == Some((con_gen, key)) {
+                        None
+                    } else {
+                        con_copied = Some((con_gen, key));
+                        copied[i] = true;
+                        Some((rig.con_va + at, rig.staging_va + at, line, lines))
+                    }
+                }
+                n if n >= 10 && n - 10 < crate::window::SURFACES => {
+                    let k = n - 10;
+                    let g = crate::window::WIN_GEN[k].load(Ordering::Acquire);
+                    if crate::window::WIN_STAGED[k].load(Ordering::Acquire) == g {
+                        None
+                    } else {
+                        win_copied[k] = Some(g);
+                        copied[i] = true;
+                        let e = crate::window::WIN_EXTENT[k].load(Ordering::Acquire);
+                        let (w, h) = ((e >> 32) as u32, e as u32);
+                        let (line, lines) = if w == 0 || h == 0 {
+                            whole
+                        } else {
+                            ((w * 4).min(rig.con_pitch), h.min(rig.con_h))
+                        };
+                        match rig.win_blit.get(k).copied().flatten() {
+                            Some((s, d)) => {
+                                // The front image, marked as being
+                                // read in the same step.
+                                let f = crate::window::begin_read(k);
+                                win_reading[k] = true;
+                                Some((s + f as u64 * crate::window::IMAGE_STRIDE,
+                                      d, line, lines))
+                            }
+                            None => None,
+                        }
+                    }
+                }
+                n if n >= 10 => None,
+                n if n - 1 < crate::terminal::EXTRA => {
+                    let (key, at, line, lines) = crop(i);
+                    if sess_staged[n - 1] == Some((gens[n - 1], key)) {
+                        None
+                    } else {
+                        sess_copied[n - 1] = Some((gens[n - 1], key));
+                        copied[i] = true;
+                        rig.session_blit.get(n - 1).copied().flatten()
+                            .map(|(s, d)| (s + at, d + at, line, lines))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(pair) = pair {
+                if !sources.iter().any(|s| (s.0, s.1) == (pair.0, pair.1)) {
+                    sources.push(pair);
+                }
+            }
+        }
+        // The images being read let go: when their copies are done, or
+        // when the desktop stops before making them, so that no program
+        // is left waiting for one.
+        let let_go = || for (k, reading) in win_reading.iter().enumerate() {
+            if *reading {
+                crate::window::end_read(k);
+            }
+        };
+        // Where this frame differs from the one in the back buffer. The
+        // heartbeat's frame, once a second, is the whole screen: whatever
+        // this misjudged, or something else wrote over the glass, lasts a
+        // second at most.
+        let mut damage = crate::redraw::damage(
+            drawn.as_ref(), &look, &copied[..shown], &screen);
+        if pulse {
+            damage = screen;
+        }
+        if damage.is_empty() {
+            if copied.contains(&true) {
+                // A surface with new pixels and no part of it on the
+                // screen: copied all the same, because its program may be
+                // waiting for that.
+                damage = screen;
+            } else {
+                // Something moved that nobody can see.
+                st_naps += 1;
+                crate::thread::arm(crate::thread::Wait::Until(
+                    crate::time::cycles() + crate::time::ms(1)));
+                crate::thread::sleep();
+                continue;
+            }
+        }
+        // Drawing starts from a window that hides everything under it,
+        // when the damage is all inside one: a game's frame is then its
+        // own pixels and the pointer, not the wallpaper and every pane.
+        let base = crate::redraw::base(&look.panes, &damage);
+        rig.clip = Some([damage.x0 as u32, damage.y0 as u32,
+                         (damage.x1 - damage.x0) as u32,
+                         (damage.y1 - damage.y0) as u32]);
+        if let Some((copy, draw, glass)) = rig.card_times() {
+            st_card.0 += copy;
+            st_card.1 += draw;
+            st_card.2 += glass;
+            st_timed += 1;
+        }
+        st_pixels += (damage.x1 - damage.x0) as u64 * (damage.y1 - damage.y0) as u64;
+
         let mut push: Vec<u32> = Vec::with_capacity(2048);
         for (i, p) in panes.iter().take(shown).enumerate() {
             let at = shared_page::PANE_VERTS_AT
                 + i as u64 * shared_page::PANE_VERT_STRIDE;
-            let bottom = match p.session as usize {
-                0 => crate::screen::view_bottom(),
-                // A window's pixels start at its surface's top-left;
-                // the crop pins there.
-                n if n >= 10 => Some(p.h as usize),
-                n => crate::terminal::view_bottom(n - 1),
-            }.map_or(rig.con_h as i32, |b| b as i32);
+            if base.is_some_and(|b| i < b) || !look.panes[i].outer.meets(&damage) {
+                continue;
+            }
+            let bottom = look.panes[i].bottom;
             rig.pane_verts(at, p, i + 1 == shown, bottom);
             // The console's descriptor, or the pane's session's.
             let desc = match p.session as usize {
@@ -12518,11 +12784,14 @@ fn the_resident_desktop(rig: &mut Rig) {
             // vertices - then the corners, the content and the
             // label. Four draws a pane, in the pane's own order, so
             // one window laid over another still covers it.
-            push.extend_from_slice(&rig.coloured_stream(
-                at + shared_page::PANE_CHROME, 36,
-                Blend::Constant(CHROME_ALPHA),
-                shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
-            if let Some(cdesc) = rig.corner_desc {
+            let framed = base != Some(i);
+            if framed {
+                push.extend_from_slice(&rig.coloured_stream(
+                    at + shared_page::PANE_CHROME, 36,
+                    Blend::Constant(CHROME_ALPHA),
+                    shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            }
+            if let Some(cdesc) = rig.corner_desc.filter(|_| framed) {
                 push.extend_from_slice(&rig.textured_stream(
                     at + shared_page::PANE_CORNERS, cdesc,
                     Blend::Alpha, 12,
@@ -12533,6 +12802,9 @@ fn the_resident_desktop(rig: &mut Rig) {
                 at + shared_page::PANE_CONTENT, desc,
                 content, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
+            if !framed {
+                continue;
+            }
             // The title text, blended over the strip.
             let label = match p.session as usize {
                 0 => 0,
@@ -12550,7 +12822,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                 Blend::Off,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
-        if rig.mouse {
+        if look.pointer.meets(&damage) {
             push.extend_from_slice(&rig.textured_stream(
                 shared_page::VERTEX2_AT, 0x40a00, Blend::Alpha, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
@@ -12594,7 +12866,11 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         let report_at = push.len() - 2;
         push[report_at] = payload;
+        // When the drawing was done, behind the report that says so.
+        push.extend_from_slice(&nvpush::report::timestamp(
+            rig.gr, rig.time_va(2), nvpush::report::location::ALL));
         if push.len() * 4 > 32768 {
+            let_go();
             crate::screen::windowed(false);
             crate::println!("  the pane streams outgrew their pages - \
                 {} words for {} pane(s). The desktop stops rather \
@@ -12603,86 +12879,8 @@ fn the_resident_desktop(rig: &mut Rig) {
             return;
         }
 
-        // Background: one staging copy per session on the glass -
-        // the copy engine runs them in order, so only the last
-        // carries the payload the acquire waits on - then the
-        // wallpaper.
-        //
-        // A window's surface is copied only when it changed since the
-        // last copy - its damage count past what was staged. The
-        // staging copy in the card's memory keeps the last frame, so an
-        // unchanged window costs nothing, and a window the card draws
-        // into is never copied while it is being drawn: its program
-        // waits for this copy before drawing again.
-        //
-        // The console and the sessions likewise: copied when their own
-        // damage count moved, whole; a window, only its own rectangle.
-        let mut sources: Vec<(u64, u64, u32, u32)> = Vec::new();
-        let mut win_copied: [Option<u64>; crate::window::SURFACES] =
-            [None; crate::window::SURFACES];
-        let mut win_reading = [false; crate::window::SURFACES];
-        let mut con_copied: Option<u64> = None;
-        let mut sess_copied: [Option<u64>; crate::terminal::EXTRA] =
-            [None; crate::terminal::EXTRA];
-        let whole = (rig.con_pitch, rig.con_h);
-        for p in panes.iter().take(shown) {
-            let pair = match p.session as usize {
-                0 => {
-                    let g = crate::screen::GENERATION.load(Ordering::Acquire);
-                    if g == con_staged {
-                        None
-                    } else {
-                        con_copied = Some(g);
-                        Some((rig.con_va, rig.staging_va, whole.0, whole.1))
-                    }
-                }
-                n if n >= 10 && n - 10 < crate::window::SURFACES => {
-                    let k = n - 10;
-                    let g = crate::window::WIN_GEN[k].load(Ordering::Acquire);
-                    if crate::window::WIN_STAGED[k].load(Ordering::Acquire) == g {
-                        None
-                    } else {
-                        win_copied[k] = Some(g);
-                        let e = crate::window::WIN_EXTENT[k].load(Ordering::Acquire);
-                        let (w, h) = ((e >> 32) as u32, e as u32);
-                        let (line, lines) = if w == 0 || h == 0 {
-                            whole
-                        } else {
-                            ((w * 4).min(rig.con_pitch), h.min(rig.con_h))
-                        };
-                        match rig.win_blit.get(k).copied().flatten() {
-                            Some((s, d)) => {
-                                // The front image, marked as being
-                                // read in the same step.
-                                let f = crate::window::begin_read(k);
-                                win_reading[k] = true;
-                                Some((s + f as u64 * crate::window::IMAGE_STRIDE,
-                                      d, line, lines))
-                            }
-                            None => None,
-                        }
-                    }
-                }
-                n if n >= 10 => None,
-                n if n - 1 < crate::terminal::EXTRA => {
-                    let g = crate::terminal::GEN[n - 1].load(Ordering::Acquire);
-                    if g == sess_staged[n - 1] {
-                        None
-                    } else {
-                        sess_copied[n - 1] = Some(g);
-                        rig.session_blit.get(n - 1).copied().flatten()
-                            .map(|(s, d)| (s, d, whole.0, whole.1))
-                    }
-                }
-                _ => None,
-            };
-            if let Some(pair) = pair {
-                if !sources.iter().any(|s| (s.0, s.1) == (pair.0, pair.1)) {
-                    sources.push(pair);
-                }
-            }
-        }
         let mut pa: Vec<u32> = Vec::with_capacity(512);
+        pa.extend_from_slice(&crate::gsp::gpfifo::release_timed(rig.time_va(0), 1));
         let n_src = sources.len();
         let mut copied_bytes = 0u64;
         for (k, (src, dst, line, lines)) in sources.into_iter().enumerate() {
@@ -12696,10 +12894,15 @@ fn the_resident_desktop(rig: &mut Rig) {
             pa.extend_from_slice(&crate::gsp::gpfifo::acquire(
                 rig.shared_va + shared_page::CLEAR_SEMAPHORE_AT, payload));
         }
-        pa.extend_from_slice(&rig.background_stream());
-        let pa_report = pa.len() - 2;
-        pa[pa_report] = payload;
+        pa.extend_from_slice(&crate::gsp::gpfifo::release_timed(rig.time_va(1), 1));
+        // The copies wrote what the draws sample, behind the sampler's
+        // back.
+        pa.extend_from_slice(&crate::gsp::gpfifo::draw::invalidate_caches_no_wfi(rig.gr));
+        if base.is_none() {
+            pa.extend_from_slice(&rig.background_stream());
+        }
         if pa.len() * 4 > 2048 {
+            let_go();
             crate::screen::windowed(false);
             crate::println!("  the background pass outgrew its slice \
                 - {} words. The desktop stops rather than submit a \
@@ -12708,9 +12911,11 @@ fn the_resident_desktop(rig: &mut Rig) {
             return;
         }
         step(6);
-        if !rig.fire(&pa, shared_page::DRAW_PUSH_AT,
-                     shared_page::DRAW_SEMAPHORE_AT, payload) {
-            desktop_frame_failed(rig, frame, "composed");
+        if !rig.fire_all(&[(&pa, shared_page::DRAW_PUSH_AT),
+                           (&push, shared_page::PANE_PUSH_AT)],
+                         shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
+            let_go();
+            desktop_frame_failed(rig, frame, "drawn");
             return;
         }
         // The copies are done: what they carried is staged, and the
@@ -12719,31 +12924,24 @@ fn the_resident_desktop(rig: &mut Rig) {
             if let Some(g) = g {
                 crate::window::WIN_STAGED[k].store(*g, Ordering::Release);
             }
-            if win_reading[k] {
-                crate::window::end_read(k);
-            }
         }
-        if let Some(g) = con_copied {
-            con_staged = g;
+        let_go();
+        if con_copied.is_some() {
+            con_staged = con_copied;
         }
         for (i, g) in sess_copied.iter().enumerate() {
-            if let Some(g) = g {
+            if g.is_some() {
                 sess_staged[i] = *g;
             }
         }
         st_bytes += copied_bytes;
         st_copies += win_copied.iter().filter(|c| c.is_some()).count() as u64;
-        step(7);
-        if !rig.fire(&push, shared_page::PANE_PUSH_AT,
-                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload) {
-            desktop_frame_failed(rig, frame, "drawn");
-            return;
-        }
+        drawn = Some(look);
         step(8);
         let t_vblank = crate::time::cycles();
         rig.wait_vblank_sleeping();
         step(9);
-        if !rig.present_frame(payload) {
+        if !rig.present_rect(&damage, payload) {
             desktop_frame_failed(rig, frame, "presented");
             return;
         }
@@ -12761,6 +12959,12 @@ fn the_resident_desktop(rig: &mut Rig) {
                 st_frames, secs, crate::percpu::core_index(),
                 st_compose / st_frames, st_compose_max, st_vblank / st_frames,
                 st_bytes >> 20, st_copies, st_naps, st_unreached, st_polls);
+            let n = st_timed.max(1);
+            crate::log_println!("  desktop: on the card, {} us copying in, {} us drawing, {} us \
+                copying to the glass, average of {} frames; {}% of the screen redrawn a frame",
+                st_card.0 / n / 1000, st_card.1 / n / 1000, st_card.2 / n / 1000, st_timed,
+                st_pixels * 100 / st_frames / (rig.sc_w as u64 * rig.sc_h as u64));
+            (st_card, st_timed, st_pixels) = ((0, 0, 0), 0, 0);
             stat_at = crate::time::cycles();
             (st_frames, st_compose, st_compose_max, st_vblank, st_naps, st_bytes) =
                 (0, 0, 0, 0, 0, 0);
@@ -13367,6 +13571,7 @@ fn dance(card: &crate::nvidia::Card, memory: &ChannelMemory,
             pointer = None;
         } else {
             let cursor = draw::TexturedQuad {
+                scissor: None,
                 class_engine: gr_class_engine,
                 target: gpfifo::ClearTarget {
                     va: draw_at,

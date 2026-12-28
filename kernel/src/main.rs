@@ -93,6 +93,7 @@ pub mod nvintr;
 pub mod nvmmu;
 pub mod gpu;
 pub mod smfault;
+mod redraw;
 pub mod nvme;
 pub mod pager;
 pub mod pci;
