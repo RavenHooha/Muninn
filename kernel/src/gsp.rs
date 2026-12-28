@@ -5277,9 +5277,11 @@ pub fn check_the_layouts() {
             at += 1 + ((h >> 16) & 0x1fff) as usize;
         }
         record("the draw stream parses from end to end",
-               sound && at == s.len() && ran_clean && s.len() == 222,
+               sound && at == s.len() && ran_clean && s.len() == 224
+               && find(nvpush::depth::SET_COLOR_COMPRESSION).is_some_and(|i| s[i] == 0),
                "every header INC on subchannel 0, every count landing on \
-                the next header, 222 words in all");
+                the next header, 224 words in all, two of them saying the \
+                target is not compressed");
 
         let v = |method: u32, n: usize| -> u32 {
             find(method).and_then(|i| s.get(i + n)).copied()
