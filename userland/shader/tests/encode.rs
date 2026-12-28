@@ -384,3 +384,18 @@ fn constant_buffer_operands_as_nvdisasm_reads_them() {
     assert_eq!(at(Op::FFma { dst: 11, a: Src::R(12), b: Src::Neg(13), c: cb(7, 0x40, true), rnd: near, ftz: false }),
                [0x0c0b_7623, 0x81c0_1000, 0x0000_080d, 0x000f_c200]);
 }
+
+/// IADD3 with an immediate and RZ - x + k in one instruction - as
+/// nvdisasm (CUDA 13, -b SM86) reads these words back:
+/// IADD3 R3, R4, 0x10, RZ; IADD3 R88, R87, 0x1, RZ; IADD3 R5, R6, -0x4, RZ.
+#[test]
+fn iadd3_as_nvdisasm_reads_it() {
+    let d = Deps { delay: 1, ..Default::default() };
+    let at = |op: Op| encode(&Instr { op, deps: d });
+    assert_eq!(at(Op::IAdd3 { dst: 3, a: Src::R(4), b: Src::Imm(0x10), c: Src::Zero }),
+               [0x0403_7810, 0x0000_0010, 0x07ff_e0ff, 0x000f_c200]);
+    assert_eq!(at(Op::IAdd3 { dst: 88, a: Src::R(87), b: Src::Imm(0x1), c: Src::Zero }),
+               [0x5758_7810, 0x0000_0001, 0x07ff_e0ff, 0x000f_c200]);
+    assert_eq!(at(Op::IAdd3 { dst: 5, a: Src::R(6), b: Src::Imm(0xffff_fffc), c: Src::Zero }),
+               [0x0605_7810, 0xffff_fffc, 0x07ff_e0ff, 0x000f_c200]);
+}

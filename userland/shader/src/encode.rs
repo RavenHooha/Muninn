@@ -288,6 +288,10 @@ pub enum Op {
     },
     /// a * b + c on 32-bit integers.
     IMad { dst: u8, a: Src, b: Src, c: Src, signed: bool },
+    /// IADD3: a + b + c, no carries in or out - for x + k, where IMAD
+    /// would need x * 1 + k and so a register for one of its two
+    /// immediates.
+    IAdd3 { dst: u8, a: Src, b: Src, c: Src },
     /// A 32-bit shift by a constant: left, or right (arithmetic when
     /// `signed`). NAK's SHF forms: left takes the value low, right
     /// takes it high and keeps the high word.
@@ -864,6 +868,18 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(78, 2, mode as u64);
             e.bit(80, false);
             e.set(84, 2, 2);
+        }
+        // NAK OpIAdd3: 0x010, the ALU layout; both carry-ins the false
+        // predicate (PT, not) at 89:87/90 and 79:77/80, both carry-outs
+        // PT at 83:81 and 86:84.
+        Op::IAdd3 { dst, a, b, c } => {
+            alu(&mut e, 0x010, Some(dst), Some(a), Some(b), Some(c));
+            e.set(87, 3, PT as u64);
+            e.bit(90, true);
+            e.set(77, 3, PT as u64);
+            e.bit(80, true);
+            e.set(81, 3, PT as u64);
+            e.set(84, 3, PT as u64);
         }
         Op::IMad { dst, a, b, c, signed } => {
             alu(&mut e, 0x024, Some(dst), Some(a), Some(b), Some(c));

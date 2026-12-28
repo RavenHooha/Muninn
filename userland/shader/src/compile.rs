@@ -5377,6 +5377,179 @@ fn value_numbering(ir: &mut Vec<Ir>) {
     });
 }
 
+/// Each LDC moved up its block as far as its operands allow - to just
+/// after the last instruction there that defines one, or the block's
+/// start - so the constant cache's latency passes under other work
+/// instead of stalling the warp: in HDRP's lighting grid 106 of 179 LDCs
+/// were read by the very next instruction (2026-12-27). A constant read
+/// cannot fault, so running one earlier on a path that branches away
+/// is harmless. Blocks begin at labels; the moved LDCs keep their order.
+/// No further than `HOIST_REACH` instructions: about the cache's latency,
+/// and no more - moved to a block's top, the loads' results lived longer
+/// and 24 shaders of HDRPTest's and M&M's needed more registers.
+const HOIST_REACH: usize = 12;
+
+fn hoist_constant_loads(ir: &mut Vec<Ir>) {
+    let mut out: Vec<Ir> = Vec::with_capacity(ir.len());
+    // Where the current block's instructions begin in `out`.
+    let mut start = 0usize;
+    for i in core::mem::take(ir) {
+        if matches!(i, Ir::Label(_)) {
+            out.push(i);
+            start = out.len();
+            continue;
+        }
+        if let Ir::Ldc { .. } = &i {
+            let need = uses(&i);
+            // Past the last instruction of this block that defines an
+            // operand, or that uses or defines what this one defines.
+            let made = defs(&i);
+            let floor = start.max(out.len().saturating_sub(HOIST_REACH));
+            let mut at = floor;
+            for k in (floor..out.len()).rev() {
+                let d = defs(&out[k]);
+                let u = uses(&out[k]);
+                if d.iter().any(|v| need.contains(v) || made.contains(v)) || u.iter().any(|v| made.contains(v))
+                    || matches!(out[k], Ir::Ldc { .. })
+                {
+                    at = k + 1;
+                    break;
+                }
+            }
+            out.insert(at, i);
+            continue;
+        }
+        out.push(i);
+    }
+    *ir = out;
+}
+
+/// The most instructions one rematerialized value may take to make.
+const REMAT_SIZE: usize = 4;
+
+/// Values made only from constant buffer words read at a fixed offset
+/// and immediates, through pure instructions, made again in each block
+/// that uses them instead of held in a register from where they were
+/// first made: computable anywhere, they need not live across a loop.
+/// The words made again are mostly folded into the instructions that
+/// read them (`fold_constants`, after this), so the remaking is mostly
+/// free. HDRP's lighting grid held 28 such values across its loop, of
+/// 153 live at its peak (2026-12-27).
+///
+/// Once per block a value is used in, at its first use there; only a
+/// value with one definition, made by at most `REMAT_SIZE` instructions.
+fn rematerialize(ir: &mut Vec<Ir>) {
+    let mut times: BTreeMap<V, u32> = BTreeMap::new();
+    let mut top: V = 0;
+    for i in ir.iter() {
+        for d in defs(i) {
+            *times.entry(d).or_insert(0) += 1;
+            top = top.max(d);
+        }
+        for u in uses(i) {
+            top = top.max(u);
+        }
+    }
+    // Each rematerializable value: the instruction that makes it, and
+    // how many instructions making it again takes.
+    let mut making: BTreeMap<V, (usize, usize)> = BTreeMap::new();
+    let mut block = vec![0usize; ir.len()];
+    let mut b = 0;
+    for (k, i) in ir.iter().enumerate() {
+        if matches!(i, Ir::Label(_)) {
+            b += 1;
+        }
+        block[k] = b;
+        let base = matches!(i, Ir::Ldc { index: None, .. });
+        let size = if base {
+            Some(1)
+        } else if pure_key(i).is_some() && !matches!(i, Ir::Mov { .. }) {
+            uses(i).iter().try_fold(1usize, |n, u| making.get(u).map(|&(_, s)| n + s))
+        } else {
+            None
+        };
+        let Some(size) = size.filter(|s| *s <= REMAT_SIZE) else { continue };
+        for d in defs(i) {
+            if times.get(&d) == Some(&1) {
+                making.insert(d, (k, size));
+            }
+        }
+    }
+    if making.is_empty() {
+        return;
+    }
+    let mut out: Vec<Ir> = Vec::with_capacity(ir.len());
+    // (block, original value) -> the value made again in that block.
+    let mut made: BTreeMap<(usize, V), V> = BTreeMap::new();
+    fn again(v: V, here: usize, ir: &[Ir], making: &BTreeMap<V, (usize, usize)>,
+             made: &mut BTreeMap<(usize, V), V>, top: &mut V, out: &mut Vec<Ir>) -> V {
+        if let Some(&w) = made.get(&(here, v)) {
+            return w;
+        }
+        let (at, _) = making[&v];
+        let mut c = ir[at].clone();
+        // Its operands made again first, then it, with fresh results.
+        let operands: Vec<V> = uses(&c);
+        let mut map: BTreeMap<V, V> = BTreeMap::new();
+        for u in operands {
+            if making.contains_key(&u) {
+                let w = again(u, here, ir, making, made, top, out);
+                map.insert(u, w);
+            }
+        }
+        rename_uses(&mut c, &|x| map.get(&x).copied().unwrap_or(x));
+        let olds = defs(&ir[at]);
+        let mut fresh: Vec<V> = Vec::new();
+        for _ in &olds {
+            *top += 1;
+            fresh.push(*top);
+        }
+        rename_defs(&mut c, &fresh);
+        for (o, n) in olds.iter().zip(fresh.iter()) {
+            made.insert((here, *o), *n);
+        }
+        out.push(c);
+        made[&(here, v)]
+    }
+    for (k, i) in ir.iter().enumerate() {
+        let here = block[k];
+        let mut map: BTreeMap<V, V> = BTreeMap::new();
+        for u in uses(i) {
+            if let Some(&(at, _)) = making.get(&u) {
+                if block[at] != here {
+                    let w = again(u, here, ir, &making, &mut made, &mut top, &mut out);
+                    map.insert(u, w);
+                }
+            }
+        }
+        let mut i = i.clone();
+        if !map.is_empty() {
+            rename_uses(&mut i, &|x| map.get(&x).copied().unwrap_or(x));
+        }
+        out.push(i);
+    }
+    *ir = out;
+}
+
+/// An instruction's results renamed, in `defs` order, to `to`. Only for
+/// what `pure_key` takes and LDC: what rematerializing makes again.
+fn rename_defs(ir: &mut Ir, to: &[V]) {
+    match ir {
+        Ir::MuFu { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::FMul { dst, .. }
+        | Ir::FAdd { dst, .. } | Ir::FFma { dst, .. } | Ir::IMad { dst, .. } | Ir::Shf { dst, .. }
+        | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } | Ir::IMulHi { dst, .. }
+        | Ir::F2F16 { dst, .. } | Ir::F2FP { dst, .. } | Ir::Sel { dst, .. } | Ir::IMnMx { dst, .. }
+        | Ir::PopC { dst, .. } | Ir::BRev { dst, .. } | Ir::IAbs { dst, .. } | Ir::Flo { dst, .. }
+        | Ir::BMsk { dst, .. } => *dst = to[0],
+        Ir::IMadWide { dst, .. } => *dst = [to[0], to[1]],
+        Ir::Ldc { dst, .. } => {
+            let n = dst.len();
+            dst.copy_from_slice(&to[..n]);
+        }
+        _ => unreachable!("rematerialized only what pure_key and LDC cover"),
+    }
+}
+
 /// Constant buffer words read at a fixed offset, folded into the float
 /// arithmetic that uses them: FADD's and FMUL's second source, FFMA's
 /// second or third - commutative where an operand must move to make room
@@ -6186,6 +6359,15 @@ impl Alloc {
                     self.assign(*dst, r);
                     self.out.push(Op::Shf { dst: r, x: sx, by: *by, right: *right, signed: *signed });
                 }
+                // x * 1 + k: IADD3 x, k, RZ - one immediate, no register
+                // spent on the other (223 MOVs in HDRP's lighting grid).
+                Ir::IMad { dst, a, b: Val::Imm(1), c: Val::Imm(k) } if *k != 0 && !matches!(a, Val::Imm(_)) => {
+                    let sa = self.src(*a);
+                    self.release_dead(at, &read);
+                    let r = self.take(1)?;
+                    self.assign(*dst, r);
+                    self.out.push(Op::IAdd3 { dst: r, a: sa, b: Src::Imm(*k), c: Src::Zero });
+                }
                 Ir::IMad { dst, a, b, c } => {
                     let mut temp = None;
                     let sc = match (b, c) {
@@ -6396,7 +6578,7 @@ fn class(op: &Op) -> Class {
         Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::ShfR { .. }
         | Op::Lop3 { .. } | Op::Nop
         | Op::FSetP { .. } | Op::ISetP { .. }
-        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } | Op::F2FP { .. } => Class::Alu,
+        | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } | Op::F2FP { .. } | Op::IAdd3 { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::Break { .. } | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
@@ -6520,7 +6702,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         }
         Op::Shfl { dst, src, .. } => (vec![*dst], vec![*src]),
         Op::FSwzAdd { dst, a, b, .. } => (vec![*dst], vec![*a, *b]),
-        Op::IMad { dst, a, b, c, .. } => {
+        Op::IMad { dst, a, b, c, .. } | Op::IAdd3 { dst, a, b, c } => {
             let mut s = r(a);
             s.extend(r(b));
             s.extend(r(c));
@@ -6967,8 +7149,10 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     straight_line_ssa(&mut l.ir);
     propagate_copies(&mut l.ir);
     value_numbering(&mut l.ir);
+    rematerialize(&mut l.ir);
     fold_constants(&mut l.ir);
     drop_dead(&mut l.ir);
+    hoist_constant_loads(&mut l.ir);
     define_undefined(&mut l.ir);
     mark_nodep(&mut l.ir);
     // The shared memory check goes in last, on the IR the allocator will

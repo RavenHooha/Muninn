@@ -78,10 +78,18 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
             if float && f(w, neg, 1) == 1 { v ^ 0x8000_0000 } else { v }
         };
         let a = reg(24, 72);
+        // A constant buffer operand (forms 5 and 3): c[58:54][53:38],
+        // its sign at 63 for the float ops.
+        let cbo = || {
+            let v = card.cb(f(w, 54, 5) as u8, f(w, 38, 16));
+            if float && f(w, 63, 1) == 1 { v ^ 0x8000_0000 } else { v }
+        };
         let (s1, s2) = match f(w, 9, 3) {
             1 => (reg(32, 63), reg(64, 75)),
             4 => (f(w, 32, 32), reg(64, 75)),
             2 => (reg(64, 75), f(w, 32, 32)),
+            5 => (cbo(), reg(64, 75)),
+            3 => (reg(64, 75), cbo()),
             _ => (0, 0),
         };
         let fl = f32::from_bits;
@@ -232,6 +240,8 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
         match opcode & 0x1ff {
             0x002 => t.r[dst] = s1,
             0x024 => t.r[dst] = a.wrapping_mul(s1).wrapping_add(s2),
+            // IADD3, no carries.
+            0x010 => t.r[dst] = a.wrapping_add(s1).wrapping_add(s2),
             0x025 => {
                 let c = f(w, 64, 8) as usize;
                 let cv = if c == 255 { 0 } else { r[c] as u64 | (r[c + 1] as u64) << 32 };
