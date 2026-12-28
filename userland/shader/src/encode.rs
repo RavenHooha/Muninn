@@ -1260,6 +1260,37 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
     e.0
 }
 
+/// The general registers a fixed-latency ALU operation reads in each of
+/// the three operand slots the reuse bits name - a at bit 122, b at 123,
+/// c at 124 - and the register it writes. The slot is the operand's
+/// place in the operation, not the field holding it: FFMA R4, R5, R6,
+/// c[3][0x10] carries R6 in bits 71:64 and its reuse at 123, and FFMA
+/// R4, R5, 1, R7 carries R7 there with its reuse at 124 (nvdisasm, SM86,
+/// 2026-12-27) - all but FADD, below. None for every operation not
+/// listed: what reads late, or reads pairs, keeps no reuse.
+pub fn reuse_slots(op: &Op) -> Option<([Option<u8>; 3], Option<u8>)> {
+    let r = |s: Src| match s {
+        Src::R(x) | Src::Neg(x) if x != RZ => Some(x),
+        _ => None,
+    };
+    let reg = |s: Src| matches!(s, Src::R(_) | Src::Neg(_) | Src::Zero);
+    Some(match *op {
+        Op::Mov { dst, src } => ([None, r(src), None], Some(dst)),
+        Op::FMul { dst, a, b, .. } => ([r(a), r(b), None], Some(dst)),
+        // FADD reads its second register through the third port: FADD
+        // R0, R1, R2 marks R2 with bit 124, and bit 123 is no encoding
+        // at all (nvdisasm, every form, 2026-12-27).
+        Op::FAdd { dst, a, b, .. } => ([r(a), None, if reg(b) { r(b) } else { None }], Some(dst)),
+        Op::FMnMx { dst, a, b, .. } | Op::Sel { dst, a, b, .. } | Op::IMnMx { dst, a, b, .. } => {
+            ([r(a), r(b), None], Some(dst))
+        }
+        Op::FFma { dst, a, b, c, .. } | Op::IMad { dst, a, b, c, .. } | Op::IAdd3 { dst, a, b, c }
+        | Op::Lop3 { dst, a, b, c, .. } => ([r(a), r(b), r(c)], Some(dst)),
+        Op::FSetP { a, b, .. } | Op::ISetP { a, b, .. } => ([r(a), r(b), None], None),
+        _ => return None,
+    })
+}
+
 /// A whole program, as words.
 /// The program: labels take no space; branch targets resolved to word
 /// offsets from the instruction after the branch.

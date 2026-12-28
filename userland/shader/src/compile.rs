@@ -7044,6 +7044,42 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
     Ok(out)
 }
 
+/// Operand reuse: where the next instruction reads the register this one
+/// reads, in the same slot, this one keeps it in the slot's reuse cache
+/// and the next takes it from there instead of the register file - a
+/// read saved, and the bank conflict it might have been. Only for two
+/// ALU operations back to back: no label between (a branch could land
+/// on the second with something else cached), the first not writing the
+/// register, the second waiting on no scoreboard and the first stalling
+/// no more than 4 cycles - the pairs NVIDIA's compiler marks, nothing
+/// looser. The first also carries bit 109, which NVIDIA's compiler sets
+/// on every instruction carrying a reuse: nvdisasm shows no reuse where
+/// it is clear.
+fn mark_reuse(instrs: &mut [Instr]) {
+    for k in 1..instrs.len() {
+        let (Some((here, wrote)), Some((next, _))) =
+            (crate::encode::reuse_slots(&instrs[k - 1].op), crate::encode::reuse_slots(&instrs[k].op))
+        else {
+            continue;
+        };
+        if instrs[k].deps.wait != 0 || instrs[k - 1].deps.delay > 4 {
+            continue;
+        }
+        let mut mask = 0u8;
+        for s in 0..3 {
+            if let (Some(x), Some(y)) = (here[s], next[s]) {
+                if x == y && wrote != Some(x) {
+                    mask |= 1 << s;
+                }
+            }
+        }
+        if mask != 0 {
+            instrs[k - 1].deps.reuse = mask;
+            instrs[k - 1].deps.yld = true;
+        }
+    }
+}
+
 // ---- the whole thing -------------------------------------------------------
 
 /// SPIR-V words to what the card runs, descriptor set `s` at constant
@@ -7219,7 +7255,8 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
         expiry: BinaryHeap::new(), constant_loads,
     };
     a.run(&l.ir)?;
-    let instrs = schedule(&a.out)?;
+    let mut instrs = schedule(&a.out)?;
+    mark_reuse(&mut instrs);
     // Each site's instruction: each IR shared access became one LDS,
     // STS or ATOMS, in order, and the check makes none of its own.
     // Labels take no space in the code.
