@@ -235,6 +235,32 @@ fn boost_gives_way_to_the_card() {
     assert_eq!(b.look(at(95, None, None), false), Some(true));
 }
 
+/// The card slows down after five still seconds and not before, and the
+/// desktop's own frame a second does not keep it awake.
+#[test]
+fn the_card_slows_with_nothing_to_do() {
+    use crate::cardpower::{Burst, Pace};
+    let mut p = Pace::default();
+    for _ in 0..4 { assert!(!p.look(0, false, 2)) }
+    assert!(p.look(0, false, 2));
+    // Any one of the three starts it over: something submitted, something
+    // still running, the desktop drawing away.
+    for (asked, working, frames) in [(1, false, 0), (0, true, 0), (0, false, 10)] {
+        let mut p = Pace::default();
+        for _ in 0..4 { assert!(!p.look(0, false, 0)) }
+        assert!(!p.look(asked, working, frames));
+        for _ in 0..4 { assert!(!p.look(0, false, 0)) }
+        assert!(p.look(0, false, 0));
+    }
+    // A window dragged at the panel's rate wakes it at the fourth frame;
+    // frames 40 ms apart, a fast typist's, do not.
+    let mut b = Burst::default();
+    let woke = (0..20u64).position(|i| b.frame(5000 + i * 6));
+    assert_eq!(woke, Some(3));
+    let mut b = Burst::default();
+    assert!((0..200u64).all(|i| !b.frame(5000 + i * 40)));
+}
+
 #[test]
 fn the_laptops_c2_is_a_port() {
     let (space, _) = laptop();

@@ -1661,7 +1661,15 @@ pub fn sleep() {
     // should not be one; this is the backstop that makes "cannot hang"
     // a property of the design rather than of the care taken at each
     // call site.
-    let bound = crate::time::ms(1).max(1);
+    sleep_at_most(1)
+}
+
+/// `sleep`, with a backstop of the caller's own: for a thread that has
+/// something to do every so often and something it can be woken for
+/// before, which at a millisecond would wake a thousand times a second
+/// to find neither.
+pub fn sleep_at_most(ms: u64) {
+    let bound = crate::time::ms(ms).max(1);
     let armed = unsafe {
         use core::sync::atomic::Ordering;
         let t = threads();

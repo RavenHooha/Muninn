@@ -1,143 +1,232 @@
 //! How fast the card runs when nobody asks anything of it.
 //!
-//! The card sits at 71 to 75 degrees at an idle desktop (2026-12-28), and
-//! until now nothing here had ever said a word to it about power: the
-//! firmware and the card's own power controller are left to decide. This
-//! is what asks them what they decided, what times the card to see whether
-//! that is so, and the levers NVIDIA's headers describe for a driver that
-//! knows the card is idle. Which of them works is a question for the card:
-//! `gpu power` reads, `gpu power <lever>` pulls one, `gpu power watch <s>`
-//! writes down what follows.
+//! Left to itself this card never slows down: at an idle desktop it filled
+//! its own memory at 41 GB/s from the first try, and sat at 71 to 76
+//! degrees (2026-12-28). It has one lever that works - the ceiling a
+//! laptop's firmware asks for through ACPI, D1 (none) to D5 (the slowest),
+//! which NVIDIA's driver passes on as it is given it. At D5 the same card
+//! filled at 14 GB/s, was ten degrees cooler in five seconds, and was at
+//! full speed again after D1 with nothing on the panel to show for it.
 //!
-//! The numbers are from NVIDIA's open kernel modules (MIT): ctrl2080perf.h
-//! and ctrl2080internal.h of 535.183.01, and for the reads of the P-state
-//! and the power source, which that release left out, 620.85.02's. A
-//! firmware that knows no such control says so and does nothing.
+//! So: D5 once nothing has been asked of the card for five seconds, D1 as
+//! soon as a program asks. The desktop counts too when it draws frame upon
+//! frame - at D5 a whole screen takes it 10 ms and the panel wants one
+//! every 6 - but not for the frame a second it draws by itself.
+//!
+//! Refused by firmware 535.113.01 as not supported, and so not here:
+//! PERF_GPU_IS_IDLE, PERF_AGGRESSIVE_PSTATE_NOTIFY, PERF_GET_CURRENT_PSTATE
+//! and PERF_GET_POWERSTATE. That is why the card is timed, not asked.
+//!
+//! The deciding is plain arithmetic, tested by tools/amlcheck.
 
-use crate::commands::Firmware;
-use crate::gsp::alloc::OUR_SUBDEVICE;
-use alloc::format;
-use alloc::string::String;
+/// How often the thread looks while the card runs free.
+pub const EVERY_MS: u64 = 1000;
 
-/// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE`: one word, bit n for Pn.
-const GET_CURRENT_PSTATE: u32 = 0x2080_2068;
-/// `NV2080_CTRL_CMD_PERF_GET_POWERSTATE` and `_SET_`: 0 mains, 1 battery.
-const GET_POWER_SOURCE: u32 = 0x2080_205a;
-const SET_POWER_SOURCE: u32 = 0x2080_205b;
-/// `NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE`: the ceiling a laptop's
-/// firmware asks for through ACPI, 0 (D1, none) to 4 (D5, the slowest).
-const SET_CEILING: u32 = 0x2080_2092;
-/// `NV2080_CTRL_CMD_INTERNAL_PERF_GET_AUX_POWER_STATE`: asked of the
-/// firmware's own subdevice.
-const GET_CEILING: u32 = 0x2080_0a81;
-/// `NV2080_CTRL_CMD_PERF_GPU_IS_IDLE`: { prevPstate, action }, 1 for idle
-/// and 2 for not.
-const GPU_IS_IDLE: u32 = 0x2080_2089;
-/// `NV2080_CTRL_CMD_PERF_AGGRESSIVE_PSTATE_NOTIFY`: { NvBool bGpuIsIdle,
-/// NvBool bRestoreToMax, NvU64 idleTimeUs at 8, NvU64 busyTimeUs at 16 }.
-/// Idle holds the card to its lowest P-state; not idle lets it go.
-const AGGRESSIVE_NOTIFY: u32 = 0x2080_208f;
-const AGGRESSIVE_BYTES: usize = 24;
-
-/// The P-state in the one-bit-each answer: Some(8) for P8.
-const fn pstate(word: u32) -> Option<u32> {
-    if word.is_power_of_two() && word < 1 << 16 { Some(word.trailing_zeros()) } else { None }
-}
-const _: () = assert!(matches!(pstate(1), Some(0)) && matches!(pstate(0x100), Some(8)));
-const _: () = assert!(pstate(0).is_none() && pstate(3).is_none() && pstate(1 << 16).is_none());
-
-fn aggressive(idle: bool) -> [u8; AGGRESSIVE_BYTES] {
-    let mut p = [0u8; AGGRESSIVE_BYTES];
-    p[0] = idle as u8;
-    p[1] = !idle as u8;
-    // The share of the last second that went to each.
-    p[if idle { 8 } else { 16 }..][..8].copy_from_slice(&1_000_000u64.to_le_bytes());
-    p
+/// When the card may slow down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pace {
+    still: u32,
 }
 
-fn word(fw: &mut Firmware, internal: bool, cmd: u32) -> Result<u32, String> {
-    let (status, a) = if internal { fw.internal_control(cmd, &[0; 4]) }
-        else { fw.control(OUR_SUBDEVICE, cmd, &[0; 4]) };
-    match (status, a.first_chunk::<4>()) {
-        (0, Some(w)) => Ok(u32::from_le_bytes(*w)),
-        (0, None) => Err("no answer in the reply".into()),
-        (s, _) => Err(crate::commands::status_name(s)),
+impl Pace {
+    /// One look: whether it is time to slow down. `asked` is what programs
+    /// submitted since the last look, `working` whether any of it is still
+    /// running, `frames` what the desktop drew.
+    pub fn look(&mut self, asked: u64, working: bool, frames: u64) -> bool {
+        let still = asked == 0 && !working && frames < 10;
+        self.still = if still { self.still + 1 } else { 0 };
+        self.still >= 5
     }
 }
 
-fn pstate_said(r: Result<u32, String>) -> String {
-    match r {
-        Ok(w) => pstate(w).map_or_else(|| format!("P-state word {:#x}", w), |p| format!("P{}", p)),
-        Err(why) => format!("P-state unread, {}", why),
-    }
+/// Whether the desktop's frames come one upon another: the fourth within a
+/// tenth of a second. A window dragged is that; a clock or a key is not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Burst {
+    began: u64,
+    frames: u32,
 }
 
-/// One line: the P-state, how fast the card fills its own memory from
-/// idle and once it has been at it, and how hot everything is. The fill
-/// is the check on the P-state's word, and it wakes the card for well
-/// under a millisecond.
-fn line() -> String {
-    // The speed first: asking the firmware may wake something.
-    let speed = match crate::gpu::own_fill_speed() {
-        Ok((first, best)) => format!("fills its memory at {} MB/s at first, {} at best", first, best),
-        Err(why) => format!("fill not timed, {}", why),
-    };
-    let p = crate::commands::with_firmware(|fw| pstate_said(word(fw, false, GET_CURRENT_PSTATE)))
-        .unwrap_or_else(|| "no firmware to ask".into());
-    format!("{}; {}; {}", p, speed, crate::gpu::heat())
-}
-
-fn state() {
-    let said = crate::commands::with_firmware(|fw| {
-        let source = match word(fw, false, GET_POWER_SOURCE) {
-            Ok(0) => "mains".into(),
-            Ok(1) => "battery".into(),
-            Ok(n) => format!("{}?", n),
-            Err(why) => why,
-        };
-        let ceiling = word(fw, true, GET_CEILING).map_or_else(|why| why, |n| format!("D{}", n + 1));
-        format!("it believes its power is from: {}; the laptop's ceiling: {}", source, ceiling)
-    });
-    crate::log_println!("  gpu power: {}", said.unwrap_or_else(|| "no firmware to ask".into()));
-    crate::log_println!("  gpu power: {}", line());
-}
-
-/// Every five seconds, for `seconds`.
-fn watch(seconds: u32) {
-    let began = crate::time::cycles();
-    loop {
-        let gone = crate::time::us_since(began) / 1_000_000;
-        crate::log_println!("  gpu power {:>3} s: {}", gone, line());
-        if gone >= seconds as u64 {
-            return;
+impl Burst {
+    pub fn frame(&mut self, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.began) > 100 {
+            *self = Burst { began: now_ms, frames: 0 };
         }
-        let until = crate::time::cycles() + crate::time::ms(5000);
-        crate::thread::arm(crate::thread::Wait::Until(until));
-        crate::thread::sleep();
-        crate::thread::disarm();
+        self.frames += 1;
+        self.frames >= 4
     }
 }
 
-/// `gpu power [watch <seconds> | cap | uncap | idle | busy | ceiling
-/// <1-5> | mains | battery]`.
-pub fn command(words: &[&str]) {
-    let number = words.get(1).and_then(|w| w.parse::<u32>().ok());
-    let pull = |what: &str, cmd: u32, params: &[u8]| {
-        let status = crate::commands::with_firmware(|fw| fw.control(OUR_SUBDEVICE, cmd, params).0);
-        crate::log_println!("  gpu power: {} - {}", what,
-            status.map_or_else(|| "no firmware to ask".into(), crate::commands::status_name));
-    };
-    match (words.first().copied(), number) {
-        (None, _) => state(),
-        (Some("watch"), Some(s)) => watch(s.min(600)),
-        (Some("cap"), _) => pull("held to its lowest P-state", AGGRESSIVE_NOTIFY, &aggressive(true)),
-        (Some("uncap"), _) => pull("let go of, back to full", AGGRESSIVE_NOTIFY, &aggressive(false)),
-        (Some("idle"), _) => pull("told it is idle", GPU_IS_IDLE, &[0, 0, 0, 0, 1, 0, 0, 0]),
-        (Some("busy"), _) => pull("told it is not idle", GPU_IS_IDLE, &[0, 0, 0, 0, 2, 0, 0, 0]),
-        (Some("ceiling"), Some(d @ 1..=5)) =>
-            pull(&format!("the laptop's ceiling set to D{}", d), SET_CEILING, &(d - 1).to_le_bytes()),
-        (Some("mains"), _) => pull("told it runs on mains", SET_POWER_SOURCE, &0u32.to_le_bytes()),
-        (Some("battery"), _) => pull("told it runs on battery", SET_POWER_SOURCE, &1u32.to_le_bytes()),
-        _ => crate::println!("  gpu power [watch <seconds> | cap | uncap | idle | busy | ceiling <1-5> | mains | battery]"),
+#[cfg(target_os = "none")]
+pub use driving::{asked, command, desktop_drew, leave, start};
+
+#[cfg(target_os = "none")]
+mod driving {
+    use super::*;
+    use crate::gsp::alloc::OUR_SUBDEVICE;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+
+    /// `NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE` (ctrl2080perf.h, NVIDIA's
+    /// open kernel modules 535.183.01, MIT): one word, 0 for D1 to 4 for D5.
+    const SET_CEILING: u32 = 0x2080_2092;
+    const FREE: u32 = 1;
+    const SLOWEST: u32 = 5;
+
+    /// Whether this looks after itself. Off once a ceiling is set by hand,
+    /// or refused, and for good at poweroff.
+    static BY_ITSELF: AtomicBool = AtomicBool::new(true);
+    /// The card is held slow, or is just about to be.
+    static SLOW: AtomicBool = AtomicBool::new(false);
+    /// Somebody wants it fast. Set before the thread is woken.
+    static WANTED: AtomicBool = AtomicBool::new(false);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+    fn here() -> crate::thread::Wait {
+        crate::thread::Wait::Address(&raw const WANTED as u64)
+    }
+
+    fn want() {
+        if SLOW.load(SeqCst) && !WANTED.swap(true, SeqCst) {
+            crate::thread::wake(here());
+        }
+    }
+
+    /// A program is about to use the card: one count and one look at a flag
+    /// unless it is slow.
+    pub fn asked() {
+        ASKED.fetch_add(1, SeqCst);
+        want();
+    }
+
+    /// The desktop drew a frame. `burst` is its own.
+    pub fn desktop_drew(burst: &mut Burst) {
+        DRAWN.fetch_add(1, Relaxed);
+        if burst.frame(crate::time::us_since(0) / 1000) {
+            want();
+        }
+    }
+
+    /// Set the ceiling; the firmware's status and how long it took to say it.
+    fn ceiling(d: u32) -> (Option<u32>, u64) {
+        let began = crate::time::cycles();
+        let status = crate::commands::with_firmware_within(2000, |fw|
+            fw.control(OUR_SUBDEVICE, SET_CEILING, &(d - 1).to_le_bytes()).0);
+        (status, crate::time::us_since(began))
+    }
+
+    fn said(status: Option<u32>) -> alloc::string::String {
+        status.map_or_else(|| "no firmware to ask".into(), crate::commands::status_name)
+    }
+
+    pub fn start() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if !STARTED.swap(true, AcqRel) {
+            crate::thread::spawn("card pace", pace);
+        }
+    }
+
+    extern "C" fn pace() -> ! {
+        let mut p = Pace::default();
+        let mut seen = (0, 0);
+        loop {
+            crate::thread::arm(here());
+            if !(SLOW.load(SeqCst) && WANTED.load(SeqCst)) {
+                crate::thread::sleep_at_most(EVERY_MS);
+            }
+            crate::thread::disarm();
+            let now = (ASKED.load(SeqCst), DRAWN.load(Relaxed));
+            let since = (now.0 - seen.0, now.1 - seen.1);
+            seen = now;
+            if SLOW.load(SeqCst) {
+                if WANTED.load(SeqCst) && BY_ITSELF.load(SeqCst) {
+                    let (status, us) = ceiling(FREE);
+                    p = Pace::default();
+                    SLOW.store(false, SeqCst);
+                    crate::log_println!("  card: full speed again, {} in {} us - {}", said(status), us,
+                        if since.0 > 0 { "a program asked" } else { "the desktop is busy" });
+                }
+                continue;
+            }
+            if !p.look(since.0, crate::gpu::at_work(), since.1) || !BY_ITSELF.load(SeqCst) {
+                continue;
+            }
+            WANTED.store(false, SeqCst);
+            SLOW.store(true, SeqCst);
+            // Whoever asked before SLOW was up woke nobody.
+            if ASKED.load(SeqCst) != seen.0 {
+                WANTED.store(true, SeqCst);
+                continue;
+            }
+            let (status, us) = ceiling(SLOWEST);
+            crate::log_println!("  card: nothing to do, slowed down, {} in {} us", said(status), us);
+            if status != Some(0) {
+                // A card that does not know the word is left as it was.
+                BY_ITSELF.store(false, SeqCst);
+                SLOW.store(false, SeqCst);
+            }
+        }
+    }
+
+    /// At poweroff, while there is a firmware to tell: the next system
+    /// finds the card as this one did.
+    pub fn leave() {
+        BY_ITSELF.store(false, SeqCst);
+        if SLOW.swap(false, SeqCst) {
+            let (status, us) = ceiling(FREE);
+            crate::log_println!("  card: full speed again for whoever is next, {} in {} us", said(status), us);
+        }
+    }
+
+    /// One line: how fast the card fills its own memory from idle and once
+    /// it has been at it, and how hot everything is.
+    fn line() -> alloc::string::String {
+        let speed = match crate::gpu::own_fill_speed() {
+            Ok((first, best)) => alloc::format!("fills its memory at {} MB/s at first, {} at best", first, best),
+            Err(why) => alloc::format!("fill not timed, {}", why),
+        };
+        alloc::format!("{}; {}", speed, crate::gpu::heat())
+    }
+
+    /// `gpu power [auto | ceiling <1-5> | watch <seconds>]`.
+    pub fn command(words: &[&str]) {
+        let number = words.get(1).and_then(|w| w.parse::<u32>().ok());
+        match (words.first().copied(), number) {
+            (None, _) => {}
+            (Some("auto"), _) => {
+                // From full speed, whatever was set by hand.
+                let (status, _) = ceiling(FREE);
+                SLOW.store(false, SeqCst);
+                BY_ITSELF.store(status == Some(0), SeqCst);
+            }
+            (Some("ceiling"), Some(d @ FREE..=SLOWEST)) => {
+                BY_ITSELF.store(false, SeqCst);
+                SLOW.store(false, SeqCst);
+                let (status, us) = ceiling(d);
+                crate::log_println!("  gpu power: the ceiling set to D{} by hand, {} in {} us", d, said(status), us);
+                return;
+            }
+            (Some("watch"), Some(seconds)) => {
+                let began = crate::time::cycles();
+                loop {
+                    let gone = crate::time::us_since(began) / 1_000_000;
+                    crate::log_println!("  gpu power {:>3} s: {}", gone, line());
+                    if gone >= seconds.min(600) as u64 {
+                        return;
+                    }
+                    crate::thread::arm(crate::thread::Wait::Until(
+                        crate::time::cycles() + crate::time::ms(5000)));
+                    crate::thread::sleep();
+                    crate::thread::disarm();
+                }
+            }
+            _ => {
+                crate::println!("  gpu power [auto | ceiling <1-5> | watch <seconds>]");
+                return;
+            }
+        }
+        crate::log_println!("  gpu power: {}, {}; {}",
+            if BY_ITSELF.load(SeqCst) { "looks after itself" } else { "left as it was set" },
+            if SLOW.load(SeqCst) { "held slow" } else { "not held" }, line());
     }
 }

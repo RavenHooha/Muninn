@@ -2125,6 +2125,13 @@ pub fn sm_fault(owner: u64, listen_ms: u64) -> Result<Option<SmFault>, Refusal> 
     }
 }
 
+/// Whether any program's work is still on the card: a long one submits
+/// nothing more while it runs. A lost channel's never ends, and is not.
+pub fn at_work() -> bool {
+    crate::thread::hold(&CHANNELS).iter().flatten()
+        .any(|c| c.lost.is_none() && (c.fence_now().wrapping_sub(c.submitted) as i32) < 0)
+}
+
 /// How often a waiting thread reads the firmware's queue for news of its
 /// channel: often enough that a lost channel's wait ends within a few
 /// milliseconds, and an empty queue costs one read of shared memory.
@@ -2132,6 +2139,7 @@ const LISTEN_US: u64 = 2000;
 
 /// A channel for `owner`, or the one it has.
 pub fn open(owner: u64) -> Result<usize, Refusal> {
+    crate::cardpower::asked();
     let mut all = crate::thread::hold(&CHANNELS);
     if let Some(s) = all.iter().position(|c| c.as_ref().is_some_and(|c| c.owner == owner)) {
         return Ok(s);
@@ -3090,6 +3098,7 @@ pub fn submit_segments(owner: u64, segments: &[Segment]) -> Result<u32, Refusal>
     if segments.len() > MAX_SEGMENTS {
         return Err(Refusal::Range);
     }
+    crate::cardpower::asked();
     let card = crate::commands::desktop_card().ok_or(Refusal::NoCard)?;
     let began = crate::time::cycles();
     crate::commands::listen();

@@ -36,6 +36,10 @@ mod fan;
 #[allow(dead_code)]
 mod cooling;
 
+#[path = "../../../kernel/src/cardpower.rs"]
+#[allow(dead_code)]
+mod cardpower;
+
 #[path = "../../../kernel/src/cstates.rs"]
 #[allow(dead_code)]
 mod cstates;
