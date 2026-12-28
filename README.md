@@ -68,7 +68,10 @@ abstract objection: it is how a kernel that did not compile got committed,
 and an evening then went into debugging a fault in a binary that did not
 contain the change under test. Two guards came out of it. `tools/console.py`
 refuses to boot any artifact older than its own sources, and the pre-commit
-hook in `githooks/` refuses a commit that does not build. The hook needs the
+hook in `githooks/` refuses a commit that does not build or fails a test that
+can run on the build machine. It runs `tools/check.py`, which remembers each
+check by the hash of what goes into it and runs only those a change can have
+touched; run it yourself at any time. The hook needs the
 `git config` line above, because `core.hooksPath` is local configuration and
 does not survive a clone.
 

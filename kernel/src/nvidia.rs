@@ -174,36 +174,17 @@ pub fn part(chipset: u32) -> Option<&'static str> {
     })
 }
 
-/// The card's own temperature sensor, in PTHERM. Published for no card
-/// of this family: the address and the fields are facts from nouveau's
-/// Pascal support, which later cards were found to keep. Bits 16:3 are
-/// the temperature in 32nds of a degree - so the integer degrees begin
-/// at bit 8 - bit 29 says the sensor has a reading, and bit 30 that the
-/// reading is a shadow of it: what this card gives, bits 31 and 30 with
-/// no 29 (2026-12-28: 0xc0004ed0 to 0xc0005720, 78.8 degrees rising to
-/// hold at 86 or so under load, moving every time). Only ever read.
-pub const THERM_SENSOR: u64 = 0x02_0460;
-
-/// Tenths of a degree Celsius from the sensor's register, or None for a
-/// read that did not land, a sensor with nothing to say, or a number no
-/// running card has.
-pub const fn sensor_tenths(v: u32) -> Option<u32> {
-    if v & 0xFFFF_0000 == NO_ANSWER || v == u32::MAX || v & (3 << 29) == 0 {
-        return None;
+/// The card as the bus windows on its blocks open on (needs.rs): code
+/// that takes a `Window` instead of a `Card` can touch what it says and
+/// nothing else.
+impl crate::needs::Bus for Card {
+    fn get(&self, at: u64) -> u32 {
+        self.read(at)
     }
-    let tenths = (v & 0x1_FFF8) * 10 / 256;
-    if tenths >= 50 && tenths <= 1250 { Some(tenths) } else { None }
+    fn put(&self, at: u64, value: u32) {
+        self.write(at, value);
+    }
 }
-
-const _: () = {
-    // 61.5 degrees; 86.5, as this card says it; one with no reading; no
-    // answer at all.
-    assert!(matches!(sensor_tenths(0x2000_3D80), Some(615)));
-    assert!(matches!(sensor_tenths(0xC000_5690), Some(865)));
-    assert!(sensor_tenths(0x0000_3D80).is_none());
-    assert!(sensor_tenths(0xBADF_5040).is_none());
-    assert!(sensor_tenths(u32::MAX).is_none());
-};
 
 impl Card {
     pub fn chipset(&self) -> u32 {

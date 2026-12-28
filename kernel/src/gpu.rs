@@ -3419,10 +3419,10 @@ struct Pace {
 /// register beside it, since what it means is not NVIDIA's word.
 fn heat() -> alloc::string::String {
     let Some(card) = crate::commands::desktop_card() else { return "no card".into() };
-    let v = card.read(crate::nvidia::THERM_SENSOR);
-    match crate::nvidia::sensor_tenths(v) {
-        Some(t) => alloc::format!("card at {}.{} C ({:#010x})", t / 10, t % 10, v),
-        None => alloc::format!("card temperature unread ({:#010x})", v),
+    let r = crate::therm::temperature(crate::needs::Window::open(&card));
+    match r.tenths {
+        Some(t) => alloc::format!("card at {}.{} C ({:#010x})", t / 10, t % 10, r.raw),
+        None => alloc::format!("card temperature unread ({:#010x})", r.raw),
     }
 }
 

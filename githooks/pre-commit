@@ -9,59 +9,19 @@
 # in it, and then an evening went into debugging a fault in a binary that
 # did not contain the change being debugged.
 #
-# Compilation only. The full boot takes minutes and belongs in a run, not
-# in every commit; a syntax error is the thing that got through.
+# What it runs is tools/check.py: every crate built and every test that
+# runs on this computer, but only those a change can have touched - each
+# is remembered by the hash of everything that goes into it. So a commit
+# that changes one program waits for that program, and the tests, which
+# this used to leave out, are in. The full boot takes minutes and belongs
+# in a run, not in every commit.
 
-set -e
 root=$(git rev-parse --show-toplevel)
-cd "$root"
+cd "$root" || exit 1
 
-fail() {
+python3 -I tools/check.py || {
     echo ""
-    echo "pre-commit: $1 does not compile - commit refused"
+    echo "pre-commit: the above does not build or does not pass - commit refused"
     echo "  (git commit --no-verify overrides this, knowingly)"
     exit 1
 }
-
-# Built from inside kernel/, not with --manifest-path from here. Cargo
-# looks for .cargo/config.toml by walking up from the working directory,
-# so a manifest path finds neither the target nor the build-std settings
-# the bare-metal build needs. xtask does the same thing for the same
-# reason.
-printf 'pre-commit: kernel... '
-( cd kernel && cargo build --release --target x86_64-unknown-none -q ) \
-    2>/tmp/muninn-hook.$$ \
-    || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; fail "the kernel"; }
-echo ok
-
-# Every crate under userland, found rather than listed. This was a
-# written-out list, which made four places that name a program - here,
-# xtask, mkfat32.py and the artifact table - and three of them had to be
-# remembered when one was added. One of them was not, and the program was
-# built, reported as current, and absent from the disk.
-for dir in $(ls -d userland/*/ | sed 's:/$::' | sort); do
-    printf 'pre-commit: %s... ' "$dir"
-    ( cd "$dir" && cargo +nightly build --release -q ) 2>/tmp/muninn-hook.$$ \
-        || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; fail "$dir"; }
-    echo ok
-done
-
-# And the interrupt-tree driver against a model of the register block.
-#
-# Here rather than left to be remembered, because the three bugs it was
-# written to catch were all introduced and committed on the same day,
-# each one found hours later by somebody reading the file after a reboot
-# that cost a working display. A harness that has to be remembered gets
-# remembered until the morning it matters.
-#
-# Seconds, not minutes: it builds the kernel's own nvintr.rs for this
-# computer and runs the real handler against a model that implements
-# the semantics the file documents.
-printf 'pre-commit: interrupt tree... '
-cargo run -q -p intrcheck >/tmp/muninn-hook.$$ 2>&1 \
-    || { cat /tmp/muninn-hook.$$; rm -f /tmp/muninn-hook.$$; \
-         fail "the interrupt tree"; }
-grep -c '\[ok' /tmp/muninn-hook.$$ | tr -d '\n'
-echo ' checks'
-
-rm -f /tmp/muninn-hook.$$
