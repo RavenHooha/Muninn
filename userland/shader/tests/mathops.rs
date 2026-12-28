@@ -59,9 +59,10 @@ fn sin_cos_tan_exp_log_reach_mufu() {
     for (what, f) in [("sin", 1), ("cos", 0), ("exp2", 2), ("log2", 3), ("rcp", 4)] {
         assert!(mufu.contains(&f), "no MUFU.{what}: {mufu:?}");
     }
-    // sin (once), cos (once) and tan (sin and cos again).
-    assert_eq!(mufu.iter().filter(|&&f| f == 1).count(), 2, "MUFU.SIN count: {mufu:?}");
-    assert_eq!(mufu.iter().filter(|&&f| f == 0).count(), 2, "MUFU.COS count: {mufu:?}");
+    // sin, cos, and tan of the same angle - sin over cos - which reads
+    // the sin and cos already made (value numbering): one of each.
+    assert_eq!(mufu.iter().filter(|&&f| f == 1).count(), 1, "MUFU.SIN count: {mufu:?}");
+    assert_eq!(mufu.iter().filter(|&&f| f == 0).count(), 1, "MUFU.COS count: {mufu:?}");
 }
 
 /// Since Volta MUFU.SIN and MUFU.COS take turns, not radians: the angle

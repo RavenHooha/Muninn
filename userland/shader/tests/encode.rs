@@ -5,7 +5,7 @@
 //! our own `alu` helper. No NAK capture contains these instructions, so
 //! this is the check that the encoder writes what NAK writes.
 
-use shader::encode::{encode, Atom, AtomTy, Deps, Instr, Op, Src, SuDim, SuOp, TexDim, TexOp};
+use shader::encode::{encode, Atom, AtomTy, Deps, Instr, Op, Round, Src, SuDim, SuOp, TexDim, TexOp};
 
 /// 128 bits from (low bit, width, value) fields, plus the scheduling
 /// every test here leaves empty: no stall, no scoreboards (7 = none).
@@ -359,4 +359,28 @@ fn lop3_with_an_immediate_third_source_is_refused() {
     // Form 2 (0x412): NAK's legalizer never makes it, and it is the
     // suspect of the illegal encoding of 2026-12-24/25.
     op(Op::Lop3 { dst: 1, a: Src::R(1), b: Src::R(2), c: Src::Imm(2), lut: 0xd8 });
+}
+
+/// Constant buffer operands - the arithmetic reading c[bank][offset]
+/// itself - checked against nvdisasm (CUDA 13, -b SM86), which reads
+/// these words back as: FFMA R0, R1, c[0x3][0x10], R2 (form 5);
+/// FFMA R4, R5, R6, c[0x1][0x220] (form 3); FMUL R7, R8, -c[0x2][0x8];
+/// FADD R9, -R10, c[0x0][-0x4] (the offset field is signed: 0xfffc);
+/// FFMA R11, R12, -R13, -c[0x7][0x40].
+#[test]
+fn constant_buffer_operands_as_nvdisasm_reads_them() {
+    let d = Deps { delay: 1, ..Default::default() };
+    let at = |op: Op| encode(&Instr { op, deps: d });
+    let cb = |bank, offset, neg| Src::Cb { bank, offset, neg };
+    let near = Round::NearestEven;
+    assert_eq!(at(Op::FFma { dst: 0, a: Src::R(1), b: cb(3, 0x10, false), c: Src::R(2), rnd: near, ftz: false }),
+               [0x0100_7a23, 0x00c0_0400, 0x0000_0002, 0x000f_c200]);
+    assert_eq!(at(Op::FFma { dst: 4, a: Src::R(5), b: Src::R(6), c: cb(1, 0x220, false), rnd: near, ftz: false }),
+               [0x0504_7623, 0x0040_8800, 0x0000_0006, 0x000f_c200]);
+    assert_eq!(at(Op::FMul { dst: 7, a: Src::R(8), b: cb(2, 0x8, true), rnd: near, ftz: false }),
+               [0x0807_7a20, 0x8080_0200, 0x0040_00ff, 0x000f_c200]);
+    assert_eq!(at(Op::FAdd { dst: 9, a: Src::Neg(10), b: cb(0, 0xfffc, false), rnd: near, ftz: false, sat: false }),
+               [0x0a09_7621, 0x003f_ff00, 0x0000_01ff, 0x000f_c200]);
+    assert_eq!(at(Op::FFma { dst: 11, a: Src::R(12), b: Src::Neg(13), c: cb(7, 0x40, true), rnd: near, ftz: false }),
+               [0x0c0b_7623, 0x81c0_1000, 0x0000_080d, 0x000f_c200]);
 }

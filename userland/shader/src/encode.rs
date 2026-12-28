@@ -37,6 +37,12 @@ pub enum Src {
     Zero,
     /// A 32-bit immediate.
     Imm(u32),
+    /// A constant buffer word, c[bank][offset] (offset in bytes), read
+    /// by the instruction itself - no load, no register - negated when
+    /// `neg`. As NAK's ALUSrc::CBuf: the second-source slot holds it,
+    /// the offset at 53:38 and the bank at 58:54, form 5 for the second
+    /// source and 3 for the third (the second then moved to 71:64).
+    Cb { bank: u8, offset: u16, neg: bool },
 }
 
 const RZ: u8 = 255;
@@ -486,9 +492,19 @@ fn gpr(src: Src) -> u8 {
     }
 }
 
+/// A constant buffer word into the second-source slot (NAK's
+/// set_src_cb: the offset at 53:38, the bank at 58:54, bit 91 clear for
+/// a bound buffer).
+fn cbuf(e: &mut Bits, bank: u8, offset: u16) {
+    e.set(38, 16, offset as u64);
+    e.set(54, 5, bank as u64);
+    e.bit(91, false);
+}
+
 /// The ALU's three-source layout: `a` in 31:24 always a register, then
-/// the form - `b` a register (form 1), a uniform register (6), or an
-/// immediate (4); or `c` an immediate (2) with `b` moved to 71:64.
+/// the form - `b` a register (form 1), a uniform register (6), an
+/// immediate (4) or a constant buffer word (5); or `c` an immediate (2)
+/// or a constant buffer word (3) with `b` moved to 71:64.
 fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src>, c: Option<Src>) {
     if let Some(d) = dst {
         e.set(16, 8, d as u64);
@@ -516,7 +532,18 @@ fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src
                     e.set(32, 32, i as u64);
                     4
                 }
+                Some(Src::Cb { bank, offset, .. }) => {
+                    cbuf(e, bank, offset);
+                    5
+                }
             }
+        }
+        Some(Src::Cb { bank, offset, .. }) => {
+            cbuf(e, bank, offset);
+            if let Some(b) = b {
+                e.set(64, 8, gpr(b) as u64);
+            }
+            3
         }
         Some(Src::Imm(i)) => {
             e.set(32, 32, i as u64);
@@ -540,10 +567,16 @@ fn alu(e: &mut Bits, opcode: u16, dst: Option<u8>, a: Option<Src>, b: Option<Src
     // the 39:32 slot 63, the 71:64 slot 75 (NAK's set_alu_reg).
     // Only where the slot holds a register: in form 4 bits 63:32 are
     // b's immediate, and bit 63 its sign.
-    let neg = |s: Option<Src>| matches!(s, Some(Src::Neg(_)));
+    let neg = |s: Option<Src>| matches!(s, Some(Src::Neg(_)) | Some(Src::Cb { neg: true, .. }));
     e.bit(72, neg(a));
     match form {
         2 | 7 => e.bit(75, neg(b)),
+        // A third source in the 63:32 slot: its sign at 63, the second's
+        // at 75 where it moved.
+        3 => {
+            e.bit(63, neg(c));
+            e.bit(75, neg(b));
+        }
         4 => e.bit(75, neg(c)),
         _ => {
             e.bit(63, neg(b));
@@ -586,6 +619,7 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
                     4
                 }
                 Src::R(_) | Src::Neg(_) => panic!("umov from a general register"),
+                Src::Cb { .. } => panic!("umov from a constant buffer"),
             };
             e.set(9, 3, form);
         }

@@ -158,6 +158,10 @@ enum Val {
     /// real only where a modifier cannot go (stores, outputs, samples).
     N(V),
     V(V),
+    /// A constant buffer word the instruction reads itself, negated when
+    /// `neg`: put in only by `fold_constants`, just before allocation,
+    /// and only where the encoding takes one (`Src::Cb`).
+    C { cb: u8, offset: u16, neg: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -3967,7 +3971,7 @@ impl Lower<'_> {
                 out.push(match r {
                     Val::V(r) => Cond::Pred(self.reload_pred(r), false),
                     Val::Imm(k) => Cond::Known(k != 0),
-                    Val::N(_) => unreachable!(),
+                    Val::N(_) | Val::C { .. } => unreachable!(),
                 });
             }
             self.set_bvec(id, (out.clone(), self.block));
@@ -4470,6 +4474,7 @@ impl Lower<'_> {
                             src0.push(Val::V(d));
                         }
                         n @ Val::N(_) => src0.push(n),
+                        Val::C { .. } => unreachable!("constants are folded after lowering"),
                     }
                 }
                 (None, Some(l)) => src0.push(l),
@@ -4996,6 +5001,7 @@ fn neg(v: Val) -> Val {
         Val::Imm(bits) => Val::Imm(bits ^ 0x8000_0000),
         Val::V(x) => Val::N(x),
         Val::N(x) => Val::V(x),
+        Val::C { cb, offset, neg } => Val::C { cb, offset, neg: !neg },
     }
 }
 
@@ -5045,7 +5051,7 @@ struct Alloc {
 fn uses(ir: &Ir) -> Vec<V> {
     let vals = |vs: &[Val]| vs.iter().filter_map(|v| match v {
         Val::V(x) | Val::N(x) => Some(*x),
-        Val::Imm(_) => None,
+        Val::Imm(_) | Val::C { .. } => None,
     }).collect::<Vec<_>>();
     match ir {
         Ir::Ald { vtx, .. } => vtx.iter().copied().collect(),
@@ -5288,6 +5294,163 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>) {
 /// removing one can leave another unread. Stores and outputs stay; a
 /// copy loses the moves into values nothing reads (a variable written
 /// and never read, a call's argument the callee only passed on).
+/// A pure instruction's identity: the instruction with its destinations
+/// blanked, as text - two with the same key compute the same thing from
+/// the same values. None for anything that reads memory that can change,
+/// depends on its neighbours (shuffles, derivatives), has effects, or is
+/// control flow. Nor for a comparison (SETP, PLOP3): there are seven
+/// predicates, and one kept for a later use holds one of them the whole
+/// way - a run-time-indexed local array ran out (its compares are cheap
+/// to make again).
+fn pure_key(i: &Ir) -> Option<String> {
+    let mut c = i.clone();
+    match &mut c {
+        Ir::MuFu { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::FMul { dst, .. }
+        | Ir::FAdd { dst, .. } | Ir::FFma { dst, .. } | Ir::IMad { dst, .. } | Ir::Shf { dst, .. }
+        | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } | Ir::IMulHi { dst, .. }
+        | Ir::F2F16 { dst, .. } | Ir::F2FP { dst, .. } | Ir::Sel { dst, .. }
+        | Ir::IMnMx { dst, .. } | Ir::PopC { dst, .. } | Ir::BRev { dst, .. }
+        | Ir::IAbs { dst, .. } | Ir::Flo { dst, .. } | Ir::BMsk { dst, .. } => *dst = 0,
+        Ir::IMadWide { dst, .. } => *dst = [0, 0],
+        // Constant buffers are read-only to a shader: the same word at
+        // the same place is the same value anywhere in a block.
+        Ir::Ldc { dst, .. } => dst.iter_mut().for_each(|d| *d = 0),
+        _ => return None,
+    }
+    Some(format!("{c:?}"))
+}
+
+/// Local value numbering: within a block, an instruction that computes
+/// exactly what an earlier one did, from the same values, goes, and its
+/// results are read from the earlier one's. HDRP's lighting grid read
+/// one storage buffer's descriptor 121 times - its address and its size
+/// for every field of every light - and redid the address arithmetic and
+/// the bounds clamp each time: 473 LDCs, 83 distinct (2026-12-27).
+///
+/// Only where every value involved has one definition (a copy's
+/// destination is defined on each edge into a block, so it is never
+/// trusted), and only within a block: what a block starts with is not
+/// known to dominate what follows a label.
+fn value_numbering(ir: &mut Vec<Ir>) {
+    let mut times: BTreeMap<V, u32> = BTreeMap::new();
+    for i in ir.iter() {
+        for d in defs(i) {
+            *times.entry(d).or_insert(0) += 1;
+        }
+    }
+    let once = |v: &V| times.get(v) == Some(&1);
+    let mut rename: BTreeMap<V, V> = BTreeMap::new();
+    let mut seen: BTreeMap<String, Vec<V>> = BTreeMap::new();
+    let mut keep = vec![true; ir.len()];
+    for (k, i) in ir.iter_mut().enumerate() {
+        if !rename.is_empty() {
+            let r = &rename;
+            rename_uses(i, &|v| r.get(&v).copied().unwrap_or(v));
+        }
+        let edge = matches!(i, Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. } | Ir::BSsy { .. } | Ir::BSync { .. }
+                               | Ir::Break { .. } | Ir::BClear { .. } | Ir::Bar);
+        if edge {
+            seen.clear();
+            continue;
+        }
+        let Some(key) = pure_key(i) else { continue };
+        let made = defs(i);
+        if !(made.iter().all(once) && uses(i).iter().all(once)) {
+            continue;
+        }
+        match seen.get(&key) {
+            Some(before) => {
+                for (now, was) in made.iter().zip(before.iter()) {
+                    rename.insert(*now, *was);
+                }
+                keep[k] = false;
+            }
+            None => {
+                seen.insert(key, made);
+            }
+        }
+    }
+    let mut k = 0;
+    ir.retain(|_| {
+        k += 1;
+        keep[k - 1]
+    });
+}
+
+/// Constant buffer words read at a fixed offset, folded into the float
+/// arithmetic that uses them: FADD's and FMUL's second source, FFMA's
+/// second or third - commutative where an operand must move to make room
+/// - as the instruction's own c[bank][offset] operand (`Src::Cb`). The
+/// load and the register it held go (`drop_dead` takes an LDC nothing
+/// reads any more). NVIDIA's compiler reads every constant this way; we
+/// loaded each with an LDC and held it in a register for as long as it
+/// was used, which across HDRP's lighting loop was dozens of registers
+/// of 161 (2026-12-27).
+///
+/// Only a word a single definition makes (an LDC's, never a copy's), at
+/// an offset under 32 KiB - the operand's offset field is signed - and
+/// only into an instruction whose other sources are registers: one
+/// immediate or constant an instruction.
+fn fold_constants(ir: &mut Vec<Ir>) {
+    let mut times: BTreeMap<V, u32> = BTreeMap::new();
+    for i in ir.iter() {
+        for d in defs(i) {
+            *times.entry(d).or_insert(0) += 1;
+        }
+    }
+    let mut words: BTreeMap<V, (u8, u16)> = BTreeMap::new();
+    for i in ir.iter() {
+        if let Ir::Ldc { dst, cb, offset, mem: Mem::B32 | Mem::B64, index: None } = i {
+            for (k, d) in dst.iter().enumerate() {
+                let Some(at) = offset.checked_add(4 * k as u16).filter(|a| *a < 0x8000) else { continue };
+                if times.get(d) == Some(&1) {
+                    words.insert(*d, (*cb, at));
+                }
+            }
+        }
+    }
+    if words.is_empty() {
+        return;
+    }
+    let constant = |v: Val| -> Option<Val> {
+        match v {
+            Val::V(x) => words.get(&x).map(|&(cb, offset)| Val::C { cb, offset, neg: false }),
+            Val::N(x) => words.get(&x).map(|&(cb, offset)| Val::C { cb, offset, neg: true }),
+            _ => None,
+        }
+    };
+    let reg = |v: &Val| matches!(v, Val::V(_) | Val::N(_));
+    for i in ir.iter_mut() {
+        match i {
+            Ir::FMul { a, b, .. } | Ir::FAdd { a, b, .. } => {
+                if !(reg(a) && reg(b)) {
+                    continue;
+                }
+                if let Some(c) = constant(*b) {
+                    *b = c;
+                } else if let Some(c) = constant(*a) {
+                    *a = *b;
+                    *b = c;
+                }
+            }
+            Ir::FFma { a, b, c, .. } => {
+                if !(reg(a) && reg(b) && reg(c)) {
+                    continue;
+                }
+                if let Some(k) = constant(*c) {
+                    *c = k;
+                } else if let Some(k) = constant(*b) {
+                    *b = k;
+                } else if let Some(k) = constant(*a) {
+                    *a = *b;
+                    *b = k;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn drop_dead(ir: &mut Vec<Ir>) {
     loop {
         let mut read: BTreeSet<V> = BTreeSet::new();
@@ -5326,7 +5489,7 @@ fn drop_dead(ir: &mut Vec<Ir>) {
 fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
     let val = |v: &mut Val| match v {
         Val::V(x) | Val::N(x) => *x = f(*x),
-        Val::Imm(_) => {}
+        Val::Imm(_) | Val::C { .. } => {}
     };
     match ir {
         Ir::Ald { vtx, .. } => { if let Some(x) = vtx { *x = f(*x) } }
@@ -5721,6 +5884,7 @@ impl Alloc {
             Val::Imm(bits) => Src::Imm(bits),
             Val::V(x) => Src::R(self.reg[&x]),
             Val::N(x) => Src::Neg(self.reg[&x]),
+            Val::C { cb, offset, neg } => Src::Cb { bank: cb, offset, neg },
         }
     }
 
@@ -6802,6 +6966,8 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     }
     straight_line_ssa(&mut l.ir);
     propagate_copies(&mut l.ir);
+    value_numbering(&mut l.ir);
+    fold_constants(&mut l.ir);
     drop_dead(&mut l.ir);
     define_undefined(&mut l.ir);
     mark_nodep(&mut l.ir);

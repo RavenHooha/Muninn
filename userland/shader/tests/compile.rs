@@ -118,20 +118,23 @@ fn spin_vert_reads_its_matrix_from_the_uniform_buffer() {
     }).unwrap();
     println!("spin.vert:\n    {}", show(&c.code));
     let ops: Vec<u32> = c.code.chunks(4).map(|i| i[0] & 0xfff).collect();
-    // Columns 0, 1 and 3 from c[5], two 64-bit LDCs each - there is no
-    // 128-bit LDC; column 2 is multiplied by z = 0, so its loads are
-    // dead and dropped.
-    let ldcs: Vec<&[u32]> = c.code.chunks(4).filter(|i| i[0] & 0xfff == 0xb82).collect();
-    assert_eq!(ldcs.len(), 6);
-    for (i, at) in ldcs.iter().zip([0u32, 8, 16, 24, 48, 56]) {
-        assert_eq!((i[1] >> 22) & 0x1f, 5, "constant buffer 5");
-        assert_eq!((i[1] >> 6) & 0xffff, at, "half a column at {at}");
-        assert_eq!((i[2] >> 9) & 7, 5, "64-bit");
-    }
-    // Per row: x * column 0, + y * column 1 fused, + column 3 added.
+    // Per row: x * column 0, + y * column 1 fused, + column 3 added -
+    // each matrix word read by the arithmetic itself from c[5] (forms 5
+    // and 3), so no LDC at all; column 2 is multiplied by z = 0 and
+    // never read.
+    assert_eq!(ops.iter().filter(|o| **o == 0xb82).count(), 0, "no LDC");
     assert_eq!(ops.iter().filter(|o| **o & 0x1ff == 0x020).count(), 4);
     assert_eq!(ops.iter().filter(|o| **o & 0x1ff == 0x023).count(), 4);
     assert_eq!(ops.iter().filter(|o| **o & 0x1ff == 0x021).count(), 4);
+    let mut read: Vec<u32> = c.code.chunks(4)
+        .filter(|i| matches!(i[0] & 0x1ff, 0x020 | 0x021 | 0x023) && matches!((i[0] >> 9) & 7, 3 | 5))
+        .map(|i| {
+            assert_eq!((i[1] >> 22) & 0x1f, 5, "constant buffer 5");
+            (i[1] >> 6) & 0xffff
+        })
+        .collect();
+    read.sort_unstable();
+    assert_eq!(read, [0, 4, 8, 12, 16, 20, 24, 28, 48, 52, 56, 60], "columns 0, 1 and 3, a word a row");
     assert_eq!(*ops.last().unwrap(), 0x94d);
 }
 
@@ -144,13 +147,17 @@ fn spin_frag_tints_the_sample() {
         _ => None,
     }).unwrap();
     println!("spin.frag:\n    {}", show(&c.code));
-    let ldc: Vec<&[u32]> = c.code.chunks(4).filter(|i| i[0] & 0xfff == 0xb82).collect();
-    assert_eq!(ldc.len(), 2, "the tint, two 64-bit loads");
-    assert_eq!((ldc[0][1] >> 6) & 0xffff, 64, "at byte 64");
-    assert_eq!((ldc[1][1] >> 6) & 0xffff, 72, "and 72");
-    // Two perspective multiplies for the coordinate, four for the tint.
+    assert_eq!(c.code.chunks(4).filter(|i| i[0] & 0xfff == 0xb82).count(), 0, "no LDC");
+    // Two perspective multiplies for the coordinate, four for the tint -
+    // each tint word, bytes 64 to 76 of c[5], read by its FMUL (form 5).
     let fmuls = c.code.chunks(4).filter(|i| i[0] & 0x1ff == 0x020).count();
     assert_eq!(fmuls, 2 + 4);
+    let mut tint: Vec<u32> = c.code.chunks(4)
+        .filter(|i| i[0] & 0x1ff == 0x020 && (i[0] >> 9) & 7 == 5 && (i[1] >> 22) & 0x1f == 5)
+        .map(|i| (i[1] >> 6) & 0xffff)
+        .collect();
+    tint.sort_unstable();
+    assert_eq!(tint, [64, 68, 72, 76], "the tint");
 }
 
 /// The pair VKDEPTH draws with (userland/vkdepth/shaders, glslang
