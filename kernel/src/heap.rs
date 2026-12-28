@@ -36,6 +36,11 @@ pub const HEAP_START: usize = 0x_4444_4440_0000;
 /// reservation it comes out of is raised with it, since a heap larger
 /// than the reservation falls back to four kilobyte pages and quietly
 /// costs translation entries it does not need to.
+///
+/// What is the size of a screen does not come from here any more, except
+/// the console's own shadow and the wallpaper: a desktop's sessions and
+/// windows take their surfaces from the frame allocator
+/// (`screen::Pages::frames`), after a third image a window filled this.
 pub const HEAP_SIZE: usize = 256 * 1024 * 1024;
 
 pub fn init(mapper: &mut OffsetPageTable<'static>, frames: &mut FrameAlloc) -> Result<bool, &'static str> {

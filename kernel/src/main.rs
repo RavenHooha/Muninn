@@ -4082,6 +4082,33 @@ fn memory_a_device_can_reach(
         honest);
     check::record("memory a device can reach", honest,
         "written through its own mapping, read back through the physical one");
+
+    // A desktop's surface at the laptop's size, as the desktop carves
+    // them - QEMU has no card, so nothing else here ever asks for one.
+    // Zeroed, one run to the device, not a byte of it from the kernel's
+    // heap, and given back.
+    {
+        use x86_64::structures::paging::Translate;
+        const SURFACE: usize = 16384 * 1440;
+        let live = || heap::ALLOCATOR.0.lock().live;
+        let (heap_before, free_before) = (live(), memory::frame_stats().0);
+        let (mut zero, mut one_run, mut off_heap) = (false, false, false);
+        if let Some(held) = screen::Pages::frames(SURFACE) {
+            off_heap = live() < heap_before + 1024 * 1024;
+            zero = held.len() == SURFACE
+                && held.iter().step_by(4096).all(|b| *b == 0) && held[SURFACE - 1] == 0;
+            let at = |p: usize| mapper.translate_addr(
+                x86_64::VirtAddr::new((held.addr() + p * 4096) as u64)).map(|a| a.as_u64());
+            one_run = at(0).is_some_and(|first| (0..SURFACE / 4096)
+                .all(|p| at(p) == Some(first + p as u64 * 4096)));
+        }
+        // Less what lining the run up to 2 MiB skipped.
+        let back = memory::frame_stats().0 + memory::HUGE >= free_before;
+        serial_println!("  a screen-sized surface: zeroed {}, one run {}, none of it the heap's {}, \
+            given back {}", zero, one_run, off_heap, back);
+        check::record("a screen-sized surface outside the heap", zero && one_run && off_heap && back,
+            "22 MiB of frames, zeroed and in one run, the heap no fuller for it, and the frames given back");
+    }
 }
 
 /// Reads the firmware's bytecode and checks the walk was real.

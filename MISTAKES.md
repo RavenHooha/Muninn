@@ -3960,3 +3960,17 @@ before each instruction: quadratic, unseen on test shaders, seven
 seconds on one of HDRP's twelve-thousand-instruction ones and 94 of the
 start. Now a queue by last use. Speed has to be measured on the real
 program's shaders, not the small ones the tests carry.
+
+## 2026-12-27: a third image that stopped the boot
+
+Three swapchain images a window instead of two, for presents that do not
+wait. The card's address space was checked for room; the memory the
+images come from was not. Each is 22 MiB at the laptop's size, all of
+them came out of the kernel's fixed 256 MiB heap, and the heap was
+already nearly full of screens. The last did not fit and an assert
+panicked before the desktop. The suite passed twice, the review agent
+passed it, and none of it could have seen this: QEMU has no card, so the
+desktop's surfaces are never carved there. A bigger constant is a bigger
+allocation - find where it comes from and how much is left. Screen-sized
+surfaces are frames of their own now and may fail; the suite carves one
+at the laptop's size.

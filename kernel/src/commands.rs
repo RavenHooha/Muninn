@@ -8818,16 +8818,21 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         // ---- the extra sessions' canvases ---------------------------
         //
         // Carved now because mappings are made now: each session is a
-        // screen-sized heap surface the GPU reads like the console's
+        // screen-sized surface the GPU reads like the console's
         // shadow, plus a staging surface in video memory. The pages
         // are leaked into 'static and handed to the terminal module,
         // which draws a whole Screen over them - same glyphs, same
-        // pixel format, its own prompt.
+        // pixel format, its own prompt. Frames, not heap: what is the
+        // size of a screen does not come out of a fixed heap.
         if let Some((_, pitch, _, sh)) = scanout {
             use x86_64::structures::paging::Translate;
             for i in 0..crate::terminal::EXTRA {
                 let bytes = pitch as usize * sh as usize;
-                let mut held = crate::screen::Pages::zeroed(bytes);
+                let Some(mut held) = crate::screen::Pages::frames(bytes) else {
+                    crate::println!("    session {} has no memory for a \
+                        canvas; its pane will refuse.", i + 1);
+                    continue;
+                };
                 let addr = held.addr();
                 let mut ok = true;
                 let mut page = 0u64;
@@ -8896,7 +8901,11 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
             use x86_64::structures::paging::Translate;
             for i in 0..crate::window::SURFACES {
                 let bytes = pitch as usize * sh as usize;
-                let held = crate::screen::Pages::zeroed(bytes);
+                let Some(held) = crate::screen::Pages::frames(bytes) else {
+                    crate::println!("    window surface {} has no memory; \
+                        a program's window will stay in the console.", i);
+                    continue;
+                };
                 let addr = held.addr();
                 let mut ok = true;
                 let mut page = 0u64;
@@ -8951,7 +8960,14 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 // so the compositor can copy whichever is the front
                 // without this channel's tables ever changing again.
                 for j in 1..crate::window::IMAGES {
-                    let more = crate::screen::Pages::zeroed(bytes);
+                    // The images are counted up to the first missing
+                    // one, so none is carved past it: a window with
+                    // fewer still presents, only with less overlap.
+                    let Some(more) = crate::screen::Pages::frames(bytes) else {
+                        crate::println!("    window surface {} has no memory for \
+                            image {}; its programs present from {}.", i, j, j);
+                        break;
+                    };
                     let at = more.addr();
                     let mut mapped = true;
                     for page in 0..(bytes as u64).div_ceil(4096) {
@@ -8978,7 +8994,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                         crate::window::adopt_image(i, j, image);
                     } else {
                         crate::println!("    window surface {} has no image {}; its \
-                            programs present from one.", i, j);
+                            programs present from {}.", i, j, j);
+                        break;
                     }
                 }
                 crate::println!("    window surface {}: pages at \

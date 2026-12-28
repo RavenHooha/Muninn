@@ -99,6 +99,9 @@ const MARGIN: usize = 8;
 pub struct Pages {
     ptr: *mut u8,
     len: usize,
+    /// From the kernel's heap, or frames of its own (`frames`): which
+    /// one it goes back to.
+    heap: bool,
 }
 
 // One owner inside the Screen, behind the SCREEN mutex like the rest.
@@ -106,7 +109,7 @@ unsafe impl Send for Pages {}
 
 impl Pages {
     const fn empty() -> Self {
-        Pages { ptr: core::ptr::null_mut(), len: 0 }
+        Pages { ptr: core::ptr::null_mut(), len: 0, heap: true }
     }
 
     pub fn zeroed(len: usize) -> Self {
@@ -114,7 +117,22 @@ impl Pages {
             core::alloc::Layout::from_size_align(len.max(1), 4096).unwrap();
         let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "no memory for a page buffer");
-        Pages { ptr, len }
+        Pages { ptr, len, heap: true }
+    }
+
+    /// Zeroed pages straight from the frame allocator, seen through the
+    /// kernel's view of physical memory; None when there is no run that
+    /// long. For what is the size of a screen: at 2560x1440 one is 22
+    /// MiB, the heap is a fixed 256, and a desktop has a dozen of them.
+    /// Out of the heap they filled it, and the one that did not fit
+    /// panicked the boot (2026-12-27).
+    pub fn frames(len: usize) -> Option<Self> {
+        let pages = (len.max(1) as u64).div_ceil(4096);
+        let run = crate::memory::allocate_run(pages, crate::memory::HUGE)?;
+        let ptr: *mut u8 =
+            (crate::memory::phys_offset() + run.start_address().as_u64()).as_mut_ptr();
+        unsafe { core::ptr::write_bytes(ptr, 0, pages as usize * 4096) };
+        Some(Pages { ptr, len, heap: false })
     }
 
     /// Where the buffer starts - a page boundary by construction.
@@ -146,7 +164,18 @@ impl core::ops::DerefMut for Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if self.ptr.is_null() {
+            return;
+        }
+        if !self.heap {
+            use x86_64::structures::paging::{FrameDeallocator, PhysFrame, Size4KiB};
+            let first = self.ptr as u64 - crate::memory::phys_offset().as_u64();
+            for p in 0..(self.len.max(1) as u64).div_ceil(4096) {
+                let frame: PhysFrame<Size4KiB> =
+                    PhysFrame::containing_address(x86_64::PhysAddr::new(first + p * 4096));
+                unsafe { crate::memory::GlobalFrames.deallocate_frame(frame) };
+            }
+        } else {
             unsafe {
                 alloc::alloc::dealloc(
                     self.ptr,

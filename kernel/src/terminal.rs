@@ -55,7 +55,7 @@ pub fn adopt(i: usize, fb: &'static mut [u8]) {
     info.byte_len = fb.len();
     if i < EXTRA {
         let mut canvas = crate::screen::Screen::new(fb, info);
-        // Carved out of the heap, so there is one from its first
+        // Its memory is there already, so there is one from its first
         // character - no waiting, unlike the console.
         canvas.start_remembering();
         *CANVAS[i].lock() = Some(canvas);
