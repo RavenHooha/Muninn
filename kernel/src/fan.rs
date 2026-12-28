@@ -89,7 +89,10 @@ impl Curve {
         let b = b.get(..16)?;
         let mut c = Curve { degrees: [0; 8], percent: [0; 8] };
         c.degrees.copy_from_slice(&b[..8]);
-        c.percent.copy_from_slice(&b[8..]);
+        // More than all of it is all of it. This laptop's own turbo for
+        // the card ends in 254, a second point at the 74 degrees where it
+        // already asks for 100 (2026-12-28).
+        c.percent = core::array::from_fn(|i| b[8 + i].min(100));
         Some(c)
     }
     /// As `DEVS` takes it: four words, the first byte lowest.
@@ -212,7 +215,7 @@ impl Gauges {
 #[cfg(target_os = "none")]
 static GAUGES: spin::Once<Gauges> = spin::Once::new();
 
-/// Once, at boot, with the namespace that is loaded there anyway.
+/// Once, at boot: the addresses do not move.
 #[cfg(target_os = "none")]
 pub fn find_gauges(space: &Namespace) {
     if let Some(g) = gauges(space) {

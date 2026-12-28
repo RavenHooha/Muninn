@@ -109,11 +109,30 @@ fn a_controller_that_keeps_no_curve_is_left_alone() {
     }
     assert!(fan::follow(&mut space, &mut c, Mode::Turbo).is_err());
     assert!(c.written.is_empty());
-    for (i, b) in [(7, 200u8), (0, 109), (15, 101), (15, 10), (8, 90)] {
+    for (i, b) in [(7, 200u8), (0, 109), (15, 10), (8, 90)] {
         let mut v = curve(Fan::Card, Mode::Turbo);
         if i < 8 { v.degrees[i] = b } else { v.percent[i - 8] = b }
         assert!(!v.sane(), "{v:?}");
     }
+}
+
+/// What the laptop's controller answered on 2026-12-28, which the test
+/// above had no way to make up: 254 percent.
+#[test]
+fn the_laptops_own_turbo_is_followed() {
+    let (mut space, mut c) = laptop();
+    let own: [[u8; 16]; 2] = [
+        [52, 56, 60, 64, 68, 72, 76, 76, 21, 23, 30, 38, 47, 55, 100, 100],
+        [0x2c, 0x31, 0x36, 0x3b, 0x40, 0x45, 0x4a, 0x4a, 0x11, 0x1a, 0x21, 0x29, 0x33, 0x3b, 0x64, 0xfe],
+    ];
+    for (i, b) in own.iter().flatten().enumerate() {
+        c.bytes.insert(ERM2 + 0xE0 + i as u64, *b);
+    }
+    let [processor, card] = fan::follow(&mut space, &mut c, Mode::Turbo).unwrap();
+    assert_eq!(processor.percent, [21, 23, 30, 38, 47, 55, 100, 100]);
+    assert_eq!(card.degrees, [44, 49, 54, 59, 64, 69, 74, 74]);
+    assert_eq!(card.percent, [17, 26, 33, 41, 51, 59, 100, 100]);
+    assert_eq!(c.bytes[&(ERM2 + 0x1F)], 100);
 }
 
 #[test]

@@ -661,6 +661,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         } else {
             serial_println!("  no acpi power-off method - the button is the only way");
         }
+        // On a quick boot too, which is what the laptop does.
+        let began = time::cycles();
+        fan::find_gauges(&aml::load_everything(phys_offset, rsdp));
+        serial_println!("  the firmware's names loaded in {} us", time::us_since(began));
     if full {
         firmware_bytecode(phys_offset, rsdp, &mut mapper, frames);
     }
@@ -4174,7 +4178,6 @@ fn firmware_bytecode(
     // firmware meant rather than places near them.
     let mut machine = aml::Real::new(phys_offset);
     let mut space = space;
-    fan::find_gauges(&space);
     let status = space.status_of_everything(&mut machine);
     serial_println!(
         "  ran {} _STA methods: {} present, {} absent, {} outside the five legal bits, {} stopped",
