@@ -48,7 +48,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [watch <seconds> | ...]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card idles and pulls what might slow it", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "boost", help: "boost [auto | on | off] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
@@ -3515,6 +3515,11 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
     // opened: the switch between two runs of one program.
     if words.first() == Some(&"compress") {
         compress_cmd(words.get(1).copied());
+        return;
+    }
+    // And this holds the card the desktop already opened.
+    if words.first() == Some(&"power") {
+        crate::cardpower::command(&words[1..]);
         return;
     }
     let all = crate::pci::scan();
@@ -7452,13 +7457,30 @@ impl Firmware<'_> {
     pub(crate) fn control(&mut self, handle: u32, cmd: u32, params: &[u8])
         -> (u32, ::alloc::vec::Vec<u8>)
     {
-        use crate::gsp::{alloc, control, send};
+        use crate::gsp::alloc;
+        self.control_as(alloc::OUR_CLIENT, handle, cmd, params)
+    }
+
+    /// The same of the firmware's own subdevice, for the controls it
+    /// answers no other client.
+    pub(crate) fn internal_control(&mut self, cmd: u32, params: &[u8]) -> (u32, ::alloc::vec::Vec<u8>) {
+        use core::sync::atomic::Ordering::Relaxed;
+        match (INTERNAL_CLIENT.load(Relaxed), INTERNAL_SUBDEVICE.load(Relaxed)) {
+            (0, _) | (_, 0) => (u32::MAX - 2, ::alloc::vec::Vec::new()),
+            (client, subdevice) => self.control_as(client, subdevice, cmd, params),
+        }
+    }
+
+    fn control_as(&mut self, client: u32, handle: u32, cmd: u32, params: &[u8])
+        -> (u32, ::alloc::vec::Vec<u8>)
+    {
+        use crate::gsp::{control, send};
         // Room for the largest parameters asked so far: the graphics
         // context's promote, 560 bytes. A call that does not fit is
         // never sent - which twice came back as "no answer", which it
         // was not.
         let mut body = [0u8; control::BYTES + 640];
-        let Some(len) = control::build(&mut body, alloc::OUR_CLIENT, handle,
+        let Some(len) = control::build(&mut body, client, handle,
                                        cmd, params) else { return (u32::MAX, ::alloc::vec::Vec::new()) };
         match self.call(send::GSP_RM_CONTROL, &body[..len])
             .as_ref().and_then(|r| control::answer(r).map(|(s, a)| (s, a.to_vec())))

@@ -1267,6 +1267,42 @@ fn scrub_wait(seq: u32, patience_us: u64) -> bool {
     }
 }
 
+/// How fast the card fills its own memory, in MB/s: the first of a run
+/// of fills, at whatever clocks the card idles at, and the fastest. 32 of
+/// 2 MiB on the kernel's channel, two milliseconds at full speed. A fill
+/// somebody else queued first makes the first one look slow; the desktop
+/// queues none.
+pub fn own_fill_speed() -> Result<(u64, u64), &'static str> {
+    const BYTES: u64 = 2 << 20;
+    static PLACE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if !scrubbing() {
+        return Err("the kernel's channel does not scrub");
+    }
+    // Taken once and kept: it is asked for every few seconds.
+    let mut at = PLACE.load(Ordering::Acquire);
+    if at == 0 {
+        at = crate::commands::vram_take(BYTES, 1 << 16, "timing the card").ok_or("no VRAM to spare")?;
+        if let Err(theirs) = PLACE.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
+            crate::commands::vram_give_now(at);
+            at = theirs;
+        }
+    }
+    let (mut first, mut best) = (0, 0);
+    for i in 0..32 {
+        let began = crate::time::cycles();
+        let seq = scrub(at, BYTES).map_err(|_| "the fill could not be queued")?;
+        if !scrub_wait(seq, KCH_PATIENCE_US) {
+            return Err("the fill did not finish");
+        }
+        let speed = BYTES / crate::time::us_since(began).max(1);
+        if i == 0 {
+            first = speed;
+        }
+        best = best.max(speed);
+    }
+    Ok((first, best))
+}
+
 /// VRAM the pool handed out as `at`, `bytes` long, given back: filled,
 /// and in quarantine until the fill is done. False if the fill could
 /// not even be queued - the caller then keeps the memory out of the
@@ -3441,7 +3477,7 @@ struct Pace {
 /// How hot the card says it is, for the pacing line: a frame rate that
 /// falls while this climbs is the card slowing itself down. The raw
 /// register beside it, since what it means is not NVIDIA's word.
-fn heat() -> alloc::string::String {
+pub fn heat() -> alloc::string::String {
     let Some(card) = crate::commands::desktop_card() else { return "no card".into() };
     let r = crate::therm::temperature(crate::needs::Window::open(&card));
     let mut said = match r.tenths {

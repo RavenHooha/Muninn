@@ -7,7 +7,8 @@ heat: Unity's HDRPTest at 1280x720 holds it at 87 C with the clock down
 from 1956 to about 1300 MHz. Less traffic should be less heat. Whether it
 is, and how much, is not known until it is measured there.
 
-Written from sources, not yet run on the card. Sources, all MIT:
+Written from sources, and right on the card the first time it ran
+(2026-12-28, results at the end). Sources, all MIT:
 NVIDIA's open kernel modules 535.183.01 (paths under `src/nvidia/src`
 unless they start elsewhere; the one structure used was compared with
 535.113.01, the firmware's version, and is the same) and Mesa (paths
@@ -120,17 +121,16 @@ Vulkan driver (`image.rs`, `may_squeeze` and `squeeze`):
   20.3 ms. The shader work differs a little too, so the comparison that
   counts is each line with itself, compression on and off.
 
-## What to look for on the laptop
+## On the laptop (2026-12-28, e62fac0)
 
-1. `compression: raw mode yes ... tags backed yes ...` and then
-   `programs' render targets in VRAM may be compressed, in steps of N KiB`.
-   `raw mode no` ends it there: one-to-one mode would then have to be
-   written, with a tag line per page and a scrub through mapped addresses.
-2. VKPRESS.EXE right, with `kind 0x8`, `0x9`, `0xb`, `0xc`, `0xd` in the
-   driver's lines, and no fault from the card.
-3. `gpu compress off`, VKPRESS.EXE, HDRPTest; `gpu compress on`, both
-   again: frames a second, clock and temperature once settled.
-
-Not known until then: whether the firmware reports raw mode on GA106;
-whether COMPTAGLINE of 1 (NVIDIA) or 0 (nouveau) makes any difference;
-how much it saves.
+- The firmware: raw mode yes, tags backed, a tag's page 64 KiB, and bug
+  3046774 yes - so colour goes without post-L2 compression, kind 0x9.
+- VKPRESS.EXE: every texel right with compression on and with it off, and
+  no fault from the card.
+- 100 blended passes of a flat colour: 8.4 ms compressed, 20.0 ms not.
+  Of noise, which does not compress: 19.8 ms and 19.9 ms.
+- HDRPTest settled, off, on, off: 99.1, 101.6 and 98.3 frames a second,
+  the shader clock 1435, 1435 and 1421 MHz with the card at 86 to 87 C.
+  About 3%; the card is held back by its heat, not by its memory.
+- What stays uncompressed is mostly too small to matter: of the targets
+  refused as not a kind of image that is compressed, most are 4x4.
