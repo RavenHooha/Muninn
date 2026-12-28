@@ -20,10 +20,10 @@
 //! Input attachments are not done (maxPerStageDescriptorInputAttachments
 //! is 0).
 
-use crate::device::{card_memory, Buffer};
+use crate::device::Buffer;
 use crate::image::{BufferView, ImageView, Sampler};
 use crate::instance::Callbacks;
-use crate::{handle, log, muninn_gpu, object, op, release};
+use crate::{handle, log, object, release};
 use alloc::vec::Vec;
 use ash::vk;
 
@@ -162,12 +162,48 @@ pub struct DescriptorPool {
     bytes: u64,
     used: u64,
     sets: Vec<vk::DescriptorSet>,
+    /// Whether `mem` is VRAM written through BAR1, and then the pool's
+    /// mirror in the processor's own memory: what every write writes and
+    /// every read reads - binding reads uniform buffer words back, and
+    /// reading them across PCIe through write-combining would cost a
+    /// microsecond a word - each write copied on into VRAM.
+    vram: bool,
+    mirror: Option<alloc::boxed::Box<[u8]>>,
 }
 
 pub struct DescriptorSet {
+    /// Where the driver reads and writes the set: its pool's memory, or
+    /// its mirror when the pool is VRAM.
     pub cpu: u64,
     pub gpu: u64,
     pub shape: Shape,
+    /// The set's VRAM, as the processor writes it through BAR1, when its
+    /// pool has a mirror; zero otherwise.
+    pub card: u64,
+}
+
+impl DescriptorSet {
+    /// Bytes `off..off + n` of the set carried from the mirror into VRAM -
+    /// after every write; nothing to do without a mirror.
+    pub fn sync(&self, off: u64, n: u64) {
+        if self.card == 0 {
+            return;
+        }
+        let mut b = 0;
+        while b < n {
+            unsafe {
+                if (off + b) % 4 == 0 && b + 4 <= n {
+                    let v = core::ptr::read_volatile((self.cpu + off + b) as *const u32);
+                    core::ptr::write_volatile((self.card + off + b) as *mut u32, v);
+                    b += 4;
+                } else {
+                    let v = core::ptr::read_volatile((self.cpu + off + b) as *const u8);
+                    core::ptr::write_volatile((self.card + off + b) as *mut u8, v);
+                    b += 1;
+                }
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -193,8 +229,11 @@ pub unsafe extern "system" fn vkCreateDescriptorPool(
         }
     }
     let bytes = bytes.max(SET_ALIGN as u64);
-    let Some(mem) = card_memory(bytes) else { return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY };
-    unsafe { *out = handle(DescriptorPool { mem, bytes, used: 0, sets: Vec::new() }) };
+    let Some((cpu, gpu, vram)) = crate::device::device_memory(bytes) else {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    let mirror = vram.then(|| alloc::vec![0u8; bytes as usize].into_boxed_slice());
+    unsafe { *out = handle(DescriptorPool { mem: (cpu, gpu), bytes, used: 0, sets: Vec::new(), vram, mirror }) };
     vk::Result::SUCCESS
 }
 
@@ -212,7 +251,7 @@ pub unsafe extern "system" fn vkDestroyDescriptorPool(
     unsafe {
         if let Some(pool) = object::<_, DescriptorPool>(p) {
             forget_sets(pool);
-            muninn_gpu(op::FREE, pool.mem.0, 0);
+            crate::device::free_device_memory(pool.mem.0, pool.mem.1, pool.vram);
         }
         release::<_, DescriptorPool>(p);
     }
@@ -247,11 +286,17 @@ pub unsafe extern "system" fn vkAllocateDescriptorSets(
             return vk::Result::ERROR_OUT_OF_POOL_MEMORY;
         }
         pool.used = at + bytes;
-        let (cpu, gpu) = (pool.mem.0 + at, pool.mem.1 + at);
+        let (cpu, card) = match &pool.mirror {
+            Some(m) => (m.as_ptr() as u64 + at, pool.mem.0 + at),
+            None => (pool.mem.0 + at, 0),
+        };
+        let gpu = pool.mem.1 + at;
         for k in 0..bytes / 4 {
             unsafe { core::ptr::write_volatile((cpu as *mut u32).add(k as usize), 0) };
         }
-        let set = handle(DescriptorSet { cpu, gpu, shape: layout.shape.clone() });
+        let made = DescriptorSet { cpu, gpu, shape: layout.shape.clone(), card };
+        made.sync(0, bytes);
+        let set = handle(made);
         pool.sets.push(set);
         unsafe { *out.add(i) = set };
     }
@@ -310,8 +355,9 @@ unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::De
         // A null view (robustness 2) is the null descriptor.
         let Some(view) = (unsafe { texel.as_ref() }) else { return };
         let word = unsafe { object::<_, BufferView>(*view) }.map(|v| v.tic).unwrap_or(crate::image::NULL);
-        let at = set.cpu + slot.offset as u64 + 4 * element as u64;
-        unsafe { core::ptr::write_volatile(at as *mut u32, word) };
+        let off = slot.offset as u64 + 4 * element as u64;
+        unsafe { core::ptr::write_volatile((set.cpu + off) as *mut u32, word) };
+        set.sync(off, 4);
         return;
     }
     if is_uniform_buffer(kind) || kind == vk::DescriptorType::STORAGE_BUFFER
@@ -327,10 +373,11 @@ unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::De
             }
             None => (0, 0),
         };
-        let at = set.cpu + slot.offset as u64 + 16 * element as u64;
+        let off = slot.offset as u64 + 16 * element as u64;
         for (i, w) in [va as u32, (va >> 32) as u32, range.min(u32::MAX as u64) as u32, 0].iter().enumerate() {
-            unsafe { core::ptr::write_volatile((at as *mut u32).add(i), *w) };
+            unsafe { core::ptr::write_volatile(((set.cpu + off) as *mut u32).add(i), *w) };
         }
+        set.sync(off, 16);
         return;
     }
     if !is_texture_word(kind) {
@@ -340,8 +387,9 @@ unsafe fn write_one(set: &DescriptorSet, slot: &Slot, element: u32, kind: vk::De
     let Some(info) = (unsafe { image.as_ref() }) else { return };
     // A null view or sampler is the null descriptor, index 0.
     let word = texture_word(kind, info).unwrap_or(crate::image::NULL);
-    let at = set.cpu + slot.offset as u64 + 4 * element as u64;
-    unsafe { core::ptr::write_volatile(at as *mut u32, word) };
+    let off = slot.offset as u64 + 4 * element as u64;
+    unsafe { core::ptr::write_volatile((set.cpu + off) as *mut u32, word) };
+    set.sync(off, 4);
 }
 
 /// Bytes of an inline uniform block written, from byte `at` of the
@@ -351,10 +399,11 @@ unsafe fn write_inline(set: &DescriptorSet, slot: &Slot, at: u32, data: *const u
         return;
     }
     let n = n.min(slot.count - at);
-    let to = set.cpu + slot.offset as u64 + at as u64;
+    let off = slot.offset as u64 + at as u64;
     for b in 0..n as usize {
-        unsafe { core::ptr::write_volatile((to + b as u64) as *mut u8, *data.add(b)) };
+        unsafe { core::ptr::write_volatile((set.cpu + off + b as u64) as *mut u8, *data.add(b)) };
     }
+    set.sync(off, n as u64);
 }
 
 #[unsafe(no_mangle)]
@@ -414,6 +463,7 @@ pub unsafe extern "system" fn vkUpdateDescriptorSets(
                 core::ptr::write_volatile((to + b) as *mut u8, v);
             }
         }
+        dst.sync(d.offset as u64 + copy.dst_array_element as u64 * size, n);
     }
 }
 

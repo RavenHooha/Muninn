@@ -124,6 +124,34 @@ pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
     Some((out[0], out[1]))
 }
 
+/// Memory the driver writes and the card reads: VRAM the processor
+/// writes through BAR1 (type 2) when the kernel offers it, system memory
+/// otherwise - (program address, card address, whether VRAM). Shader
+/// code, texture and sampler headers, the upload chunks and descriptor
+/// pools: what the card reads on every draw and dispatch, which in
+/// system memory crossed PCIe uncached on every cache miss (VRAM.md,
+/// Driver). Freed with `free_device_memory`.
+pub(crate) fn device_memory(bytes: u64) -> Option<(u64, u64, bool)> {
+    if crate::instance::seen_vram() {
+        let mut views = [0u64; 2];
+        if unsafe { muninn_gpu(op::VRAM_SEEN, bytes, views.as_mut_ptr() as u64) } != REFUSED {
+            return Some((views[0], views[1], true));
+        }
+    }
+    card_memory(bytes).map(|(cpu, gpu)| (cpu, gpu, false))
+}
+
+/// What `device_memory` gave, back.
+pub(crate) fn free_device_memory(cpu: u64, gpu: u64, vram: bool) {
+    unsafe {
+        if vram {
+            muninn_gpu(op::VRAM_FREE, gpu, 0);
+        } else {
+            muninn_gpu(op::FREE, cpu, 0);
+        }
+    }
+}
+
 /// VRAM already given, `bytes` from card address `gpu` (64 KiB-aligned),
 /// seen again at a new card address with PTE kind `kind`: that address.
 pub(crate) fn vram_alias(gpu: u64, bytes: u64, kind: u8) -> Option<u64> {
@@ -191,9 +219,13 @@ pub unsafe extern "system" fn vkCreateDevice(
         }
     }
     let (pool, samplers) = (POOL_ENTRIES as u64 * 32, SAMPLER_ENTRIES as u64 * 32);
+    // The scratch page (reports the processor reads) and the ring stay
+    // system memory; code and the header pools go where the card reads
+    // them fastest. All of it is the channel's, given back when it closes.
+    let two = |m: Option<(u64, u64, bool)>| m.map(|(c, g, _)| (c, g));
     let (Some(scratch), Some(ring), Some(code), Some(tic), Some(tsc)) =
-        (card_memory(4096), card_memory(SLOTS as u64 * SLOT_BYTES), card_memory(CODE_BYTES),
-         card_memory(pool), card_memory(samplers))
+        (card_memory(4096), card_memory(SLOTS as u64 * SLOT_BYTES), two(device_memory(CODE_BYTES)),
+         two(device_memory(pool)), two(device_memory(samplers)))
     else {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     };
@@ -229,7 +261,7 @@ impl Device {
         let mut at = self.code_used.next_multiple_of(256);
         if at + size > CODE_BYTES {
             // The old chunk stays: pipelines made from it still name it.
-            self.code = card_memory(CODE_BYTES)?;
+            self.code = device_memory(CODE_BYTES).map(|(c, g, _)| (c, g))?;
             at = 0;
         }
         for (i, b) in code.iter().enumerate() {

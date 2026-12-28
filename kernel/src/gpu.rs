@@ -3057,8 +3057,12 @@ pub fn submit_segments(owner: u64, segments: &[Segment]) -> Result<u32, Refusal>
     }
     for s in segments {
         let end = s.gpu.checked_add(s.words as u64 * 4).ok_or(Refusal::Range)?;
+        // Inside one of the program's own allocations: its system memory,
+        // or its VRAM - the driver's upload chunks, which hold indirect
+        // draws' fragments, are VRAM the processor writes (VRAM.md).
         if s.words == 0 || s.words >= 1 << 21
-            || !ch.memory.iter().any(|m| s.gpu >= m.gpu && end <= m.gpu + m.bytes())
+            || !(ch.memory.iter().any(|m| s.gpu >= m.gpu && end <= m.gpu + m.bytes())
+                 || ch.vram.iter().any(|m| s.gpu >= m.gpu && end <= m.gpu + m.bytes))
         {
             return Err(Refusal::Range);
         }

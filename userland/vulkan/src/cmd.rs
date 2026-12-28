@@ -41,12 +41,12 @@
 //! writing the packed value.
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
-use crate::device::{card_memory, Buffer, Device, Piece, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
+use crate::device::{Buffer, Device, Piece, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
 use crate::query::{Event, QueryPool, QueryType, EVENT_RESET, EVENT_SET};
 use crate::image::{Image, ImageView, POOL_ENTRIES, SAMPLER_ENTRIES};
 use crate::instance::Callbacks;
 use crate::pipeline::{AnyPipeline, ComputePipeline, DepthStencil, Pipeline, PipelineLayout, COMPUTE_SLOTS};
-use crate::{format, handle, log, muninn_gpu, object, once, op, release, Once};
+use crate::{format, handle, log, object, once, release, Once};
 use alloc::vec::Vec;
 use ash::vk;
 use core::ffi::c_void;
@@ -69,7 +69,8 @@ pub struct CommandPool {
 /// back when the command buffer goes.
 #[derive(Default)]
 pub struct Uploads {
-    chunks: Vec<(u64, u64)>,
+    /// (program address, card address, whether VRAM) - `device_memory`'s.
+    chunks: Vec<(u64, u64, bool)>,
     /// The chunk being used, and how much of it is.
     at: (usize, u64),
 }
@@ -80,7 +81,7 @@ impl Uploads {
     /// `bytes`, 256-aligned: (program address, card address).
     fn take(&mut self, bytes: u64) -> Option<(u64, u64)> {
         loop {
-            if let Some(&(cpu, gpu)) = self.chunks.get(self.at.0) {
+            if let Some(&(cpu, gpu, _)) = self.chunks.get(self.at.0) {
                 let off = self.at.1.next_multiple_of(256);
                 if off + bytes <= Self::CHUNK {
                     self.at.1 = off + bytes;
@@ -89,7 +90,7 @@ impl Uploads {
                 self.at = (self.at.0 + 1, 0);
                 continue;
             }
-            let c = card_memory(Self::CHUNK)?;
+            let c = crate::device::device_memory(Self::CHUNK)?;
             self.chunks.push(c);
         }
     }
@@ -101,8 +102,8 @@ impl Uploads {
 
 impl Drop for Uploads {
     fn drop(&mut self) {
-        for (cpu, _) in self.chunks.drain(..) {
-            unsafe { muninn_gpu(op::FREE, cpu, 0) };
+        for (cpu, gpu, vram) in self.chunks.drain(..) {
+            crate::device::free_device_memory(cpu, gpu, vram);
         }
     }
 }
