@@ -165,6 +165,83 @@ pub(crate) fn vram_alias(gpu: u64, bytes: u64, kind: u8) -> Option<u64> {
     }
 }
 
+/// The aliases images are seen through: the card address, the memory
+/// (`Memory::given`) under it, and the image's number. Freeing memory
+/// takes its aliases with it, in the kernel, and their addresses may be
+/// another image's by the time the first image is destroyed - which
+/// Vulkan lets a program do after the memory is gone. Such an image must
+/// not take back an alias that is no longer its own, and finds here that
+/// it has none. (2026-12-28: rare while only depth images had aliases,
+/// not with one for every render target.)
+struct Aliases {
+    lock: Lock,
+    all: core::cell::UnsafeCell<alloc::vec::Vec<(u64, u64, u32)>>,
+}
+// Only `with` touches the list, with the lock held.
+unsafe impl Sync for Aliases {}
+static ALIASES: Aliases = Aliases { lock: Lock::new(), all: core::cell::UnsafeCell::new(alloc::vec::Vec::new()) };
+
+impl Aliases {
+    fn with<T>(&self, f: impl FnOnce(&mut alloc::vec::Vec<(u64, u64, u32)>) -> T) -> T {
+        let _held = self.lock.hold();
+        f(unsafe { &mut *self.all.get() })
+    }
+}
+
+pub(crate) fn alias_made(at: u64, memory: u64, image: u32) {
+    ALIASES.with(|all| all.push((at, memory, image)));
+}
+
+/// An image done with its alias: taken back, unless its memory went
+/// first and took it along.
+pub(crate) fn alias_done(at: u64, image: u32) {
+    let mine = ALIASES.with(|all| {
+        all.iter().position(|a| a.0 == at && a.2 == image).map(|k| all.swap_remove(k)).is_some()
+    });
+    if mine {
+        unsafe { muninn_gpu(op::UNALIAS, at, 0) };
+    }
+}
+
+/// What compressed render targets keep to (design/COMPRESSION.md).
+#[derive(Clone, Copy)]
+pub(crate) struct Compression {
+    /// Their start and size are multiples of this.
+    pub page: u64,
+    /// Whether colour may have post-L2 compression.
+    pub plc: bool,
+}
+
+/// Whether render targets may be compressed: asked of the kernel once in
+/// the program's life, since an image's memory requirements hang on the
+/// answer and must not change while it runs. None when the kernel does
+/// not offer it - the firmware's answer, or `gpu compress off` - or the
+/// program was started with `MUNINN_VK_COMPRESS=off`.
+pub(crate) fn compression() -> Option<Compression> {
+    const UNASKED: u64 = u64::MAX;
+    static ANSWER: AtomicU64 = AtomicU64::new(UNASKED);
+    let mut answer = ANSWER.load(Relaxed);
+    if answer == UNASKED {
+        let mut buf = [0u8; 8];
+        let n = unsafe { GetEnvironmentVariableA(c"MUNINN_VK_COMPRESS".as_ptr() as *const u8, buf.as_mut_ptr(),
+                                                 buf.len() as u32) } as usize;
+        let said = match buf.get(..n) {
+            Some(b"off") => 0,
+            _ => match unsafe { muninn_gpu(op::COMPRESSION, 0, 0) } {
+                REFUSED => 0,
+                a if (a as u32).is_power_of_two() => a,
+                _ => 0,
+            },
+        };
+        // Two threads asking at once agree on the first answer.
+        answer = match ANSWER.compare_exchange(UNASKED, said, Relaxed, Relaxed) {
+            Ok(_) => said,
+            Err(first) => first,
+        };
+    }
+    (answer != 0).then_some(Compression { page: answer as u32 as u64, plc: answer >> 32 & 1 != 0 })
+}
+
 /// Pages of memory already given, `bytes` from program address `cpu`,
 /// seen again by the card at a new address with PTE kind `kind`: that
 /// address. A depth image is drawn through one (nvpush's `depth`).
@@ -245,8 +322,12 @@ pub unsafe extern "system" fn vkCreateDevice(
         (*device).queue.device = device;
         *out = vk::Handle::from_raw(device as u64);
     }
-    log!("vulkan: a device - a channel with the 3D engine (SET_OBJECT {:#x}) and compute ({:#x}), state {}",
-         ids[0], ids[2], unsafe { (*device).state.name() });
+    log!("vulkan: a device - a channel with the 3D engine (SET_OBJECT {:#x}) and compute ({:#x}), state {}, {}",
+         ids[0], ids[2], unsafe { (*device).state.name() }, match compression() {
+             Some(c) => alloc::format!("render targets compressed in steps of {} KiB{}", c.page >> 10,
+                                       if c.plc { "" } else { ", no post-L2 compression" }),
+             None => "render targets not compressed".into(),
+         });
     vk::Result::SUCCESS
 }
 
@@ -449,6 +530,9 @@ pub unsafe extern "system" fn vkAllocateMemory(
 pub unsafe extern "system" fn vkFreeMemory(_d: vk::Device, m: vk::DeviceMemory, _: *const Callbacks) {
     unsafe {
         if let Some(mem) = object::<_, Memory>(m) {
+            // Before the kernel frees it: after, the address could be a
+            // new allocation's, with aliases of its own.
+            ALIASES.with(|all| all.retain(|a| a.1 != mem.given));
             muninn_gpu(if mem.vram { op::VRAM_FREE } else { op::FREE }, mem.given, 0);
             release::<_, Memory>(m);
         }

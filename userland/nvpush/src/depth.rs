@@ -156,6 +156,26 @@ pub const D32: ZetaFormat = ZetaFormat { texel: 4, zt: ZT_ZF32, kind: KIND_GENER
 /// Eight bytes a texel (nil: Z32_FLOAT_S8X24_UINT is a 64-bit format).
 pub const D32S8: ZetaFormat = ZetaFormat { texel: 8, zt: ZT_ZF32_X24S8, kind: KIND_ZF32_X24S8, stencil: true, float: true };
 
+/// The compressible form of a kind (dev_mmu.h for TU102, which Ampere
+/// shares), for a render target in the card's memory; None for a kind
+/// that has none. NVIDIA's driver picks these (mem_mgr_tu102.c,
+/// `memmgrChooseKind_TU102` and `memmgrChooseKindCompressZ_TU102`, MIT):
+/// colour GENERIC_MEMORY_COMPRESSIBLE 0x08, or 0x09 without post-L2
+/// compression when the card is not to have it (`plc` false); every
+/// depth format without it, D32_SFLOAT - generic memory otherwise - as
+/// 0x09. NVK gives D32_SFLOAT 0x08 (nil's `tu102_choose_pte_kind`); where
+/// they differ this follows NVIDIA.
+pub const fn compressible(kind: u8, depth: bool, plc: bool) -> Option<u8> {
+    Some(match kind {
+        KIND_GENERIC if depth || !plc => 0x09,
+        KIND_GENERIC => 0x08,
+        KIND_Z16 => 0x0b,
+        KIND_S8Z24 => 0x0c,
+        KIND_ZF32_X24S8 => 0x0d,
+        _ => return None,
+    })
+}
+
 // ---- the methods -------------------------------------------------------
 
 /// The zeta target: `SET_ZT_A` (address upper 7:0) then B (lower),
@@ -275,12 +295,14 @@ pub struct Zeta {
     /// How many layers from `layer` a layered pass draws into; 0 is
     /// taken as 1.
     pub layers: u32,
+    /// Whether its pages have a compressible kind (`compressible`).
+    pub compressed: bool,
 }
 
 impl Zeta {
     /// Every word that binds it, in a fixed order: the target, the
-    /// count, the size, the layer, writable, uncompressed, not sparse,
-    /// and no zcull.
+    /// count, the size, the layer, writable, compressed or not as its
+    /// pages are (NVK's `image->is_compressed`), not sparse, and no zcull.
     pub fn emit(&self, m: &mut dyn FnMut(u32, &[u32])) {
         m(SET_ZT_A, &[(self.va >> 32) as u32 & 0xff, self.va as u32, self.format,
                       self.layout.block_size(), (self.layout.size >> 2) as u32]);
@@ -288,8 +310,8 @@ impl Zeta {
         m(SET_ZT_SIZE_A, &[self.layout.row_stride / self.texel, self.height, self.layer + self.layers.max(1)]);
         m(SET_ZT_LAYER, &[self.layer]);
         m(SET_ZT_READ_ONLY, &[0]);
-        m(SET_Z_COMPRESSION, &[0]);
-        m(SET_STENCIL_COMPRESSION, &[0]);
+        m(SET_Z_COMPRESSION, &[self.compressed as u32]);
+        m(SET_STENCIL_COMPRESSION, &[self.compressed as u32]);
         m(SET_ZT_SPARSE, &[0]);
         m(SET_ACTIVE_ZCULL_REGION, &[NO_ZCULL_REGION]);
         m(SET_ZCULL, &[0]);
@@ -324,12 +346,14 @@ pub struct Color {
     pub memory: u32,
     pub third: u32,
     pub array_pitch: u32,
+    /// Whether its pages have a compressible kind (`compressible`).
+    pub compressed: bool,
 }
 
 impl Color {
     /// A single surface.
     pub const fn new(surface: crate::gpfifo::ClearTarget, format: u32, memory: u32) -> Color {
-        Color { surface, format, memory, third: 1, array_pitch: 0 }
+        Color { surface, format, memory, third: 1, array_pitch: 0, compressed: false }
     }
 
     /// NVK's unused target (nvk_CmdBeginRendering, a slot with no view):
@@ -337,7 +361,7 @@ impl Color {
     /// pass's layer count as its third dimension. Nothing is written to it.
     pub const fn none(layers: u32) -> Color {
         Color { surface: crate::gpfifo::ClearTarget { va: 0, pitch: 64, height: 0 }, format: 0, memory: 0,
-                third: layers, array_pitch: 0 }
+                third: layers, array_pitch: 0, compressed: false }
     }
 
     /// Its nine `SET_COLOR_TARGET_A(i)`.. words: A, B, WIDTH, HEIGHT,
@@ -381,23 +405,20 @@ impl Targets {
     }
 
     /// The words binding them, as a draw binds them: the selection, each
-    /// colour target, then the zeta target or none. For one target these
-    /// are the words a draw has always sent.
+    /// colour target, then the zeta target or none.
     pub fn emit(&self, m: &mut dyn FnMut(u32, &[u32])) {
         use crate::gpfifo::{GR_SET_COLOR_TARGET, GR_SET_CT_SELECT};
         m(GR_SET_CT_SELECT, &[self.select()]);
         let n = self.count.clamp(1, crate::blend::MAX_TARGETS as u32);
         for (i, c) in self.colors.iter().enumerate().take(n as usize) {
             m(GR_SET_COLOR_TARGET + i as u32 * COLOR_TARGET_STRIDE, &c.words());
-            // Uncompressed, as NVK says per image: the pages are generic
-            // memory, which has no compression tags. NVK says it for every
-            // bound target; target 0 has always said it for block-linear
-            // ones only, and a pitch-linear target 0 on the reset value -
-            // the words every stream since the first triangle has sent -
-            // while a target past the first has no such history, so every
-            // one of those with a format says it.
-            if c.format != 0 && (i > 0 || c.memory & crate::gpfifo::GR_LAYOUT_PITCH == 0) {
-                m(SET_COLOR_COMPRESSION + 4 * i as u32, &[0]);
+            // Compressed or not, as NVK says per image: what the target's
+            // pages are. NVK says it for every bound target, and since
+            // 2026-12-28 so does this: a pitch-linear target 0 used to
+            // leave the word at whatever was there, which was right while
+            // nothing was compressed and would not be after a pass that is.
+            if c.format != 0 {
+                m(SET_COLOR_COMPRESSION + 4 * i as u32, &[c.compressed as u32]);
             }
         }
         match &self.zeta {
@@ -800,7 +821,8 @@ mod tests {
     #[test]
     fn a_zeta_target_binds_in_nvks_words() {
         let layout = BlockLinear::new(640, 480, 8);
-        let z = Zeta { va: 0x12_3456_8000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 480, layer: 0, layers: 1 };
+        let z = Zeta { va: 0x12_3456_8000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 480, layer: 0, layers: 1,
+                       compressed: false };
         let w = words(|m| z.emit(m));
         std::assert_eq!(&w[..6], &[header(SET_ZT_A, 5, 0), 0x12, 0x3456_8000, 0x19, 4 << 4,
                                    (layout.size / 4) as u32]);
@@ -849,7 +871,8 @@ mod tests {
     }
 
     /// A colour-only clear through the general clear is word for word
-    /// the clear the desktop and the driver have always sent.
+    /// the clear the desktop has always sent, and the word saying the
+    /// target is not compressed.
     #[test]
     fn a_colour_clear_is_the_old_clear() {
         use crate::gpfifo::{gr_clear_as, ClearTarget, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH};
@@ -857,9 +880,50 @@ mod tests {
         let t = Targets::new(target, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None);
         let rgba = [1, 2, 3, 4];
         let c = Clear { rgba: Some(rgba), depth: None, stencil: None, layer: 0, target: 0 };
-        std::assert_eq!(gr_clear_targets(0xc797, &t, (8, 16, 100, 50), &c, 0x20_0000_0100, 9),
+        let mut new = gr_clear_targets(0xc797, &t, (8, 16, 100, 50), &c, 0x20_0000_0100, 9);
+        let i = new.iter().position(|w| *w == header(SET_COLOR_COMPRESSION, 1, 0)).expect("the word");
+        std::assert_eq!(new.drain(i..i + 2).nth(1), Some(0));
+        std::assert_eq!(new,
                         gr_clear_as(0xc797, &target, GR_FORMAT_A8B8G8R8, (8, 16, 100, 50), rgba,
                                     0x20_0000_0100, 9).to_vec());
+    }
+
+    /// What a target's pages are is said for every target of a format,
+    /// both ways, so that an uncompressed or pitch-linear target after a
+    /// compressed one is not left enabled.
+    #[test]
+    fn a_compressed_target_says_so_and_the_next_one_does_not() {
+        use crate::gpfifo::{ClearTarget, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH};
+        let l = BlockLinear::new(256, 256, 4);
+        let said = |t: &Targets| {
+            let w = words(|m| t.emit(m));
+            let of = |m: u32| w.iter().position(|x| *x == header(m, 1, 0)).map(|i| w[i + 1]);
+            (of(SET_COLOR_COMPRESSION), of(SET_COLOR_COMPRESSION + 4), of(SET_Z_COMPRESSION),
+             of(SET_STENCIL_COMPRESSION))
+        };
+        let target = ClearTarget { va: 0x10_0000_0000, pitch: 256, height: 256 };
+        let zeta = Zeta { va: 0x10_0100_0000, format: ZT_ZF32, layout: l, texel: 4, height: 256, layer: 0,
+                          layers: 1, compressed: true };
+        let mut t = Targets::new(target, GR_FORMAT_A8B8G8R8, block_linear_memory(&l), Some(zeta));
+        t.colors[0].compressed = true;
+        t.colors[1] = Color::new(target, GR_FORMAT_A8B8G8R8, block_linear_memory(&l));
+        t.count = 2;
+        std::assert_eq!(said(&t), (Some(1), Some(0), Some(1), Some(1)));
+        t.colors[0].compressed = false;
+        t.zeta = Some(Zeta { compressed: false, ..zeta });
+        std::assert_eq!(said(&t), (Some(0), Some(0), Some(0), Some(0)));
+        let pitch = Targets::new(ClearTarget { pitch: 1024, ..target }, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None);
+        std::assert_eq!(said(&pitch), (Some(0), None, None, None));
+    }
+
+    /// The kinds against dev_mmu.h's numbers and RM's choice of them.
+    #[test]
+    fn each_kind_has_the_compressible_one_rm_picks() {
+        let of = |f: ZetaFormat| compressible(f.kind, true, true);
+        std::assert_eq!((of(D16), of(D24S8), of(D32), of(D32S8)), (Some(0x0b), Some(0x0c), Some(0x09), Some(0x0d)));
+        std::assert_eq!(compressible(KIND_GENERIC, false, true), Some(0x08));
+        std::assert_eq!(compressible(KIND_GENERIC, false, false), Some(0x09));
+        std::assert_eq!(compressible(0, false, true), None);
     }
 
     /// A depth and stencil clear: the two values, the zeta target bound,
@@ -868,7 +932,8 @@ mod tests {
     fn a_depth_clear_names_the_zeta_target() {
         use crate::gpfifo::{ClearTarget, GR_CLEAR_SURFACE, GR_FORMAT_A8B8G8R8};
         let layout = BlockLinear::new(64, 64, 8);
-        let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64, layer: 0, layers: 1 };
+        let z = Zeta { va: 0x10_0000_0000, format: ZT_ZF32_X24S8, layout, texel: 8, height: 64, layer: 0, layers: 1,
+                       compressed: false };
         let t = Targets::new(ClearTarget { va: 0x10_0100_0000, pitch: 64, height: 64 },
                              GR_FORMAT_A8B8G8R8, block_linear_memory(&BlockLinear::new(64, 64, 4)), Some(z));
         let c = Clear { rgba: None, depth: Some(0.25), stencil: Some(0x15a), layer: 0, target: 0 };
@@ -986,7 +1051,8 @@ mod tests {
         std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_THIRD_DIMENSION(j)")], 6);
         std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_ARRAY_PITCH(j)")], 0x1000);
         std::assert_eq!(w[word("NVC797_SET_COLOR_TARGET_LAYER(j)")], 0);
-        let z = Zeta { va: 0, format: ZT_ZF32, layout: BlockLinear::new(64, 64, 4), texel: 4, height: 64, layer: 3, layers: 1 };
+        let z = Zeta { va: 0, format: ZT_ZF32, layout: BlockLinear::new(64, 64, 4), texel: 4, height: 64, layer: 3,
+                       layers: 1, compressed: false };
         let w = words(|m| z.emit(m));
         let i = w.iter().position(|x| *x == header(SET_ZT_SIZE_A, 3, 0)).unwrap();
         std::assert_eq!(w[i + 3], 4);

@@ -209,7 +209,7 @@ fn any_binding(set: u32, binding: u32, kind: Kind) -> Option<(u8, u16)> {
 fn off_the_code_is_the_plain_compile() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dirs = ["tests/glsl", "tests/corpus", "../vkcompute/shaders", "../vksync/shaders", "../vktex/shaders",
-                "../vklayer/shaders", "../vkblend/shaders"];
+                "../vklayer/shaders", "../vkblend/shaders", "../vkpress/shaders"];
     let (mut compared, mut checked) = (0, 0);
     for d in dirs {
         let mut names: Vec<_> = std::fs::read_dir(root.join(d)).unwrap().map(|e| e.unwrap().path())

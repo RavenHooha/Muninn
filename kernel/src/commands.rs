@@ -48,7 +48,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "boost", help: "boost [auto | on | off] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
@@ -3480,6 +3480,28 @@ fn find_however_typed(space: &crate::aml::Namespace, name: &str) -> Option<usize
     })
 }
 
+/// `gpu compress [on | off]`: whether programs started from now on are
+/// offered compressed render targets. One already running keeps what its
+/// images have; a new image of it gets none once this is off.
+fn compress_cmd(word: Option<&str>) {
+    use crate::compression as cz;
+    match word {
+        Some(w @ ("on" | "off")) => cz::set(w == "on"),
+        None => {}
+        Some(_) => {
+            crate::println!("  gpu compress [on | off]");
+            return;
+        }
+    }
+    let state = match (cz::possible(), cz::is_on()) {
+        (None, _) => alloc::string::String::from("not possible here - the boot's `compression:` lines say why"),
+        (Some(_), false) => alloc::string::String::from("off"),
+        (Some(t), true) => alloc::format!("on, in steps of {} KiB, colour {} post-L2 compression", t.page >> 10,
+                                          if t.plc { "with" } else { "without" }),
+    };
+    crate::log_println!("  gpu: compressed render targets for programs: {}", state);
+}
+
 /// What the graphics card says about itself.
 ///
 /// A command rather than a boot step, deliberately. Reading a card's
@@ -3489,6 +3511,12 @@ fn find_however_typed(space: &crate::aml::Namespace, name: &str) -> Option<usize
 /// crash and a reboot is the right price for that; a kernel that no
 /// longer boots is not.
 fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
+    // Needs nothing of the card, so it is answered before the card is
+    // opened: the switch between two runs of one program.
+    if words.first() == Some(&"compress") {
+        compress_cmd(words.get(1).copied());
+        return;
+    }
     let all = crate::pci::scan();
     let Some(d) = all.iter().find(|d| d.vendor == 0x10DE && d.class == 0x03) else {
         crate::println!("  no NVIDIA display adapter on this machine.");
@@ -6646,6 +6674,7 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
             CHANNEL_FACTS.1.store(method_bytes, Release);
             CHANNEL_FACTS.2.store(runlist | 0x8000_0000, Release);
         }
+        ask_about_compression(card, block_at, plan, link, regions_at, app_version);
         // The graphics context's sizes, before the layout that carves
         // for them. Refusal is spoken and survivable: the boot then
         // proves everything except graphics, exactly as it did before
@@ -7567,6 +7596,9 @@ static USABLE_FROM: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static USABLE_TO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Whether the firmware says that region may be compressed.
+static USABLE_COMPRESSED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// The map of the card's memory, out of a reply already in hand.
 ///
@@ -7644,6 +7676,8 @@ fn where_the_memory_is(reply: &[u8]) {
             if USABLE_TO.load(core::sync::atomic::Ordering::Relaxed) == 0 {
                 USABLE_FROM.store(base, core::sync::atomic::Ordering::Relaxed);
                 USABLE_TO.store(limit, core::sync::atomic::Ordering::Relaxed);
+                USABLE_COMPRESSED.store(fb::flag(reply, at + fb::SUPPORT_COMPRESSED),
+                                        core::sync::atomic::Ordering::Relaxed);
             }
         } else {
             reserved_bytes += span;
@@ -7821,6 +7855,57 @@ struct ContextSizes {
     /// (promote id, table index, needs zeroing, mapped into the VAS)
     /// resolved to (id, size, alignment, zero, mapped).
     buffers: [(u16, u64, u64, bool, bool); 9],
+}
+
+/// Ask the firmware how the card's memory system is set up, for one
+/// reason: whether programs may have compressed render targets
+/// (compression.rs says why the answer settles it). Any refusal, and
+/// anything in the answer other than what is needed, leaves every kind
+/// uncompressed, as it was before this was asked.
+fn ask_about_compression(card: &crate::nvidia::Card, block_at: u64,
+                         plan: &crate::gsp::shared::Plan, link: &mut Link,
+                         regions_at: u64, app_version: u32) {
+    use crate::compression::{self as cz, Config};
+    use crate::gsp::{control, send};
+    use core::sync::atomic::Ordering::Relaxed;
+
+    let (client, subdevice) = (INTERNAL_CLIENT.load(Relaxed), INTERNAL_SUBDEVICE.load(Relaxed));
+    if client == 0 || subdevice == 0 {
+        crate::println!("  compression: the firmware's internal handles were never seen, so it cannot be \
+            asked - render targets stay uncompressed");
+        return;
+    }
+    crate::println!("  asking how the memory system is set up, for compression:");
+    let mut call = alloc::vec![0u8; control::BYTES + cz::BYTES];
+    let Some(len) = control::build(&mut call, client, subdevice, cz::GET_STATIC_CONFIG,
+                                   &[0u8; cz::BYTES]) else { return };
+    let Some((_, reply)) = ask_the_firmware(card, block_at, plan, link, regions_at, app_version,
+                                            send::GSP_RM_CONTROL, &call[..len], 8000) else { return };
+    let Some((status, answer)) = control::answer(&reply) else { return };
+    if status != 0 {
+        crate::println!("  compression: the firmware refused the question, {:#010x} ({}) - render \
+            targets stay uncompressed", status, send::result_name(status));
+        return;
+    }
+    let Some(c) = Config::read(answer) else {
+        crate::println!("  compression: {} byte(s) of answer where {} were due - render targets stay \
+            uncompressed", answer.len(), cz::BYTES);
+        return;
+    };
+    crate::println!("  compression: raw mode {}, one to one {}, one to four {}, tags backed {}, \
+        post-L2 {}, bug 3046774 {}, a tag's page {} KiB (shift {}); l2 {} KiB, ram type {}, {} slice(s)",
+        yes_no(c.raw_mode), yes_no(c.one_to_one), yes_no(c.one_to_four), yes_no(!c.no_backing),
+        yes_no(!c.no_plc), yes_no(c.plc_bug), c.page >> 10, c.page_shift, c.l2_bytes >> 10,
+        c.ram_type, c.slices);
+    match c.terms(USABLE_COMPRESSED.load(Relaxed)) {
+        Ok(t) => {
+            cz::learned(t);
+            crate::println!("  compression: programs' render targets in VRAM may be compressed, in \
+                steps of {} KiB, colour {} post-L2 compression - `gpu compress off` stops it",
+                t.page >> 10, if t.plc { "with" } else { "without" });
+        }
+        Err(why) => crate::println!("  compression: {} - render targets stay uncompressed", why),
+    }
 }
 
 fn ask_for_the_context_sizes(card: &crate::nvidia::Card, block_at: u64,

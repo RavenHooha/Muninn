@@ -332,8 +332,8 @@ stage through type 2, read everything back; the budget numbers.
 
 ## Not in this design
 
-- **Compression** (compressible kinds with comptags for depth and colour
-  targets) - a real bandwidth win in HDRP's passes, its own design.
+- **Compression** of depth and colour targets - its own design:
+  design/COMPRESSION.md.
 - **VRAM swapchain surfaces**: a window's surfaces stay system memory
   the desktop copies into VRAM staging every frame (3.5 MiB at
   1280x720 - not where the time goes).

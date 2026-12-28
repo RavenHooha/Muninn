@@ -108,6 +108,11 @@ pub(crate) mod op {
     /// whether it is offered.
     pub const VRAM_SEEN: u64 = 22;
     pub const VRAM_SEEN_OFFERED: u64 = 23;
+    /// Whether render targets in VRAM may be compressed (`VRAM_ALIAS`
+    /// with a compressible kind): 0 for no, else the size their start and
+    /// length keep to (31:0) and whether colour may have post-L2
+    /// compression (bit 32).
+    pub const COMPRESSION: u64 = 24;
 }
 
 /// Tell the kernel the code at card address `va` is `bytes` long with

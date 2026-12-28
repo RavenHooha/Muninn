@@ -20,15 +20,22 @@
 //! tiled shadow - since a zeta target and a pitch colour target do not
 //! go together. A tiled colour image needs none.
 //!
+//! A render target of optimal tiling in the card's own memory is seen
+//! through an alias of a compressible kind when the kernel offers it, and
+//! the card then moves less memory drawing and sampling it
+//! (design/COMPRESSION.md). Whatever is not as it must be leaves the image
+//! as it was before there was compression; the log says which it got.
+//!
 //! A view that can be sampled holds an entry in the device's texture
 //! header pool (TIC), a sampler one in the sampler pool (TSC); a
 //! descriptor names the pair by index.
 
-use crate::device::{card_alias, card_memory, device, requirements2, Device, Memory, ZERO_AT};
+use crate::device::{alias_done, alias_made, card_alias, card_memory, compression, device, requirements2, Device,
+                    Memory, ZERO_AT};
 use crate::instance::Callbacks;
 use crate::{format, handle, log, muninn_gpu, object, op, release};
 use ash::vk;
-use nvpush::depth::{BlockLinear, KIND_GENERIC};
+use nvpush::depth::{compressible, BlockLinear, KIND_GENERIC};
 use nvpush::gpfifo::tex;
 use nvpush::image::{Dim, Layout, TicFormat, View, ViewType, MAX_LEVELS};
 
@@ -43,7 +50,8 @@ pub const MAX_LAYERS: u32 = 2048;
 
 pub struct Image {
     /// Where the card draws, samples and copies it: for a depth image
-    /// whose format has a kind of its own, the alias's address.
+    /// whose format has a kind of its own, and any compressed one, the
+    /// alias's address.
     pub gpu: u64,
     pub format: vk::Format,
     pub info: format::Info,
@@ -64,6 +72,12 @@ pub struct Image {
     /// `gpu`, for a depth image seen by the card through an alias too.
     /// Zero for a swapchain's image, which the program cannot see.
     pub cpu: u64,
+    /// The compression page its memory is asked for in, when it is a
+    /// render target that may be compressed; None when it never is.
+    pub squeezable: Option<u64>,
+    /// Whether it is: the kind `gpu` is seen through is a compressible
+    /// one. The 3D engine is told so with each target.
+    pub squeezed: bool,
 }
 
 /// A block-linear copy of a linear colour image, drawn into when a depth
@@ -87,7 +101,8 @@ impl Image {
         layout.array_stride = layout.size;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        Some(Image { gpu, format, info, layout, alias: None, shadow: None, usage, id: crate::capture::new_id(), cpu: 0 })
+        Some(Image { gpu, format, info, layout, alias: None, shadow: None, usage, id: crate::capture::new_id(), cpu: 0,
+                     squeezable: None, squeezed: false })
     }
 
     pub fn width(&self) -> u32 {
@@ -182,8 +197,28 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
                                                 | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT);
         Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
     };
+    let squeezable = compression().filter(|c| may_squeeze(info, &f, &layout, c.page)).map(|c| c.page);
     Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None, usage: info.usage, id: 0,
-               cpu: 0 })
+               cpu: 0, squeezable, squeezed: false })
+}
+
+/// What an image is drawn into through.
+const TARGET_USES: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw() | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw());
+
+/// Whether an image may be compressed: one of optimal tiling that is
+/// drawn into, as NVK chooses (`nvk_image_can_compress`; it takes storage
+/// images too, this does not), and
+///
+/// - not one the program says shares its memory with another
+///   (`VK_IMAGE_CREATE_ALIAS_BIT`): two images made alike may then be read
+///   through each other, and only one kind can be the right one;
+/// - at least one compression page: it is given whole ones, and rounding
+///   a small one up would cost more memory than it saves traffic.
+fn may_squeeze(info: &vk::ImageCreateInfo<'_>, f: &format::Info, layout: &Layout, page: u64) -> bool {
+    let depth = f.zeta.is_some();
+    info.usage.intersects(TARGET_USES) && !layout.linear && (depth || f.target.is_some())
+        && !info.flags.contains(vk::ImageCreateFlags::ALIAS) && layout.size >= page
 }
 
 #[unsafe(no_mangle)]
@@ -208,12 +243,18 @@ pub unsafe extern "system" fn vkCreateImage(
 
 /// Any memory type; a depth image with a kind of its own aligned to the
 /// 64 KiB its alias needs when the memory is the card's - the alias is
-/// mapped in 64 KiB pages.
+/// mapped in 64 KiB pages. One that may be compressed has whole
+/// compression pages to itself, so that nothing else in the same
+/// allocation is on a page seen through its kind.
 fn image_requirements(image: &Image) -> vk::MemoryRequirements {
     let l = &image.layout;
     let zeta = image.info.zeta.is_some_and(|z| z.kind != KIND_GENERIC);
     let alignment = if zeta { (l.align as u64).max(0x1_0000) } else { l.align as u64 };
-    vk::MemoryRequirements { size: l.size.max(1), alignment,
+    let (size, alignment) = match image.squeezable {
+        Some(page) => (l.size.next_multiple_of(page), alignment.max(page)),
+        None => (l.size.max(1), alignment),
+    };
+    vk::MemoryRequirements { size, alignment,
                              memory_type_bits: crate::instance::all_memory_types() }
 }
 
@@ -225,7 +266,7 @@ pub unsafe extern "system" fn vkDestroyImage(_d: vk::Device, i: vk::Image, _: *c
         if let Some(image) = object::<_, Image>(i) {
             crate::capture::forget(image);
             if let Some(at) = image.alias.take() {
-                muninn_gpu(op::UNALIAS, at, 0);
+                alias_done(at, image.id);
             }
             if let Some(s) = image.shadow.take() {
                 muninn_gpu(op::FREE, s.given, 0);
@@ -300,13 +341,24 @@ pub unsafe extern "system" fn vkBindImageMemory(
                 // The card's own memory has no program view: 0, which the
                 // frame capture reads as "copy it out through the card".
                 image.cpu = if mem.vram { 0 } else { mem.cpu + offset };
+                if let Some(old) = image.alias.take() {
+                    alias_done(old, image.id);
+                }
+                let squeezed = squeeze(image, mem, offset);
+                image.squeezed = squeezed.is_ok();
+                if image.usage.intersects(TARGET_USES) {
+                    say_kind(image, squeezed);
+                }
+                if let Ok((at, _)) = squeezed {
+                    image.gpu = at;
+                    image.alias = Some(at);
+                    alias_made(at, mem.given, image.id);
+                    return vk::Result::SUCCESS;
+                }
                 // A depth format with a kind of its own is drawn and
                 // sampled through the same pages seen with that kind, as
                 // NVK binds it.
                 if let Some(z) = image.info.zeta.filter(|z| z.kind != KIND_GENERIC) {
-                    if let Some(old) = image.alias.take() {
-                        muninn_gpu(op::UNALIAS, old, 0);
-                    }
                     let alias = if mem.vram {
                         crate::device::vram_alias(mem.gpu + offset, image.layout.size, z.kind)
                     } else {
@@ -316,6 +368,7 @@ pub unsafe extern "system" fn vkBindImageMemory(
                         Some(at) => {
                             image.gpu = at;
                             image.alias = Some(at);
+                            alias_made(at, mem.given, image.id);
                         }
                         None => {
                             log!("vulkan: the kernel would not see a depth image's pages with kind {:#x}",
@@ -329,6 +382,42 @@ pub unsafe extern "system" fn vkBindImageMemory(
             _ => vk::Result::ERROR_INITIALIZATION_FAILED,
         }
     }
+}
+
+/// A compressed view of the image's memory: its card address and kind.
+/// Or why there is none, and the image is seen as it always was.
+fn squeeze(image: &Image, mem: &Memory, offset: u64) -> Result<(u64, u8), &'static str> {
+    if compression().is_none() {
+        return Err("compression is off");
+    }
+    let page = image.squeezable.ok_or("not a kind of image that is compressed")?;
+    if !mem.vram {
+        return Err("its memory is the system's");
+    }
+    // The program would read compressed bytes through its own view.
+    if mem.cpu != 0 {
+        return Err("the program sees its memory");
+    }
+    if offset % page != 0 {
+        return Err("it does not start on a compression page");
+    }
+    let plain = image.info.zeta.map_or(KIND_GENERIC, |z| z.kind);
+    let plc = compression().is_some_and(|c| c.plc);
+    let kind = compressible(plain, image.is_depth(), plc).ok_or("its kind has no compressible form")?;
+    crate::device::vram_alias(mem.gpu + offset, image.layout.size.next_multiple_of(page), kind)
+        .map(|at| (at, kind)).ok_or("the kernel would not")
+}
+
+/// One line a render target, when it is bound: what kind it is seen
+/// through, and why it is not compressed if it is not.
+fn say_kind(image: &Image, squeezed: Result<(u64, u8), &'static str>) {
+    let plain = image.info.zeta.map_or(KIND_GENERIC, |z| z.kind);
+    let (kind, how, why) = match squeezed {
+        Ok((_, kind)) => (kind, "compressed", ""),
+        Err(why) => (plain, "not compressed: ", why),
+    };
+    log!("vulkan: target I{} format {} {}x{}, {} KiB: kind {kind:#x}, {how}{why}", image.id, image.format.as_raw(),
+         image.width(), image.height(), image.layout.size >> 10);
 }
 
 /// Where a subresource is. For a linear image the layout a program

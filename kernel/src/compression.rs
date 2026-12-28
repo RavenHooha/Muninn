@@ -1,0 +1,167 @@
+//! Whether the card's memory may be compressed, and what that takes.
+//!
+//! A render target in VRAM seen through a compressible PTE kind is
+//! compressed as the ROPs and the L2 write it, and the card moves less
+//! memory a frame. The notes of 2026-12 left this out because "comptags
+//! belong to RM". They do, and RM has already dealt with them: NVIDIA's
+//! open kernel modules (535.183.01, MIT; file and line in
+//! design/COMPRESSION.md) say that on a card driven by GSP firmware
+//!
+//! - the firmware sets up the backing store for the tags at boot, at the
+//!   bottom of the card's memory, and reports it as a reserved region
+//!   (`memmgrCalculateHeapOffsetWithGSP_TU102`) - region 0 here, which
+//!   this kernel has always left alone;
+//! - in "raw mode" the card finds a page's tags from its physical address
+//!   by itself: the host allocates none, and only writes the kind;
+//! - whether either is so is in the answer to one control,
+//!   `INTERNAL_MEMSYS_GET_STATIC_CONFIG`, which CPU-RM asks at boot and
+//!   this kernel now does too.
+//!
+//! So nothing here turns anything on in the card. It reads the answer,
+//! and `gpu::vram_alias` refuses a compressible kind unless every line of
+//! it is as it must be. What each kind is for: nvmmu's
+//! `kind_compressible`; how the memory is used: the Vulkan driver's
+//! image.rs.
+//!
+//! Compiled on the build machine as well (tools/memcheck), so nothing
+//! here may name the rest of the kernel.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (ctrl2080internal.h,
+/// 535.113.01). Internal: asked of the firmware's own subdevice.
+pub const GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
+
+/// `NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS`, all answer:
+///
+/// ```c
+/// NvBool bOneToOneComptagLineAllocation;         //  0
+/// NvBool bUseOneToFourComptagLineAllocation;     //  1
+/// NvBool bUseRawModeComptaglineAllocation;       //  2
+/// NvBool bDisableCompbitBacking;                 //  3
+/// NvBool bDisablePostL2Compression;              //  4
+/// NvBool bEnabledEccFBPA;                        //  5
+/// NvBool bL2PreFill;                             //  6
+/// NvU64  l2CacheSize;                            //  8
+/// NvBool bReservedMemAtBottom;                   // 16
+/// NvBool bFbpaPresent;                           // 17
+/// NvU32  comprPageSize;                          // 20
+/// NvU32  comprPageShift;                         // 24
+/// NvU16  maximumBlacklistPages;                  // 28
+/// NvU32  ramType;                                // 32
+/// NvU32  ltcCount;                               // 36
+/// NvU32  ltsPerLtcCount;                         // 40
+/// NvBool bDisablePlcForCertainOffsetsBug3046774; // 44
+/// NvU64  fbOverrideStartKb;                      // 48
+/// ```
+///
+/// NvBool is a byte (nvtypes.h).
+pub const BYTES: usize = 56;
+
+/// What of the answer matters here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Config {
+    pub one_to_one: bool,
+    pub one_to_four: bool,
+    pub raw_mode: bool,
+    pub no_backing: bool,
+    pub no_plc: bool,
+    pub l2_bytes: u64,
+    pub page: u32,
+    pub page_shift: u32,
+    pub ram_type: u32,
+    pub slices: u32,
+    pub plc_bug: bool,
+}
+
+impl Config {
+    pub fn read(answer: &[u8]) -> Option<Config> {
+        if answer.len() < BYTES {
+            return None;
+        }
+        let flag = |at: usize| answer[at] != 0;
+        let word = |at: usize| u32::from_le_bytes([answer[at], answer[at + 1], answer[at + 2], answer[at + 3]]);
+        Some(Config {
+            one_to_one: flag(0),
+            one_to_four: flag(1),
+            raw_mode: flag(2),
+            no_backing: flag(3),
+            no_plc: flag(4),
+            l2_bytes: word(8) as u64 | (word(12) as u64) << 32,
+            page: word(20),
+            page_shift: word(24),
+            ram_type: word(32),
+            slices: word(36).saturating_mul(word(40)),
+            plc_bug: flag(44),
+        })
+    }
+
+    /// What compressed memory must keep to on this card, or why there can
+    /// be none. `region` is whether the firmware says the memory programs
+    /// are given can be compressed (the region table's supportCompressed).
+    pub fn terms(&self, region: bool) -> Result<Terms, &'static str> {
+        if self.no_backing {
+            return Err("the firmware set no memory aside for compression tags");
+        }
+        if !self.raw_mode {
+            // One to one: the host works a tag line out for every page and
+            // scrubs through a compressible mapping. RM does; this does not.
+            return Err("the card does not find compression tags by itself (no raw mode)");
+        }
+        if !region {
+            return Err("the firmware says the pool's memory cannot be compressed");
+        }
+        if !(12..=21).contains(&self.page_shift) || self.page != 1 << self.page_shift {
+            return Err("the compression page size and its shift do not agree");
+        }
+        Ok(Terms { page: self.page.max(BIG_PAGE), plc: !self.no_plc && !self.plc_bug })
+    }
+}
+
+/// The smallest page a program's VRAM is mapped with, and RM's rule for
+/// compressed memory that is not mapped in 4 KiB pages.
+const BIG_PAGE: u32 = 0x1_0000;
+
+/// What compressed memory keeps to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Terms {
+    /// What one tag covers, 64 KiB at least: RM aligns both the start and
+    /// the size of a compressed surface to it.
+    pub page: u32,
+    /// Whether colour may use the kind with post-L2 compression (0x08)
+    /// rather than the one without (0x09). Not on a card with bug 3046774:
+    /// RM avoids it there page by page, this altogether.
+    pub plc: bool,
+}
+
+/// The terms, once the firmware has been asked and all is well: the page
+/// size, bit 0 for PLC. Zero otherwise.
+static TERMS: AtomicU32 = AtomicU32::new(0);
+/// `gpu compress on | off`: whether programs are offered it. A program
+/// asks once, when it makes its device.
+static ON: AtomicBool = AtomicBool::new(true);
+
+pub fn learned(t: Terms) {
+    TERMS.store(t.page | t.plc as u32, Ordering::Release);
+}
+
+/// What the card can do, whatever the switch says.
+pub fn possible() -> Option<Terms> {
+    match TERMS.load(Ordering::Acquire) {
+        0 => None,
+        t => Some(Terms { page: t & !1, plc: t & 1 != 0 }),
+    }
+}
+
+/// What programs are offered now.
+pub fn offered() -> Option<Terms> {
+    if ON.load(Ordering::Acquire) { possible() } else { None }
+}
+
+pub fn set(on: bool) {
+    ON.store(on, Ordering::Release);
+}
+
+pub fn is_on() -> bool {
+    ON.load(Ordering::Acquire)
+}

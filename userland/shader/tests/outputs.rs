@@ -130,6 +130,27 @@ fn vkblend(name: &str) -> Vec<u32> {
     words(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
 }
 
+/// VKPRESS's shaders (userland/vkpress/shaders) compile here before the
+/// program is built: the one that writes no colour and the one that
+/// writes only a depth say they have no colour target.
+#[test]
+fn every_vkpress_shader_compiles_with_its_targets() {
+    let bind = |_: u32, _: u32, kind: Kind| match kind {
+        Kind::Push => Some((0, 0)),
+        Kind::Texture => Some((0, 128)),
+        _ => None,
+    };
+    for (name, targets) in [("full.vert", None), ("paint.frag", Some(0xf)), ("fetch.frag", Some(0xf)),
+                            ("deep.frag", Some(0)), ("none.frag", Some(0))] {
+        let path = format!("{}/../vkpress/shaders/{name}.spv", env!("CARGO_MANIFEST_DIR"));
+        let w = words(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
+        let c = compile_with(&w, &bind).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if let Some(targets) = targets {
+            assert_eq!(c.color_outputs, targets, "{name}");
+        }
+    }
+}
+
 /// VKBLEND's shaders (userland/vkblend/shaders) compile here before the
 /// program is built, and their pixel shaders say in their headers the
 /// targets the cases rely on: four (the fourth an integer's one word),
