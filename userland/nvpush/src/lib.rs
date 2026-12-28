@@ -2096,7 +2096,13 @@ t.blend.emit(&mut m);
                         fs_va: 0x60_0000_0100, fs_registers: 24, fs_prefetch: 1,
                         semaphore_va: 0x20_0000_0850, payload: 0xd4a3_0001,
                     };
-                    std::assert_eq!(stream(&t), old_stream(&t), "{}x{}", w, h);
+                    // Since 2026-12-28 a target says whether it is
+                    // compressed (depth.rs); nothing else has changed.
+                    let mut new = stream(&t).to_vec();
+                    let said = header(crate::depth::SET_COLOR_COMPRESSION, 1, GR_SUBCHANNEL);
+                    let i = new.iter().position(|x| *x == said).expect("the word");
+                    std::assert_eq!(new.drain(i..i + 2).nth(1), Some(0));
+                    std::assert_eq!(new, old_stream(&t).to_vec(), "{}x{}", w, h);
                 }
             }
         }

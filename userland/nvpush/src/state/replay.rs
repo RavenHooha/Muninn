@@ -613,7 +613,7 @@ fn world(rng: &mut Rng) -> World {
             let z = rng.pick(&[depth::D16, depth::D24S8, depth::D32, depth::D32S8]);
             let zeta = Zeta { va: 0x48_0000_0000 + t * 0x100_0000, format: z.zt,
                               layout: BlockLinear::new(w, h, z.texel), texel: z.texel, height: h, layer: 0,
-                              layers: rng.pick(&[1, 1, 2, 6]) };
+                              layers: rng.pick(&[1, 1, 2, 6]), compressed: rng.chance(50) };
             targets.push((ClearTarget { va: 0x44_0000_0000 + t * 0x100_0000, pitch: colour.row_stride / 4,
                                         height: h }, w, h, format));
             zetas.push((depth::block_linear_memory(&colour), Some(zeta)));
@@ -639,8 +639,9 @@ fn world(rng: &mut Rng) -> World {
             let va = 0x4c_0000_0000 + t * 0x1000_0000 + i as u64 * 0x100_0000;
             if blocky {
                 let l = BlockLinear::new(w, h, texel);
-                Color::new(ClearTarget { va, pitch: l.row_stride / texel, height: h }, format,
-                           depth::block_linear_memory(&l))
+                Color { compressed: rng.chance(50),
+                        ..Color::new(ClearTarget { va, pitch: l.row_stride / texel, height: h }, format,
+                                     depth::block_linear_memory(&l)) }
             } else {
                 Color::new(ClearTarget { va, pitch: w * texel, height: h }, format, gpfifo::GR_LAYOUT_PITCH)
             }
@@ -994,7 +995,7 @@ fn programs() -> Vec<(&'static str, World, Vec<Op>)> {
     // LESS with writes, two overlapping triangles.
     let colour = BlockLinear::new(w, h, 4);
     let z = Zeta { va: 0x48_0000_0000, format: depth::ZT_ZF32, layout: BlockLinear::new(w, h, 4), texel: 4,
-                   height: h, layer: 0, layers: 1 };
+                   height: h, layer: 0, layers: 1, compressed: false };
     let mut v = Vec::new();
     v.push(Op::Clears(0, (0, 0, w, h), depth::Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: None, layer: 0, target: 0 }));
     v.push(Op::Viewport([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]));

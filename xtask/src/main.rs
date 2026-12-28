@@ -371,6 +371,7 @@ fn build_programs(root: &Path) {
         ("vksync.exe", "userland/vksync"),
         ("vklayer.exe", "userland/vklayer"),
         ("vkblend.exe", "userland/vkblend"),
+        ("vkpress.exe", "userland/vkpress"),
         ("nettest.exe", "userland/nettest"),
         ("httpstest.exe", "userland/httpstest"),
         ("regtest.exe", "userland/regtest"),

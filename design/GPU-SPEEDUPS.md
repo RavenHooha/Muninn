@@ -504,8 +504,10 @@ order.
   | S8_UINT | `S8` 0x02 |
   | linear (pitch) images | 0 (`PITCH`), as `new_linear` sets |
 
-  Compressible kinds (0x08–0x0E) need compression tag lines and a
-  compression backing store, which belong to RM. **Deferred.**
+  Compressible kinds (0x08–0x0E) were deferred here, as needing tag lines
+  and a backing store that belong to RM. RM's firmware has set both up by
+  the time the kernel runs; render targets use them since 2026-12-28
+  (COMPRESSION.md).
 
 - **Kind lives in the mapping, not the memory.** DXVK suballocates images
   out of large allocations. So an image whose kind is not the memory's
@@ -649,9 +651,9 @@ copy engine.
   `ERROR_OUT_OF_DEVICE_MEMORY`, and DXVK falls back to the sysmem heap.
 - **TLB thrash** while the page tables stay in sysmem. Measured; see
   2.2(c).
-- **Compression is left out.** That forgoes some render-target bandwidth
-  (often cited as tens of percent). It is a later project because RM owns
-  the comptag allocator.
+- **Compression was left out** of this plan, and forgoes some
+  render-target bandwidth (often cited as tens of percent). Done since for
+  render targets: COMPRESSION.md.
 
 ### 2.6 Build order and size
 

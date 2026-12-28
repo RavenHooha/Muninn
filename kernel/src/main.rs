@@ -37,6 +37,7 @@ pub mod bmof;
 pub mod boost;
 pub mod check;
 pub mod commands;
+pub mod compression;
 pub mod context;
 
 /// The latency sweep's endpoints, so other output can be stated against
@@ -3356,6 +3357,15 @@ fn the_page_table_entries_are_packed_right() {
                 nvmmu::kind_allowed(kind), allowed));
         }
     }
+    // Two megabytes into video memory, writable, cached, compressible
+    // colour: valid 1, address 0x200 at bit 8, the tag line's 1 at bit
+    // 36, kind 8 at bit 56 - and the tag line is not part of where it is.
+    want(&mut trouble, "a compressible video page", nvmmu::entry(0x20_0000, Aperture::Video,
+            true, false, false, 0x08),
+        0x0800_0010_0002_0001);
+    want(&mut trouble, "where a compressible page is", nvmmu::decode(nvmmu::entry(0x20_0000,
+            Aperture::Video, true, false, false, 0x08)).map_or(0, |d| d.0),
+        0x20_0000);
 
     // The second page of video memory, read-only and privileged, not
     // volatile: valid 1, privilege at bit 5 is 0x20, read-only at bit

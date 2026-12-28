@@ -108,11 +108,24 @@ pub const KIND_INVALID: u64 = 0x07;
 /// The uncompressed kinds a program may ask its pages be seen as
 /// (dev_mmu.h for TU102, which Ampere shares): Z16 0x01, S8 0x02, S8Z24
 /// 0x03, ZF32_X24S8 0x04, Z24S8 0x05, generic 0x06. A depth surface's
-/// pages carry its format's kind, as NVK binds them; the compressible
-/// kinds need compression tags this kernel does not allocate, and are
-/// refused.
+/// pages carry its format's kind, as NVK binds them. The compressible
+/// kinds are `kind_compressible`'s, and are allowed only where
+/// `gpu::vram_alias` has checked what they need.
 pub fn kind_allowed(kind: u64) -> bool {
     (0x01..=0x06).contains(&kind)
+}
+
+/// The compressible kinds (dev_mmu.h for TU102, which Ampere shares):
+/// GENERIC_MEMORY_COMPRESSIBLE 0x08 and its DISABLE_PLC form 0x09, then
+/// S8 0x0A, Z16 0x0B, S8Z24 0x0C, ZF32_X24S8 0x0D and Z24S8 0x0E, all
+/// _COMPRESSIBLE_DISABLE_PLC. 0x0F (SMSKED_MESSAGE) is not one of them.
+///
+/// Memory seen through one is compressed as the ROPs and the L2 write it,
+/// and which tiles are is kept by the card beside the memory, by physical
+/// address. It means nothing through any other kind: whoever reads the
+/// same pages as 0x01..=0x07, or through BAR1, may read compressed bytes.
+pub fn kind_compressible(kind: u64) -> bool {
+    (0x08..=0x0E).contains(&kind)
 }
 
 /// Field positions, straight from the reference.
@@ -124,6 +137,7 @@ mod pte {
     pub const READ_ONLY: u32 = 6;
     pub const ATOMIC_DISABLE: u32 = 7;
     pub const ADDRESS: u32 = 8; // 53:8 for system, 32:8 for video
+    pub const COMPTAGLINE: u32 = 36; // 55:36, video only
     pub const KIND: u32 = 56; // 63:56
 }
 
@@ -136,6 +150,12 @@ mod pte {
 /// `volatile` means the card must not cache it, which is what anything
 /// the processor also writes needs. `privileged` restricts it to the
 /// card's own privileged contexts.
+///
+/// A compressible kind on video memory gets 1 in COMPTAGLINE, which is
+/// what NVIDIA's driver writes when the card keeps the tags itself (raw
+/// mode: kern_gmmu.c, `kgmmuFieldSetKindCompTags_IMPL`, "HW handles
+/// compression tags", compTagLineMin = 1). nouveau leaves the field zero
+/// on GA100 and later, so the card is not expected to look at it.
 pub fn entry(
     address: u64,
     aperture: Aperture,
@@ -151,6 +171,7 @@ pub fn entry(
         | ((privileged as u64) << pte::PRIVILEGE)
         | ((!writable as u64) << pte::READ_ONLY)
         | (page << pte::ADDRESS)
+        | (((aperture == Aperture::Video && kind_compressible(kind)) as u64) << pte::COMPTAGLINE)
         | ((kind & 0xFF) << pte::KIND)
 }
 
@@ -174,8 +195,10 @@ pub fn decode(e: u64) -> Option<(u64, Aperture)> {
         2 => Aperture::SystemCoherent,
         _ => Aperture::SystemNonCoherent,
     };
-    // 53:8 is the widest the address field gets, in the system case.
-    let page = (e >> pte::ADDRESS) & ((1 << 46) - 1);
+    // 53:8 in the system case; 32:8 for video memory, where the bits
+    // above are a peer's number and the compression tag line.
+    let bits = if aperture == Aperture::Video { 25 } else { 46 };
+    let page = (e >> pte::ADDRESS) & ((1 << bits) - 1);
     Some((page << ADDRESS_SHIFT, aperture))
 }
 

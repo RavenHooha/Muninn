@@ -1,8 +1,9 @@
 //! The address-space map (`kernel/src/vad.rs`), the heap
 //! (`userland/kernel32/src/heap.rs`), the card's address allocator
-//! (`kernel/src/gpuvm.rs`, which places a program's card memory) and the
-//! card's page-table builder (`kernel/src/nvmmu.rs`), tested on this
-//! computer.
+//! (`kernel/src/gpuvm.rs`, which places a program's card memory), the
+//! card's page-table builder (`kernel/src/nvmmu.rs`) and the decision
+//! whether its memory may be compressed (`kernel/src/compression.rs`),
+//! tested on this computer.
 //!
 //! Both files are built as they are, the way `fatcheck` builds the FAT
 //! driver: the kernel and kernel32 are bare-metal images with no test
@@ -28,6 +29,10 @@ pub mod gpuvm;
 #[path = "../../../kernel/src/nvmmu.rs"]
 #[allow(dead_code)]
 pub mod nvmmu;
+
+#[path = "../../../kernel/src/compression.rs"]
+#[allow(dead_code)]
+pub mod compression;
 
 /// What the heap asks of the system, done with this computer's
 /// allocator: a reservation is a zeroed, 64 KiB-aligned block, committing
@@ -630,5 +635,96 @@ mod table_tests {
         }
         // A second write with nothing changed writes nothing.
         assert_eq!(card.write(&b, false), 0);
+    }
+}
+
+#[cfg(test)]
+mod compressed {
+    use super::compression::{learned, offered, possible, set, Config, Terms, BYTES};
+    use super::nvmmu::{decode, entry, kind_allowed, kind_compressible, Aperture};
+
+    /// The firmware's answer as the structure's offsets have it, every
+    /// field another value, so a wrong offset is another number.
+    fn answer() -> [u8; BYTES] {
+        let mut a = [0u8; BYTES];
+        a[2] = 1; // raw mode
+        a[8..16].copy_from_slice(&(3u64 << 20).to_le_bytes());
+        a[17] = 1; // bFbpaPresent
+        a[20..24].copy_from_slice(&0x4_0000u32.to_le_bytes());
+        a[24..28].copy_from_slice(&18u32.to_le_bytes());
+        a[28..30].copy_from_slice(&512u16.to_le_bytes());
+        a[32..36].copy_from_slice(&17u32.to_le_bytes());
+        a[36..40].copy_from_slice(&6u32.to_le_bytes());
+        a[40..44].copy_from_slice(&4u32.to_le_bytes());
+        a
+    }
+
+    #[test]
+    fn the_answer_is_read_where_the_structure_has_it() {
+        let c = Config::read(&answer()).unwrap();
+        assert_eq!(c, Config { one_to_one: false, one_to_four: false, raw_mode: true, no_backing: false,
+                               no_plc: false, l2_bytes: 3 << 20, page: 0x4_0000, page_shift: 18, ram_type: 17,
+                               slices: 24, plc_bug: false });
+        assert_eq!(Config::read(&answer()[..BYTES - 1]), None);
+        assert_eq!(c.terms(true), Ok(Terms { page: 0x4_0000, plc: true }));
+    }
+
+    #[test]
+    fn anything_not_as_it_must_be_is_no_compression() {
+        let with = |at: usize, v: u8| {
+            let mut a = answer();
+            a[at] = v;
+            Config::read(&a).unwrap()
+        };
+        assert!(with(2, 0).terms(true).is_err(), "no raw mode");
+        assert!(with(3, 1).terms(true).is_err(), "no backing store");
+        assert!(with(0, 0).terms(false).is_err(), "the region cannot be compressed");
+        assert!(with(24, 17).terms(true).is_err(), "size and shift disagree");
+        assert!(with(24, 200).terms(true).is_err(), "a shift past the word");
+        assert!(Config::read(&[0; BYTES]).unwrap().terms(true).is_err(), "an answer of zeros");
+        // These two only take post-L2 compression away.
+        assert_eq!(with(4, 1).terms(true), Ok(Terms { page: 0x4_0000, plc: false }));
+        assert_eq!(with(44, 1).terms(true), Ok(Terms { page: 0x4_0000, plc: false }));
+    }
+
+    #[test]
+    fn a_small_compression_page_is_a_big_page() {
+        let mut a = answer();
+        a[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        a[24] = 12;
+        assert_eq!(Config::read(&a).unwrap().terms(true), Ok(Terms { page: 0x1_0000, plc: true }));
+    }
+
+    /// Nothing is offered until the firmware has answered; the switch
+    /// takes the offer away and gives it back.
+    #[test]
+    fn the_switch() {
+        assert_eq!((possible(), offered()), (None, None));
+        let t = Terms { page: 0x4_0000, plc: true };
+        learned(t);
+        assert_eq!((possible(), offered()), (Some(t), Some(t)));
+        set(false);
+        assert_eq!((possible(), offered()), (Some(t), None));
+        set(true);
+        assert_eq!(offered(), Some(t));
+    }
+
+    /// The tag line is in a compressible video page's entry, in no other,
+    /// and never in the address read back.
+    #[test]
+    fn the_tag_line_is_only_where_it_belongs() {
+        let top = (1u64 << 37) - 0x1_0000;
+        for kind in 0..=0xffu64 {
+            assert!(!(kind_allowed(kind) && kind_compressible(kind)));
+            for (aperture, at) in [(Aperture::Video, 0x19_0000), (Aperture::Video, top),
+                                   (Aperture::SystemCoherent, 0x12_3456_0000)] {
+                let e = entry(at, aperture, true, false, false, kind);
+                assert!(decode(e) == Some((at, aperture)), "kind {kind:#x} at {at:#x}");
+                assert_eq!(e >> 56, kind);
+                if aperture == Aperture::Video {
+                    assert_eq!((e >> 36) & 0xf_ffff, kind_compressible(kind) as u64, "kind {kind:#x}");
+                }
+            }
+        }
     }
 }

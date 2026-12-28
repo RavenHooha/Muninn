@@ -495,7 +495,7 @@ fn zeta_of(image: &Image, level: u32, layer: u32) -> Option<Zeta> {
     Some(Zeta {
         va: image.gpu + image.layout.level_layer_offset(level, layer), format: z.zt,
         layout: zdepth::BlockLinear::of_level(&image.layout, level), texel: z.texel, height: h, layer: 0,
-        layers: 1,
+        layers: 1, compressed: image.squeezed,
     })
 }
 
@@ -550,7 +550,8 @@ fn color_of(a: &Attach, shadowed: bool, layers: u32) -> Option<(Color, u32, u32)
         _ => {
             let l = &image.layout;
             let memory = if l.dim == Dim::Three { memory | TARGET_3D } else { memory };
-            Color { third: layers, array_pitch: l.array_stride as u32, ..Color::new(surface, format, memory) }
+            Color { third: layers, array_pitch: l.array_stride as u32, compressed: image.squeezed,
+                    ..Color::new(surface, format, memory) }
         }
     };
     Some((color, w, h))
@@ -929,6 +930,7 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
             let mut targets = Targets::new(surface, format, memory, None);
             targets.colors[0].third = third;
             targets.colors[0].array_pitch = pitch;
+            targets.colors[0].compressed = image.squeezed;
             for layer in slices {
                 let c = zdepth::Clear { rgba: Some(rgba), layer, ..Default::default() };
                 clear_targets(b, &targets, (0, 0, w, h), &c);

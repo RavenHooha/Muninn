@@ -1207,6 +1207,12 @@ const CE_SET_SRC_PHYS_MODE: u32 = 0x260;
 const CE_LAUNCH_PHYSICAL_FILL: u32 = 2 | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10)
     | (1 << 12) | (1 << 13);
 
+/// LAUNCH_DMA's DISABLE_PLC (bit 26, clc7b5.h). RM sets it on every fill
+/// from Turing on (channel_utils.c, `channelPushMethod`), its scrub of
+/// freed memory among them; here it is set where memory may have been
+/// compressed.
+const CE_LAUNCH_DISABLE_PLC: u32 = 1 << 26;
+
 /// The copy engine's words that zero `bytes` of the card's memory at
 /// physical `at`: as rows of the largest power of two up to 1 MiB that
 /// divides the length, so any 4 KiB-multiple is one launch.
@@ -1226,7 +1232,8 @@ fn fill_words(at: u64, bytes: u64) -> Option<[u32; 21]> {
         gpfifo::header(0x400, 8, 4),
         (at >> 32) as u32, at as u32, (at >> 32) as u32, at as u32,
         pitch as u32, pitch as u32, (pitch / 4) as u32, lines as u32,
-        gpfifo::header(0x300, 1, 4), CE_LAUNCH_PHYSICAL_FILL,
+        gpfifo::header(0x300, 1, 4),
+        CE_LAUNCH_PHYSICAL_FILL | if crate::compression::possible().is_some() { CE_LAUNCH_DISABLE_PLC } else { 0 },
         0,
     ])
 }
@@ -2967,17 +2974,31 @@ pub fn vram_free(owner: u64, gpu: u64, courteous: bool) -> Result<(), Refusal> {
 /// allocation, 64 KiB-aligned - seen again at a new card address as
 /// `kind`: a depth image's view, as `alias` gives system memory. The
 /// new address.
+///
+/// A compressible kind only where programs are offered compression, for
+/// memory the program's processor cannot see - through BAR1 it would
+/// read compressed bytes - and with the start, the size and every piece
+/// of memory under it in whole compression pages, as RM aligns them.
 pub fn vram_alias(owner: u64, gpu: u64, bytes: u64, kind: u64) -> Result<u64, Refusal> {
     use crate::nvmmu::{BIG_PAGE, TWO_MEG};
-    if bytes == 0 || bytes > DEVICE_SPAN || gpu % BIG_PAGE != 0 || !crate::nvmmu::kind_allowed(kind) {
+    let step = match crate::compression::offered() {
+        Some(t) if crate::nvmmu::kind_compressible(kind) => t.page as u64,
+        _ if crate::nvmmu::kind_allowed(kind) => BIG_PAGE,
+        _ => return Err(Refusal::Range),
+    };
+    let compressed = crate::nvmmu::kind_compressible(kind);
+    if bytes == 0 || bytes > DEVICE_SPAN || gpu % step != 0 {
         return Err(Refusal::Range);
     }
-    let bytes = bytes.div_ceil(BIG_PAGE) * BIG_PAGE;
+    let bytes = bytes.div_ceil(step) * step;
     let end = gpu.checked_add(bytes).ok_or(Refusal::Range)?;
     let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     let i = ch.vram.iter().position(|m| gpu >= m.gpu && end <= m.gpu + m.bytes)
         .ok_or(Refusal::Range)?;
+    if compressed && ch.vram[i].cpu != 0 {
+        return Err(Refusal::Range);
+    }
     let offset = gpu - ch.vram[i].gpu;
     // The physical runs under [offset, offset + bytes).
     let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -2987,6 +3008,9 @@ pub fn vram_alias(owner: u64, gpu: u64, bytes: u64, kind: u64) -> Result<u64, Re
         if a < b {
             runs.push((e.phys + (a - lo), b - a));
         }
+    }
+    if compressed && runs.iter().any(|&(phys, len)| phys % step != 0 || len % step != 0) {
+        return Err(Refusal::Range);
     }
     let at = ch.device_room.reserve(bytes, TWO_MEG, "a VRAM alias").ok_or(Refusal::NoMemory)?;
     let mut va = at;
