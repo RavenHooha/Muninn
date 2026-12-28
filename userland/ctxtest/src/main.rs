@@ -27,6 +27,10 @@
 //! - a thread that registers itself as a collector's threads do - by
 //!   duplicating its own `GetCurrentThread()` and handing the duplicate
 //!   over - is the thread that handle suspends, not whoever uses it;
+//! - a thread ended by another with `TerminateThread`, wherever it stood:
+//!   spinning here or on another core, asleep for good, waiting for an
+//!   event, suspended, or never yet run - each gone within a moment, with
+//!   the exit code it was given;
 //! - and eight threads, some on other cores, stopped together and their
 //!   stacks scanned a thousand times over, none of them ever moving
 //!   between the suspend and the resume.
@@ -72,6 +76,8 @@ unsafe extern "system" {
     ) -> i32;
     fn ResumeThread(thread: Handle) -> u32;
     fn SuspendThread(thread: Handle) -> u32;
+    fn TerminateThread(thread: Handle, code: u32) -> i32;
+    fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
     fn GetThreadContext(thread: Handle, context: *mut u8) -> i32;
     fn SetThreadContext(thread: Handle, context: *const u8) -> i32;
     fn InitializeContext(buffer: *mut c_void, flags: u32, context: *mut *mut u8, length: *mut u32) -> i32;
@@ -673,7 +679,7 @@ fn spawn_on(core: u32, routine: extern "win64" fn(u64) -> u32, arg: u64) -> Hand
             fail(b"InitializeProcThreadAttributeList refused", 3);
         }
         NUMBER = [0, 0, core as u8, 0];
-        const IDEAL_PROCESSOR: usize = 0x0003_0003;
+        const IDEAL_PROCESSOR: usize = 0x0003_0005;
         if UpdateProcThreadAttribute(list, 0, IDEAL_PROCESSOR, (&raw mut NUMBER) as *mut c_void, 4,
                                      core::ptr::null_mut(), core::ptr::null_mut()) == 0 {
             fail(b"UpdateProcThreadAttribute refused", 4);
@@ -1747,6 +1753,100 @@ fn reads_and_writes_at_once() {
     number(b"    different writes seen: ", distinct);
 }
 
+// ---- TerminateThread ------------------------------------------------------------
+
+static STANDING: AtomicU64 = AtomicU64::new(0);
+static NEVER_SET: AtomicU64 = AtomicU64::new(0);
+
+/// What a thread does until it is terminated: 0 spins, 1 sleeps for good,
+/// 2 waits for an event nobody sets, 3 ends itself by a real handle to
+/// itself, 4 by the pseudo-handle, 5 returns 77.
+extern "win64" fn stands(how: u64) -> u32 {
+    STANDING.store(1, Ordering::Release);
+    unsafe {
+        match how {
+            0 => loop { core::hint::spin_loop() },
+            1 => Sleep(u32::MAX),
+            2 => { WaitForSingleObject(NEVER_SET.load(Ordering::Acquire) as Handle, u32::MAX); }
+            3 => {
+                let mut real = core::ptr::null_mut();
+                DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                                &mut real, 0, 0, 2);
+                TerminateThread(real, 1003);
+            }
+            4 => { TerminateThread(GetCurrentThread(), 1004); }
+            _ => return 77,
+        }
+    }
+    // Only a thread that outlived its end gets here.
+    FRESH_RAN.fetch_add(1, Ordering::AcqRel);
+    1
+}
+
+fn ended_with(h: Handle, code: u32, what: &[u8], number_of_it: u32) {
+    let mut got = 0u32;
+    if unsafe { WaitForSingleObject(h, 5000) } != WAIT_OBJECT_0 {
+        fail(what, number_of_it);
+    }
+    if unsafe { GetExitCodeThread(h, &mut got) } == 0 || got != code {
+        number(b"  expected ", code as u64);
+        number(b"  got      ", got as u64);
+        fail(what, number_of_it);
+    }
+    unsafe { CloseHandle(h) };
+}
+
+fn terminated() {
+    FRESH_RAN.store(0, Ordering::Release);
+    let event = unsafe { CreateEventA(core::ptr::null_mut(), 1, 0, core::ptr::null()) };
+    NEVER_SET.store(event as u64, Ordering::Release);
+    let end = |h: Handle, code: u32| {
+        if unsafe { TerminateThread(h, code) } == 0 {
+            number(b"  last error ", unsafe { GetLastError() } as u64);
+            fail(b"TerminateThread refused", 160);
+        }
+    };
+    let other = (this_core() + 1) % 4;
+    // Round and round, so that a slot not given back runs out.
+    for round in 0..20u32 {
+        for how in 0..5u64 {
+            STANDING.store(0, Ordering::Release);
+            let h = if round % 2 == 0 { spawn(stands, how, 0) } else { spawn_on(other, stands, how) };
+            wait_for(STANDING.as_ptr(), b"a thread to terminate never started", 161);
+            if how == 1 || how == 2 {
+                unsafe { Sleep(2) };
+            }
+            if how < 3 {
+                end(h, 1000 + how as u32);
+            }
+            ended_with(h, 1000 + how as u32, b"a terminated thread did not end with its code", 162);
+        }
+        // Suspended where it spins, and before its first instruction.
+        STANDING.store(0, Ordering::Release);
+        let h = spawn(stands, 0, 0);
+        wait_for(STANDING.as_ptr(), b"a thread to terminate never started", 163);
+        unsafe { SuspendThread(h) };
+        end(h, 1005);
+        ended_with(h, 1005, b"a suspended thread was not terminated", 164);
+        let h = spawn(marks, 0, CREATE_SUSPENDED);
+        end(h, 1006);
+        ended_with(h, 1006, b"a thread that never ran was not terminated", 165);
+    }
+    if FRESH_RAN.load(Ordering::Acquire) != 0 {
+        fail(b"a terminated thread went on running", 166);
+    }
+    // One that has finished keeps its own exit code.
+    let h = spawn(stands, 5, 0);
+    unsafe { WaitForSingleObject(h, 5000) };
+    end(h, 9);
+    ended_with(h, 77, b"terminating a finished thread changed its exit code", 167);
+    if unsafe { TerminateThread(core::ptr::null_mut(), 1) } != 0 || unsafe { GetLastError() } != 6 {
+        fail(b"terminating no thread was not refused as an invalid handle", 168);
+    }
+    unsafe { CloseHandle(event) };
+    say(b"  terminated: spinning, asleep, waiting, suspended, never run, and by themselves\n");
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn start() -> ! {
     say(b"ctxtest: another thread's registers, exactly\n");
@@ -1762,6 +1862,7 @@ pub extern "win64" fn start() -> ! {
     arguments_are_the_calls_own();
     a_blocked_calls_registers();
     reads_and_writes_at_once();
+    terminated();
     say(b"  every answer was right\n");
     unsafe { ExitProcess(0) }
 }

@@ -146,7 +146,7 @@ WANTED = [
     # resolves here by name (wanted_by_dxvk.rs). setupapi and version
     # are their own libraries now.
     "GetModuleHandleExA", "GetTickCount64", "GetThreadPriority",
-    "SetThreadPriority", "ResumeThread", "SuspendThread",
+    "SetThreadPriority", "ResumeThread", "SuspendThread", "TerminateThread",
     "GetThreadContext", "SetThreadContext", "SetProcessAffinityMask",
     "InitializeContext", "InitializeContext2", "CopyContext", "GetEnabledXStateFeatures",
     "RtlGetEnabledExtendedFeatures",

@@ -123,6 +123,11 @@ Vulkan driver (`image.rs`, `may_squeeze` and `squeeze`):
 
 ## On the laptop (2026-12-28, e62fac0)
 
+**Off by default since the evening of the same day.** HDRPTest's sky had
+black tiles, smears and coloured streaks in every run with compression on,
+and in none with it off. VKPRESS did not see it: it has no 3D image, no
+cube and nothing written by a compute shader. `gpu compress on` turns it on.
+
 - The firmware: raw mode yes, tags backed, a tag's page 64 KiB, and bug
   3046774 yes - so colour goes without post-L2 compression, kind 0x9.
 - VKPRESS.EXE: every texel right with compression on and with it off, and

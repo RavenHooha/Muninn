@@ -4068,3 +4068,20 @@ read had gone wrong can never be known. The drive was fenced for the
 whole of the boot between, both repositories and 889 packages with known
 hashes were intact. A thing that fails a check is evidence; it is kept
 now.
+
+## 2026-12-28: compression called right without looking at a picture
+
+HDRPTest ran compressed, 101 frames a second, and VKPRESS said every texel
+was right, so compression was reported as working and left on. The
+screenshots of that same run, on disk, had black tiles and smears across
+the sky. Sean saw them on the next boot. A frame rate says nothing about
+what is in the frame: the pictures are looked at every boot, before the
+numbers are reported.
+
+## 2026-12-28: a test and its subject wrong together
+
+kernel32 took attribute 0x30003 for a thread's ideal processor, and so did
+the two tests of it. It is 0x30005; 0x30003 is a set of cores, of which
+kernel32 then read the third byte as a core's number. The tests passed for
+as long as they were only run here. Running one on Windows found it in a
+second.

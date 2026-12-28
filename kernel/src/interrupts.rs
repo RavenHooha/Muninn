@@ -626,7 +626,8 @@ extern "C" fn nudge_entry(f: *mut Frame) {
     }
 }
 
-/// The way back to ring 3 from an interrupt that arrived from it.
+/// The way back to ring 3 from an interrupt that arrived from it, or out
+/// of the program for a thread told to end meanwhile.
 ///
 /// A thread suspended while it ran parks here, the same as one suspended
 /// in a system call parks on that call's way out. And a program told to
@@ -636,7 +637,7 @@ extern "C" fn nudge_entry(f: *mut Frame) {
 /// frame is simply abandoned.
 fn back_to_user() {
     crate::thread::park_while_suspended();
-    if crate::process::ending() {
+    if crate::thread::leaving() {
         unsafe { crate::syscall::end_here() }
     }
 }

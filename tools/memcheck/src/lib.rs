@@ -695,18 +695,18 @@ mod compressed {
         assert_eq!(Config::read(&a).unwrap().terms(true), Ok(Terms { page: 0x1_0000, plc: true }));
     }
 
-    /// Nothing is offered until the firmware has answered; the switch
-    /// takes the offer away and gives it back.
+    /// Nothing is offered until the firmware has answered, nor then until
+    /// it is asked for; the switch gives the offer and takes it away.
     #[test]
     fn the_switch() {
         assert_eq!((possible(), offered()), (None, None));
         let t = Terms { page: 0x4_0000, plc: true };
         learned(t);
+        assert_eq!((possible(), offered()), (Some(t), None));
+        set(true);
         assert_eq!((possible(), offered()), (Some(t), Some(t)));
         set(false);
         assert_eq!((possible(), offered()), (Some(t), None));
-        set(true);
-        assert_eq!(offered(), Some(t));
     }
 
     /// The tag line is in a compressible video page's entry, in no other,

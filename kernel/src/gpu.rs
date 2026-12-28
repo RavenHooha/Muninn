@@ -2539,7 +2539,7 @@ pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
         }
         // A program that has been ended does not need its answer, and
         // the end of its process waits for this thread to come back.
-        if crate::process::ending() {
+        if crate::thread::leaving() {
             return Err(Refusal::Timeout);
         }
         if crate::time::us_since(began) > timeout_ms * 1000 {
@@ -3228,7 +3228,7 @@ pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refu
                 return Ok(j);
             }
         }
-        if crate::time::us_since(began) > timeout_ms * 1000 || crate::process::ending() {
+        if crate::time::us_since(began) > timeout_ms * 1000 || crate::thread::leaving() {
             return Err(Refusal::Timeout);
         }
         crate::thread::yield_now();
@@ -3401,7 +3401,7 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
             }
             Settled::NotYet => {}
         }
-        if crate::process::ending() || crate::time::us_since(t0) > 1_000_000 {
+        if crate::thread::leaving() || crate::time::us_since(t0) > 1_000_000 {
             // A frame that has not finished in a second is not waited
             // for again: dropped, so one bad fence costs one present,
             // not every present after it.
@@ -3630,7 +3630,7 @@ pub fn status(owner: u64, listen_ms: u64) -> Result<Status, Refusal> {
             let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
             let lost = notice_loss(ch);
             if lost.is_some() || crate::time::us_since(began) >= listen_ms * 1000
-                || crate::process::ending()
+                || crate::thread::leaving()
             {
                 let words = ch.witness.at.as_ptr::<u32>();
                 let mut written = 0;

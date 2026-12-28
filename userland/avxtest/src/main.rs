@@ -1044,7 +1044,7 @@ fn spawn_on(core: u32, routine: usize, arg: u64) -> Handle {
             fail(b"InitializeProcThreadAttributeList refused", 3);
         }
         NUMBER = [0, 0, core as u8, 0];
-        const IDEAL_PROCESSOR: usize = 0x0003_0003;
+        const IDEAL_PROCESSOR: usize = 0x0003_0005;
         if UpdateProcThreadAttribute(list, 0, IDEAL_PROCESSOR, (&raw mut NUMBER) as *mut c_void, 4,
                                      core::ptr::null_mut(), core::ptr::null_mut()) == 0 {
             fail(b"UpdateProcThreadAttribute refused", 4);

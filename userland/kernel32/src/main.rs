@@ -94,6 +94,7 @@ const SYS_SEEK: u64 = 9;
 const SYS_YIELD: u64 = 2;
 const SYS_SPAWN: u64 = 10;
 const SYS_SUSPEND: u64 = 61;
+const SYS_TERMINATE: u64 = 93;
 const SYS_JOINED: u64 = 11;
 const SYS_LEAVE: u64 = 12;
 const SYS_RUN: u64 = 13;
@@ -2089,6 +2090,26 @@ pub unsafe extern "win64" fn ExitThread(code: u32) -> ! {
     }
 }
 
+/// `TerminateThread`. The thread ends where it stands: no library hears of
+/// it, nothing it held is let go - a lock of this library's included, as
+/// one of Windows' own heap is there - and this does not wait for it. An
+/// exit code of its own, if it had finished already, stays.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TerminateThread(thread: Handle, code: u32) -> i32 {
+    if thread as isize == -2 {
+        unsafe { call(SYS_LEAVE, code as u64, 0, 0) };
+    }
+    let told = match thread_of(thread) {
+        Some(which) => unsafe { call(SYS_TERMINATE, which as u64, code as u64, 0) },
+        None => REFUSED,
+    };
+    if told == REFUSED {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    1
+}
+
 // ---- starting another program ----------------------------------------
 
 /// What `CreateProcess` fills in about what it started.
@@ -2477,14 +2498,19 @@ pub extern "win64" fn CreateRemoteThread(
     CreateRemoteThreadEx(handle, security, stack, start, param, flags, core::ptr::null_mut(), id)
 }
 
+/// `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY`: a GROUP_AFFINITY - the cores
+/// the thread may run on (64 bits), then their group (16). One core is
+/// where it is started; more than one is no choice made here.
+const ATTRIBUTE_GROUP_AFFINITY: usize = 0x0003_0003;
+
 /// `PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR`: a PROCESSOR_NUMBER - group
 /// (16 bits), number (8), reserved (8) - naming the core the thread
 /// would best run on. Honoured by starting it there: a thread lives on
 /// the core it starts on.
-const ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0003;
+const ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0005;
 
-/// The same, with an attribute list. The one attribute that means
-/// anything for a thread here is the ideal processor; others are
+/// The same, with an attribute list. The attributes that mean anything
+/// for a thread here are the two that say where it runs; others are
 /// accepted and have no effect, as they had none before this read them.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateRemoteThreadEx(
@@ -2508,6 +2534,13 @@ pub extern "win64" fn CreateRemoteThreadEx(
                     let group = (value as *const u16).read_unaligned();
                     if group == 0 {
                         core = Some(value.add(2).read());
+                    }
+                }
+                if attribute == ATTRIBUTE_GROUP_AFFINITY && size >= 16 && !value.is_null() {
+                    let mask = (value as *const u64).read_unaligned();
+                    let group = (value.add(8) as *const u16).read_unaligned();
+                    if group == 0 && mask.count_ones() == 1 {
+                        core = Some(mask.trailing_zeros() as u8);
                     }
                 }
             }

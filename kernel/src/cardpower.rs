@@ -8,9 +8,15 @@
 //! filled at 14 GB/s, was ten degrees cooler in five seconds, and was at
 //! full speed again after D1 with nothing on the panel to show for it.
 //!
-//! So: D5 once nothing has been asked of the card for five seconds, D1 as
+//! But D5 is where the card's memory slows as well, and with it there the
+//! wallpaper had long lines across its top; at D4 it fills at 37 GB/s and
+//! is four degrees warmer than at D5. The display says when it runs out of
+//! pixels (`ran_dry`), which is how the next boot tells whether that is
+//! what the lines were.
+//!
+//! So: D4 once nothing has been asked of the card for five seconds, D1 as
 //! soon as a program asks. The desktop counts too when it draws frame upon
-//! frame - at D5 a whole screen takes it 10 ms and the panel wants one
+//! frame - at D4 a whole screen takes it 4 ms and the panel wants one
 //! every 6 - but not for the frame a second it draws by itself.
 //!
 //! Refused by firmware 535.113.01 as not supported, and so not here:
@@ -58,7 +64,7 @@ impl Burst {
 }
 
 #[cfg(target_os = "none")]
-pub use driving::{asked, command, desktop_drew, leave, start};
+pub use driving::{asked, command, desktop_drew, leave, ran_dry, slow, start};
 
 #[cfg(target_os = "none")]
 mod driving {
@@ -70,6 +76,7 @@ mod driving {
     /// open kernel modules 535.183.01, MIT): one word, 0 for D1 to 4 for D5.
     const SET_CEILING: u32 = 0x2080_2092;
     const FREE: u32 = 1;
+    const RESTING: u32 = 4;
     const SLOWEST: u32 = 5;
 
     /// Whether this looks after itself. Off once a ceiling is set by hand,
@@ -81,6 +88,27 @@ mod driving {
     static WANTED: AtomicBool = AtomicBool::new(false);
     static ASKED: AtomicU64 = AtomicU64::new(0);
     static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+    /// What the ceiling is, and when it was last changed.
+    static CEILING: AtomicU64 = AtomicU64::new(FREE as u64);
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    static DRY: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the card is held slow, by itself or by hand.
+    pub fn slow() -> bool {
+        CEILING.load(Relaxed) != FREE as u64
+    }
+
+    /// The display ran out of pixels: `during` says what the desktop was
+    /// at. A line each time, up to a hundred; the count goes on.
+    pub fn ran_dry(during: &str) {
+        if DRY.fetch_add(1, Relaxed) < 100 {
+            let changed = CHANGED.load(Relaxed);
+            crate::log_println!("  display: ran out of pixels {}, the card at D{} since {} ms",
+                during, CEILING.load(Relaxed),
+                if changed == 0 { 0 } else { crate::time::ms_since(changed) });
+        }
+    }
 
     fn here() -> crate::thread::Wait {
         crate::thread::Wait::Address(&raw const WANTED as u64)
@@ -112,6 +140,10 @@ mod driving {
         let began = crate::time::cycles();
         let status = crate::commands::with_firmware_within(2000, |fw|
             fw.control(OUR_SUBDEVICE, SET_CEILING, &(d - 1).to_le_bytes()).0);
+        if status == Some(0) {
+            CEILING.store(d as u64, Relaxed);
+            CHANGED.store(crate::time::cycles(), Relaxed);
+        }
         (status, crate::time::us_since(began))
     }
 
@@ -158,7 +190,7 @@ mod driving {
                 WANTED.store(true, SeqCst);
                 continue;
             }
-            let (status, us) = ceiling(SLOWEST);
+            let (status, us) = ceiling(RESTING);
             crate::log_println!("  card: nothing to do, slowed down, {} in {} us", said(status), us);
             if status != Some(0) {
                 // A card that does not know the word is left as it was.
@@ -185,7 +217,8 @@ mod driving {
             Ok((first, best)) => alloc::format!("fills its memory at {} MB/s at first, {} at best", first, best),
             Err(why) => alloc::format!("fill not timed, {}", why),
         };
-        alloc::format!("{}; {}", speed, crate::gpu::heat())
+        alloc::format!("{}; {}; the display ran out of pixels {} times", speed, crate::gpu::heat(),
+            DRY.load(Relaxed))
     }
 
     /// `gpu power [auto | ceiling <1-5> | watch <seconds>]`.

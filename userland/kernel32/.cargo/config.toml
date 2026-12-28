@@ -401,6 +401,7 @@ rustflags = [
     "-C", "link-arg=--undefined=SetThreadPriority",
     "-C", "link-arg=--undefined=ResumeThread",
     "-C", "link-arg=--undefined=SuspendThread",
+    "-C", "link-arg=--undefined=TerminateThread",
     "-C", "link-arg=--undefined=GetThreadContext",
     "-C", "link-arg=--undefined=SetThreadContext",
     "-C", "link-arg=--undefined=InitializeContext",

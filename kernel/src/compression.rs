@@ -138,8 +138,10 @@ pub struct Terms {
 /// size, bit 0 for PLC. Zero otherwise.
 static TERMS: AtomicU32 = AtomicU32::new(0);
 /// `gpu compress on | off`: whether programs are offered it. A program
-/// asks once, when it makes its device.
-static ON: AtomicBool = AtomicBool::new(true);
+/// asks once, when it makes its device. Off until asked for: Unity's
+/// HDRPTest had black tiles and smears in its sky with it on, in every
+/// run, and none with it off (2026-12-28).
+static ON: AtomicBool = AtomicBool::new(false);
 
 pub fn learned(t: Terms) {
     TERMS.store(t.page | t.plc as u32, Ordering::Release);

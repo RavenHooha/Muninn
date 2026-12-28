@@ -223,6 +223,9 @@ pub struct Thread {
     /// `GetThreadContext` works on a thread nobody suspended, and must
     /// not change what the next `SuspendThread` returns.
     pub inspecting: Count,
+    /// Whether another thread has told this one to end, and with what
+    /// exit code - `TerminateThread`. See `Told`.
+    told: Told,
     /// Which process this thread belongs to, for the question "is this
     /// thread the caller's?" - kept after the thread finishes (unlike
     /// `process`, which is cleared when it leaves), so that a finished
@@ -351,6 +354,7 @@ impl Thread {
             last_until: core::sync::atomic::AtomicU64::new(0),
             suspended: Count::new(),
             inspecting: Count::new(),
+            told: Told::new(),
             owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             ctx_busy: core::sync::atomic::AtomicBool::new(false),
             user_frame: core::sync::atomic::AtomicU64::new(0),
@@ -394,6 +398,7 @@ impl Thread {
             last_until: core::sync::atomic::AtomicU64::new(0),
             suspended: Count::new(),
             inspecting: Count::new(),
+            told: Told::new(),
             owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             ctx_busy: core::sync::atomic::AtomicBool::new(false),
             user_frame: core::sync::atomic::AtomicU64::new(0),
@@ -461,6 +466,7 @@ impl Thread {
         // now, late - is refused rather than counted against this one.
         self.suspended.reset(generation, suspended);
         self.inspecting.reset(generation, 0);
+        self.told.reset(generation);
         self.owner.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.ctx_busy.store(false, Ordering::Relaxed);
         self.user_frame.store(0, Ordering::Relaxed);
@@ -1029,6 +1035,90 @@ impl Count {
     }
 }
 
+/// Whether a thread has been told to end, the exit code it was told, and
+/// the generation of the thread that was told - in one word, for the
+/// reason given at `Count`: told late, by handle, this must not land on
+/// the next thread to have the slot.
+///
+/// The code above, twenty-four bits of generation in the middle, and one
+/// bit for told.
+struct Told(core::sync::atomic::AtomicU64);
+
+impl Told {
+    const fn new() -> Told {
+        Told(core::sync::atomic::AtomicU64::new(0))
+    }
+
+    fn reset(&self, generation: u32) {
+        self.0.store((generation as u64 & 0xFF_FFFF) << 8, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tells the thread of `generation`, once: the first code stands.
+    /// False if the slot holds a different thread now.
+    fn tell(&self, generation: u8, code: u32) -> bool {
+        use core::sync::atomic::Ordering::SeqCst;
+        let mut word = self.0.load(SeqCst);
+        loop {
+            if (word >> 8) as u8 != generation {
+                return false;
+            }
+            if word & 1 != 0 {
+                return true;
+            }
+            let new = (code as u64) << 32 | word | 1;
+            match self.0.compare_exchange(word, new, SeqCst, SeqCst) {
+                Ok(_) => return true,
+                Err(seen) => word = seen,
+            }
+        }
+    }
+
+    fn code(&self) -> Option<u32> {
+        let word = self.0.load(core::sync::atomic::Ordering::SeqCst);
+        (word & 1 != 0).then_some((word >> 32) as u32)
+    }
+}
+
+/// Tells another thread to end with `code` - `TerminateThread`. False for
+/// a handle that names no thread now.
+///
+/// It ends itself, on its next way back to ring 3 (`told_to_end`), which
+/// is the one point where it holds nothing of the kernel's; ending it
+/// anywhere deeper would leave behind whatever lock it had. So this wakes
+/// it if it sleeps and fetches it in if it runs, the way a process's end
+/// reaches its threads (`Process::end`), and does not wait: Windows' own
+/// call returns before the thread is gone too.
+pub fn terminate(handle: Handle, code: u32) -> bool {
+    use core::sync::atomic::Ordering;
+    let told = with_thread(handle, |th| {
+        let told = th.told.tell(handle.generation, code);
+        if told {
+            // Whatever it waits for, or is suspended for, it is no longer.
+            th.waiting.store(0, Ordering::Release);
+            th.asleep.store(false, Ordering::Release);
+        }
+        told
+    })
+    .unwrap_or(false);
+    if told {
+        crate::idle::kick(handle.core as usize);
+        nudge(handle);
+    }
+    told
+}
+
+/// The exit code the current thread has been told to end with, if it has.
+pub fn told_to_end() -> Option<u32> {
+    me().and_then(|me| unsafe { (*me).told.code() })
+}
+
+/// Whether the current thread is on its way out, with its process or
+/// alone: what a long wait on a program's behalf asks so as not to finish
+/// waiting for somebody who will never hear the answer.
+pub fn leaving() -> bool {
+    crate::process::ending() || told_to_end().is_some()
+}
+
 /// The most a thread can be suspended, which is Windows' own limit; a
 /// suspend past it is refused rather than wrapped.
 pub const MOST_SUSPENDED: u32 = 127;
@@ -1075,14 +1165,15 @@ pub fn suspend(handle: Handle, more: bool) -> Option<Suspended> {
     .flatten()
 }
 
-/// Whether a thread must stay where it is: suspended (unless its process
-/// is ending, which takes suspended threads with it, as on Windows), or
+/// Whether a thread must stay where it is: suspended (unless it or its
+/// process has been told to end, which takes a suspended thread too, as on
+/// Windows), or
 /// somebody is reading or writing its registers - which holds even an
 /// ending thread, because that somebody may be writing its frame at this
 /// moment. Read with the strongest ordering: one half of the handshake
 /// in `leave_frame`.
 fn held(th: &Thread) -> bool {
-    th.inspecting.get() > 0 || (th.suspended.get() > 0 && !crate::process::ending())
+    th.inspecting.get() > 0 || (th.suspended.get() > 0 && !crate::process::ending() && th.told.code().is_none())
 }
 
 /// Cancels a parked thread's sleep so it sees at once that it may go.

@@ -347,6 +347,11 @@ pub const TOO_SUSPENDED: u64 = u64::MAX - 1;
 /// Numbered far from the rest so a call added on another branch does
 /// not land on it.
 pub const SYS_CONTEXT: u64 = 92;
+/// `terminate(thread, code)` - tell a thread of the caller's process to
+/// end with this exit code, the caller itself included. 0 when told,
+/// whether or not it has ended yet; REFUSED for a handle that names none of
+/// the caller's threads.
+pub const SYS_TERMINATE: u64 = 93;
 pub const BAD_CONTEXT: u64 = u64::MAX - 1;
 pub const THREAD_GONE: u64 = u64::MAX - 2;
 pub const BAD_VALUES: u64 = u64::MAX - 3;
@@ -630,7 +635,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_WALLCLOCK => "wallclock", SYS_ADDRESS => "address",
-        SYS_SUSPEND => "suspend", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
+        SYS_SUSPEND => "suspend", SYS_TERMINATE => "terminate", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl",
         _ => "an unknown call",
@@ -726,12 +731,14 @@ extern "C" fn dispatch(r: *mut Regs) {
             (*frame).rax = call.rax;
         }
     }
-    if crate::process::ending() {
+    if crate::thread::leaving() {
         unsafe { end_here() }
     }
 }
 
-/// Leaves ring 3 for good from this thread, because its process is over.
+/// Leaves ring 3 for good from this thread, because its process is over,
+/// or because another thread told this one to end (`thread::terminate`) -
+/// which is `SYS_LEAVE` with somebody else's exit code.
 ///
 /// What `exit` does after recording the status, for a thread that did
 /// not call it. Callable from a system call or from an interrupt that
@@ -742,6 +749,10 @@ extern "C" fn dispatch(r: *mut Regs) {
 /// The current thread must be running a program, and be in the kernel
 /// on the way back to it.
 pub unsafe fn end_here() -> ! {
+    if let Some(code) = crate::thread::told_to_end().filter(|_| !crate::process::ending()) {
+        crate::thread::set_status(crate::thread::current_handle(), code as u64);
+        crate::thread::finish_thread();
+    }
     // As `exit` does: the kernel's block back in KERNEL_GS_BASE, since
     // the way out below does not pass the stub's `swapgs`.
     unsafe {
@@ -1018,6 +1029,7 @@ fn serve(r: &mut Regs) {
                 .map_or(REFUSED, |h| h.as_u64())
         },
         SYS_SUSPEND => suspend_call(r.rdi, r.rsi != 0),
+        SYS_TERMINATE => terminate_call(r.rdi, r.rsi as u32),
         SYS_CONTEXT => context_call(r.rdi, r.rsi != 0, r.rdx),
         SYS_FILEINFO => file_info(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_JOINED => {
@@ -1293,7 +1305,11 @@ fn serve(r: &mut Regs) {
                 // Nothing wakes a deadline but the clock, so there is
                 // no race to close - arming and sleeping are one act.
                 crate::thread::arm(crate::thread::Wait::Until(until));
-                crate::thread::sleep();
+                // Except being told to end, which wakes a sleeper once: told
+                // before the arm, that wake has been and gone.
+                if !crate::thread::leaving() {
+                    crate::thread::sleep();
+                }
                 crate::thread::disarm();
                 0
             }
@@ -1817,9 +1833,10 @@ fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
             crate::pipe::Read::Empty => {
                 crate::thread::sleep();
                 rounds += 1;
-                // Nobody left to read for: the process is ending, and
-                // its end is the end of the stream as far as it knows.
-                if crate::process::ending() {
+                // Nobody left to read for: the process or the thread is
+                // ending, and its end is the end of the stream as far as
+                // it knows.
+                if crate::thread::leaving() {
                     crate::thread::disarm();
                     return 0;
                 }
@@ -1897,7 +1914,7 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
             crate::pipe::Write::Full => {
                 crate::thread::sleep();
                 rounds += 1;
-                if crate::process::ending() {
+                if crate::thread::leaving() {
                     crate::thread::disarm();
                     break;
                 }
@@ -2357,6 +2374,20 @@ fn suspend_call(which: u64, more: bool) -> u64 {
             was as u64
         }
     }
+}
+
+/// `SYS_TERMINATE`. Same ownership rule as `suspend`. A thread that has
+/// finished has nothing to be told, and its exit code stays its own.
+fn terminate_call(which: u64, code: u32) -> u64 {
+    let thread = crate::thread::Handle::from_u64(which);
+    let mine = crate::process::current_ptr();
+    if mine.is_null() || crate::thread::owner_of(thread) != mine {
+        return REFUSED;
+    }
+    if !crate::thread::finished(thread) {
+        crate::thread::terminate(thread, code);
+    }
+    0
 }
 
 /// `SYS_CONTEXT`. Same ownership rule as `suspend`, for the same reason

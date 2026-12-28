@@ -678,6 +678,38 @@ pub mod regs {
         }
     }
 
+    /// Whether a head ran out of pixels to send: `NV_PDISP_RG_UNDERFLOW(i)`,
+    /// 0x616308 + i * 2048, from NVIDIA's gk104-disable-underflow-reporting
+    /// (open-gpu-doc). Bit 0 has it watch; bit 4 says it happened since it
+    /// was last cleared, by writing a one there. Published for Kepler; that
+    /// it is the same here is what the laptop's log has to show.
+    pub mod underflow {
+        const AT: u64 = 0x61_6308;
+        const WATCH: u32 = 1;
+        const HAPPENED: u32 = 1 << 4;
+
+        /// Starts it watching. The register before and after.
+        pub fn watch(card: &crate::nvidia::Card, head: u64) -> (u32, u32) {
+            let at = AT + head * 2048;
+            let was = card.read(at);
+            if crate::nvidia::answered(was) {
+                card.write(at, was | WATCH | HAPPENED);
+            }
+            (was, card.read(at))
+        }
+
+        /// Whether it happened since last asked.
+        pub fn happened(card: &crate::nvidia::Card, head: u64) -> bool {
+            let at = AT + head * 2048;
+            let now = card.read(at);
+            let yes = crate::nvidia::answered(now) && now & HAPPENED != 0;
+            if yes {
+                card.write(at, now);
+            }
+            yes
+        }
+    }
+
     /// BAR0's mirror of the card's PCI configuration space.
     ///
     /// `NV_PCFG` is based at `0x88000` and `NV_XVE_CYA_2` sits at

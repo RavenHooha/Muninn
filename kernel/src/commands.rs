@@ -12131,6 +12131,13 @@ impl Rig {
         }
     }
 
+    /// Says so if the display has run out of pixels since last asked.
+    fn ran_dry(&self, during: &str) {
+        if self.head.is_some_and(|h| crate::gsp::regs::underflow::happened(&self.card, h)) {
+            crate::cardpower::ran_dry(during);
+        }
+    }
+
     /// Copies the finished back buffer to the glass.
     fn present_frame(&mut self, payload: u32) -> bool {
         for &at in &self.present_payloads {
@@ -12585,8 +12592,15 @@ fn the_resident_desktop(rig: &mut Rig) {
     // shows here as a large share, which the log could not say before.
     let (mut st_polls, mut st_unreached) = (0u64, 0u64);
     let mut beat_phase = false;
+    let mut beats = 0i32;
+    if let Some(h) = rig.head {
+        let (was, now) = crate::gsp::regs::underflow::watch(&rig.card, h);
+        crate::log_println!("  display: head {} watches for running out of pixels, {:#x} -> {:#x}",
+                            h, was, now);
+    }
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
+        rig.ran_dry("between frames");
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The
         // console shell stopped reading the hardware the moment
@@ -12790,6 +12804,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         was_left = left;
 
         let pulse = crate::time::ms_since(beat) > 900;
+        let slow = crate::cardpower::slow();
         if gen == last_gen && pgen == last_pgen && sgen == last_sgen
             && !moved && !dragged && !pulse
         {
@@ -12810,7 +12825,8 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         if pulse {
             beat = crate::time::cycles();
-            beat_phase = !beat_phase;
+            beats = beats.wrapping_add(1) & 0xFFFF;
+            beat_phase ^= !slow || beats % 2 == 0;
         }
         last_gen = gen;
         last_pgen = pgen;
@@ -12992,10 +13008,21 @@ fn the_resident_desktop(rig: &mut Rig) {
         // Where this frame differs from the one in the back buffer. The
         // heartbeat's frame, once a second, is the whole screen: whatever
         // this misjudged, or something else wrote over the glass, lasts a
-        // second at most.
+        // second at most. Of a card resting it asks less: the blinking
+        // square one second, a sixteenth of the screen the next, all of it
+        // in half a minute.
         let mut damage = crate::redraw::damage(
             drawn.as_ref(), &look, &copied[..shown], &screen);
-        if pulse {
+        if pulse && slow {
+            let h = rig.sc_h as i32;
+            damage = damage.with(&if beats % 2 == 0 {
+                crate::redraw::Rect::new(14, h - 42, 28, 28)
+            } else {
+                let top = |band: i32| h * band / 16;
+                let band = beats / 2 % 16;
+                crate::redraw::Rect::new(0, top(band), rig.sc_w as i32, top(band + 1) - top(band))
+            });
+        } else if pulse {
             damage = screen;
         }
         if damage.is_empty() {
@@ -13206,10 +13233,12 @@ fn the_resident_desktop(rig: &mut Rig) {
         let t_vblank = crate::time::cycles();
         rig.wait_vblank_sleeping();
         step(9);
+        rig.ran_dry("while a frame was drawn");
         if !rig.present_rect(&damage, payload) {
             desktop_frame_failed(rig, frame, "presented");
             return;
         }
+        rig.ran_dry("while a frame was copied to the glass");
         DESKTOP_FRAMES.fetch_add(1, Ordering::Release);
         crate::cardpower::desktop_drew(&mut burst);
         let compose = crate::time::us_since(t_compose).saturating_sub(crate::time::us_since(t_vblank));

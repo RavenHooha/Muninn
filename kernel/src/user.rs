@@ -2902,7 +2902,12 @@ extern "C" fn user_thread_start() -> ! {
         });
         crate::thread::came_from_user(frame);
         crate::thread::park_while_suspended();
-        if !crate::process::ending() {
+        // A thread terminated before its first instruction runs none, and
+        // still has the exit code it was given.
+        if let Some(code) = crate::thread::told_to_end() {
+            crate::thread::set_status(crate::thread::current_handle(), code as u64);
+        }
+        if !crate::thread::leaving() {
             // Interrupts off until the descent, for the reason given in
             // `run_prepared`: this thread starts with them on.
             x86_64::instructions::interrupts::disable();
@@ -3723,9 +3728,9 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
     };
     loop {
         let Some(c) = crate::input::key() else {
-            // A program that has been ended is not waiting for a line
-            // any more; what it had is all it gets.
-            if crate::process::ending() {
+            // A program or a thread that has been ended is not waiting
+            // for a line any more; what it had is all it gets.
+            if crate::thread::leaving() {
                 return done(&line[..written as usize]);
             }
             // Nothing yet. Hand the core over; whatever delivers a key
