@@ -698,9 +698,10 @@ pub unsafe extern "system" fn vkGetFenceStatus(_d: vk::Device, f: vk::Fence) -> 
 // ---- semaphores ---------------------------------------------------------
 
 /// A semaphore. A binary one orders work between queues and the
-/// swapchain; there is one queue, which runs in order, and acquire and
-/// present wait in the kernel, so a binary semaphore has nothing to
-/// carry yet.
+/// swapchain; there is one queue, which runs in order, acquire hands out
+/// only an image nothing reads or will show, and a present is shown once
+/// the fence of the work before it passes - so a binary semaphore has
+/// nothing to carry yet.
 ///
 /// A timeline semaphore is a counter, and on one in-order queue a
 /// submission's signal is the fence number the kernel gave it: the

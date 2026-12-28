@@ -203,12 +203,18 @@ fn cos(x: f32) -> f32 {
 
 const WIDTH: i32 = 640;
 const HEIGHT: i32 = 480;
-const VERTICES_AT: u64 = 0xc00;
-const ZERO_AT: u64 = 0xd00;
-const SEMAPHORE_AT: u64 = 0xe00;
-const CLEAR_SEMAPHORE_AT: u64 = 0xe40;
-/// Each image's stream in the work page, before the vertices.
+/// Each image's own vertices, `VERTEX_STRIDE` apart: a present returns
+/// before the card has drawn its frame, so the next frame's triangle
+/// must not be written over the one still being drawn.
+const VERTICES_AT: u64 = 0x1200;
+const VERTEX_STRIDE: u64 = 0x40;
+const ZERO_AT: u64 = 0x1300;
+const SEMAPHORE_AT: u64 = 0x1400;
+const CLEAR_SEMAPHORE_AT: u64 = 0x1440;
+/// Each image's stream in the work pages, before the vertices.
 const STREAM_BYTES: u64 = 0x600;
+/// The most images a swapchain has.
+const IMAGES_MOST: u64 = 3;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_CHAR: u32 = 0x0102;
@@ -299,7 +305,7 @@ pub extern "win64" fn start() -> ! {
     number(pitch as u64);
     say(b"\n");
 
-    let work = memory(4096);
+    let work = memory(8192);
     let code = memory(4096);
     let copy = |at: u64, bytes: &[u8]| {
         for (i, b) in bytes.iter().enumerate() {
@@ -318,7 +324,7 @@ pub extern "win64" fn start() -> ! {
     let one = 1.0f32.to_bits();
     let slate = [0.08f32.to_bits(), 0.10f32.to_bits(), 0.14f32.to_bits(), one];
     let mut words = 0usize;
-    for j in 0..images.min(2) as u64 {
+    for j in 0..images.min(IMAGES_MOST as u32) as u64 {
         let target = ClearTarget { va: image0 + j * image_stride, pitch, height: h };
         let clear = nvpush::gpfifo::gr_clear(ids[0], &target, (0, 0, w, h), slate,
                                              work.1 + CLEAR_SEMAPHORE_AT, 0x5c1e_0001);
@@ -328,7 +334,7 @@ pub extern "win64" fn start() -> ! {
             width: w,
             height: h,
             zero_va: work.1 + ZERO_AT,
-            vertex_buffer_va: work.1 + VERTICES_AT,
+            vertex_buffer_va: work.1 + VERTICES_AT + j * VERTEX_STRIDE,
             vertex_bytes: 36,
             vs_va: code.1,
             vs_registers: shaders::VERTEX_REGISTERS,
@@ -383,15 +389,16 @@ pub extern "win64" fn start() -> ! {
             v[corner * 3 + 1] = 0.7 * sin(a);
         }
         for (i, f) in v.iter().enumerate() {
-            put(work.0 + VERTICES_AT + i as u64 * 4, &[f.to_bits()]);
+            put(work.0 + VERTICES_AT + image * VERTEX_STRIDE + i as u64 * 4, &[f.to_bits()]);
         }
         let fence = unsafe { muninn_gpu(SUBMIT, work.1 + image * STREAM_BYTES, words as u64) };
         if fence == REFUSED {
             fail(21, b"a frame would not submit");
         }
-        // FIFO: shown in order, one a vblank; the kernel waits for the
-        // fence, then for the last frame's copy, then makes this the
-        // front - and returns without waiting for this one's copy.
+        // FIFO: shown in order, one a vblank. The kernel makes this the
+        // front once its fence passes and the last frame has been
+        // copied, and returns at once - waiting only for the present
+        // before this one to be shown.
         if unsafe { muninn_gpu(PRESENT, handle as u64, (fence << 32) | mode | image) } == REFUSED {
             late += 1;
             if late > 10 {

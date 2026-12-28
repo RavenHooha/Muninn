@@ -12248,6 +12248,9 @@ fn the_resident_desktop(rig: &mut Rig) {
                 }
             }
         }
+        // Frames the card has finished since the last pass, shown:
+        // their presents returned before the card drew them.
+        crate::gpu::settle_presents();
         let gen = crate::screen::GENERATION.load(Ordering::Acquire);
         let pgen = PANES_GEN.load(Ordering::Acquire);
         let sgen = crate::terminal::GEN.iter()

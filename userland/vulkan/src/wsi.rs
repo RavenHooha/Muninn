@@ -78,8 +78,8 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     };
     unsafe {
         *out = vk::SurfaceCapabilitiesKHR {
-            min_image_count: 2,
-            max_image_count: 2,
+            min_image_count: 3,
+            max_image_count: 3,
             current_extent: e,
             min_image_extent: e,
             max_image_extent: e,
@@ -246,8 +246,9 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
                 if let Some(&img) = sc.images.get(image as usize) {
                     crate::capture::presenting(dev, vk::Handle::as_raw(img) as *mut Image, sc.extent.width);
                 }
-                // The fence of the last submission: the kernel waits for
-                // it before the image is shown.
+                // The fence of the last submission: the kernel shows the
+                // image once it passes, and returns now - the next frame
+                // is recorded while the card draws this one.
                 let packed = (dev.last as u64) << 32 | if sc.fifo { 0 } else { 0x100 } | image;
                 if unsafe { muninn_gpu(op::PRESENT, sc.window, packed) } == REFUSED {
                     if lost() { vk::Result::ERROR_DEVICE_LOST } else { vk::Result::ERROR_OUT_OF_DATE_KHR }

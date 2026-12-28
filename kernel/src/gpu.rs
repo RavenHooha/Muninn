@@ -3139,16 +3139,25 @@ pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refu
     let (k, count) = swapchain_of(owner, handle)?;
     let began = crate::time::cycles();
     loop {
-        let s = crate::window::SWAP[k].load(Ordering::Acquire);
-        let (f, r) = (crate::window::front(s), crate::window::reading(s));
-        if count == 1 {
-            if r != 0 {
+        // A present whose frame has finished is shown first, so its
+        // image is the front and the one before it comes free.
+        settle(k);
+        // Read while nobody is part way through showing a frame: one
+        // taken from the slot but not yet the front is neither pending
+        // nor front, and must not be handed out.
+        if let Some(_showing) = SHOWING[k].try_lock() {
+            let pending = PENDING.lock()[k].map(|p| p.image);
+            let s = crate::window::SWAP[k].load(Ordering::Acquire);
+            let (f, r) = (crate::window::front(s), crate::window::reading(s));
+            if count == 1 {
+                if r != 0 && pending.is_none() {
+                    PACE.note_acquire(began);
+                    return Ok(0);
+                }
+            } else if let Some(j) = (0..count).find(|&j| j != f && j != r && Some(j) != pending) {
                 PACE.note_acquire(began);
-                return Ok(0);
+                return Ok(j);
             }
-        } else if let Some(j) = (0..count).find(|&j| j != f && j != r) {
-            PACE.note_acquire(began);
-            return Ok(j);
         }
         if crate::time::us_since(began) > timeout_ms * 1000 || crate::process::ending() {
             return Err(Refusal::Timeout);
@@ -3157,12 +3166,153 @@ pub fn acquire(owner: u64, handle: usize, timeout_ms: u64) -> Result<usize, Refu
     }
 }
 
+/// A present the card has not finished drawing: shown once its fence
+/// passes and, for FIFO, once the frame before it has been copied. One
+/// per window - the program is a frame ahead of the card at most.
+#[derive(Clone, Copy)]
+struct Pending {
+    owner: u64,
+    handle: usize,
+    image: usize,
+    fence: u32,
+    fifo: bool,
+}
+
+static PENDING: spin::Mutex<[Option<Pending>; crate::window::SURFACES]> =
+    spin::Mutex::new([None; crate::window::SURFACES]);
+
+/// Held from taking a present out of `PENDING` until it is the front, so
+/// two showers - the compositor and the program - cannot flip frames out
+/// of order, and acquire never sees a frame between the two. Only ever
+/// tried, never waited on: whoever finds it held comes back later.
+static SHOWING: [spin::Mutex<()>; crate::window::SURFACES] =
+    [const { spin::Mutex::new(()) }; crate::window::SURFACES];
+
+/// `SHOWING[k]` for a caller that must have it - a present placing its
+/// frame, a window or channel going: tried until whoever is showing has
+/// finished, which never takes long and never waits on the caller.
+fn hold_showing(k: usize) -> spin::MutexGuard<'static, ()> {
+    loop {
+        if let Some(g) = SHOWING[k].try_lock() {
+            return g;
+        }
+        crate::thread::yield_now();
+    }
+}
+
+/// Whether `p`'s fence has reached its number, without waiting. None
+/// when it never will: the channel is gone, the firmware took it down,
+/// or the window is no longer in that channel's slot `k`.
+fn reached(p: &Pending, k: usize) -> Option<bool> {
+    let mut all = crate::thread::hold(&CHANNELS);
+    let ch = all.iter_mut().flatten().find(|c| c.owner == p.owner)?;
+    if !ch.windows.iter().any(|w| w.0 == p.handle && w.1 == k) {
+        return None;
+    }
+    if (ch.fence_now().wrapping_sub(p.fence) as i32) >= 0 {
+        return Some(true);
+    }
+    if notice_loss(ch).is_some() {
+        return None;
+    }
+    Some(false)
+}
+
+/// What became of slot `k`'s pending present.
+#[derive(PartialEq)]
+enum Settled {
+    /// Nothing was pending, or it has just been shown.
+    Clear,
+    /// Its frame is still being drawn, or the last is still being copied.
+    NotYet,
+    /// Its frame will never finish: dropped, and the owner's next call
+    /// hears why.
+    Dropped,
+}
+
+/// Slot `k`'s pending present shown if its frame is finished. Never
+/// waits: the compositor calls this every pass, and acquire and present
+/// in their loops. One shower at a time, by `SHOWING`; a caller that
+/// finds another showing hears "not yet" and looks again.
+fn settle(k: usize) -> Settled {
+    let Some(_showing) = SHOWING[k].try_lock() else { return Settled::NotYet };
+    let Some(p) = PENDING.lock()[k] else { return Settled::Clear };
+    match reached(&p, k) {
+        None => {
+            let mut held = PENDING.lock();
+            if held[k].is_some_and(|q| q.fence == p.fence && q.owner == p.owner) {
+                held[k] = None;
+            }
+            return Settled::Dropped;
+        }
+        Some(false) => return Settled::NotYet,
+        Some(true) => {}
+    }
+    if p.fifo {
+        // FIFO: every frame shown, so the last must have been copied.
+        let last = crate::window::LAST_PRESENT[k].load(Ordering::Acquire);
+        let staged = crate::window::WIN_STAGED[k].load(Ordering::Acquire);
+        if last != 0 && (staged == u64::MAX || staged < last) {
+            crate::commands::hurry();
+            return Settled::NotYet;
+        }
+    }
+    {
+        let mut held = PENDING.lock();
+        match held[k] {
+            Some(q) if q.fence == p.fence && q.owner == p.owner && q.image == p.image => held[k] = None,
+            // Forgotten with its window meanwhile.
+            _ => return Settled::Clear,
+        }
+    }
+    show(k, p);
+    Settled::Clear
+}
+
+/// Every window's finished frames shown: the compositor, each pass,
+/// before it looks for damage - so a frame is on the glass within a
+/// millisecond of the card finishing it, whatever its program is doing.
+pub fn settle_presents() {
+    for k in 0..crate::window::SURFACES {
+        settle(k);
+    }
+}
+
+/// A finished frame made the front, and the compositor told.
+fn show(k: usize, p: Pending) {
+    // The front first, the damage second: a copy chosen in between
+    // carries the new image under the old count, and is copied again -
+    // never the old image under the new count.
+    let n = SEEN[k].fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(n, 1 | 2 | 3 | 60 | 600) {
+        say_the_picture(p.owner, p.handle, p.image, n);
+    }
+    // And now and then the whole frame, for a file (shots.rs).
+    if crate::shots::due(p.owner, k, n) {
+        if let Some((sk, images, len, stride, width, height)) = crate::window::surface_for(p.handle, p.owner) {
+            if let Some(&base) = images.get(p.image).filter(|a| **a != 0) {
+                crate::shots::capture(p.owner, sk, n, base, len, stride, width, height);
+            }
+        }
+    }
+    crate::window::flip(k, p.image);
+    crate::commands::hurry();
+    // The damage, said directly: the card drew the window where the
+    // compositor reads it, so there is nothing to copy - and this runs
+    // on the compositor's own thread, which takes no screen lock it
+    // could wait on behind a console print.
+    let made = crate::window::WIN_GEN[k].fetch_add(1, Ordering::AcqRel) + 1;
+    crate::window::LAST_PRESENT[k].store(made, Ordering::Release);
+}
+
 /// `image` of `handle`'s swapchain holds a finished frame once fence
-/// `fence` is reached: it becomes the front. FIFO first waits until the
-/// last present has been copied, so every frame is shown; mailbox does
-/// not, and the newest wins. Returns without waiting for this frame's
-/// own copy - the next is drawn while it happens. The value is the
-/// damage count this present made.
+/// `fence` is reached: it becomes the front then. The present does not
+/// wait for it - the program goes on to its next frame while the card
+/// draws this one, and the compositor shows it when the fence passes.
+/// What it waits for is the present before it: one frame in flight per
+/// window, so the program is never more than a frame ahead. FIFO shows
+/// every frame, each once the last has been copied; mailbox does not
+/// wait for copies. The value is the window's damage count now.
 pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
     -> Result<u64, Refusal>
 {
@@ -3171,46 +3321,51 @@ pub fn present(owner: u64, handle: usize, image: usize, fence: u32, fifo: bool)
         return Err(Refusal::Range);
     }
     let t0 = crate::time::cycles();
-    wait(owner, fence, 1000)?;
-    let t1 = crate::time::cycles();
-    if fifo {
-        let last = crate::window::LAST_PRESENT[k].load(Ordering::Acquire);
-        let began = crate::time::cycles();
-        while last != 0 {
-            let staged = crate::window::WIN_STAGED[k].load(Ordering::Acquire);
-            if staged != u64::MAX && staged >= last {
+    loop {
+        match settle(k) {
+            Settled::Clear => break,
+            Settled::Dropped => {
+                // The frame before will never finish: why, from the
+                // channel, or that it is gone.
+                wait(owner, fence, 0)?;
                 break;
             }
-            if crate::time::us_since(began) > 200_000 {
-                return Err(Refusal::Timeout);
-            }
-            crate::commands::hurry();
-            crate::thread::yield_now();
+            Settled::NotYet => {}
         }
+        if crate::process::ending() || crate::time::us_since(t0) > 1_000_000 {
+            // A frame that has not finished in a second is not waited
+            // for again: dropped, so one bad fence costs one present,
+            // not every present after it.
+            let _showing = hold_showing(k);
+            PENDING.lock()[k] = None;
+            return Err(Refusal::Timeout);
+        }
+        crate::commands::listen();
+        crate::thread::yield_now();
     }
-    // The front first, the damage second: a copy chosen in between
-    // carries the new image under the old count, and is copied again -
-    // never the old image under the new count.
-    let n = SEEN[k].fetch_add(1, Ordering::Relaxed) + 1;
-    if matches!(n, 1 | 2 | 3 | 60 | 600) {
-        say_the_picture(owner, handle, image, n);
-    }
-    // And now and then the whole frame, for a file (shots.rs).
-    if crate::shots::due(owner, k, n) {
-        if let Some((sk, images, len, stride, width, height)) = crate::window::surface_for(handle, owner) {
-            if let Some(&base) = images.get(image).filter(|a| **a != 0) {
-                crate::shots::capture(owner, sk, n, base, len, stride, width, height);
+    {
+        // Placed while nobody is showing, and only if the window is
+        // still this program's on slot `k` and the fence is one it was
+        // given: a fence ahead of every submission would never pass.
+        let _showing = hold_showing(k);
+        if swapchain_of(owner, handle)?.0 != k {
+            return Err(Refusal::Range);
+        }
+        {
+            let all = crate::thread::hold(&CHANNELS);
+            let ch = all.iter().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
+            if (ch.submitted.wrapping_sub(fence) as i32) < 0 {
+                return Err(Refusal::Range);
             }
         }
+        PENDING.lock()[k] = Some(Pending { owner, handle, image, fence, fifo });
     }
-    let t2 = crate::time::cycles();
-    crate::window::flip(k, image);
+    // A frame already finished - a small one, or one the program waited
+    // for itself - is shown now rather than at the compositor's next pass.
+    settle(k);
     crate::commands::hurry();
-    crate::window::present(handle);
-    let made = crate::window::WIN_GEN[k].load(Ordering::Acquire);
-    crate::window::LAST_PRESENT[k].store(made, Ordering::Release);
-    PACE.note_present(t0, t1, t2);
-    Ok(made)
+    PACE.note_present(t0);
+    Ok(crate::window::WIN_GEN[k].load(Ordering::Acquire))
 }
 
 /// Presents seen on each surface since its swapchain was mapped.
@@ -3243,15 +3398,14 @@ fn say_the_picture(owner: u64, handle: usize, image: usize, n: u64) {
 }
 
 /// Where a presenting program's time goes, said in the log every five
-/// seconds while it presents: how long the fence and the FIFO waits
-/// took, how long acquires waited, how far apart presents were and how
+/// seconds while it presents: how long presents waited for the frame
+/// before theirs to be shown, how long acquires waited, how far apart presents were and how
 /// many gaps were longer than a vblank and a half - and which core the
 /// program ran on. Measured because a guess about it was wrong once.
 struct Pace {
     since: core::sync::atomic::AtomicU64,
     presents: core::sync::atomic::AtomicU64,
     fence_us: core::sync::atomic::AtomicU64,
-    fifo_us: core::sync::atomic::AtomicU64,
     fifo_max: core::sync::atomic::AtomicU64,
     acquire_us: core::sync::atomic::AtomicU64,
     acquire_max: core::sync::atomic::AtomicU64,
@@ -3264,7 +3418,6 @@ static PACE: Pace = Pace {
     since: core::sync::atomic::AtomicU64::new(0),
     presents: core::sync::atomic::AtomicU64::new(0),
     fence_us: core::sync::atomic::AtomicU64::new(0),
-    fifo_us: core::sync::atomic::AtomicU64::new(0),
     fifo_max: core::sync::atomic::AtomicU64::new(0),
     acquire_us: core::sync::atomic::AtomicU64::new(0),
     acquire_max: core::sync::atomic::AtomicU64::new(0),
@@ -3280,12 +3433,10 @@ impl Pace {
         self.acquire_max.fetch_max(us, Ordering::Relaxed);
     }
 
-    fn note_present(&self, t0: u64, t1: u64, t2: u64) {
-        let fence = crate::time::us_since(t0).saturating_sub(crate::time::us_since(t1));
-        let fifo = crate::time::us_since(t1).saturating_sub(crate::time::us_since(t2));
-        self.fence_us.fetch_add(fence, Ordering::Relaxed);
-        self.fifo_us.fetch_add(fifo, Ordering::Relaxed);
-        self.fifo_max.fetch_max(fifo, Ordering::Relaxed);
+    fn note_present(&self, t0: u64) {
+        let waited = crate::time::us_since(t0);
+        self.fence_us.fetch_add(waited, Ordering::Relaxed);
+        self.fifo_max.fetch_max(waited, Ordering::Relaxed);
         let now = crate::time::cycles();
         let last = self.last.swap(now, Ordering::Relaxed);
         if last != 0 {
@@ -3301,11 +3452,11 @@ impl Pace {
             self.since.store(now, Ordering::Relaxed);
         } else if crate::time::ms_since(since) >= 5000 {
             let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed);
-            crate::log_println!("  gpu pacing: {} presents in {} ms on core {}; fence {} us \
-                average; FIFO wait {} us average, {} at most; acquire {} us average, {} at \
+            crate::log_println!("  gpu pacing: {} presents in {} ms on core {}; waited for the \
+                frame before {} us average, {} at most; acquire {} us average, {} at \
                 most; {} gaps over 9.1 ms, the longest {} us", n,
                 crate::time::ms_since(since), crate::percpu::core_index(),
-                take(&self.fence_us) / n, take(&self.fifo_us) / n, take(&self.fifo_max),
+                take(&self.fence_us) / n, take(&self.fifo_max),
                 take(&self.acquire_us) / n, take(&self.acquire_max),
                 take(&self.slow_gaps), take(&self.gap_max));
             self.presents.store(0, Ordering::Relaxed);
@@ -3319,6 +3470,10 @@ impl Pace {
 /// be anyone else's. Called by the window code with none of its own
 /// locks held.
 pub fn forget_surface(k: usize) {
+    // Held through the unmapping: nothing shows a frame on a slot that
+    // is changing hands.
+    let _showing = hold_showing(k);
+    PENDING.lock()[k] = None;
     let mut all = crate::thread::hold(&CHANNELS);
     for ch in all.iter_mut().flatten() {
         let Some(i) = ch.windows.iter().position(|w| w.1 == k) else { continue };
@@ -3415,6 +3570,28 @@ pub fn close(owner: u64) -> Result<(), Refusal> {
     // waited for at all - and `wait` stops as soon as it hears of a loss.
     if !lost {
         let _ = wait(owner, seq, 2000);
+    }
+    // The last frame presented is shown before the channel goes - FIFO
+    // may still be waiting for the frame before it to be copied - and
+    // whatever is left pending is dropped: a fence on a channel that is
+    // going means nothing to the next one.
+    let windows: Vec<usize> = {
+        let all = crate::thread::hold(&CHANNELS);
+        all.iter().flatten().find(|c| c.owner == owner)
+            .map(|c| c.windows.iter().map(|w| w.1).collect()).unwrap_or_default()
+    };
+    let began = crate::time::cycles();
+    for &k in &windows {
+        while settle(k) == Settled::NotYet && !lost && crate::time::us_since(began) < 100_000 {
+            crate::thread::yield_now();
+        }
+    }
+    for k in 0..crate::window::SURFACES {
+        let _showing = hold_showing(k);
+        let mut held = PENDING.lock();
+        if held[k].is_some_and(|p| p.owner == owner) {
+            held[k] = None;
+        }
     }
     let ch = {
         let mut all = crate::thread::hold(&CHANNELS);

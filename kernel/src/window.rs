@@ -45,20 +45,21 @@ pub static WIN_GEN: [AtomicU64; SURFACES] =
 
 /// Per surface, the damage count the compositor last copied to the card:
 /// it copies a window's surface only when WIN_GEN has moved past this,
-/// and stores it once the copy has finished. A program the card draws
-/// for waits on it - after a present, until the copy that carries the
-/// frame is done - and then has the surface to itself until it presents
-/// again: nothing reads it in between, so nothing half-drawn is shown.
+/// and stores it once the copy has finished. A FIFO present the card
+/// drew is shown only once the copy carrying the frame before it is
+/// done, so every frame reaches the glass; which images a program may
+/// draw into is the swapchain state's business (`SWAP`).
 pub static WIN_STAGED: [AtomicU64; SURFACES] =
     [const { AtomicU64::new(u64::MAX) }; SURFACES];
 
 /// Images per surface slot: the swapchain a program the card draws for
-/// presents from. Two, so the next frame is drawn while the last is
-/// copied. Image 0 is the surface a processor-drawn window uses; the
+/// presents from. Three: one shown, one the card is still drawing after
+/// its present returned, and one the program records the next frame
+/// for - so the card never waits for the program between frames. Image 0 is the surface a processor-drawn window uses; the
 /// others are carved beside it at boot and mapped into the desktop's
 /// channel `IMAGE_STRIDE` apart, so nothing on that channel changes at
 /// runtime.
-pub const IMAGES: usize = 2;
+pub const IMAGES: usize = 3;
 pub const IMAGE_STRIDE: u64 = 0x4000_0000;
 
 /// Each slot's images, by address; zero where one could not be carved.
