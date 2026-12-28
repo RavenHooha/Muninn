@@ -4003,3 +4003,22 @@ Blaming the feature the test was named after cost four days; what comes
 *after* the failing case is as much a part of it as what comes before.
 The next boot, 269fa16, says it is right: every line of VKSYNC on the
 card, exit 0, the first time since 12/24.
+
+## 2026-12-28: sixteen cores that never stopped
+
+Every core had a loop at its bottom that looked for work, and nothing
+ever told it to stop looking. An empty desktop drew 26 watts, the
+processor sat at 95 degrees, and the card, on the same cooler, slowed
+itself down for it. The loop did not give way either: a woken thread
+waited for the timer to take the core from it, and a busy one shared the
+core with it. It was written for a test at boot, kept running after it,
+and was found only when something first counted the watts. What a machine
+does when it has nothing to do is work like any other, and nobody had
+looked at it.
+
+Taking the loop out of the round took out something nobody had written
+down: it was the one thing on the core that always ran with interrupts
+on. Two threads polling in turn inside system calls then kept them off
+for good. The suite passed; the agent that read the change found it, and
+the check written for it failed on every shootdown with the fix taken
+out. Before removing a thing for what it costs, ask what else it does.

@@ -57,6 +57,8 @@ pub fn outstanding() -> u64 {
 }
 
 /// The owner's end.
+/// Any core may take it, so whoever has pushed what there is to push says
+/// so to the ones that have stopped: `idle::kick_all`, once.
 pub fn push(cpu: u32, w: Work) {
     OUTSTANDING.fetch_add(1, Ordering::Relaxed);
     QUEUES[cpu as usize].0.lock().push_back(w);
@@ -152,6 +154,11 @@ pub fn run_loop(cpu: u32, cores: u32, stop: &core::sync::atomic::AtomicBool) {
                 // and a core that ran few because it could not find work
                 // look identical in that column.
                 let hungry = outstanding() > 0;
+                if !hungry {
+                    idle = 0;
+                    crate::thread::idle_once(|| outstanding() > 0 || stop.load(Ordering::Relaxed));
+                    continue;
+                }
                 let t0 = crate::time::cycles();
 
                 // Back off rather than hammering neighbours' locks. A

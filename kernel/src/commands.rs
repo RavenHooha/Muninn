@@ -51,6 +51,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "fan", help: "fan [silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a word, put both fans on ASUS's own curve", run: fan_cmd },
+    Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
@@ -1093,6 +1094,7 @@ fn contend(args: &[&str], ctx: &mut Ctx) {
     let quiet = crate::bench::chase(&mut buf);
     crate::noise::HOW_MANY.store(ctx.cores as u64, Ordering::Relaxed);
     crate::noise::RUNNING.store(true, Ordering::Release);
+    crate::idle::kick_all();
     crate::wait(crate::time::ms(60));
     let loud = crate::bench::chase(&mut buf);
     crate::noise::RUNNING.store(false, Ordering::Release);
@@ -2417,6 +2419,64 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  asus [list | names | read <id> | set <id> <value>]");
             crate::println!("  <id> may be a name from `asus names`, or 0x... , or decimal");
         }
+    }
+}
+
+/// What the cores do with nothing to do, and what it costs.
+fn idle_cmd(words: &[&str], _ctx: &mut Ctx) {
+    use crate::idle::{self, Mode};
+    use core::sync::atomic::Ordering;
+    // Over three seconds: the watts, and how much of the time the cores
+    // were stopped.
+    let measure = |m: Mode| {
+        idle::set_mode(m);
+        let tally = || {
+            idle::TALLY.iter().map(|t| [t.stops.load(Ordering::Relaxed) as u64, t.deep.load(Ordering::Relaxed) as u64,
+                t.cycles.load(Ordering::Relaxed), t.kicked.load(Ordering::Relaxed) as u64]).collect::<alloc::vec::Vec<_>>()
+        };
+        let before = tally();
+        crate::power::tenths_of_a_watt();
+        let began = crate::time::cycles();
+        let until = began + crate::time::ms(3000);
+        while crate::time::cycles() < until {
+            crate::thread::arm(crate::thread::Wait::Until(until));
+            crate::thread::sleep();
+        }
+        let watts = crate::power::tenths_of_a_watt();
+        let took = crate::time::cycles() - began;
+        let after = tally();
+        let cores = crate::percpu::all().count();
+        let by = |i: usize| after.iter().zip(&before).map(|(a, b)| a[i].wrapping_sub(b[i])).sum::<u64>();
+        let least = after.iter().zip(&before).take(cores).map(|(a, b)| (a[2] - b[2]) * 100 / took).min().unwrap_or(0);
+        crate::println!("  {:<5} {}; stopped {}% of the time over {} cores, the busiest {}%; {} stops a second ({} deep), {} started by another core",
+            m.name(),
+            match watts { Some(t) => alloc::format!("{}.{} W", t / 10, t % 10), None => "no count of the power here".into() },
+            by(2) * 100 / took / cores.max(1) as u64, cores, least, by(0) / 3, by(1) / 3, by(3) / 3);
+    };
+    let was = idle::mode();
+    match words.first().copied() {
+        None => {
+            match idle::deeper() {
+                Some(d) => crate::println!("  the firmware's C2 is port {:#x}, {} us to wake", d.port, d.latency),
+                None => crate::println!("  no C2 to use here - deep is halt"),
+            }
+            measure(was);
+        }
+        Some("measure") => {
+            for m in Mode::ALL {
+                measure(m);
+            }
+            idle::set_mode(was);
+            crate::println!("  back on {}", was.name());
+        }
+        Some(w) => match Mode::ALL.into_iter().find(|m| m.name() == w) {
+            Some(m) => {
+                idle::set_mode(m);
+                idle::kick_all();
+                crate::println!("  {} from now on; it was {}", m.name(), was.name());
+            }
+            None => crate::println!("  idle [spin | halt | deep | measure]"),
+        },
     }
 }
 

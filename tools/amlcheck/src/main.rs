@@ -32,6 +32,10 @@ mod asus;
 #[allow(dead_code)]
 mod fan;
 
+#[path = "../../../kernel/src/cstates.rs"]
+#[allow(dead_code)]
+mod cstates;
+
 #[cfg(test)]
 mod fantest;
 

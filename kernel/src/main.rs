@@ -63,9 +63,11 @@ pub mod ecdsa_vectors;
 pub mod e1000;
 pub mod elf;
 pub mod exec;
+mod cstates;
 mod fan;
 mod fat;
 mod gpt;
+mod idle;
 mod needs;
 mod power;
 mod ntfs;
@@ -590,6 +592,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         apic::rearm();
         x86_64::instructions::interrupts::enable();
     }
+    thread::start_idle_thread();
     let full = full_checks_wanted();
     FULL_CHECKS.store(full, core::sync::atomic::Ordering::Relaxed);
     if !full {
@@ -663,7 +666,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         }
         // On a quick boot too, which is what the laptop does.
         let began = time::cycles();
-        fan::find_gauges(&aml::load_everything(phys_offset, rsdp));
+        let names = aml::load_everything(phys_offset, rsdp);
+        fan::find_gauges(&names);
+        idle::find_deeper(&names);
         serial_println!("  the firmware's names loaded in {} us", time::us_since(began));
     if full {
         firmware_bytecode(phys_offset, rsdp, &mut mapper, frames);
@@ -681,6 +686,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if full {
     contention(percpu::installed() as u32);
     a_lock_held_on_another_core();
+    a_stopped_core_is_started_at_once();
+    polling_lets_interrupts_in();
     // After the other cores are up, because two of its cases are a
     // thread on another core being stopped from this one.
     another_threads_registers();
@@ -797,6 +804,7 @@ fn contention(cores: u32) {
     // not the only one taken at a low clock.
     noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
     noise::RUNNING.store(true, Ordering::Release);
+    idle::kick_all();
     pause(time::ms(300));
     noise::RUNNING.store(false, Ordering::Release);
     pause(time::ms(50));
@@ -873,6 +881,7 @@ fn contention(cores: u32) {
 
             noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
             noise::RUNNING.store(true, Ordering::Release);
+            idle::kick_all();
             pause(time::ms(50));
             loud[r] = bench::chase(victim);
             noise::RUNNING.store(false, Ordering::Release);
@@ -1016,6 +1025,7 @@ fn parallel(cores: u32) {
     smp::STOP.store(false, Ordering::Relaxed);
     let start = time::cycles();
     smp::GO.store(true, Ordering::Release);
+    idle::kick_all();
 
     // The boot processor is not a supervisor here. It runs the same loop.
     while DONE.load(Ordering::Relaxed) < WORK {
@@ -1040,6 +1050,7 @@ fn parallel(cores: u32) {
     }
     let took = time::cycles() - start;
     smp::STOP.store(true, Ordering::Release);
+    idle::kick_all();
 
     println!("  drained in {} cycles", took);
     let mut total = 0u64;
@@ -1101,6 +1112,7 @@ fn levers(cores: u32, bufs: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>) {
         for v in s.iter_mut() {
             noise::HOW_MANY.store(cores as u64, Ordering::Relaxed);
             noise::RUNNING.store(true, Ordering::Release);
+            idle::kick_all();
             pause(time::ms(50));
             *v = bench::chase(victim);
             noise::RUNNING.store(false, Ordering::Release);
@@ -1972,8 +1984,8 @@ fn windows_for_real(frames: &mut (impl x86_64::structures::paging::FrameAllocato
     x86_64::instructions::interrupts::disable();
     apic::disarm();
     // Wait for this thread, not for the run queue to empty. A worker
-    // from the earlier thread check loops for ever on purpose, so
-    // `runnable() > 1` is a condition that never clears - which is the
+    // from the earlier thread check used to loop for ever, and the core's
+    // idle thread does, so `runnable() > 1` never clears - which is the
     // same mistake, in the same shape, as the one the loaded-program
     // check hit this morning. Waiting on the thread you started is the
     // only version of this that is ever right.
@@ -4881,11 +4893,19 @@ fn leases() {
 
 static PING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+static PING_OVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PING_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Until told to stop, which it used not to be: one more for every run of
+/// the checks, and a core that always had a thread to run never stopped.
 extern "C" fn worker_a() -> ! {
-    loop {
-        PING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    use core::sync::atomic::Ordering;
+    while !PING_OVER.load(Ordering::Acquire) {
+        PING.fetch_add(1, Ordering::Relaxed);
         thread::yield_now();
     }
+    PING_GONE.store(true, Ordering::Release);
+    thread::finish()
 }
 
 extern "C" fn worker_b() -> ! {
@@ -4901,6 +4921,8 @@ fn threads() {
     use core::sync::atomic::Ordering;
 
     serial_println!("  ---- threads ----");
+    PING_OVER.store(false, Ordering::Release);
+    PING_GONE.store(false, Ordering::Release);
     thread::spawn("a", worker_a);
     thread::spawn("b", worker_b);
     serial_println!("  {} threads", thread::count());
@@ -4961,6 +4983,11 @@ fn threads() {
     }
 
     preemption();
+
+    PING_OVER.store(true, Ordering::Release);
+    while !PING_GONE.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
 }
 
 /// Runs a program the kernel is not allowed to trust.
@@ -6948,6 +6975,172 @@ fn registers_of_another_thread(program: &str, check_name: &'static str) -> Optio
     Some(thread::status(slot))
 }
 
+/// Two threads on another core that give it to each other from inside
+/// system calls, as two waiting for the card's lock do: interrupts are off
+/// in both, and there is always one that can run. What that core owes the
+/// others - here, the answer to a shootdown - must not wait for them to
+/// finish.
+fn polling_lets_interrupts_in() {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    const NAME: &str = "two threads polling with interrupts off still let them in";
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static AT_IT: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn poller() -> ! {
+        x86_64::instructions::interrupts::disable();
+        AT_IT.fetch_add(1, Ordering::SeqCst);
+        while !STOP.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        x86_64::instructions::interrupts::enable();
+        AT_IT.fetch_sub(1, Ordering::SeqCst);
+        thread::finish()
+    }
+
+    let Some(core) = thread::another_core() else {
+        check::absent(NAME, "one core - nobody to keep waiting");
+        return;
+    };
+    STOP.store(false, Ordering::Release);
+    AT_IT.store(0, Ordering::SeqCst);
+    let started = (0..2).filter(|_| thread::spawn_on(core, "poller", poller).is_some()).count() as u32;
+    let began = time::cycles();
+    while AT_IT.load(Ordering::SeqCst) < started && time::ms_since(began) < 2000 {
+        thread::yield_now();
+    }
+    let at_it = AT_IT.load(Ordering::SeqCst);
+    let mut worst = 0;
+    for _ in 0..20 {
+        let asked = time::cycles();
+        tlb::everything();
+        worst = worst.max(time::us_since(asked));
+    }
+    STOP.store(true, Ordering::Release);
+    let tidy = time::cycles();
+    while AT_IT.load(Ordering::SeqCst) > 0 && time::ms_since(tidy) < 5000 {
+        thread::yield_now();
+    }
+    serial_println!("  two threads polling on core {}: the slowest of 20 shootdowns took {} us", core, worst);
+    check::record(NAME, at_it == 2 && worst < 100_000,
+        if at_it == 2 { "shootdowns answered while both polled" } else { "the two threads did not start" });
+}
+
+/// Two threads on two cores handing a word back and forth, each asleep
+/// while it is the other's turn - so each hand-over is a wake sent to a
+/// core that has stopped (`idle.rs`). A wake that fell between a core's
+/// last look and its stop would not fail anything: the wait's own
+/// millisecond would end it, and the program would only be slow. So the
+/// time is what is checked, and the old loop's is measured beside it.
+fn a_stopped_core_is_started_at_once() {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const NAME: &str = "a stopped core is started by another's wake";
+    const ROUNDS: u64 = 3000;
+    static WORD: AtomicU64 = AtomicU64::new(0);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    static QUIT: AtomicBool = AtomicBool::new(false);
+
+    fn wait_for(value: u64) -> bool {
+        let began = time::cycles();
+        loop {
+            thread::arm(thread::Wait::Address(&raw const WORD as u64));
+            if WORD.load(Ordering::SeqCst) >= value {
+                thread::disarm();
+                return true;
+            }
+            if QUIT.load(Ordering::SeqCst) || time::ms_since(began) > 2000 {
+                thread::disarm();
+                return false;
+            }
+            thread::sleep();
+        }
+    }
+    // A little while, different each time, so that the wake lands at
+    // every point of the other core's lying down and not always after it.
+    fn dawdle(r: u64) {
+        let until = time::cycles() + time::us(1) * (r * 7919 % 97) / 16;
+        while time::cycles() < until {
+            core::hint::spin_loop();
+        }
+    }
+    fn say(value: u64) {
+        WORD.store(value, Ordering::SeqCst);
+        thread::wake(thread::Wait::Address(&raw const WORD as u64));
+    }
+    extern "C" fn echo() -> ! {
+        let mut n = 1;
+        while n < ROUNDS * 2 && wait_for(n) {
+            dawdle(n);
+            say(n + 1);
+            n += 2;
+        }
+        OVER.store(true, Ordering::Release);
+        thread::finish()
+    }
+
+    serial_println!("");
+    serial_println!("  ---- waking a stopped core ----");
+    let Some(core) = thread::another_core() else {
+        check::absent(NAME, "one core - there is no other to wake");
+        return;
+    };
+    let was = idle::mode();
+    let mut said: [(u64, u64, u64); 2] = [(0, 0, 0); 2];
+    let mut whole = true;
+    let mut stops = [0u32; 2];
+    for (k, mode) in [idle::Mode::Spin, was].into_iter().enumerate() {
+        idle::set_mode(mode);
+        WORD.store(0, Ordering::SeqCst);
+        OVER.store(false, Ordering::Release);
+        QUIT.store(false, Ordering::SeqCst);
+        let here = percpu::core_index();
+        let stopped = || [here, core].map(|c| idle::TALLY[c].stops.load(Ordering::Relaxed));
+        let before = stopped();
+        if thread::spawn_on(core, "echo", echo).is_none() {
+            idle::set_mode(was);
+            check::record(NAME, false, "the other thread would not start");
+            return;
+        }
+        let mut took = alloc::vec::Vec::with_capacity(ROUNDS as usize);
+        for r in 0..ROUNDS {
+            dawdle(r);
+            let began = time::cycles();
+            say(r * 2 + 1);
+            if !wait_for(r * 2 + 2) {
+                whole = false;
+                break;
+            }
+            took.push(time::us_since(began));
+        }
+        QUIT.store(true, Ordering::SeqCst);
+        thread::wake(thread::Wait::Address(&raw const WORD as u64));
+        let tidy = time::cycles();
+        while !OVER.load(Ordering::Acquire) && time::ms_since(tidy) < 5000 {
+            thread::yield_now();
+        }
+        took.sort_unstable();
+        let n = took.len().max(1) as u64;
+        let slow = took.iter().filter(|&&us| us >= 900).count() as u64;
+        said[k] = (took.get(took.len() / 2).copied().unwrap_or(u64::MAX), slow, n);
+        let now = stopped();
+        stops = [now[0].wrapping_sub(before[0]), now[1].wrapping_sub(before[1])];
+        serial_println!("  {}: {} rounds, {} us in the middle, {} us at the 99th of a hundred, {} us at most; \
+            {} took a wait's whole millisecond; this core stopped {} times and the other {}",
+            mode.name(), n, said[k].0, took.get(took.len() * 99 / 100).copied().unwrap_or(0),
+            took.last().copied().unwrap_or(0), slow, stops[0], stops[1]);
+    }
+    idle::set_mode(was);
+    let (middle, slow, n) = said[1];
+    // Both cores have to have stopped, or nothing here was woken. A host
+    // with other work of its own can be late now and then, so a few slow
+    // rounds are said rather than failed.
+    let both = stops.iter().all(|&s| s as u64 * 10 > n);
+    serial_println!("  every answer came: {}; both cores stopped: {}; {} late of {}", whole, both, slow, n);
+    check::record(NAME, whole && both && middle < 300 && slow * 300 < n,
+        if !whole { "a word handed over was never answered" }
+        else if !both { "a core did not stop, so nothing was started" }
+        else { "thousands of wakes, both cores stopping between them; the times are above" });
+}
+
 /// A core waiting for a lock without being preemptible must not stop
 /// another core from scheduling the lock's holder back in.
 ///
@@ -6982,7 +7175,8 @@ fn a_lock_held_on_another_core() {
         // Off the core while holding it, the way a preemption would put
         // it - and back only when that core's scheduler runs again,
         // which is what is being tested. The core's own loop is what
-        // gets the core meanwhile, and it never yields.
+        // gets the core meanwhile: it never gave way then, and stops the
+        // core now.
         thread::arm(thread::Wait::Until(time::cycles() + time::ms(20)));
         thread::sleep();
         thread::disarm();

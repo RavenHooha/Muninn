@@ -153,6 +153,12 @@ fn the_gauges_are_where_the_firmware_reads_them() {
 }
 
 #[test]
+fn the_laptops_c2_is_a_port() {
+    let (space, _) = laptop();
+    assert_eq!(crate::cstates::second(&space), Some(crate::cstates::Deeper { port: 0x414, latency: 18 }));
+}
+
+#[test]
 fn not_supported_is_not_present() {
     let (mut space, mut c) = laptop();
     let a = asus::read(&mut space, &mut c, 0x0006_0023).ok().unwrap();

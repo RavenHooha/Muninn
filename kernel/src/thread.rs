@@ -544,7 +544,17 @@ pub struct Threads {
     /// saved its context for the last time has certainly completed.
     /// `NONE_RETIRING` when there is none.
     pub retiring: usize,
+    /// The thread that has nothing to do but stop this core, while it is
+    /// at that (`idle_once`), or `NO_IDLE`. Given the core when nothing
+    /// else can use it. Only the owning core touches this.
+    pub idle: usize,
+    /// When this core last had interrupts on, as far as `yield_now` knows:
+    /// threads that hand the core to each other from inside system calls
+    /// would otherwise keep them off for as long as they go on.
+    pub let_in: u64,
 }
+
+const NO_IDLE: usize = usize::MAX;
 
 const NONE_RETIRING: usize = usize::MAX;
 
@@ -620,6 +630,8 @@ pub fn init() {
         switches: 0,
         last_switch: crate::time::cycles(),
         retiring: NONE_RETIRING,
+        idle: NO_IDLE,
+        let_in: crate::time::cycles(),
     }));
     unsafe {
         (*(&raw mut THREADS))[cpu] = held as *mut Threads;
@@ -709,6 +721,7 @@ fn place_on(
         th.suspended.reset(0, suspended);
         t.list[used] = Some(th);
         t.used.store(used + 1, Ordering::Release);
+        crate::idle::kick(cpu);
         return Some((used, 0));
     }
     for slot in 1..PER_CORE {
@@ -723,6 +736,7 @@ fn place_on(
             .is_ok()
         {
             let generation = unsafe { th.renew(name, entry, arg, suspended) };
+            crate::idle::kick(cpu);
             return Some((slot, generation));
         }
     }
@@ -1050,7 +1064,7 @@ pub fn suspend(handle: Handle, more: bool) -> Option<Suspended> {
         match changed {
             Change::Was(was) => {
                 if !more && was <= 1 {
-                    let_go(th);
+                    let_go(handle, th);
                 }
                 Some(Suspended::Was(was))
             }
@@ -1074,11 +1088,12 @@ fn held(th: &Thread) -> bool {
 /// Cancels a parked thread's sleep so it sees at once that it may go.
 /// A wake that lands on a thread waiting for something else is only a
 /// spurious wake, which every wait here already treats as "look again".
-fn let_go(th: &Thread) {
+fn let_go(handle: Handle, th: &Thread) {
     use core::sync::atomic::Ordering;
     if th.inspecting.get() == 0 && th.suspended.get() == 0 {
         th.waiting.store(0, Ordering::Release);
         th.asleep.store(false, Ordering::Release);
+        crate::idle::kick(handle.core as usize);
     }
 }
 
@@ -1360,7 +1375,7 @@ pub fn with_stopped(
     };
     with_thread(handle, |th| {
         th.inspecting.change(handle.generation, |n| n.checked_sub(1));
-        let_go(th);
+        let_go(handle, th);
     });
     answer
 }
@@ -1627,6 +1642,11 @@ pub fn arm(reason: Wait) {
             th.last_until.store(when, Ordering::Relaxed);
         }
     }
+    // The caller looks at its condition next, and x86 lets that load pass
+    // the store above: it could read the old answer while a waker, having
+    // written the new one, still found nobody waiting - and then sleep on
+    // something that has happened. Only a full fence keeps the order.
+    core::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// Gives up the core, if nothing has cancelled the wait since it was
@@ -1726,6 +1746,7 @@ pub fn wake(reason: Wait) {
                 .is_ok()
             {
                 th.asleep.store(false, Ordering::Release);
+                crate::idle::kick(cpu);
             }
         }
     }
@@ -1794,6 +1815,107 @@ pub fn hold_for<T>(lock: &spin::Mutex<T>, ms: u64) -> Option<spin::MutexGuard<'_
     }
 }
 
+impl Threads {
+    /// Gives away the slot of the finished thread the last switch left.
+    /// Called with interrupts off, by whatever is running since.
+    fn retire(&mut self) {
+        use core::sync::atomic::Ordering;
+        let r = core::mem::replace(&mut self.retiring, NONE_RETIRING);
+        if r == NONE_RETIRING || r == self.current {
+            return;
+        }
+        if let Some(th) = self.list[r].as_ref() {
+            if th.done.load(Ordering::Acquire) {
+                th.free.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// The next thread along that can be given the core, other than
+    /// `from` and the one that stops it.
+    fn another(&self, from: usize, n: usize) -> Option<usize> {
+        (1..n)
+            .map(|step| (from + step) % n)
+            .find(|&i| i != self.idle && self.list[i].as_ref().is_some_and(|th| th.runnable()))
+    }
+
+    /// The first moment any thread here waits for.
+    fn first_deadline(&self, n: usize) -> u64 {
+        use core::sync::atomic::Ordering;
+        self.list[..n]
+            .iter()
+            .flatten()
+            .filter(|th| !th.done.load(Ordering::Acquire) && th.asleep.load(Ordering::Acquire))
+            .map(|th| th.waiting_until)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+/// The longest a core stays stopped with no deadline of its own. Nothing
+/// is known to need it: it is what a wake nobody sent would cost.
+const LONGEST_STOP_MS: u64 = 10;
+
+/// What a core does when it has nothing to do: gives itself to any thread
+/// here that can run, and when there is none, and `wanted` is not so
+/// either, stops until there may be (`idle.rs`).
+///
+/// For the loop at the bottom of each core, called over and over with
+/// interrupts on. `wanted` is what else that loop looks for; whoever
+/// brings it about says so with `idle::kick`.
+pub fn idle_once(wanted: impl Fn() -> bool) {
+    use x86_64::instructions::interrupts;
+    interrupts::disable();
+    let cpu = which_core();
+    unsafe {
+        let t = threads();
+        t.idle = t.current;
+    }
+    interrupts::enable();
+    // Back from here when no other thread on this core can run.
+    yield_now();
+    interrupts::disable();
+    let spin = crate::idle::mode() == crate::idle::Mode::Spin || preempt_off_here() != 0;
+    if !spin {
+        crate::idle::lie_down(cpu);
+        let until = unsafe {
+            let t = threads();
+            t.retire();
+            let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
+            if t.another(t.current, n).is_some() || wanted() { 0 } else { t.first_deadline(n) }
+        };
+        let now = crate::time::cycles();
+        let until = until.min(now + crate::time::ms(LONGEST_STOP_MS));
+        if until > now && crate::apic::arm_in(until - now) {
+            crate::idle::stop(cpu, until - now);
+            interrupts::disable();
+            // Whoever runs next is preempted at the usual interval.
+            crate::apic::rearm();
+        }
+        crate::idle::get_up(cpu);
+    }
+    unsafe { threads().idle = NO_IDLE };
+    interrupts::enable();
+    if spin {
+        for _ in 0..100 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// The bottom of the boot processor, whose first thread went on to be the
+/// shell. The other cores' first threads are their own bottoms.
+extern "C" fn idle_thread() -> ! {
+    loop {
+        idle_once(|| false);
+    }
+}
+
+/// Gives this core a thread for when it has nothing to do.
+pub fn start_idle_thread() {
+    spawn("idle", idle_thread);
+}
+
 pub fn yield_now() {
     let was_on = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();
@@ -1806,17 +1928,7 @@ pub fn yield_now() {
         // switched to, or on something later - so the finished thread's
         // context was saved for the last time and nothing will run on
         // its stacks again. Only now can its slot be given away.
-        if t.retiring != NONE_RETIRING {
-            let r = t.retiring;
-            t.retiring = NONE_RETIRING;
-            if r != t.current {
-                if let Some(th) = t.list[r].as_ref() {
-                    if th.done.load(core::sync::atomic::Ordering::Acquire) {
-                        th.free.store(true, core::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
-        }
+        t.retire();
         let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
         if n < 2 {
             if was_on {
@@ -1825,13 +1937,26 @@ pub fn yield_now() {
             return;
         }
         let from = t.current;
-        let mut to = from;
-        for step in 1..=n {
-            let i = (from + step) % n;
-            if t.list[i].as_ref().is_some_and(|th| th.runnable()) {
-                to = i;
-                break;
-            }
+        // Anyone else who can use it; then the thread that stops the core
+        // - which looks again before it does, so a thread that yields and
+        // could go on comes straight back.
+        //
+        // That thread runs with interrupts on, and a thread asking inside
+        // a system call has them off. Two of those polling in turn would
+        // keep them off between them - no timer, no nudge, and another
+        // core waiting half a second for a shootdown to be answered - so
+        // once they have been off for a millisecond it goes first, and
+        // hands the core on having let in whatever was waiting.
+        let now = crate::time::cycles();
+        let shut = !was_on && now.saturating_sub(t.let_in) > crate::time::ms(1);
+        if was_on {
+            t.let_in = now;
+        }
+        let bottom = (t.idle != NO_IDLE && t.idle != from).then_some(t.idle);
+        let to = if shut { bottom.or_else(|| t.another(from, n)) } else { t.another(from, n).or(bottom) }
+            .unwrap_or(from);
+        if from == t.idle && to != from {
+            crate::idle::get_up(which_core());
         }
         // Nothing else can run. The thread that asked to wait is woken
         // instead of the machine stopping: it asks its own question
@@ -2212,6 +2337,16 @@ pub fn preempt() -> bool {
     // would have resumed it holding another program's XMM state, which
     // is a wrong answer rather than a fault.
     //
+    // Nobody to give it to: the thread goes on, rather than by way of
+    // the one that would stop the core.
+    unsafe {
+        let t = threads();
+        t.retire();
+        let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
+        if t.another(t.current, n).is_none() {
+            return false;
+        }
+    }
     // All three now move with the thread. The counter stays, because
     // it costs nothing and the day one of them is missed again it will
     // be the only thing that noticed.
@@ -2393,6 +2528,7 @@ pub fn rouse(process: *const crate::process::Process) {
             if owner as *const _ == process {
                 th.waiting.store(0, Ordering::Release);
                 th.asleep.store(false, Ordering::Release);
+                crate::idle::kick(cpu);
             }
         }
     }

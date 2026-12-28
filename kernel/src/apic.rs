@@ -35,6 +35,12 @@ const TIMER_TSC_DEADLINE: u64 = 0b10 << 17;
 /// millisecond on anything modern.
 static INTERVAL: AtomicU64 = AtomicU64::new(3_000_000);
 
+/// How many APIC ticks pass in `CALIBRATED_OVER` cycles of the TSC, for a
+/// deadline that is not the usual interval. Zero until measured, and in
+/// deadline mode, which counts in cycles itself.
+static CALIBRATED: AtomicU64 = AtomicU64::new(0);
+static CALIBRATED_OVER: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, Default)]
 pub struct Caps {
     pub apic: bool,
@@ -236,7 +242,10 @@ pub fn calibrate(tsc_window: u64) -> u64 {
         }
         let left = rd(0x390);
         wr(INITIAL_COUNT, 0);
-        (u32::MAX - left) as u64
+        let passed = (u32::MAX - left) as u64;
+        CALIBRATED_OVER.store(tsc_window.max(1), Ordering::Relaxed);
+        CALIBRATED.store(passed, Ordering::Relaxed);
+        passed
     }
 }
 
@@ -255,6 +264,29 @@ pub fn rearm() {
         },
         Mode::XApicOneShot => unsafe { wr(INITIAL_COUNT, n as u32) },
         Mode::None => {}
+    }
+}
+
+/// Arms the timer for `cycles` from now instead of the usual interval: a
+/// core about to stop, until the first thing anything on it waits for.
+/// False when it cannot be, and nothing was changed.
+pub fn arm_in(cycles: u64) -> bool {
+    match mode() {
+        Mode::X2ApicDeadline => unsafe {
+            Msr::new(IA32_TSC_DEADLINE).write(crate::time::cycles() + cycles);
+            true
+        },
+        Mode::XApicOneShot => {
+            let per = CALIBRATED.load(Ordering::Relaxed);
+            if per == 0 {
+                return false;
+            }
+            let n = cycles as u128 * per as u128 / CALIBRATED_OVER.load(Ordering::Relaxed) as u128;
+            // Zero is not "at once", it is "never".
+            unsafe { wr(INITIAL_COUNT, n.clamp(1, u32::MAX as u128) as u32) };
+            true
+        }
+        Mode::None => false,
     }
 }
 
@@ -317,7 +349,10 @@ fn send_ipi(apic_id: u32, low: u32) {
         Mode::X2ApicDeadline => unsafe {
             Msr::new(X2APIC_ICR).write(((apic_id as u64) << 32) | low as u64)
         },
-        Mode::XApicOneShot => unsafe {
+        // Not to be interrupted between the two halves: a handler that
+        // wakes a thread on another core sends one of these too, and this
+        // one would then go where that one went.
+        Mode::XApicOneShot => x86_64::instructions::interrupts::without_interrupts(|| unsafe {
             // The destination must be written first: writing the low half
             // is what sends it.
             wr(ICR_HIGH, apic_id << 24);
@@ -333,7 +368,7 @@ fn send_ipi(apic_id: u32, low: u32) {
                 }
                 core::hint::spin_loop();
             }
-        },
+        }),
         Mode::None => {}
     }
 }

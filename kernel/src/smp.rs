@@ -214,7 +214,7 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     // Wait to be let in, then run the same loop every core runs. Nothing
     // assigns this core any work; it goes and finds some.
     while !GO.load(Ordering::Acquire) {
-        core::hint::spin_loop();
+        crate::thread::idle_once(|| GO.load(Ordering::Acquire));
     }
     crate::runqueue::run_loop(cpu, CORES.load(Ordering::Relaxed), &STOP);
 
@@ -233,7 +233,7 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
                 unsafe { crate::noise::hammer(buf as *mut u8) };
             }
         }
-        core::hint::spin_loop();
+        crate::thread::idle_once(|| crate::noise::wanted(cpu));
     }
 }
 
