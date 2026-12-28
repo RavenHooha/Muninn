@@ -637,9 +637,14 @@ impl Recorder<'_> {
     /// `draw::push_constants` through the shadow: the selector compared,
     /// the load always sent.
     pub fn push_constants(&mut self, class_engine: u32, va: u64, offset: u32, data: &[u32]) {
+        self.load_constants(class_engine, va, draw::PUSH_BYTES, offset, data);
+    }
+
+    /// `draw::load_constants` through the shadow.
+    fn load_constants(&mut self, class_engine: u32, va: u64, bytes: u32, offset: u32, data: &[u32]) {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
         s.object(out, class_engine);
-        s.set(out, draw::SET_CONSTANT_BUFFER_SELECTOR_A, &[draw::PUSH_BYTES, (va >> 32) as u32, va as u32]);
+        s.set(out, draw::SET_CONSTANT_BUFFER_SELECTOR_A, &[bytes, (va >> 32) as u32, va as u32]);
         out.push(header_once(draw::LOAD_CONSTANT_BUFFER_OFFSET, 1 + data.len() as u32, GR_SUBCHANNEL));
         out.push(offset);
         out.extend_from_slice(data);
@@ -649,16 +654,16 @@ impl Recorder<'_> {
     /// `draw::draw_params` through the shadow: the words always (each
     /// draw has its own), the binding only when it changed.
     pub fn draw_params(&mut self, class_engine: u32, va: u64, data: &[u32; 3]) {
-        self.push_constants(class_engine, va, 0, data);
+        self.load_constants(class_engine, va, draw::DRAW_PARAMS_BYTES, 0, data);
         let (s, out) = (&mut *self.shadow, &mut *self.out);
-        s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, 256)));
+        s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, draw::DRAW_PARAMS_BYTES)));
     }
 
     /// The draw parameters' constant buffer bound for the vertex stage,
     /// without loading it: an indirect draw's fragment loads it.
     pub fn bind_draw_params(&mut self, va: u64) {
         let (s, out) = (&mut *self.shadow, &mut *self.out);
-        s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, 256)));
+        s.bind_cbuf(out, draw::VERTEX_BINDING, draw::DRAW_PARAMS_SLOT, Some((va, draw::DRAW_PARAMS_BYTES)));
     }
 
     /// `gpfifo::gr_inline_write` through the shadow.

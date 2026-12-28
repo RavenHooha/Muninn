@@ -3988,3 +3988,17 @@ The test had also never been run anywhere but on the driver it tests.
 Made to run on Windows it passed whole on NVIDIA's driver on this same
 card, which settled in a minute that the test and its shaders are right.
 Every VK test can be proved that way before the laptop boots for it.
+
+## 2026-12-28: one buffer loaded as two sizes
+
+A direct draw's parameters - first vertex, first instance, draw index -
+were loaded through push constants' 512-byte selector and bound at 256.
+A comment said the binding took the selector's size and so selected again
+at 256 before binding; nobody asked what the load took. The card keeps
+the old values for draws still running only in the buffer it takes the
+load to be for, so a direct draw changed the parameters under the draw
+before it. That is what VKSYNC's line had said since 12/24: the draw lost
+was the one a direct draw followed, not the one the card had written.
+Blaming the feature the test was named after cost four days; what comes
+*after* the failing case is as much a part of it as what comes before.
+(The boot after this entry says whether it is right.)

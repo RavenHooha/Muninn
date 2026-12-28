@@ -1281,12 +1281,20 @@ t.blend.emit(&mut m);
         /// command buffer holds.
         pub fn push_constants(class_engine: u32, va: u64, offset: u32,
                               data: &[u32]) -> ::alloc::vec::Vec<u32> {
+            load_constants(class_engine, va, PUSH_BYTES, offset, data)
+        }
+
+        /// `data` written at byte `offset` of the constant buffer of
+        /// `bytes` at `va`, in stream order. `bytes` has to be what the
+        /// buffer is bound with: see `draw_params`.
+        pub fn load_constants(class_engine: u32, va: u64, bytes: u32, offset: u32,
+                              data: &[u32]) -> ::alloc::vec::Vec<u32> {
             let mut w = ::alloc::vec::Vec::with_capacity(8 + data.len() + data.len() / 16);
             w.extend_from_slice(&[
                 header(SET_OBJECT, 1, GR_SUBCHANNEL),
                 class_engine,
                 header(SET_CONSTANT_BUFFER_SELECTOR_A, 3, GR_SUBCHANNEL),
-                PUSH_BYTES,
+                bytes,
                 (va >> 32) as u32,
                 va as u32,
             ]);
@@ -1303,20 +1311,24 @@ t.blend.emit(&mut m);
         /// NVK's root-table draw words, on a slot of their own here (0
         /// is push constants, 1-4 the sets, 5-15 uniform buffers).
         pub const DRAW_PARAMS_SLOT: u32 = 16;
+        /// Its bytes: what it is bound with, and so loaded with.
+        pub const DRAW_PARAMS_BYTES: u32 = 256;
 
         /// A draw's parameters into the constant buffer at `va` (its
         /// 256 bytes), bound to the vertex stage's DRAW_PARAMS_SLOT:
         /// written in stream order like push constants, so each draw
         /// reads its own.
+        ///
+        /// Loaded through the selector it is bound with, 256 bytes. It
+        /// was loaded through push constants' 512 and bound at 256, and
+        /// on the card a draw behind another then changed the parameters
+        /// the one before it was still to read: VKSYNC lost exactly the
+        /// two indirect draws (loaded and bound at 256) that a direct
+        /// draw (loaded at 512) followed, and none that anything else did
+        /// (2026-12-28). A load keeps the old values for the draws before
+        /// it only in the buffer the card takes it for the same one as.
         pub fn draw_params(class_engine: u32, va: u64, data: &[u32; 3]) -> ::alloc::vec::Vec<u32> {
-            let mut w = push_constants(class_engine, va, 0, data);
-            // Selected at 256 bytes, not slot 0's PUSH_BYTES that
-            // push_constants selects: the binding takes the selector's
-            // size, and the state shadow binds this slot at 256 too.
-            w.extend_from_slice(&[
-                header(SET_CONSTANT_BUFFER_SELECTOR_A, 3, GR_SUBCHANNEL),
-                256, (va >> 32) as u32, va as u32,
-            ]);
+            let mut w = load_constants(class_engine, va, DRAW_PARAMS_BYTES, 0, data);
             w.push(header(BIND_GROUP_CONSTANT_BUFFER + VERTEX_BINDING * BIND_GROUP_STRIDE, 1, GR_SUBCHANNEL));
             w.push(1 | (DRAW_PARAMS_SLOT << 4));
             w

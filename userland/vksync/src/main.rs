@@ -1064,6 +1064,11 @@ unsafe fn indirect_draws(g: &Gpu, t: &Target) -> bool {
             say(b"\n");
         }
 
+        // Where the last two would land with each other's first instance:
+        // the draw before a direct one read its parameters (nvpush's
+        // draw_params says why), so (7, 5) lit is that again.
+        right &= want_cell(b"the card's, not with the next draw's first instance:", t, 7, 5, None);
+
         // The pairs: a draw of {6, 1, 56, 6} - cell (7, 6) - each time in
         // a pass and a submission of its own, after different things. The
         // draw above whose arguments the card wrote never drew on Muninn
@@ -1151,6 +1156,36 @@ unsafe fn indirect_draws(g: &Gpu, t: &Target) -> bool {
                 show_fragment(words);
             }
         }
+
+        // Each draw reads its own first instance, though the next one
+        // follows with nothing between them: rows 1, 2, 3 for columns 1,
+        // 2, 3. Where one reads the next one's, its cell is a row or more
+        // lower - so where the lit cells are says it, and they are all
+        // listed.
+        say(b"direct draws, one behind another\n");
+        let cmd = g.begin();
+        begin_pass(cmd, t);
+        for k in 1..4u32 {
+            vkCmdDraw(cmd, 6, 1, 8 * k, k);
+        }
+        vkCmdEndRendering(cmd);
+        right &= g.run(cmd);
+        for k in 1..4u32 {
+            right &= want_cell(b"its own first vertex and instance:", t, k, k, Some(0));
+        }
+        say(b"  lit cells (column, row):");
+        for row in 0..8u32 {
+            for column in 0..8u32 {
+                if cell(t, column, row) != (0, 0) {
+                    say(b" (");
+                    number(column as u64);
+                    say(b", ");
+                    number(row as u64);
+                    say(b")");
+                }
+            }
+        }
+        say(b"\n");
     }
     right
 }
