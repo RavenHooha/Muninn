@@ -38,8 +38,8 @@ static RECORDED: AtomicBool = AtomicBool::new(false);
 /// that needs a person is a check that does not run. The sources below
 /// are what prove a key arrives at all; this proves what happens to it
 /// after that.
-static INJECTED: spin::Mutex<alloc::collections::VecDeque<char>> =
-    spin::Mutex::new(alloc::collections::VecDeque::new());
+static INJECTED: crate::lock::Mutex<alloc::collections::VecDeque<char>> =
+    crate::lock::Mutex::new(alloc::collections::VecDeque::new());
 
 /// Queues characters as though they had been typed.
 pub fn inject(text: &str) {

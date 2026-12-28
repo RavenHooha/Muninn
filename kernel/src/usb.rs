@@ -13,7 +13,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::lock::Mutex;
 use x86_64::structures::paging::{FrameAllocator, Mapper, Size4KiB};
 
 use crate::msc::Storage;

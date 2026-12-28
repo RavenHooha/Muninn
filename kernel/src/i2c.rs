@@ -21,7 +21,7 @@
 //! absence rather than as a controller that then misbehaves.
 
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::lock::Mutex;
 use x86_64::structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 

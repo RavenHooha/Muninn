@@ -466,7 +466,7 @@ unsafe fn madt(t: *const Sdt, _phys_offset: VirtAddr) -> Topology {
 
 /// The method, kept for whoever asks later. The shell has no boot
 /// information and the kernel only walks the tables once.
-static METHOD: spin::Mutex<Option<PowerOff>> = spin::Mutex::new(None);
+static METHOD: crate::lock::Mutex<Option<PowerOff>> = crate::lock::Mutex::new(None);
 
 pub fn remember_power_off(m: PowerOff) {
     *METHOD.lock() = Some(m);

@@ -103,7 +103,7 @@ pub struct Device {
     pub underruns: u64,
 }
 
-static DEVICE: spin::Mutex<Option<Device>> = spin::Mutex::new(None);
+static DEVICE: crate::lock::Mutex<Option<Device>> = crate::lock::Mutex::new(None);
 
 /// Whether anything has it open.
 pub fn open() -> bool {

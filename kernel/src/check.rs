@@ -14,7 +14,7 @@
 //! defence against a fourth is that it never claims to have measured
 //! something it did not.
 
-use spin::Mutex;
+use crate::lock::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {

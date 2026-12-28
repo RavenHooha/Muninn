@@ -50,7 +50,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
-    Command { name: "fan", help: "fan [silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a word, put both fans on ASUS's own curve", run: fan_cmd },
+    Command { name: "fan", help: "fan [auto | silent | balanced | turbo | watch] - how hot the processor is and how fast the fans turn; with a mode, hand the controller that curve of ASUS's; auto, leave them to it; watch, compare the two under a heavy program", run: fan_cmd },
     Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
@@ -957,6 +957,9 @@ fn poweroff(_: &[&str], ctx: &mut Ctx) {
     }
     crate::serial_println!("  stopping everything...");
     crate::quiesce();
+    // The controller outlives this system: the next one finds the fans as
+    // it would have.
+    crate::fan::hand_back();
     crate::serial_println!("  off.");
     unsafe { off.now() }
 }
@@ -2483,11 +2486,18 @@ fn idle_cmd(words: &[&str], _ctx: &mut Ctx) {
 /// The fans: how they turn, and which of ASUS's curves they follow.
 fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
     use crate::fan::{self, Fan, Mode};
+    let watch = words.first() == Some(&"watch");
     let wanted = match words.first() {
+        Some(&"auto") => {
+            crate::println!("  {}", if fan::hand_back() { "the controller runs the fans by its own judgement" }
+                else { "this machine has no fan controller this kernel knows" });
+            return;
+        }
+        Some(&"watch") => Some(Mode::Turbo),
         Some(w) => match Mode::by_name(w) {
             Some(m) => Some(m),
             None => {
-                crate::println!("  fan [silent | balanced | turbo]");
+                crate::println!("  fan [auto | silent | balanced | turbo | watch]");
                 return;
             }
         },
@@ -2515,13 +2525,25 @@ fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
     }
     fan::announce(&mut space, &mut machine);
     if let Some(mode) = wanted {
+        fan::stop_watch();
         match fan::follow(&mut space, &mut machine, mode) {
             Ok(curves) => {
                 for (f, c) in Fan::BOTH.into_iter().zip(&curves) {
                     crate::println!("  {} fan on {}, read back the same: {}", f.name(), mode.name(), c.text());
                 }
             }
-            Err(why) => crate::println!("  the fans were not put on {}: {}", mode.name(), why),
+            Err(why) => {
+                crate::println!("  the fans were not put on {}: {}", mode.name(), why);
+                return;
+            }
+        }
+        // Handed over and not followed: the watcher's one bit away.
+        if watch && fan::hand_back() {
+            crate::println!("  and left to its own judgement again; {}", if fan::start_watch() {
+                "under a heavy program, 75 s of each"
+            } else {
+                "a watch is ending, ask again in a few seconds"
+            });
         }
         return;
     }
@@ -5755,7 +5777,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
         if size != 0 {
             break;
         }
-        core::hint::spin_loop();
+        crate::lock::wait_a_little();
     }
     let took = crate::time::ms_since(began);
     let mut moved = read_u32(tx::WRITE_PTR as u64);
@@ -5815,7 +5837,7 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
             if moved != 0 {
                 break;
             }
-            core::hint::spin_loop();
+            crate::lock::wait_a_little();
         }
         if moved == 0 {
             crate::println!("  it said nothing in {} ms. It has read {} slot(s).",
@@ -7129,7 +7151,7 @@ impl FbCarve {
 /// Nothing here zeroes. The firmware scrubbed the region at its init,
 /// but memory given back and taken again holds whatever its last owner
 /// left; a caller that needs zeros writes them.
-static VRAM: spin::Mutex<Option<crate::gpuvm::Space>> = spin::Mutex::new(None);
+static VRAM: crate::lock::Mutex<Option<crate::gpuvm::Space>> = crate::lock::Mutex::new(None);
 
 /// Take `bytes` of the card's memory, aligned. None before the desktop's
 /// boot has run, or when nothing large enough is free. Whatever the
@@ -7310,6 +7332,8 @@ pub(crate) fn bar1_root() -> Option<u64> {
 /// The card the desktop holds, as a register window anything may read
 /// and write through. Registers, not state: holding a copy is harmless.
 pub(crate) fn desktop_card() -> Option<crate::nvidia::Card> {
+    // Asked by threads the timer can stop and by system calls, on one core.
+    let _here = crate::thread::NoPreempt::new();
     let held = DESKTOP.lock();
     held.as_ref().map(|d| crate::nvidia::Card { regs: d.card.regs, boot0: d.card.boot0 })
 }
@@ -7752,14 +7776,14 @@ fn ask_for_an_address_space(card: &crate::nvidia::Card, block_at: u64,
 /// The graphics context's nine buffers as the firmware sized them,
 /// kept for channels made after boot: the question can only be put to
 /// the firmware's internal client, which runtime calls do not speak as.
-static GR_CONTEXT: spin::Mutex<Option<[(u16, u64, u64, bool, bool); 9]>> =
-    spin::Mutex::new(None);
+static GR_CONTEXT: crate::lock::Mutex<Option<[(u16, u64, u64, bool, bool); 9]>> =
+    crate::lock::Mutex::new(None);
 
 /// The boot channel's own nine, as promoted: (id, card memory, address
 /// in its space or 0, bytes, initialised). A buffer the firmware keeps
 /// for the whole engine can be shared from here.
-static BOOT_CONTEXT: spin::Mutex<Option<[(u16, u64, u64, u64, bool); 9]>> =
-    spin::Mutex::new(None);
+static BOOT_CONTEXT: crate::lock::Mutex<Option<[(u16, u64, u64, u64, bool); 9]>> =
+    crate::lock::Mutex::new(None);
 
 pub(crate) fn boot_context() -> Option<[(u16, u64, u64, u64, bool); 9]> {
     *BOOT_CONTEXT.lock()
@@ -12067,10 +12091,10 @@ struct DesktopRpc {
     app_version: u32,
 }
 
-static DESKTOP: spin::Mutex<Option<Desktop>> = spin::Mutex::new(None);
-static DESKTOP_RIG: spin::Mutex<Option<Rig>> = spin::Mutex::new(None);
-static DESKTOP_RPC: spin::Mutex<Option<DesktopRpc>> =
-    spin::Mutex::new(None);
+static DESKTOP: crate::lock::Mutex<Option<Desktop>> = crate::lock::Mutex::new(None);
+static DESKTOP_RIG: crate::lock::Mutex<Option<Rig>> = crate::lock::Mutex::new(None);
+static DESKTOP_RPC: crate::lock::Mutex<Option<DesktopRpc>> =
+    crate::lock::Mutex::new(None);
 /// The compositor runs while this holds. Cleared by poweroff and by
 /// the panic handler; the thread parks once it notices.
 static DESKTOP_RUN: core::sync::atomic::AtomicBool =
@@ -12189,7 +12213,7 @@ const PANE_MIN_H: i32 = 200;
 /// smallest size a user can give a window (user32's SM_CXMINTRACK).
 pub const PANE_MIN: (i32, i32) = (PANE_MIN_W, PANE_MIN_H);
 
-static PANES: spin::Mutex<Vec<Pane>> = spin::Mutex::new(Vec::new());
+static PANES: crate::lock::Mutex<Vec<Pane>> = crate::lock::Mutex::new(Vec::new());
 /// Bumped on any pane change the shell makes, so the compositor
 /// knows it owes a frame without comparing rectangles.
 static PANES_GEN: core::sync::atomic::AtomicU64 =

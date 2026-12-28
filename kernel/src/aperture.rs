@@ -91,7 +91,7 @@ impl Caching {
 }
 
 /// Each window mapped: (physical, virtual, write-combining).
-static TAKEN: spin::Mutex<[Option<(u64, u64, bool)>; SLOTS]> = spin::Mutex::new([None; SLOTS]);
+static TAKEN: crate::lock::Mutex<[Option<(u64, u64, bool)>; SLOTS]> = crate::lock::Mutex::new([None; SLOTS]);
 
 /// A device window, mapped.
 #[derive(Clone, Copy)]

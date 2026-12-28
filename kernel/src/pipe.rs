@@ -73,7 +73,7 @@ struct Open {
     holders: usize,
 }
 
-static OPEN: spin::Mutex<Vec<Option<Open>>> = spin::Mutex::new(Vec::new());
+static OPEN: crate::lock::Mutex<Vec<Option<Open>>> = crate::lock::Mutex::new(Vec::new());
 
 /// Makes an entry naming one end, and counts it on that end.
 fn open_handle(pipes: &mut Vec<Option<Pipe>>, pipe: usize, writer: bool) -> Option<usize> {
@@ -150,7 +150,7 @@ pub fn close_handle(handle: usize) {
     crate::thread::wake(crate::thread::Wait::PipeRoom(pipe));
 }
 
-static PIPES: spin::Mutex<Vec<Option<Pipe>>> = spin::Mutex::new(Vec::new());
+static PIPES: crate::lock::Mutex<Vec<Option<Pipe>>> = crate::lock::Mutex::new(Vec::new());
 
 /// Makes a pipe and returns a handle on each end, read first.
 pub fn make() -> Option<(usize, usize)> {

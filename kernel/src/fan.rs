@@ -10,7 +10,10 @@
 //! How that is asked is this firmware's bytecode: `DSTS` on a curve's id
 //! with 0, 1 or 2 calls CFCV, CSFV or CTFV, which copy sixteen bytes out
 //! of the controller, and `DEVS` with four words calls SFTC or SFTG, which
-//! put sixteen in. That the first eight are temperatures and the rest
+//! put sixteen in. SFTC's caller also sets FMAE, and from then on the
+//! controller follows the tables it was handed, for both fans, instead of
+//! its own judgement; nothing in the firmware ever clears it. `fan auto`
+//! does. That the first eight are temperatures and the rest
 //! percent, and which of 1 and 2 is silent, are facts Linux's asus-wmi
 //! states; the names CSB and CTB in the bytecode agree with the second.
 //!
@@ -182,6 +185,12 @@ pub struct Gauges {
     pub degrees: u64,
     /// The time a turn takes, by fan: two bytes.
     pub turn: [u64; 2],
+    /// Which of its own tables the controller is on (FTBL): a byte. The
+    /// firmware tells the card's driver 75 degrees when it is 2 and 87
+    /// otherwise, so 2 is the quiet one.
+    pub table: u64,
+    /// The byte and the bit that say it follows a curve it was handed.
+    pub handed: (u64, u8),
 }
 
 /// The firmware divides this by a fan's count to have turns a minute.
@@ -192,9 +201,15 @@ pub fn gauges(space: &Namespace) -> Option<Gauges> {
         let node = space.find(&format!("{CONTROLLER}.{name}"))?;
         let Kind::Field { through: Through::Region(r), bit, bits, .. } = space.nodes[node].kind else { return None };
         let Kind::Region { space: 0, offset, .. } = space.nodes[r].kind else { return None };
-        (offset != 0 && bits == wide && bit % wide == 0).then_some(offset + bit as u64 / 8)
+        (offset != 0 && bits == wide && (wide == 1 || bit % wide == 0))
+            .then_some((offset + bit as u64 / 8, (bit % 8) as u8))
     };
-    Some(Gauges { degrees: at("CTMP", 8)?, turn: [at("FRS2", 16)?, at("FRMS", 16)?] })
+    Some(Gauges {
+        degrees: at("CTMP", 8)?.0,
+        turn: [at("FRS2", 16)?.0, at("FRMS", 16)?.0],
+        table: at("FTBL", 8)?.0,
+        handed: at("FMAE", 1)?,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,13 +217,32 @@ pub struct Measured {
     pub degrees: u32,
     /// Turns a minute, the processor's fan and the card's; 0 stands still.
     pub rpm: [u32; 2],
+    pub table: u8,
+    pub handed: bool,
 }
 
 impl Gauges {
+    /// Has the controller follow the curves it was last handed, or its own
+    /// judgement: the one bit, the rest of its byte as it was - which is
+    /// how the firmware sets it.
+    pub fn follow_handed(&self, m: &mut impl Machine, yes: bool) {
+        let (at, bit) = self.handed;
+        let was = m.read_memory(at, 1) as u8;
+        let now = was & !(1 << bit) | (yes as u8) << bit;
+        if now != was {
+            m.write_memory(at, 1, now as u64);
+        }
+    }
+
     pub fn read(&self, m: &mut impl Machine) -> Measured {
         let mut rpm = |at| TURNS.checked_div(m.read_memory(at, 2) as u32 & 0xFFFF).unwrap_or(0);
         let rpm = [rpm(self.turn[0]), rpm(self.turn[1])];
-        Measured { degrees: m.read_memory(self.degrees, 1) as u32 & 0xFF, rpm }
+        Measured {
+            degrees: m.read_memory(self.degrees, 1) as u32 & 0xFF,
+            rpm,
+            table: m.read_memory(self.table, 1) as u8,
+            handed: m.read_memory(self.handed.0, 1) as u8 >> self.handed.1 & 1 != 0,
+        }
     }
 }
 
@@ -238,7 +272,112 @@ pub fn now() -> String {
         s.push_str(&format!("{}{}.{} W", if s.is_empty() { "processor " } else { " and " }, t / 10, t % 10));
     }
     if let Some(r) = seen {
-        s.push_str(&format!("; fans {} and {} rpm", r.rpm[0], r.rpm[1]));
+        s.push_str(&format!("; fans {} and {} rpm, {}", r.rpm[0], r.rpm[1],
+            if r.handed { "on a curve handed over".into() } else { format!("the controller's own table {}", r.table) }));
     }
     s
+}
+
+/// Puts the controller back on its own judgement. False on a machine
+/// whose controller this kernel does not know.
+#[cfg(target_os = "none")]
+pub fn hand_back() -> bool {
+    let Some(g) = GAUGES.get() else { return false };
+    stop_watch();
+    g.follow_handed(&mut crate::aml::Real::new(crate::memory::phys_offset()), false);
+    true
+}
+
+/// The controller's two windows, 256 bytes each: ERAM, with everything
+/// the gauges are in, and ERM2, with the curves, 0x800 on.
+#[cfg(target_os = "none")]
+const WINDOWS: [u64; 2] = [0, 0x800];
+
+#[cfg(target_os = "none")]
+static WATCHING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "none")]
+static STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Somebody else decides now: a watch under way touches nothing more.
+#[cfg(target_os = "none")]
+pub fn stop_watch() {
+    STOP.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// False if the last one has not ended yet.
+#[cfg(target_os = "none")]
+pub fn start_watch() -> bool {
+    use core::sync::atomic::Ordering;
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    STOP.store(false, Ordering::SeqCst);
+    crate::thread::spawn_with("fan watch", watch, 0);
+    true
+}
+
+/// Compares the controller's own judgement with the curve it was last
+/// handed, in one run of a program that heats the card: 75 seconds of
+/// each and back, and every five of them what changed in its memory. The
+/// card's fan slowed from 8000 to 4600 turns under ASUS's turbo curve
+/// with the card at 87 degrees (2026-12-28), where that curve asks for
+/// everything from 74: this is to learn what temperature it goes by.
+#[cfg(target_os = "none")]
+extern "C" fn watch() -> ! {
+    use core::sync::atomic::Ordering;
+    const TURN: u32 = 15;
+    let mut m = crate::aml::Real::new(crate::memory::phys_offset());
+    let g = *GAUGES.get().expect("started only where there is a controller");
+    let base = g.degrees & !0xFF;
+    let mut last: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    // Passes since the card first reached 80 degrees.
+    let mut hot = 0;
+    for _ in 0..12 * 15 {
+        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(5000)));
+        crate::thread::sleep();
+        crate::thread::disarm();
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        let card = crate::commands::desktop_card()
+            .and_then(|c| crate::therm::temperature(crate::needs::Window::open(&c)).tenths);
+        if hot > 0 || card.is_some_and(|t| t >= 800) {
+            hot += 1;
+        } else {
+            continue;
+        }
+        if hot == TURN + 1 || hot == 2 * TURN + 1 {
+            g.follow_handed(&mut m, hot == TURN + 1);
+            // Stopped just then: whoever stopped it had put it back.
+            if STOP.load(Ordering::SeqCst) {
+                g.follow_handed(&mut m, false);
+                break;
+            }
+        }
+        let mut now = alloc::vec::Vec::with_capacity(512);
+        for w in WINDOWS {
+            for i in 0..256 {
+                now.push(m.read_memory(base + w + i, 1) as u8);
+            }
+            crate::thread::yield_now();
+        }
+        let mut s = String::new();
+        for (i, b) in now.iter().enumerate() {
+            match last.get(i) {
+                None if i % 32 == 0 => s.push_str(&format!("\n    {:03x}: {:02x}", i, b)),
+                None => s.push_str(&format!(" {:02x}", b)),
+                Some(l) if l != b => s.push_str(&format!(" {:03x}:{:02x}", i, b)),
+                Some(_) => {}
+            }
+        }
+        last = now;
+        let r = g.read(&mut m);
+        crate::log_println!("  fan watch {}: {}, card {}, processor {}, fans {} and {};{}", hot,
+            if r.handed { "handed" } else { "own" }, card.unwrap_or(0) / 10, r.degrees, r.rpm[0], r.rpm[1], s);
+    }
+    if !STOP.load(Ordering::SeqCst) {
+        g.follow_handed(&mut m, false);
+    }
+    WATCHING.store(false, Ordering::SeqCst);
+    crate::thread::finish()
 }

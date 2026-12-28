@@ -14,7 +14,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-use spin::Mutex;
+use crate::lock::Mutex;
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 

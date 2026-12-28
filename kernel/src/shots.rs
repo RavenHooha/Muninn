@@ -42,7 +42,7 @@ struct Shot {
 
 /// One frame at a time: a frame due while another waits is skipped, not
 /// queued, so a burst cannot take memory the program needs.
-static PENDING: spin::Mutex<Option<Shot>> = spin::Mutex::new(None);
+static PENDING: crate::lock::Mutex<Option<Shot>> = crate::lock::Mutex::new(None);
 
 /// Frames kept for the process now presenting, and the most one process
 /// may have: at 2560x1440 each is fourteen megabytes on the stick. A

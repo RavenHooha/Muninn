@@ -4022,3 +4022,33 @@ on. Two threads polling in turn inside system calls then kept them off
 for good. The suite passed; the agent that read the change found it, and
 the check written for it failed on every shootdown with the fix taken
 out. Before removing a thing for what it costs, ask what else it does.
+
+## 2026-12-28: a line in the log for two days
+
+"A TLB shootdown went unanswered: 14 of 15 cores replied." Up to six
+times a boot since 12/27, always one core short, always beside two calls
+to `VirtualFree` that had each taken 508 ms - and I read those logs for
+frame rates and said nothing of it. Two cores were telling each other at
+once: one held the right to ask, the other waited for that right with
+interrupts off, and so could not answer. After half a second the first
+went on without it, which is a page given away that another core could
+still reach. The comment above the wait said why giving up would be
+wrong, and the code below it gave up. A line that says memory may be
+corrupt is not a warning to come back to. Now any core that waits for a
+lock answers as it waits, a request has a number, and the two checks fail
+without that.
+
+The agent that read the fix found the worse one next to it, older and
+silent: the right to ask was taken by threads the timer could stop, and a
+system call on the same core would then have waited for it for ever.
+
+## 2026-12-28: turbo, unmeasured
+
+`fan turbo` handed the controller ASUS's own turbo curve and called that
+what Windows does. Under it the card's fan went from 8000 turns to 4600
+with the card at 87 degrees. The firmware sets a bit as it takes a curve,
+which puts both fans on the tables and off the controller's judgement;
+the bit was in the test, as "has the controller follow them", and I did
+not ask what it had followed before. Nothing had measured the fans under
+load before the change, so what it cost is still not known. Measure
+first, then change, then measure.

@@ -129,7 +129,7 @@ pub struct Nvme {
     base: VirtAddr,
     doorbell_stride: u64,
     admin: Queue,
-    io: spin::Mutex<Option<IoQueue>>,
+    io: crate::lock::Mutex<Option<IoQueue>>,
     /// RUNNING, then STOPPING while a stuck controller is being cut off
     /// the bus, then STOPPED once it provably cannot touch memory.
     /// Nothing is issued unless RUNNING; no waiter gives up its buffer
@@ -316,7 +316,7 @@ impl Nvme {
             // standard and the emulator does not raise it, so a driver
             // that slept on it would wait for a backstop every time.
             admin: Queue { sq, cq, tail: 0, head: 0, phase: true },
-            io: spin::Mutex::new(None),
+            io: crate::lock::Mutex::new(None),
             state: core::sync::atomic::AtomicU8::new(RUNNING),
             at,
             ready_ms: 2000,

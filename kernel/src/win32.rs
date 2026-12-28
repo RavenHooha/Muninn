@@ -94,7 +94,7 @@ pub fn parse(bytes: Vec<u8>) -> Option<Shim> {
 }
 
 /// The one loaded this boot.
-static LOADED: spin::Mutex<Option<Shim>> = spin::Mutex::new(None);
+static LOADED: crate::lock::Mutex<Option<Shim>> = crate::lock::Mutex::new(None);
 
 pub fn load() -> bool {
     let Some(bytes) = crate::vfs::read("KERNEL32.SHM") else {

@@ -122,7 +122,7 @@ impl Default for Vm {
 /// The lock, with preemption held off for as long as it is held. The
 /// guard drops before the preemption hold does: fields drop in order.
 struct Held<'a> {
-    vm: spin::MutexGuard<'a, Vm>,
+    vm: crate::lock::MutexGuard<'a, Vm>,
     _np: crate::thread::NoPreempt,
 }
 

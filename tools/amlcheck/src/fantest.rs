@@ -139,7 +139,12 @@ fn the_laptops_own_turbo_is_followed() {
 fn the_gauges_are_where_the_firmware_reads_them() {
     let (mut space, mut c) = laptop();
     let g = fan::gauges(&space).unwrap();
-    assert_eq!(g, fan::Gauges { degrees: ERAM + 0x58, turn: [ERAM + 0x68, ERAM + 0x66] });
+    assert_eq!(g, fan::Gauges {
+        degrees: ERAM + 0x58,
+        turn: [ERAM + 0x68, ERAM + 0x66],
+        table: ERAM + 6,
+        handed: (ERAM + 0xCA, 2),
+    });
     let r = g.read(&mut c);
     assert_eq!((r.degrees, r.rpm), (95, [5390, 4312]));
     // The firmware's own answer: nothing until it is told of the
@@ -150,6 +155,24 @@ fn the_gauges_are_where_the_firmware_reads_them() {
     assert_eq!(speed(&mut space, &mut c, asus::CPU_FAN).raw, 0x1_0000 | 53);
     assert_eq!(speed(&mut space, &mut c, asus::GPU_FAN).raw, 0x1_0000 | 43);
     assert_eq!(speed(&mut space, &mut c, asus::CPU_DEGREES).raw, 0x1_0000 | 95);
+}
+
+/// Handing a curve over is taken back by the one bit, and its byte's
+/// other seven are the controller's.
+#[test]
+fn a_curve_handed_over_is_taken_back() {
+    let (mut space, mut c) = laptop();
+    let g = fan::gauges(&space).unwrap();
+    c.bytes.insert(ERAM + 0xCA, 0b0101_0010);
+    fan::follow(&mut space, &mut c, Mode::Turbo).unwrap();
+    assert_eq!(c.bytes[&(ERAM + 0xCA)], 0b0101_0110);
+    assert!(g.read(&mut c).handed);
+    c.written.clear();
+    g.follow_handed(&mut c, false);
+    assert_eq!((c.bytes[&(ERAM + 0xCA)], c.written.clone()), (0b0101_0010, vec![ERAM + 0xCA]));
+    assert!(!g.read(&mut c).handed);
+    g.follow_handed(&mut c, true);
+    assert_eq!(c.bytes[&(ERAM + 0xCA)], 0b0101_0110);
 }
 
 #[test]

@@ -44,7 +44,7 @@ pub struct Key {
     pub values: Vec<Value>,
 }
 
-static TREE: spin::Mutex<Vec<Key>> = spin::Mutex::new(Vec::new());
+static TREE: crate::lock::Mutex<Vec<Key>> = crate::lock::Mutex::new(Vec::new());
 /// Whether anything has changed since it was last written down.
 static CHANGED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);

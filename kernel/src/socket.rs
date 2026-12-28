@@ -54,8 +54,8 @@ impl Socket {
 }
 
 const SOCKETS: usize = 16;
-static TABLE: spin::Mutex<[Socket; SOCKETS]> =
-    spin::Mutex::new([Socket::empty(); SOCKETS]);
+static TABLE: crate::lock::Mutex<[Socket; SOCKETS]> =
+    crate::lock::Mutex::new([Socket::empty(); SOCKETS]);
 
 fn whose() -> u64 {
     crate::process::current().map_or(0, |p| p.id)

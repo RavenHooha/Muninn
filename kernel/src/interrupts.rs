@@ -1156,8 +1156,10 @@ fn stack_trace(f: &Frame) {
     }
 }
 
+/// Stops this core for good. It got here with interrupts off, so it goes
+/// on answering the others by hand.
 fn halt() -> ! {
     loop {
-        x86_64::instructions::hlt();
+        crate::lock::wait_a_little();
     }
 }

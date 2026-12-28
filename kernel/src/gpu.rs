@@ -488,8 +488,8 @@ unsafe impl Send for Channel {}
 static SLOT_GEN: [core::sync::atomic::AtomicU32; SLOTS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; SLOTS];
 
-static CHANNELS: spin::Mutex<[Option<Channel>; SLOTS]> =
-    spin::Mutex::new([const { None }; SLOTS]);
+static CHANNELS: crate::lock::Mutex<[Option<Channel>; SLOTS]> =
+    crate::lock::Mutex::new([const { None }; SLOTS]);
 
 /// A slot's handles: the address space, the channel, the copy engine and
 /// the 3D object.
@@ -841,7 +841,7 @@ struct KernelChannel {
 // Device buffers hold raw addresses; one owner at a time behind the lock.
 unsafe impl Send for KernelChannel {}
 
-static KCH: spin::Mutex<Option<KernelChannel>> = spin::Mutex::new(None);
+static KCH: crate::lock::Mutex<Option<KernelChannel>> = crate::lock::Mutex::new(None);
 
 /// The kernel channel's handles: its address space, the channel, and
 /// the copy engine object.
@@ -1061,7 +1061,7 @@ fn kch_push(k: &mut KernelChannel, card: &crate::nvidia::Card, body: &[u32]) -> 
             crate::log_println!("  gpu: the kernel's own channel stopped taking work - WRONG");
             return Err(Refusal::Full);
         }
-        core::hint::spin_loop();
+        crate::lock::wait_a_little();
     }
     let at = KCH_PUSH_AT + (seq % KCH_PUSH_SLOTS) as usize * KCH_PUSH_SLOT;
     let mut release = gpfifo::release(KCH_VA + KCH_FENCE_AT as u64, seq);
@@ -1097,7 +1097,7 @@ fn kch_wait(k: &mut KernelChannel, seq: u32, began: u64, what: &str) -> Result<u
                 still map", what, seq, k.fence_now());
             return Err(Refusal::Timeout);
         }
-        core::hint::spin_loop();
+        crate::lock::wait_a_little();
     }
     Ok(crate::time::us_since(began))
 }
@@ -1188,7 +1188,7 @@ fn scrub_stuck(why: &str) {
 static BIG_PAGES_64K: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// What waits for its fill: (fence, the pool's handle for it).
-static QUARANTINE: spin::Mutex<Vec<(u32, u64)>> = spin::Mutex::new(Vec::new());
+static QUARANTINE: crate::lock::Mutex<Vec<(u32, u64)>> = crate::lock::Mutex::new(Vec::new());
 
 /// Whether freed VRAM is filled before it is reused.
 pub fn scrubbing() -> bool {
@@ -1554,7 +1554,7 @@ fn bar1_rebind(card: &crate::nvidia::Card) -> bool {
 
 /// The PD0 tables `bar1_build` took from the pool: the kernel's for
 /// good, and the only pool memory a BAR1 directory entry may point at.
-static BAR1_TABLES: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+static BAR1_TABLES: crate::lock::Mutex<Vec<u64>> = crate::lock::Mutex::new(Vec::new());
 
 /// Whether BAR1 maps the pool (`bar1_build` passed): what VRAM a
 /// program's processor writes needs.
@@ -3178,20 +3178,20 @@ struct Pending {
     fifo: bool,
 }
 
-static PENDING: spin::Mutex<[Option<Pending>; crate::window::SURFACES]> =
-    spin::Mutex::new([None; crate::window::SURFACES]);
+static PENDING: crate::lock::Mutex<[Option<Pending>; crate::window::SURFACES]> =
+    crate::lock::Mutex::new([None; crate::window::SURFACES]);
 
 /// Held from taking a present out of `PENDING` until it is the front, so
 /// two showers - the compositor and the program - cannot flip frames out
 /// of order, and acquire never sees a frame between the two. Only ever
 /// tried, never waited on: whoever finds it held comes back later.
-static SHOWING: [spin::Mutex<()>; crate::window::SURFACES] =
-    [const { spin::Mutex::new(()) }; crate::window::SURFACES];
+static SHOWING: [crate::lock::Mutex<()>; crate::window::SURFACES] =
+    [const { crate::lock::Mutex::new(()) }; crate::window::SURFACES];
 
 /// `SHOWING[k]` for a caller that must have it - a present placing its
 /// frame, a window or channel going: tried until whoever is showing has
 /// finished, which never takes long and never waits on the caller.
-fn hold_showing(k: usize) -> spin::MutexGuard<'static, ()> {
+fn hold_showing(k: usize) -> crate::lock::MutexGuard<'static, ()> {
     loop {
         if let Some(g) = SHOWING[k].try_lock() {
             return g;

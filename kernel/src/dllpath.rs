@@ -28,7 +28,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::lock::Mutex;
 
 /// What a process searches beyond the system directory.
 #[derive(Clone, Default)]

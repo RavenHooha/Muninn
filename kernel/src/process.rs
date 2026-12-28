@@ -614,7 +614,7 @@ pub struct Process {
     /// library loaded at run time has to add a block to every live
     /// thread, and a thread being created at the same moment has to come
     /// out with that block too, not without it.
-    pub thread_slots: spin::Mutex<crate::user::ThreadSlots>,
+    pub thread_slots: crate::lock::Mutex<crate::user::ThreadSlots>,
     /// How much stack the program's image asks for, which is what a
     /// thread created with a stack size of zero gets.
     pub stack_reserve: u64,
@@ -641,7 +641,7 @@ pub struct Process {
     /// Zero means "nothing", which is also what the console is: a
     /// program that has not been redirected reads and writes there, and
     /// zero is the value it finds.
-    pub descriptors: spin::Mutex<[u64; MAX_DESCRIPTORS]>,
+    pub descriptors: crate::lock::Mutex<[u64; MAX_DESCRIPTORS]>,
     /// Where this program's own exception dispatcher is, if it has
     /// registered one.
     ///
@@ -679,14 +679,14 @@ pub struct Process {
     /// caller instead of itself - the shim it lives in was invisible to
     /// the walk. That workaround is still right, because a throw really
     /// does come from the program, but it was standing in for this.
-    pub modules: spin::Mutex<[Module; MAX_MODULES]>,
+    pub modules: crate::lock::Mutex<[Module; MAX_MODULES]>,
     /// The images `image_for` has found readable whole, by base, each
     /// with the `images_changed` count it was checked at. Checking is a
     /// walk of every page - UnityPlayer.dll's 7,700, GameAssembly.dll's
     /// more - and an unwind asks it of every frame: Unity's main thread
     /// spent 83% of its time there, capturing a stack for each line its
     /// log wrote (2026-12-27).
-    pub images_checked: spin::Mutex<[(u64, u64); MAX_MODULES]>,
+    pub images_checked: crate::lock::Mutex<[(u64, u64); MAX_MODULES]>,
     /// Bumped whenever memory is unmapped or reprotected over an image
     /// (vm.rs `tell_everyone`), or an image is placed: what makes a
     /// check above stale.
@@ -694,11 +694,11 @@ pub struct Process {
     /// The same libraries by name, with their exports, for lookups at
     /// run time. `modules` is what the unwinder walks; this is what
     /// `GetProcAddress` reads.
-    pub libraries: spin::Mutex<alloc::vec::Vec<Loaded>>,
+    pub libraries: crate::lock::Mutex<alloc::vec::Vec<Loaded>>,
     /// Imports nothing provided, as `library!function`, in the order
     /// they were bound to trap addresses: the index is the trap's
     /// (see `user::PE_TRAPS`).
-    pub unresolved: spin::Mutex<alloc::vec::Vec<alloc::string::String>>,
+    pub unresolved: crate::lock::Mutex<alloc::vec::Vec<alloc::string::String>>,
     /// Which shared regions this process holds a handle on.
     ///
     /// Needed because a handle has to be inherited. On Windows a child
@@ -720,16 +720,16 @@ pub struct Process {
     /// mapping, read-write. Now a number means something only if this
     /// table says so. A child gets a copy of the table, so the number its
     /// parent hands it on the command line means the same region in it.
-    pub mappings: spin::Mutex<alloc::vec::Vec<u64>>,
+    pub mappings: crate::lock::Mutex<alloc::vec::Vec<u64>>,
     /// The regions this process's views hold open, one entry per view.
     /// A view keeps its region alive after the handle closes, as on
     /// Windows; these go when the views are unmapped or the process ends.
-    pub view_holds: spin::Mutex<alloc::vec::Vec<u64>>,
+    pub view_holds: crate::lock::Mutex<alloc::vec::Vec<u64>>,
     /// How deep each thread is in delivering an exception to itself:
     /// (thread handle, depth). Per thread, because two threads of one
     /// program faulting at once are two deliveries, not one nested in
     /// the other.
-    pub dispatching_threads: spin::Mutex<alloc::vec::Vec<(u64, u64)>>,
+    pub dispatching_threads: crate::lock::Mutex<alloc::vec::Vec<(u64, u64)>>,
     /// Where this program's standard input, output and error go.
     ///
     /// Zero means the console, which is what every program had until a
@@ -746,7 +746,7 @@ pub struct Process {
     /// replaced a bump through a quarter of a gigabyte that never gave
     /// anything back, which Unity's first four-gigabyte reservation
     /// overran on its own.
-    pub vm: spin::Mutex<crate::vm::Vm>,
+    pub vm: crate::lock::Mutex<crate::vm::Vm>,
     /// Pages it has committed and not yet touched, which the machine has
     /// promised to find frames for (see `vm::charge`).
     pub vm_unbacked: AtomicU64,
@@ -867,24 +867,24 @@ impl Process {
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
-            thread_slots: spin::Mutex::new(crate::user::ThreadSlots::new()),
+            thread_slots: crate::lock::Mutex::new(crate::user::ThreadSlots::new()),
             stack_reserve: 0,
             dll_used: AtomicU64::new(0),
             views_used: AtomicU64::new(0),
-            vm: spin::Mutex::new(crate::vm::Vm::new()),
+            vm: crate::lock::Mutex::new(crate::vm::Vm::new()),
             vm_unbacked: AtomicU64::new(0),
             std_in: 0,
             std_out: 0,
             std_err: 0,
-            mappings: spin::Mutex::new(alloc::vec::Vec::new()),
-            view_holds: spin::Mutex::new(alloc::vec::Vec::new()),
-            dispatching_threads: spin::Mutex::new(alloc::vec::Vec::new()),
-            descriptors: spin::Mutex::new([0; MAX_DESCRIPTORS]),
-            modules: spin::Mutex::new([Module::NONE; MAX_MODULES]),
-            images_checked: spin::Mutex::new([(0, 0); MAX_MODULES]),
+            mappings: crate::lock::Mutex::new(alloc::vec::Vec::new()),
+            view_holds: crate::lock::Mutex::new(alloc::vec::Vec::new()),
+            dispatching_threads: crate::lock::Mutex::new(alloc::vec::Vec::new()),
+            descriptors: crate::lock::Mutex::new([0; MAX_DESCRIPTORS]),
+            modules: crate::lock::Mutex::new([Module::NONE; MAX_MODULES]),
+            images_checked: crate::lock::Mutex::new([(0, 0); MAX_MODULES]),
             images_changed: AtomicU64::new(0),
-            libraries: spin::Mutex::new(alloc::vec::Vec::new()),
-            unresolved: spin::Mutex::new(alloc::vec::Vec::new()),
+            libraries: crate::lock::Mutex::new(alloc::vec::Vec::new()),
+            unresolved: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             dispatcher: AtomicU64::new(0),
             functions_rva: 0,
             functions_size: 0,
@@ -989,7 +989,7 @@ pub fn ending() -> bool {
 /// pointer to one from a thread list could be reading freed memory a
 /// moment later. Releasing takes this lock to leave the list, so a
 /// reader holding it holds every process in it alive.
-static LIVE: spin::Mutex<alloc::vec::Vec<usize>> = spin::Mutex::new(alloc::vec::Vec::new());
+static LIVE: crate::lock::Mutex<alloc::vec::Vec<usize>> = crate::lock::Mutex::new(alloc::vec::Vec::new());
 
 /// Puts a freshly laid out process on the list.
 pub fn register(p: *mut Process) {

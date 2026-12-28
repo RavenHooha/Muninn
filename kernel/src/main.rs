@@ -87,6 +87,7 @@ pub mod i2c;
 pub mod i8042;
 pub mod input;
 pub mod lease;
+pub mod lock;
 pub mod memory;
 pub mod msc;
 pub mod msi;
@@ -358,7 +359,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // Keep a transcript now that there is a heap to keep it in.
     serial::start_log();
 
-    unsafe { percpu::install(percpu::alloc(0, 0)) };
+    unsafe { percpu::install(percpu::alloc(0, apic::id_from_cpuid())) };
 
     // Tagged translations, before anything has an address space to tag.
     // The processor only allows the bit to be set while the tag in CR3
@@ -688,6 +689,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     a_lock_held_on_another_core();
     a_stopped_core_is_started_at_once();
     polling_lets_interrupts_in();
+    waiting_cores_answer();
     // After the other cores are up, because two of its cases are a
     // thread on another core being stopped from this one.
     another_threads_registers();
@@ -7025,6 +7027,99 @@ fn polling_lets_interrupts_in() {
         if at_it == 2 { "shootdowns answered while both polled" } else { "the two threads did not start" });
 }
 
+/// A core that waits with interrupts off is still told about a mapping
+/// that went (`lock.rs`): while it waits for a lock the teller holds, and
+/// while both of them are telling. Each was a deadlock until the teller
+/// gave up, half a second later.
+fn waiting_cores_answer() {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    const LOCK: &str = "a core waiting for a lock with interrupts off answers a shootdown";
+    const BOTH: &str = "two cores shooting down at once answer each other";
+    const ROUNDS: u32 = 500;
+    static HELD: lock::Mutex<u32> = lock::Mutex::new(0);
+    static THERE: AtomicBool = AtomicBool::new(false);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    static WORST: AtomicU64 = AtomicU64::new(0);
+
+    fn tell(rounds: u32) {
+        for _ in 0..rounds {
+            let asked = time::cycles();
+            tlb::everything();
+            let us = time::us_since(asked);
+            WORST.fetch_max(us, Ordering::SeqCst);
+            // Broken is half a second each, and once is enough to know.
+            if us > 100_000 {
+                break;
+            }
+            MADE.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    extern "C" fn waiter() -> ! {
+        x86_64::instructions::interrupts::disable();
+        THERE.store(true, Ordering::SeqCst);
+        *HELD.lock() += 1;
+        x86_64::instructions::interrupts::enable();
+        OVER.store(true, Ordering::SeqCst);
+        thread::finish()
+    }
+    extern "C" fn teller() -> ! {
+        x86_64::instructions::interrupts::disable();
+        THERE.store(true, Ordering::SeqCst);
+        tell(ROUNDS);
+        x86_64::instructions::interrupts::enable();
+        OVER.store(true, Ordering::SeqCst);
+        thread::finish()
+    }
+    fn until(flag: &AtomicBool) -> bool {
+        let began = time::cycles();
+        while !flag.load(Ordering::SeqCst) {
+            if time::ms_since(began) > 5000 {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    }
+    let fresh = || {
+        THERE.store(false, Ordering::SeqCst);
+        OVER.store(false, Ordering::SeqCst);
+        MADE.store(0, Ordering::SeqCst);
+        WORST.store(0, Ordering::SeqCst);
+    };
+
+    let Some(core) = thread::another_core() else {
+        check::absent(LOCK, "one core - nobody else to tell");
+        check::absent(BOTH, "one core - nobody else to tell");
+        return;
+    };
+    fresh();
+    let held = HELD.lock();
+    let started = thread::spawn_on(core, "waiter", waiter).is_some() && until(&THERE);
+    if started {
+        tell(20);
+    }
+    drop(held);
+    let whole = started && until(&OVER);
+    let worst = WORST.load(Ordering::SeqCst);
+    serial_println!("  core {} waiting for a lock: the slowest of 20 shootdowns took {} us", core, worst);
+    check::record(LOCK, whole && MADE.load(Ordering::SeqCst) == 20,
+        if whole { "answered from inside the wait" } else { "the other thread did not run" });
+
+    fresh();
+    let started = thread::spawn_on(core, "teller", teller).is_some() && until(&THERE);
+    if started {
+        x86_64::instructions::interrupts::disable();
+        tell(ROUNDS);
+        x86_64::instructions::interrupts::enable();
+    }
+    let whole = started && until(&OVER);
+    serial_println!("  two cores telling at once: the slowest of {} shootdowns took {} us",
+        MADE.load(Ordering::SeqCst), WORST.load(Ordering::SeqCst));
+    check::record(BOTH, whole && MADE.load(Ordering::SeqCst) == ROUNDS * 2,
+        if whole { "each answered while it waited its turn" } else { "the other thread did not run" });
+}
+
 /// Two threads on two cores handing a word back and forth, each asleep
 /// while it is the other's turn - so each hand-over is a wake sent to a
 /// core that has stopped (`idle.rs`). A wake that fell between a core's
@@ -7165,7 +7260,7 @@ fn a_stopped_core_is_started_at_once() {
 fn a_lock_held_on_another_core() {
     use core::sync::atomic::{AtomicBool, Ordering};
     const NAME: &str = "a core spinning without preemption does not stall the others";
-    static LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    static LOCK: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
     static HELD: AtomicBool = AtomicBool::new(false);
     static LET_GO: AtomicBool = AtomicBool::new(false);
 

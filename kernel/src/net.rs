@@ -31,7 +31,7 @@ pub trait Nic: Send {
 }
 
 /// The card this machine has, once it is up.
-pub static CARD: spin::Mutex<Option<alloc::boxed::Box<dyn Nic>>> = spin::Mutex::new(None);
+pub static CARD: crate::lock::Mutex<Option<alloc::boxed::Box<dyn Nic>>> = crate::lock::Mutex::new(None);
 
 pub fn attach(card: alloc::boxed::Box<dyn Nic>) {
     *CARD.lock() = Some(card);
@@ -85,11 +85,11 @@ pub const MTU: usize = 1500;
 pub const FRAME: usize = 14 + MTU;
 
 /// This machine's address, once something has given it one.
-pub static OURS: spin::Mutex<[u8; 4]> = spin::Mutex::new([0; 4]);
+pub static OURS: crate::lock::Mutex<[u8; 4]> = crate::lock::Mutex::new([0; 4]);
 /// The way off this network, and who to ask about names.
-pub static GATEWAY: spin::Mutex<[u8; 4]> = spin::Mutex::new([0; 4]);
-pub static NETMASK: spin::Mutex<[u8; 4]> = spin::Mutex::new([0; 4]);
-pub static RESOLVER: spin::Mutex<[u8; 4]> = spin::Mutex::new([0; 4]);
+pub static GATEWAY: crate::lock::Mutex<[u8; 4]> = crate::lock::Mutex::new([0; 4]);
+pub static NETMASK: crate::lock::Mutex<[u8; 4]> = crate::lock::Mutex::new([0; 4]);
+pub static RESOLVER: crate::lock::Mutex<[u8; 4]> = crate::lock::Mutex::new([0; 4]);
 
 pub fn ours() -> [u8; 4] {
     *OURS.lock()
@@ -129,8 +129,8 @@ pub fn info(which: u64) -> u64 {
 /// Small and fixed: this is a machine on one network talking to a
 /// handful of hosts, not a router.
 const ARP_ENTRIES: usize = 16;
-static ARP: spin::Mutex<[([u8; 4], [u8; 6]); ARP_ENTRIES]> =
-    spin::Mutex::new([([0; 4], [0; 6]); ARP_ENTRIES]);
+static ARP: crate::lock::Mutex<[([u8; 4], [u8; 6]); ARP_ENTRIES]> =
+    crate::lock::Mutex::new([([0; 4], [0; 6]); ARP_ENTRIES]);
 
 fn arp_remember(ip: [u8; 4], mac: [u8; 6]) {
     if ip == [0; 4] {
@@ -454,7 +454,7 @@ fn next_id() -> u16 {
 // ---- ICMP -------------------------------------------------------------
 
 /// The last echo reply that came back, so a ping can see it.
-static ECHO: spin::Mutex<Option<(u16, u16)>> = spin::Mutex::new(None);
+static ECHO: crate::lock::Mutex<Option<(u16, u16)>> = crate::lock::Mutex::new(None);
 
 fn handle_icmp(from: [u8; 4], body: &[u8]) {
     if body.len() < 8 {
@@ -531,7 +531,7 @@ pub struct Mailbox {
 }
 
 const PORTS: usize = 8;
-static MAIL: spin::Mutex<[Mailbox; PORTS]> = spin::Mutex::new(
+static MAIL: crate::lock::Mutex<[Mailbox; PORTS]> = crate::lock::Mutex::new(
     [const {
         Mailbox {
             port: 0,
@@ -900,7 +900,7 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
 /// reliably than a few - which is how a name that resolved a minute ago
 /// comes back as "did not resolve" for no reason anybody can see.
 const NAMES: usize = 8;
-static KNOWN: spin::Mutex<[(alloc::string::String, [u8; 4]); NAMES]> = spin::Mutex::new(
+static KNOWN: crate::lock::Mutex<[(alloc::string::String, [u8; 4]); NAMES]> = crate::lock::Mutex::new(
     [const { (alloc::string::String::new(), [0u8; 4]) }; NAMES],
 );
 static NEXT_NAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1091,8 +1091,8 @@ impl Connection {
 }
 
 const CONNECTIONS: usize = 8;
-static TCP: spin::Mutex<[Connection; CONNECTIONS]> =
-    spin::Mutex::new([const { Connection::empty() }; CONNECTIONS]);
+static TCP: crate::lock::Mutex<[Connection; CONNECTIONS]> =
+    crate::lock::Mutex::new([const { Connection::empty() }; CONNECTIONS]);
 
 /// How much we are willing to be sent before reading. Advertised to the
 /// other end, which is what stops it drowning us.

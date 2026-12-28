@@ -18,7 +18,7 @@
 //! wrong. So `cores()` works and `watts()` returns None.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use crate::lock::Mutex;
 
 pub type LeaseId = u64;
 /// Cores nobody has leased. The default owner of everything.

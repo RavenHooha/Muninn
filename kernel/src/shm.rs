@@ -39,7 +39,7 @@ struct Region {
     holders: usize,
 }
 
-static REGIONS: spin::Mutex<Vec<Option<Region>>> = spin::Mutex::new(Vec::new());
+static REGIONS: crate::lock::Mutex<Vec<Option<Region>>> = crate::lock::Mutex::new(Vec::new());
 
 /// Makes a region, or takes another handle on one that exists.
 ///

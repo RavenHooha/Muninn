@@ -18,7 +18,7 @@
 
 use alloc::collections::VecDeque;
 use core::sync::atomic::Ordering;
-use spin::Mutex;
+use crate::lock::Mutex;
 
 use crate::percpu::MAX_CPUS;
 

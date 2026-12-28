@@ -34,7 +34,7 @@
 //! in a reasonable time this says so loudly, because the alternative -
 //! carrying on - is a core reading freed memory.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::instructions::tlb::{flush_pcid, InvPcidCommand, Pcid};
 use x86_64::registers::control::{Cr3, Cr3Flags, Cr4, Cr4Flags};
 use x86_64::structures::paging::PhysFrame;
@@ -57,7 +57,7 @@ static AVAILABLE: AtomicBool = AtomicBool::new(false);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Why it is off, when it is off.
-static REASON: spin::Mutex<Option<&'static str>> = spin::Mutex::new(None);
+static REASON: crate::lock::Mutex<Option<&'static str>> = crate::lock::Mutex::new(None);
 
 /// The raw words the answer is read out of, for when the answer is
 /// surprising. A capability that is absent and a capability that is
@@ -250,15 +250,37 @@ enum Ask {
 static WHAT: AtomicU64 = AtomicU64::new(0);
 static DETAIL: AtomicU64 = AtomicU64::new(0);
 static TAGS: AtomicU64 = AtomicU64::new(0);
-static ACKNOWLEDGED: AtomicU32 = AtomicU32::new(0);
-/// Serialises senders. The receivers never take it.
-static SENDING: spin::Mutex<()> = spin::Mutex::new(());
-/// How many shootdowns have been asked for and how many went unanswered,
-/// for reporting.
+/// The number of the request above. Even once it can be read, odd while
+/// it is being written.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// The last request each core has done, on a line of its own. A number
+/// and not a count of answers: a core that answers late, or twice, says
+/// only what it has done, and cannot be taken for another core or for an
+/// answer to the next request.
+#[repr(align(64))]
+struct Done(AtomicU64);
+static DONE: [Done; crate::percpu::MAX_CPUS] = [const { Done(AtomicU64::new(0)) }; crate::percpu::MAX_CPUS];
+
+/// Serialises senders. One waiting its turn with interrupts off answers
+/// the one whose turn it is, as at every lock (`lock.rs`).
+static SENDING: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
+/// How many shootdowns have been asked for and how many were not answered
+/// in time, for reporting.
 static SENT: AtomicU64 = AtomicU64::new(0);
 static UNANSWERED: AtomicU64 = AtomicU64::new(0);
 
-const NOTHING: u64 = 0;
+/// Cores a sender went on without. They are told like any other and not
+/// waited for, or one core stopped by a fault would cost every later
+/// shootdown the whole wait; each takes itself off when it next answers,
+/// which empties everything it has.
+static GONE: AtomicU64 = AtomicU64::new(0);
+
+/// After this long the cores still silent are named; after this long the
+/// sender goes on without them.
+const LATE_MS: u64 = 500;
+const GONE_MS: u64 = 5000;
+
 const PAGE: u64 = 1;
 const SPACE: u64 = 2;
 const EVERYTHING: u64 = 3;
@@ -334,67 +356,98 @@ fn everywhere(ask: Ask) {
         return;
     }
 
+    // Not to lose the core while holding it: a system call on this core
+    // that wants it too would wait with interrupts off for a thread that
+    // only the timer could bring back.
+    let _here = crate::thread::NoPreempt::new();
     let _held = SENDING.lock();
     let (what, detail) = match ask {
         Ask::Page(address) => (PAGE, address),
         Ask::Space(tag) => (SPACE, tag as u64),
         Ask::Everything => (EVERYTHING, 0),
     };
-    ACKNOWLEDGED.store(0, Ordering::SeqCst);
+    let number = ASKED.load(Ordering::SeqCst) + 2;
+    ASKED.store(number - 1, Ordering::SeqCst);
+    WHAT.store(what, Ordering::SeqCst);
     DETAIL.store(detail, Ordering::SeqCst);
     TAGS.store(tags, Ordering::SeqCst);
-    // Written last: it is what makes the request visible.
-    WHAT.store(what, Ordering::SeqCst);
+    ASKED.store(number, Ordering::SeqCst);
     SENT.fetch_add(1, Ordering::Relaxed);
 
-    // How many were actually sent to, which is how many to wait for.
-    // Asking one number and waiting on another is how this failed the
-    // first time.
-    let others = crate::smp::poke_others(crate::interrupts::SHOOTDOWN_VECTOR);
+    // The others told and this core's own buffer done as one piece: moved
+    // to another core in between, this thread would leave the one it came
+    // from neither told nor done.
+    let mut waiting = x86_64::instructions::interrupts::without_interrupts(|| {
+        let told = crate::smp::poke_others(crate::interrupts::SHOOTDOWN_VECTOR);
+        answer();
+        told & !GONE.load(Ordering::SeqCst)
+    });
 
-    // This core's own buffer, while they work on theirs.
-    here(ask, tags);
-    if others == 0 {
-        WHAT.store(NOTHING, Ordering::SeqCst);
-        return;
-    }
-
-    // Then wait. A core with interrupts off does not answer until it
-    // turns them back on, which is why this waits rather than gives up:
-    // carrying on would mean freeing a page another core can still
-    // reach. The bound exists so that a core that has stopped answering
-    // altogether says so instead of hanging the machine silently.
-    let deadline = crate::time::cycles() + crate::time::ms(500);
-    while (ACKNOWLEDGED.load(Ordering::SeqCst) as usize) < others {
-        if crate::time::cycles() > deadline {
+    // Then wait. Carrying on early would mean freeing a page another core
+    // can still reach, so this waits long, and says so when it is late.
+    let began = crate::time::cycles();
+    let mut said = false;
+    loop {
+        for core in 0..crate::percpu::MAX_CPUS {
+            if waiting & (1 << core) != 0 && DONE[core].0.load(Ordering::SeqCst) >= number {
+                waiting &= !(1 << core);
+            }
+        }
+        if waiting == 0 {
+            return;
+        }
+        let ms = crate::time::ms_since(began);
+        if ms >= LATE_MS && !said {
+            said = true;
             UNANSWERED.fetch_add(1, Ordering::Relaxed);
-            crate::serial_println!(
-                "  a TLB shootdown went unanswered: {} of {} cores replied. \
-A mapping has been taken away that another core may still have cached.",
-                ACKNOWLEDGED.load(Ordering::SeqCst),
-                others
-            );
-            break;
+            crate::serial_println!("  a TLB shootdown is unanswered after {} ms, by the core(s) in {:#x}", ms, waiting);
+        }
+        if ms >= GONE_MS {
+            crate::serial_println!("  a TLB shootdown was given up on: a mapping has been taken away that the \
+core(s) in {:#x} may still have cached.", waiting);
+            GONE.fetch_or(waiting, Ordering::SeqCst);
+            return;
         }
         core::hint::spin_loop();
     }
-    WHAT.store(NOTHING, Ordering::SeqCst);
 }
 
-/// Called by the interrupt handler on the cores being told.
+/// Does what is being asked, unless this core has already. Called with
+/// interrupts off: by the interrupt, by the core that asks, and by a core
+/// that waits for a lock and cannot be interrupted.
 pub fn answer() {
+    let core = crate::percpu::core_index();
+    let done = &DONE[core].0;
+    let number = ASKED.load(Ordering::SeqCst);
+    let before = done.load(Ordering::Relaxed);
+    if number <= before {
+        return;
+    }
     let what = WHAT.load(Ordering::SeqCst);
     let detail = DETAIL.load(Ordering::SeqCst);
     let tags = TAGS.load(Ordering::SeqCst);
+    // One being written, or one missed since the last: everything goes,
+    // which is never wrong.
+    let whole = number % 2 == 0 && number == before + 2 && ASKED.load(Ordering::SeqCst) == number;
     match what {
-        PAGE => here(Ask::Page(detail), tags),
-        SPACE => here(Ask::Space(detail as u16), tags),
-        EVERYTHING => here(Ask::Everything, tags),
-        // A late interrupt for a request already finished. Dropping the
-        // cached entries anyway costs a little and is never wrong.
+        PAGE if whole => here(Ask::Page(detail), tags),
+        SPACE if whole => here(Ask::Space(detail as u16), tags),
         _ => here(Ask::Everything, tags),
     }
-    ACKNOWLEDGED.fetch_add(1, Ordering::SeqCst);
+    done.fetch_max(number, Ordering::SeqCst);
+    if GONE.load(Ordering::SeqCst) & 1 << core != 0 {
+        GONE.fetch_and(!(1 << core), Ordering::SeqCst);
+    }
+}
+
+/// One turn of waiting for another core. With interrupts on, the
+/// interrupt does it, and this thread could be moved to another core
+/// halfway.
+#[inline]
+pub fn answer_while_waiting() {
+    if !x86_64::instructions::interrupts::are_enabled() && crate::smp::others_are_running() {
+        answer();
+    }
 }
 
 /// One page's mapping has changed - taken away, or put there where

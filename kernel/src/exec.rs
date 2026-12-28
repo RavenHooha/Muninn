@@ -175,7 +175,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, Rejected> {
 /// its programs are on the stick. Whichever finds one first stashes it
 /// here, and the loader runs it once the machine has settled rather
 /// than in the middle of bringing up a bus.
-static PENDING: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+static PENDING: crate::lock::Mutex<Option<Vec<u8>>> = crate::lock::Mutex::new(None);
 
 pub fn stash(bytes: Vec<u8>) {
     let mut p = PENDING.lock();

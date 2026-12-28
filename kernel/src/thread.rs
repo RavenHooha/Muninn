@@ -680,7 +680,7 @@ fn with_thread<T>(handle: Handle, f: impl FnOnce(&Thread) -> T) -> Option<T> {
 /// rely on `used` rising only after a slot is written - and it is never
 /// held across a context switch, which is what makes it safe to have at
 /// all.
-static FILLING: spin::Mutex<()> = spin::Mutex::new(());
+static FILLING: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
 
 /// Puts a thread in a core's next free slot, and says which.
 ///
@@ -1779,7 +1779,7 @@ pub fn wake(reason: Wait) {
 /// switch and works with interrupts off, which is exactly the situation
 /// it has to work in. So a lock that can be held across a sleep is taken
 /// with this instead.
-pub fn hold<T>(lock: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
+pub fn hold<T>(lock: &crate::lock::Mutex<T>) -> crate::lock::MutexGuard<'_, T> {
     loop {
         if let Some(held) = lock.try_lock() {
             return held;
@@ -1790,7 +1790,7 @@ pub fn hold<T>(lock: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
         if ready() && preempt_off_here() == 0 {
             yield_now();
         } else {
-            core::hint::spin_loop();
+            crate::lock::wait_a_little();
         }
     }
 }
@@ -1798,7 +1798,7 @@ pub fn hold<T>(lock: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
 /// `hold` with a deadline: None when the lock was not had in `ms`
 /// milliseconds - for a path that must finish whether or not whoever
 /// holds the lock ever lets go (poweroff).
-pub fn hold_for<T>(lock: &spin::Mutex<T>, ms: u64) -> Option<spin::MutexGuard<'_, T>> {
+pub fn hold_for<T>(lock: &crate::lock::Mutex<T>, ms: u64) -> Option<crate::lock::MutexGuard<'_, T>> {
     let began = crate::time::cycles();
     loop {
         if let Some(held) = lock.try_lock() {
@@ -1810,7 +1810,7 @@ pub fn hold_for<T>(lock: &spin::Mutex<T>, ms: u64) -> Option<spin::MutexGuard<'_
         if ready() && preempt_off_here() == 0 {
             yield_now();
         } else {
-            core::hint::spin_loop();
+            crate::lock::wait_a_little();
         }
     }
 }

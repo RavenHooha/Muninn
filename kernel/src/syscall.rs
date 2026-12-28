@@ -1450,7 +1450,7 @@ pub struct Capture {
     lost: bool,
 }
 
-static CAPTURE: spin::Mutex<Capture> = spin::Mutex::new(Capture {
+static CAPTURE: crate::lock::Mutex<Capture> = crate::lock::Mutex::new(Capture {
     buffer: [0; 1024],
     at: 0,
     on: false,
@@ -2855,7 +2855,7 @@ pub unsafe fn leave_user() -> ! {
         // as a fault somewhere else entirely.
         crate::serial_println!("  a program tried to leave with nowhere to return to");
         loop {
-            x86_64::instructions::hlt();
+            crate::lock::wait_a_little();
         }
     }
     unsafe {

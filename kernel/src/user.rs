@@ -288,11 +288,11 @@ pub const PE_TRAP_COUNT: u64 = 65536;
 
 /// The last import a program was stopped for calling, as
 /// `library!function` - kept so a check can say which one it was.
-pub static LAST_TRAP: spin::Mutex<alloc::string::String> =
-    spin::Mutex::new(alloc::string::String::new());
+pub static LAST_TRAP: crate::lock::Mutex<alloc::string::String> =
+    crate::lock::Mutex::new(alloc::string::String::new());
 /// And where it was called from, as `image + offset`.
-pub static LAST_TRAP_FROM: spin::Mutex<alloc::string::String> =
-    spin::Mutex::new(alloc::string::String::new());
+pub static LAST_TRAP_FROM: crate::lock::Mutex<alloc::string::String> =
+    crate::lock::Mutex::new(alloc::string::String::new());
 
 /// An address for an import nothing provides, in the current process.
 /// The same import named twice - by two libraries, say - shares one.

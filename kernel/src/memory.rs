@@ -562,7 +562,7 @@ unsafe fn set_attribute(phys_offset: VirtAddr, start: VirtAddr, len: usize, wc: 
 /// than through it - thread stacks are pre-mapped with a hard limit of
 /// four, the program heap is a bump allocator that can never free, and
 /// nothing in ring 3 can ask for a new process at all.
-static FRAMES: spin::Mutex<Option<FrameAlloc>> = spin::Mutex::new(None);
+static FRAMES: crate::lock::Mutex<Option<FrameAlloc>> = crate::lock::Mutex::new(None);
 
 /// Hands the allocator over. Called once, during bring-up.
 pub fn adopt(frames: FrameAlloc) {

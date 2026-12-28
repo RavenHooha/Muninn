@@ -531,7 +531,7 @@ pub mod regs {
         /// later programs - there are several. `fill`, `read` and `write`
         /// hold this; `aim` on its own is for boot code that owns the
         /// card outright.
-        static HELD: spin::Mutex<()> = spin::Mutex::new(());
+        static HELD: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
 
         /// `_TARGET_VID_MEM`, in bits 25:24.
         pub const TARGET_VIDEO: u32 = 0 << 24;

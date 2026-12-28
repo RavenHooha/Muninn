@@ -15,7 +15,7 @@
 //! a known page avoid relocation entirely, at the cost of looking
 //! primitive — which it is.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use x86_64::registers::model_specific::Msr;
 use x86_64::VirtAddr;
 
@@ -156,9 +156,14 @@ pub fn others_are_running() -> bool {
     CAN_BE_TOLD.load(Ordering::Acquire) && ONLINE.load(Ordering::Relaxed) > 1
 }
 
-/// Sends every other core an interrupt, and says how many were sent.
+/// The cores that can take an interrupt, by index: the first, and each of
+/// the others from when it has let interrupts in. One that never started
+/// has a block all the same, and waiting for it is waiting for nobody.
+static LISTENING: AtomicU64 = AtomicU64::new(1);
+
+/// Sends every other core an interrupt, and says which were sent one.
 ///
-/// The count is returned rather than worked out again by the caller,
+/// The set is returned rather than worked out again by the caller,
 /// because the two have to agree: anything waiting for acknowledgements
 /// must wait for exactly as many as were asked for. They did not agree
 /// once - the loop walked `CORES`, which is set by the work-distribution
@@ -169,18 +174,19 @@ pub fn others_are_running() -> bool {
 /// Walks the per-core blocks, which exist from the moment each core
 /// installs its own, rather than any separate count of how many there
 /// are.
-pub fn poke_others(vector: u8) -> usize {
+pub fn poke_others(vector: u8) -> u64 {
     if !others_are_running() {
         return 0;
     }
-    let me = crate::apic::id();
+    let me = crate::percpu::core_index() as u32;
+    let listening = LISTENING.load(Ordering::SeqCst);
     let mut sent = 0;
     for block in crate::percpu::all() {
-        if block.apic_id == me {
+        if block.index == me || listening & 1 << block.index == 0 {
             continue;
         }
         crate::apic::ipi_fixed(block.apic_id, vector);
-        sent += 1;
+        sent |= 1 << block.index;
     }
     sent
 }
@@ -209,6 +215,7 @@ extern "C" fn ap_main(block: *mut crate::percpu::CpuLocal) -> ! {
     // so this core can switch away from this loop and back to it.
     crate::thread::init();
     x86_64::instructions::interrupts::enable();
+    LISTENING.fetch_or(1 << cpu, Ordering::SeqCst);
     ONLINE.fetch_add(1, Ordering::SeqCst);
 
     // Wait to be let in, then run the same loop every core runs. Nothing

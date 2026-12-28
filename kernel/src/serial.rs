@@ -6,7 +6,7 @@
 //! as the build output.
 
 use core::fmt::{self, Write};
-use spin::Mutex;
+use crate::lock::Mutex;
 use uart_16550::SerialPort;
 
 /// 0x3F8 is COM1 on every PC since the original IBM one.
@@ -295,7 +295,7 @@ pub fn note(args: fmt::Arguments) {
 /// boot has been a photograph of a screen that scrolls - which costs a
 /// reboot per question and loses whatever went past. The screen is
 /// still the thing you watch. This is the thing you read afterwards.
-static LOG: spin::Mutex<Option<alloc::string::String>> = spin::Mutex::new(None);
+static LOG: crate::lock::Mutex<Option<alloc::string::String>> = crate::lock::Mutex::new(None);
 
 /// The log is bounded - a boot that has started looping says as much as
 /// you let it, and taking the heap down to record that is not a trade
@@ -330,7 +330,7 @@ static LOG_DROPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomic
 /// It is also what made the frozen-console bug hard to see from the log
 /// alone: the log began at exactly the line where the screen stopped
 /// changing, so the two halves of the evidence never overlapped.
-static EARLY: spin::Mutex<([u8; 8192], usize)> = spin::Mutex::new(([0u8; 8192], 0));
+static EARLY: crate::lock::Mutex<([u8; 8192], usize)> = crate::lock::Mutex::new(([0u8; 8192], 0));
 
 /// Begins keeping it in the heap, carrying over what was said before.
 pub fn start_log() {

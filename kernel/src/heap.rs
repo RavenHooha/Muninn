@@ -8,7 +8,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::mem::{align_of, size_of};
 use core::ptr;
-use spin::Mutex;
+use crate::lock::Mutex;
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size2MiB, Size4KiB,

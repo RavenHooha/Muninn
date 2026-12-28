@@ -21,7 +21,7 @@
 
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Mutex;
+use crate::lock::Mutex;
 
 /// Sessions beyond the console. Their surfaces are carved and mapped
 /// when the channel's memory is laid out, so the count is fixed then.

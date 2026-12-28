@@ -15,7 +15,7 @@ const PACKAGE: u32 = 0xC001_029B;
 const LONGEST_US: u64 = 600_000_000;
 
 /// When it was last looked at, in cycles, and what it said then.
-static LAST: spin::Mutex<Option<(u64, u32)>> = spin::Mutex::new(None);
+static LAST: crate::lock::Mutex<Option<(u64, u32)>> = crate::lock::Mutex::new(None);
 
 fn counted() -> bool {
     let vendor = __cpuid(0);

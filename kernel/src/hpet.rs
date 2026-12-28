@@ -36,7 +36,7 @@
 //! only something was the PIT: a 1.19 MHz counter read through two
 //! port accesses per sample. This is a better ruler.
 
-use spin::Mutex;
+use crate::lock::Mutex;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };

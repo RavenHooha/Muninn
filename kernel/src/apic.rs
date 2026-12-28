@@ -346,7 +346,10 @@ const DELIVERY_PENDING: u32 = 1 << 12;
 
 fn send_ipi(apic_id: u32, low: u32) {
     match mode() {
+        // This write waits for no store before it, and what the other core
+        // is being told about is a store: both fences, as Intel asks.
         Mode::X2ApicDeadline => unsafe {
+            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
             Msr::new(X2APIC_ICR).write(((apic_id as u64) << 32) | low as u64)
         },
         // Not to be interrupted between the two halves: a handler that
@@ -433,6 +436,21 @@ pub fn id() -> u32 {
         // xAPIC keeps it in the top eight bits of the ID register.
         Mode::XApicOneShot => unsafe { rd(0x20) >> 24 },
         Mode::None => 0,
+    }
+}
+
+/// The same number from CPUID, for the first core before its APIC is on.
+pub fn id_from_cpuid() -> u32 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    #[allow(unused_unsafe)]
+    unsafe {
+        if __cpuid(0).eax >= 0xB {
+            let l = __cpuid_count(0xB, 0);
+            if l.ebx != 0 {
+                return l.edx;
+            }
+        }
+        __cpuid(1).ebx >> 24
     }
 }
 

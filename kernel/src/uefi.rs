@@ -45,7 +45,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::lock::Mutex;
 use x86_64::structures::paging::{
     Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };

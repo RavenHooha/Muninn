@@ -36,8 +36,8 @@ use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Si
 pub const SURFACES: usize = 2;
 
 /// (buffer address, length, stride in pixels) per adopted surface.
-static SURFACE: spin::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
-    spin::Mutex::new([None; SURFACES]);
+static SURFACE: crate::lock::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
+    crate::lock::Mutex::new([None; SURFACES]);
 
 /// Damage per surface, read by the compositor's pacing.
 pub static WIN_GEN: [AtomicU64; SURFACES] =
@@ -63,8 +63,8 @@ pub const IMAGES: usize = 3;
 pub const IMAGE_STRIDE: u64 = 0x4000_0000;
 
 /// Each slot's images, by address; zero where one could not be carved.
-static IMAGE_AT: spin::Mutex<[[usize; IMAGES]; SURFACES]> =
-    spin::Mutex::new([[0; IMAGES]; SURFACES]);
+static IMAGE_AT: crate::lock::Mutex<[[usize; IMAGES]; SURFACES]> =
+    crate::lock::Mutex::new([[0; IMAGES]; SURFACES]);
 
 /// Each slot's swapchain state in one word, so the compositor's choice
 /// and a program's flip cannot interleave: the front image (bits 1:0,
@@ -152,8 +152,8 @@ pub static WIN_EXTENT: [AtomicU64; SURFACES] =
 /// queue by the window's owner - so two programs with windows do not
 /// read each other's typing, which the old shared path could not
 /// promise.
-static KEYS: spin::Mutex<[alloc::collections::VecDeque<char>; SURFACES]> =
-    spin::Mutex::new(
+static KEYS: crate::lock::Mutex<[alloc::collections::VecDeque<char>; SURFACES]> =
+    crate::lock::Mutex::new(
         [const { alloc::collections::VecDeque::new() }; SURFACES]);
 
 /// A key for whoever owns this surface.
@@ -433,7 +433,7 @@ pub struct Window {
     pub gpu_drawn: bool,
 }
 
-static WINDOWS: spin::Mutex<Vec<Option<Window>>> = spin::Mutex::new(Vec::new());
+static WINDOWS: crate::lock::Mutex<Vec<Option<Window>>> = crate::lock::Mutex::new(Vec::new());
 
 /// Makes a window and returns its handle, or nothing.
 ///

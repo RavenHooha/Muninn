@@ -7,7 +7,7 @@
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::fmt::{self, Write};
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
-use spin::Mutex;
+use crate::lock::Mutex;
 
 // Big enough to read from across the room, which is the only way this
 // gets read on a machine with no serial port.

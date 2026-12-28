@@ -59,6 +59,8 @@ class Check:
 
 def checks():
     out = [Check("kernel", "kernel", ["cargo", "build", "--release", "--target", "x86_64-unknown-none", "-q"], "kernel")]
+    out.append(Check("one kind of lock", "kernel", [sys.executable, "-I", "../tools/onelock.py"], "locks",
+                     needs=["tools/onelock.py"]))
     # Found, not listed: a list has to be remembered.
     for manifest in sorted((ROOT / "userland").glob("*/Cargo.toml")):
         d = manifest.parent.relative_to(ROOT).as_posix()
