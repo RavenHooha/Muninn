@@ -50,7 +50,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
-    Command { name: "fan", help: "fan [auto | silent | balanced | turbo | watch] - how hot the processor is and how fast the fans turn; with a mode, hand the controller that curve of ASUS's; auto, leave them to it; watch, compare the two under a heavy program", run: fan_cmd },
+    Command { name: "fan", help: "fan [auto | silent | balanced | turbo | watch] - how hot the processor is and how fast the fans turn; with a mode, hand the controller that curve of ASUS's, which is slower under load than its own judgement even for turbo; auto, leave them to it; watch, compare the two under a heavy program", run: fan_cmd },
     Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },

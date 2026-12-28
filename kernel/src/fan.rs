@@ -13,7 +13,11 @@
 //! put sixteen in. SFTC's caller also sets FMAE, and from then on the
 //! controller follows the tables it was handed, for both fans, instead of
 //! its own judgement; nothing in the firmware ever clears it. `fan auto`
-//! does. That the first eight are temperatures and the rest
+//! does, and that is how this laptop is left: measured in one run of
+//! HDRPTest (`fan watch`, 2026-12-28), its own judgement kept both fans at
+//! 8000 turns and the program at 83 frames a second; ASUS's turbo curve
+//! took the card's fan to 4600 and the frames to 66, and its own judgement
+//! brought both back. That the first eight are temperatures and the rest
 //! percent, and which of 1 and 2 is silent, are facts Linux's asus-wmi
 //! states; the names CSB and CTB in the bytecode agree with the second.
 //!
