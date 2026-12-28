@@ -6826,6 +6826,18 @@ fn stall(out: &mut Vec<Instr>, last: usize, delay: u64) {
     }
 }
 
+/// Which operations may share a scoreboard: alike in latency - memory,
+/// constant loads, texture, and the rest of what has variable latency.
+fn bar_kind(op: &Op) -> u8 {
+    match op {
+        Op::Ldg { .. } | Op::Stg { .. } | Op::AtomG { .. } | Op::Lds { .. } | Op::Sts { .. } | Op::AtomS { .. }
+        | Op::Su { .. } => 0,
+        Op::Ldc { .. } => 1,
+        Op::Tex { .. } => 2,
+        _ => 3,
+    }
+}
+
 fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
     let mut out: Vec<Instr> = Vec::new();
     // Per register: the scoreboard a pending long write holds, the
@@ -6839,6 +6851,8 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
     let mut ready_p: BTreeMap<u8, u64> = BTreeMap::new();
     let mut busy = [false; 6];
     let mut since = [0usize; 6];
+    // What kind of operation (`bar_kind`) each scoreboard last took.
+    let mut kinds = [0u8; 6];
     let mut last: Option<(usize, u64)> = None; // index in out, issue cycle
     let mut set_by_prev: Option<(Option<u8>, Option<u8>)> = None;
     // A lower bound on the next issue: a branch or a label drains.
@@ -6907,10 +6921,20 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
                 });
             }
         }
-        // A free scoreboard; with all six busy, the one set longest ago
-        // is waited for here and taken over (NAK's free_some_bar).
+        // A free scoreboard; with all six busy, the youngest one holding
+        // the same kind of operation is shared - a scoreboard counts what
+        // is outstanding on it and a wait waits for all of it, so sharing
+        // only makes a later reader wait for a neighbour of the same
+        // latency - and only with none of that kind, the one set longest
+        // ago is waited for here and taken over (NAK's free_some_bar).
+        // Waiting there made a constant load wait out a memory load: with
+        // LDCs moved up to hide their latency, HDRP's heaviest grids got
+        // 16-23% slower on the card (2026-12-27).
+        let kind = bar_kind(o);
         let mut take = |wait: &mut u8| -> u8 {
-            let b = match (0..6u8).find(|b| !busy[*b as usize]) {
+            let shared = (0..6u8).filter(|b| busy[*b as usize] && kinds[*b as usize] == kind)
+                .max_by_key(|b| since[*b as usize]);
+            let b = match (0..6u8).find(|b| !busy[*b as usize]).or(shared) {
                 Some(b) => b,
                 None => {
                     let b = (0..6u8).min_by_key(|b| since[*b as usize]).unwrap_or(0);
@@ -6925,6 +6949,7 @@ fn schedule(ops: &[Op]) -> Result<Vec<Instr>, String> {
             };
             busy[b as usize] = true;
             since[b as usize] = at;
+            kinds[b as usize] = kind;
             b
         };
         let variable = matches!(c, Class::Agu | Class::Decoupled) && !matches!(o, Op::Exit);
