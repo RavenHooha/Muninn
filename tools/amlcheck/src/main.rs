@@ -28,6 +28,13 @@ mod bmof;
 #[path = "../../../kernel/src/asus.rs"]
 mod asus;
 
+#[path = "../../../kernel/src/fan.rs"]
+#[allow(dead_code)]
+mod fan;
+
+#[cfg(test)]
+mod fantest;
+
 /// A machine that does nothing and remembers everything.
 ///
 /// Running firmware methods for real writes to chipset registers. Doing

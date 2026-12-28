@@ -269,7 +269,13 @@ for c in cmds:
     if c.startswith("wait:"):
         pump(float(c[5:]))
         continue
-    s.sendall(c.encode() + b"\r")
+    # The machine gone - a panic ends QEMU - is when what it said last
+    # matters most, so the log is still written.
+    try:
+        s.sendall(c.encode() + b"\r")
+    except OSError:
+        out.extend(f"\n[the machine was gone before {c!r} could be typed]\n".encode())
+        break
     pump(6 if c.startswith(("contend", "chase")) else 2)
 
 pump(2)
@@ -296,5 +302,7 @@ latest = os.path.join(runs, "latest.log")
 with open(latest, "w", encoding="utf-8") as f:
     f.write(text)
 
+# A Windows console's own encoding has not every letter the log can hold.
+sys.stdout.reconfigure(encoding="utf-8")
 sys.stdout.write(text)
 sys.stdout.write(f"\n  log: {path}\n")

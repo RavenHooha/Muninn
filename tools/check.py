@@ -65,10 +65,9 @@ def checks():
         out.append(Check(d, d, ["cargo", "+nightly", "build", "--release", "-q"], d))
     for d in ("userland/shader", "userland/nvpush"):
         out.append(Check(d + " tests", d, ["cargo", "test", "-q"], d))
-    for t in ("drawcheck", "fatcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "unwindcheck"):
+    for t in ("amlcheck", "drawcheck", "fatcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "unwindcheck"):
         out.append(Check(f"tools/{t} tests", f"tools/{t}", ["cargo", "test", "-q", "-p", t], "workspace"))
     out.append(Check("tools/intrcheck", "tools/intrcheck", ["cargo", "run", "-q", "-p", "intrcheck"], "workspace"))
-    out.append(Check("tools/amlcheck", "tools/amlcheck", ["cargo", "build", "-q", "-p", "amlcheck"], "workspace"))
     out.append(Check("xtask", "xtask", ["cargo", "build", "-q", "-p", "xtask"], "workspace"))
     out.append(Check("tools/hivecheck", "tools/hivecheck", ["cargo", "build", "--release", "-q"], "tools/hivecheck"))
     # The certificates are made by tools/tlstest/mkpki.py, which the suite

@@ -1,0 +1,142 @@
+//! The fans, through the laptop's own firmware and a controller made of
+//! memory: what `fan turbo` does there, before it does it here.
+
+use crate::aml::{Machine, Namespace};
+use crate::fan::{self, Curve, Fan, Mode};
+use crate::asus;
+use std::collections::BTreeMap;
+
+/// Where the DSDT puts the controller: ERAM, and ERM2 with the curves.
+const ERAM: u64 = 0xFEDD_8300;
+const ERM2: u64 = 0xFEDD_8B00;
+
+#[derive(Default)]
+struct Controller {
+    bytes: BTreeMap<u64, u8>,
+    written: Vec<u64>,
+    ports_written: Vec<u16>,
+}
+
+impl Machine for Controller {
+    fn read_memory(&mut self, at: u64, w: u8) -> u64 {
+        (0..w as u64).map(|i| (*self.bytes.get(&(at + i)).unwrap_or(&0) as u64) << (8 * i)).sum()
+    }
+    fn write_memory(&mut self, at: u64, w: u8, v: u64) {
+        for i in 0..w as u64 {
+            self.bytes.insert(at + i, (v >> (8 * i)) as u8);
+            self.written.push(at + i);
+        }
+    }
+    fn read_port(&mut self, _: u16, _: u8) -> u64 {
+        0
+    }
+    fn write_port(&mut self, port: u16, _: u8, _: u64) {
+        self.ports_written.push(port);
+    }
+}
+
+/// Six curves, all different, where the controller keeps ASUS's: balanced
+/// at 0xA0, silent at 0xC0, turbo at 0xE0, the card's sixteen bytes on.
+fn curve(fan: Fan, mode: Mode) -> Curve {
+    let k = mode as u8 * 4 + fan as u8;
+    Curve {
+        degrees: core::array::from_fn(|i| 40 + k + 7 * i as u8),
+        percent: core::array::from_fn(|i| 5 + k + 11 * i as u8),
+    }
+}
+
+fn laptop() -> (Namespace, Controller) {
+    let mut space = Namespace::new();
+    space.provide();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../acpi-2026-12-19");
+    space.load(std::fs::read(format!("{dir}/DSDT0.AML")).unwrap());
+    for i in 1..=19 {
+        space.load(std::fs::read(format!("{dir}/SSDT{i}.AML")).unwrap());
+    }
+    space.settle();
+    let mut c = Controller::default();
+    for (mode, base) in [(Mode::Balanced, 0xA0), (Mode::Silent, 0xC0), (Mode::Turbo, 0xE0)] {
+        for fan in Fan::BOTH {
+            let v = curve(fan, mode);
+            for (i, b) in v.degrees.iter().chain(&v.percent).enumerate() {
+                c.bytes.insert(ERM2 + base + 16 * fan as u64 + i as u64, *b);
+            }
+        }
+    }
+    // 95 degrees; the processor's fan 400 a turn's count, the card's 500.
+    c.bytes.insert(ERAM + 0x58, 95);
+    c.write_memory(ERAM + 0x68, 2, 400);
+    c.write_memory(ERAM + 0x66, 2, 500);
+    c.written.clear();
+    (space, c)
+}
+
+#[test]
+fn asus_own_curves_are_read_by_fan_and_mode() {
+    let (mut space, mut c) = laptop();
+    for fan in Fan::BOTH {
+        for mode in Mode::ALL {
+            assert_eq!(fan::factory(&mut space, &mut c, fan, mode), Ok(curve(fan, mode)), "{fan:?} {mode:?}");
+        }
+    }
+    assert!(c.written.is_empty(), "looking wrote {:x?}", c.written);
+}
+
+#[test]
+fn a_mode_is_followed_and_nothing_else_is_written() {
+    for mode in Mode::ALL {
+        let (mut space, mut c) = laptop();
+        let want = [curve(Fan::Processor, mode), curve(Fan::Card, mode)];
+        assert_eq!(fan::follow(&mut space, &mut c, mode), Ok(want));
+        // The thirty-two bytes of the curves in use, and the byte with
+        // FMAE in it, which has the controller follow them.
+        let mut at = c.written.clone();
+        at.sort();
+        at.dedup();
+        let mut allowed: Vec<u64> = (0..0x20).map(|i| ERM2 + i).collect();
+        allowed.insert(0, ERAM + 0xCA);
+        assert_eq!(at, allowed, "{:x?}", at);
+        assert_eq!(c.bytes[&(ERAM + 0xCA)], 1 << 2);
+    }
+}
+
+#[test]
+fn a_controller_that_keeps_no_curve_is_left_alone() {
+    let (mut space, mut c) = laptop();
+    // The card's turbo gone, the processor's still there: neither written.
+    for i in 0..16 {
+        c.bytes.insert(ERM2 + 0xF0 + i, 0);
+    }
+    assert!(fan::follow(&mut space, &mut c, Mode::Turbo).is_err());
+    assert!(c.written.is_empty());
+    for (i, b) in [(7, 200u8), (0, 109), (15, 101), (15, 10), (8, 90)] {
+        let mut v = curve(Fan::Card, Mode::Turbo);
+        if i < 8 { v.degrees[i] = b } else { v.percent[i - 8] = b }
+        assert!(!v.sane(), "{v:?}");
+    }
+}
+
+#[test]
+fn the_gauges_are_where_the_firmware_reads_them() {
+    let (mut space, mut c) = laptop();
+    let g = fan::gauges(&space).unwrap();
+    assert_eq!(g, fan::Gauges { degrees: ERAM + 0x58, turn: [ERAM + 0x68, ERAM + 0x66] });
+    let r = g.read(&mut c);
+    assert_eq!((r.degrees, r.rpm), (95, [5390, 4312]));
+    // The firmware's own answer: nothing until it is told of the
+    // controller, and then the same speeds in hundreds.
+    let speed = |space: &mut Namespace, c: &mut Controller, id| asus::read(space, c, id).ok().unwrap();
+    assert!(!speed(&mut space, &mut c, asus::CPU_FAN).present());
+    fan::announce(&mut space, &mut c);
+    assert_eq!(speed(&mut space, &mut c, asus::CPU_FAN).raw, 0x1_0000 | 53);
+    assert_eq!(speed(&mut space, &mut c, asus::GPU_FAN).raw, 0x1_0000 | 43);
+    assert_eq!(speed(&mut space, &mut c, asus::CPU_DEGREES).raw, 0x1_0000 | 95);
+}
+
+#[test]
+fn not_supported_is_not_present() {
+    let (mut space, mut c) = laptop();
+    let a = asus::read(&mut space, &mut c, 0x0006_0023).ok().unwrap();
+    assert_eq!(a.raw, asus::UNSUPPORTED);
+    assert!(!a.present());
+}

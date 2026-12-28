@@ -57,6 +57,13 @@ pub const SPEC: u64 = code(b"SPEC");
 pub const GPU_MUX: u32 = 0x0009_0016;
 pub const DGPU_DISABLE: u32 = 0x0009_0020;
 pub const EGPU_ENABLE: u32 = 0x0009_0019;
+/// Turns a minute in hundreds, once the firmware knows its controller can
+/// be reached (`fan::announce`), and the curves the fans follow.
+pub const CPU_FAN: u32 = 0x0011_0013;
+pub const GPU_FAN: u32 = 0x0011_0014;
+pub const CPU_FAN_CURVE: u32 = 0x0011_0024;
+pub const GPU_FAN_CURVE: u32 = 0x0011_0025;
+pub const CPU_DEGREES: u32 = 0x0012_0094;
 
 /// What `DSTS` puts in its answer besides the state itself.
 ///
@@ -70,6 +77,12 @@ pub const SET_BY_BIOS: u32 = 0x0004_0000;
 pub const STATE: u32 = 0x0000_0001;
 pub const BRIGHTNESS: u32 = 0x0000_00FF;
 
+/// What the chain answers for an id it lists and this model has not got:
+/// minus two. Read as flags it has every bit but one - present, set by
+/// the user, level 254 - which is what `asus list` said of 82 devices
+/// that are not there until 2026-12-28.
+pub const UNSUPPORTED: u32 = 0xFFFF_FFFE;
+
 /// What came back from one call.
 #[derive(Clone, Copy)]
 pub struct Answer {
@@ -78,7 +91,7 @@ pub struct Answer {
 
 impl Answer {
     pub fn present(&self) -> bool {
-        self.raw & PRESENT != 0
+        self.raw != UNSUPPORTED && self.raw & PRESENT != 0
     }
     pub fn on(&self) -> bool {
         self.raw & STATE != 0
@@ -103,6 +116,9 @@ impl Answer {
     pub fn text(&self) -> String {
         if self.raw == 0 {
             return "0 - this firmware does not implement that device".into();
+        }
+        if self.raw == UNSUPPORTED {
+            return "not supported on this model".into();
         }
         let mut s = format!("{:#010x}", self.raw);
         if !self.present() {
@@ -158,6 +174,16 @@ pub fn call(
     method: u64,
     args: &[u32],
 ) -> Result<Answer, Refused> {
+    ask(space, m, method, args).map(|v| Answer { raw: space.as_int(&v) as u32 })
+}
+
+/// The same, for a question answered with more than a number.
+pub fn ask(
+    space: &mut Namespace,
+    m: &mut impl Machine,
+    method: u64,
+    args: &[u32],
+) -> Result<Value, Refused> {
     let node = space.find("\\_SB.ATKD.WMNB").ok_or(Refused::NoInterface)?;
     let mut buffer = alloc::vec![0u8; 20];
     for (i, a) in args.iter().take(5).enumerate() {
@@ -165,10 +191,7 @@ pub fn call(
     }
     let held = space.hold(buffer);
     let given = [Value::Int(0), Value::Int(method), held];
-    match space.run_method(node, &given, m) {
-        Ok(v) => Ok(Answer { raw: space.as_int(&v) as u32 }),
-        Err(e) => Err(Refused::Stopped(e.text().into())),
-    }
+    space.run_method(node, &given, m).map_err(|e| Refused::Stopped(e.text().into()))
 }
 
 /// Read a device's state.
@@ -252,12 +275,29 @@ pub const KNOWN: &[Known] = &[
         sure: false,
         what: "keyboard backlight, by the name Linux gives this id",
     },
+    // These three are read off the bytecode: the controller's two fan
+    // counts turned into hundreds of turns a minute, and its CTMP, which
+    // is also what the processor's thermal zone reports.
     Known {
-        name: "thermal",
+        name: "cpufan",
         inverted: false,
-        id: 0x0006_0023,
-        sure: false,
-        what: "fan or thermal policy, by the name Linux gives this id",
+        id: CPU_FAN,
+        sure: true,
+        what: "the processor's fan, hundreds of turns a minute in the low half",
+    },
+    Known {
+        name: "gpufan",
+        inverted: false,
+        id: GPU_FAN,
+        sure: true,
+        what: "the card's fan, the same",
+    },
+    Known {
+        name: "cputemp",
+        inverted: false,
+        id: CPU_DEGREES,
+        sure: true,
+        what: "the processor's temperature, degrees in the low byte",
     },
     Known {
         name: "charge",

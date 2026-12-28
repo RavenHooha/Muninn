@@ -3420,10 +3420,17 @@ struct Pace {
 fn heat() -> alloc::string::String {
     let Some(card) = crate::commands::desktop_card() else { return "no card".into() };
     let r = crate::therm::temperature(crate::needs::Window::open(&card));
-    match r.tenths {
+    let mut said = match r.tenths {
         Some(t) => alloc::format!("card at {}.{} C ({:#010x})", t / 10, t % 10, r.raw),
         None => alloc::format!("card temperature unread ({:#010x})", r.raw),
+    };
+    // The processor and the card share their cooling.
+    let rest = crate::fan::now();
+    if !rest.is_empty() {
+        said.push_str("; ");
+        said.push_str(&rest);
     }
+    said
 }
 
 static PACE: Pace = Pace {

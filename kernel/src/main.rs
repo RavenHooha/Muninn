@@ -63,9 +63,11 @@ pub mod ecdsa_vectors;
 pub mod e1000;
 pub mod elf;
 pub mod exec;
+mod fan;
 mod fat;
 mod gpt;
 mod needs;
+mod power;
 mod ntfs;
 mod dllpath;
 mod image;
@@ -4172,6 +4174,7 @@ fn firmware_bytecode(
     // firmware meant rather than places near them.
     let mut machine = aml::Real::new(phys_offset);
     let mut space = space;
+    fan::find_gauges(&space);
     let status = space.status_of_everything(&mut machine);
     serial_println!(
         "  ran {} _STA methods: {} present, {} absent, {} outside the five legal bits, {} stopped",

@@ -50,6 +50,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
+    Command { name: "fan", help: "fan [silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a word, put both fans on ASUS's own curve", run: fan_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
     Command { name: "wmi", help: "what the firmware offers through WMI, out of _WDG", run: wmi_cmd },
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
@@ -2326,6 +2327,7 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
         crate::println!("  this firmware has no \\_SB.ATKD.WMNB - nothing to call.");
         return;
     }
+    crate::fan::announce(&mut space, &mut machine);
 
     match (words.first().copied(), words.get(1), words.get(2)) {
         // Every device the firmware's own dispatch chains mention,
@@ -2414,6 +2416,64 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
         _ => {
             crate::println!("  asus [list | names | read <id> | set <id> <value>]");
             crate::println!("  <id> may be a name from `asus names`, or 0x... , or decimal");
+        }
+    }
+}
+
+/// The fans: how they turn, and which of ASUS's curves they follow.
+fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
+    use crate::fan::{self, Fan, Mode};
+    let wanted = match words.first() {
+        Some(w) => match Mode::by_name(w) {
+            Some(m) => Some(m),
+            None => {
+                crate::println!("  fan [silent | balanced | turbo]");
+                return;
+            }
+        },
+        None => None,
+    };
+    // Once to begin counting the power, once to read it.
+    fan::now();
+    let until = crate::time::cycles() + crate::time::ms(500);
+    while crate::time::cycles() < until {
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+    }
+    let said = fan::now();
+    crate::println!("  {}", if said.is_empty() { "this machine has no gauges this kernel knows" } else { &said });
+
+    let Some(rsdp) = crate::acpi::rsdp() else {
+        crate::println!("  the firmware gave no root pointer");
+        return;
+    };
+    let mut space = crate::aml::load_everything(crate::memory::phys_offset(), rsdp);
+    let mut machine = crate::aml::Real::new(crate::memory::phys_offset());
+    if space.find("\\_SB.ATKD.WMNB").is_none() {
+        crate::println!("  this firmware has no \\_SB.ATKD.WMNB - the fans are its own business");
+        return;
+    }
+    fan::announce(&mut space, &mut machine);
+    if let Some(mode) = wanted {
+        match fan::follow(&mut space, &mut machine, mode) {
+            Ok(curves) => {
+                for (f, c) in Fan::BOTH.into_iter().zip(&curves) {
+                    crate::println!("  {} fan on {}, read back the same: {}", f.name(), mode.name(), c.text());
+                }
+            }
+            Err(why) => crate::println!("  the fans were not put on {}: {}", mode.name(), why),
+        }
+        return;
+    }
+    for f in Fan::BOTH {
+        for mode in Mode::ALL {
+            match fan::factory(&mut space, &mut machine, f, mode) {
+                Ok(c) => crate::println!("  {} fan, {}: {}", f.name(), mode.name(), c.text()),
+                Err(why) => crate::println!("  {} fan, {}: {}", f.name(), mode.name(), why),
+            }
+        }
+        if let Some(c) = fan::held(&mut space, &mut machine, f) {
+            crate::println!("  {} fan, last handed over: {}", f.name(), c.text());
         }
     }
 }
