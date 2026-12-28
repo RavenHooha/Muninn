@@ -116,7 +116,7 @@ Vulkan driver (`image.rs`, `may_squeeze` and `squeeze`):
   buffer and as a plain image; every texel compared. It is right on
   NVIDIA's Windows driver on the same card, and says WRONG for a single
   changed texel or word (three such changes were tried).
-- Its last two lines time 100 blended passes over a 2560x1440 RGBA16F
+- Its two "time" lines are 100 blended passes over a 2560x1440 RGBA16F
   target, of a flat colour and of noise. NVIDIA's driver: 11.1 ms and
   20.3 ms. The shader work differs a little too, so the comparison that
   counts is each line with itself, compression on and off.
@@ -139,3 +139,64 @@ cube and nothing written by a compute shader. `gpu compress on` turns it on.
   About 3%; the card is held back by its heat, not by its memory.
 - What stays uncompressed is mostly too small to matter: of the targets
   refused as not a kind of image that is compressed, most are 4x4.
+
+## What VKPRESS did not see (2026-12-28)
+
+HDRPTest is wrong with compression on, in every run, and right with it
+off: black tiles and coloured streaks in the sky near the horizon,
+different each time. VKPRESS was right on the same card with it on. The
+cause is not known. What is known:
+
+- **From reading, no definite bug.** The driver's clears cover every
+  level, layer and slice, and what it sends the card for a clear, a
+  store, a fetch, a copy and the barriers between is what NVK sends. NVK
+  compresses 3D, cube, mipped and storage images as this driver does, and
+  has nothing for the compute or copy engine to be told. DXVK clears every
+  image it makes without contents, so an image never written is not a
+  likely answer.
+- **From the log of a wrong run**, HDRP's three sky tables (3D,
+  128x32x1024, 32 MiB) and both fog volumes (3D, 220x124x128) lie on
+  2 MiB boundaries. `gpu.rs` maps such memory with 2 MiB pages, here of a
+  compressible kind. The images VKPRESS compared were small and began
+  64 KiB into their memory, so all of them had 64 KiB pages.
+- They are format 91, R16G16B16A16_UNORM: DXVK makes a typeless image so
+  and views it as SFLOAT.
+
+So these had never been checked on the card, and any of them may be it:
+
+1. a compressible kind in a 2 MiB page;
+2. a compute shader's stores to a compressed image: over what an earlier
+   image left, over a clear, over what was drawn, and over part of a
+   tile (HDRP's 4x4x4 groups write half of one);
+3. 3D images, with tiles one slice deep (made to be drawn into by slice)
+   or up to sixteen;
+4. levels and cube faces beyond two of each;
+5. the texture unit and the copy engine reading any of these differently;
+6. kind 0x9, which this card's firmware asks for and NVK never uses.
+
+VKPRESS's second part (userland/vkpress/src/shapes.rs) is there to tell
+the first five apart. Six shapes, made as DXVK makes HDRP's; the sky
+table, the cube and a 2D image each both at the start of their memory
+(2 MiB pages, but for what is left over past the last whole one) and
+64 KiB into it (64 KiB pages); each cleared, stored to, copied into and
+drawn into, whole and in part, in memory another compressed target has
+just filled. A line for every step names the pages and says right or
+WRONG, and a wrong one what was wrong by either reader: how many texels,
+how many whole tiles, where, and whether they are zero or what was there
+before. How to read it:
+
+| wrong | points to |
+|---|---|
+| "2 MiB pages" only | the 2 MiB pages |
+| "store" steps only | compute's stores |
+| "store all" but not "clear, store all" | tags an earlier image left |
+| "store part", "store sparse" only | tiles written in part |
+| 3D only; "sliced" only or "plain" only | the slices; how deep a tile is |
+| "clear black", in whole slices, layers or levels | the clear leaving them out |
+| "copied out" or "fetched" alone | that reader |
+| nothing | something HDRP does that is not here |
+| the same with compression off | not compression |
+
+The sixth takes a boot with the kind changed. The shaders are built with
+`glslang -V`, those of store.comp and load.comp once with `-DTHREE` and
+once without.

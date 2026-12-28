@@ -36,11 +36,14 @@
 //! stencil by drawing where it equals each value.
 //!
 //! Then two levels and two layers of one image, each drawn by itself.
-//! Last, how long 100 blended passes over 2560x1440 RGBA16F take, of a
+//! After them, how long 100 blended passes over 2560x1440 RGBA16F take, of a
 //! flat colour and of noise: numbers to compare between compression on
 //! and off, not judged. Uncompressed the two should take the same time;
 //! NVIDIA's own Windows driver on the RTX 3060 Laptop takes 11.1 ms for
 //! the flat one and 20.3 ms for the noise (2026-12-28).
+//!
+//! Last, 3D images, a cube and a larger 2D one, stored to by compute
+//! shaders as well: shapes.rs, which says what its lines mean.
 //!
 //! Exit codes: 0 all right; 3 no device; 5 something came back wrong; 10
 //! and up name the call that failed.
@@ -50,10 +53,13 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use ash::vk;
 use core::ffi::c_void;
+
+mod shapes;
 
 type Handle = *mut c_void;
 
@@ -108,6 +114,9 @@ unsafe extern "system" {
     fn vkCreateGraphicsPipelines(d: vk::Device, cache: vk::PipelineCache, n: u32,
                                  infos: *const vk::GraphicsPipelineCreateInfo<'_>, cb: Cb,
                                  out: *mut vk::Pipeline) -> vk::Result;
+    fn vkCreateComputePipelines(d: vk::Device, cache: vk::PipelineCache, n: u32,
+                                infos: *const vk::ComputePipelineCreateInfo<'_>, cb: Cb,
+                                out: *mut vk::Pipeline) -> vk::Result;
     fn vkDestroyPipeline(d: vk::Device, p: vk::Pipeline, cb: Cb);
     fn vkCreateBuffer(d: vk::Device, info: *const vk::BufferCreateInfo<'_>, cb: Cb, out: *mut vk::Buffer) -> vk::Result;
     fn vkDestroyBuffer(d: vk::Device, b: vk::Buffer, cb: Cb);
@@ -137,6 +146,7 @@ unsafe extern "system" {
     fn vkCmdSetViewport(c: vk::CommandBuffer, first: u32, n: u32, v: *const vk::Viewport);
     fn vkCmdSetScissor(c: vk::CommandBuffer, first: u32, n: u32, r: *const vk::Rect2D);
     fn vkCmdSetStencilReference(c: vk::CommandBuffer, faces: vk::StencilFaceFlags, reference: u32);
+    fn vkCmdDispatch(c: vk::CommandBuffer, x: u32, y: u32, z: u32);
     fn vkCmdDraw(c: vk::CommandBuffer, vertices: u32, instances: u32, first: u32, first_instance: u32);
     fn vkCmdClearColorImage(c: vk::CommandBuffer, i: vk::Image, l: vk::ImageLayout, v: *const vk::ClearColorValue,
                             n: u32, r: *const vk::ImageSubresourceRange);
@@ -243,9 +253,9 @@ const W: u32 = 600;
 const H: u32 = 500;
 /// The buffers beside the images.
 const GUARD: u64 = 0x1_0000;
-/// The buffer the processor writes and reads: a guard after the largest
-/// image, twice over.
-const STAGING: u64 = 24 << 20;
+/// The buffer the processor writes and reads: as large as the largest
+/// image compared, shapes.rs's 128x32x1024 texels of eight bytes.
+const STAGING: u64 = 32 << 20;
 const GENERAL: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 type Rect = (u32, u32, u32, u32); // x, y, width, height
@@ -360,7 +370,7 @@ struct Gpu {
     none: vk::ShaderModule,
     wrong: u32,
     /// The cases of the format at hand that were right.
-    right: alloc::string::String,
+    right: String,
 }
 
 /// An image, its view and its format's aspects.
@@ -406,7 +416,8 @@ impl Gpu {
         let mut b = vk::Buffer::null();
         let mut req = vk::MemoryRequirements::default();
         let info = vk::BufferCreateInfo {
-            size, usage: vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, ..Default::default()
+            size, usage: vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER, ..Default::default()
         };
         unsafe {
             check(vkCreateBuffer(self.device, &info, NONE, &mut b), 41, "vkCreateBuffer");
@@ -576,7 +587,7 @@ impl Gpu {
 
     /// One case: a line of its own if it is wrong - `bad` is how many of
     /// `n` were and what the first was - or a word in its format's.
-    fn verdict(&mut self, name: &str, case: &str, n: usize, bad: (usize, alloc::string::String)) {
+    fn verdict(&mut self, name: &str, case: &str, n: usize, bad: (usize, String)) {
         if bad.0 == 0 {
             self.right.push_str(if self.right.is_empty() { "" } else { "; " });
             self.right.push_str(case);
@@ -595,7 +606,7 @@ impl Gpu {
     /// An image against what it should hold.
     fn compare(&mut self, f: &Colour, case: &str, image: vk::Image, want: &[[u32; 4]]) {
         let got = self.out(image, vk::ImageAspectFlags::COLOR, f.bytes);
-        let mut bad = (0, alloc::string::String::new());
+        let mut bad = (0, String::new());
         for (i, w) in want.iter().enumerate() {
             let g = &got[i * f.bytes..(i + 1) * f.bytes];
             let stored = (f.store)(*w);
@@ -930,7 +941,7 @@ impl Gpu {
         };
         self.fetch_into(pipes.fetch, read, to.view);
         let got = self.out(to.image, to.aspect, 4);
-        let mut bad = (0, alloc::string::String::new());
+        let mut bad = (0, String::new());
         for (i, (g, w)) in got.chunks(4).zip(want).enumerate() {
             let g = f32::from_le_bytes([g[0], g[1], g[2], g[3]]);
             if !near(g, *w) {
@@ -943,7 +954,7 @@ impl Gpu {
         self.verdict(f.name, &format!("{case}, read by a shader"), want.len(), bad);
         if f.bytes != 0 {
             let got = self.out(t.image, t.aspect, f.bytes);
-            let mut bad = (0, alloc::string::String::new());
+            let mut bad = (0, String::new());
             for (i, (g, w)) in got.chunks(f.bytes).zip(want).enumerate() {
                 let g = if f.bytes == 2 { u16::from_le_bytes([g[0], g[1]]) as f32 / 65535.0 }
                         else { f32::from_le_bytes([g[0], g[1], g[2], g[3]]) };
@@ -1183,8 +1194,8 @@ fn guard_word(which: u32, i: u32) -> u32 {
 
 /// Words that are not what `want` says of their index: how many, and the
 /// first.
-fn first_wrong(got: &[u8], want: impl Fn(u32) -> u32) -> (usize, alloc::string::String) {
-    let mut bad = (0, alloc::string::String::new());
+fn first_wrong(got: &[u8], want: impl Fn(u32) -> u32) -> (usize, String) {
+    let mut bad = (0, String::new());
     for (i, g) in got.chunks_exact(4).enumerate() {
         let (g, w) = (u32::from_le_bytes([g[0], g[1], g[2], g[3]]), want(i as u32));
         if g != w {
@@ -1289,7 +1300,7 @@ unsafe fn open() -> Gpu {
             deep: module(device, include_bytes!("../shaders/deep.frag.spv")),
             none: module(device, include_bytes!("../shaders/none.frag.spv")),
             wrong: 0,
-            right: alloc::string::String::new(),
+            right: String::new(),
         };
         // The processor's buffer: cached memory if there is any, since
         // every texel is read back through it.
@@ -1324,7 +1335,10 @@ pub extern "win64" fn start() -> ! {
     }
     gpu.levels();
     gpu.say_right("levels and layers");
+    // Timed before the shapes: those leave the card idle for most of
+    // their time, and it is slow to clock up again.
     gpu.times();
+    gpu.shapes();
     unsafe { vkDestroyDevice(gpu.device, NONE) };
     if gpu.wrong == 0 {
         say("  every render target held what it was given\n");

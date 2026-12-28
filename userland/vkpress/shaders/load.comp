@@ -1,0 +1,22 @@
+#version 450
+// Every texel of one level, fetched through the texture unit as the bits
+// it holds, into a buffer: two words a texel, row after row, slice after
+// slice, from texel `value.x` of the buffer. `to` is the level's size.
+// Built twice, as store.comp is: load3.comp.spv with -DTHREE for a 3D
+// image, load2.comp.spv for the layers of a 2D one.
+#ifdef THREE
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform usampler3D im;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform usampler2DArray im;
+#endif
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uvec2 texel[]; } o;
+layout(push_constant) uniform P { ivec4 from; ivec4 to; uvec4 value; uint mode; uint skip; } p;
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(at, p.to.xyz)))
+        return;
+    uvec4 v = texelFetch(im, at, 0);
+    o.texel[p.value.x + uint(at.x + p.to.x * (at.y + p.to.y * at.z))] = uvec2(v.x | v.y << 16, v.z | v.w << 16);
+}

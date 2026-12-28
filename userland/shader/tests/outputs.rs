@@ -151,6 +151,23 @@ fn every_vkpress_shader_compiles_with_its_targets() {
     }
 }
 
+/// And its compute shaders: a store to each shape of image, and a fetch
+/// of each into a storage buffer.
+#[test]
+fn every_vkpress_compute_shader_compiles() {
+    let bind = |_: u32, binding: u32, kind: Kind| match kind {
+        Kind::Push => Some((0, 0)),
+        Kind::Texture => Some((1, (4 * binding) as u16)),
+        Kind::Storage => Some((1, (64 + 16 * binding) as u16)),
+        _ => None,
+    };
+    for name in ["store3", "store2", "load3", "load2"] {
+        let path = format!("{}/../vkpress/shaders/{name}.comp.spv", env!("CARGO_MANIFEST_DIR"));
+        let w = words(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
+        compile_with(&w, &bind).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
 /// VKBLEND's shaders (userland/vkblend/shaders) compile here before the
 /// program is built, and their pixel shaders say in their headers the
 /// targets the cases rely on: four (the fourth an integer's one word),

@@ -1,0 +1,26 @@
+#version 450
+// A whole number from 0 to 31 stored in each channel of the texels from
+// `from` up to `to` of one level: `value` (mode 0), or noise that nothing
+// compresses, `value` added (1). Only where x + y + z has none of `skip`'s
+// bits. Built twice: store3.comp.spv with -DTHREE for a 3D image, in the
+// 4x4x4 groups HDRP fills its sky tables with, and store2.comp.spv for
+// the layers of a 2D one.
+#ifdef THREE
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D im;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray im;
+#endif
+layout(push_constant) uniform P { ivec4 from; ivec4 to; uvec4 value; uint mode; uint skip; } p;
+void main() {
+    ivec3 at = p.from.xyz + ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(at, p.to.xyz)) || (uint(at.x + at.y + at.z) & p.skip) != 0u)
+        return;
+    uvec3 q = uvec3(at);
+    uvec4 n = p.value;
+    if (p.mode == 1u)
+        n = (n + q.x * uvec4(3, 5, 7, 9) + q.y * uvec4(11, 13, 17, 19) + q.z * uvec4(23, 29, 31, 37)
+             + uvec4((q.x * q.y) >> 3)) & 31u;
+    imageStore(im, at, vec4(n));
+}
