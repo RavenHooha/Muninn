@@ -4001,4 +4001,5 @@ before it. That is what VKSYNC's line had said since 12/24: the draw lost
 was the one a direct draw followed, not the one the card had written.
 Blaming the feature the test was named after cost four days; what comes
 *after* the failing case is as much a part of it as what comes before.
-(The boot after this entry says whether it is right.)
+The next boot, 269fa16, says it is right: every line of VKSYNC on the
+card, exit 0, the first time since 12/24.
