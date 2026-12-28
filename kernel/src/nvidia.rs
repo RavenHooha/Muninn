@@ -174,6 +174,32 @@ pub fn part(chipset: u32) -> Option<&'static str> {
     })
 }
 
+/// The card's own temperature sensor, in PTHERM. Published for no card
+/// of this family: the address and the fields are facts from nouveau's
+/// Pascal support, which later cards were found to keep. Bits 16:3 are
+/// the temperature in 32nds of a degree - so the integer degrees begin
+/// at bit 8 - and bit 29 says the sensor has a reading. Only ever read.
+pub const THERM_SENSOR: u64 = 0x02_0460;
+
+/// Tenths of a degree Celsius from the sensor's register, or None for a
+/// read that did not land, a sensor with nothing to say, or a number no
+/// running card has.
+pub const fn sensor_tenths(v: u32) -> Option<u32> {
+    if v & 0xFFFF_0000 == NO_ANSWER || v == u32::MAX || v & (1 << 29) == 0 {
+        return None;
+    }
+    let tenths = (v & 0x1_FFF8) * 10 / 256;
+    if tenths >= 50 && tenths <= 1250 { Some(tenths) } else { None }
+}
+
+const _: () = {
+    // 61.5 degrees; the same with no reading; no answer at all.
+    assert!(matches!(sensor_tenths(0x2000_3D80), Some(615)));
+    assert!(sensor_tenths(0x0000_3D80).is_none());
+    assert!(sensor_tenths(0xBADF_5040).is_none());
+    assert!(sensor_tenths(u32::MAX).is_none());
+};
+
 impl Card {
     pub fn chipset(&self) -> u32 {
         (self.boot0 & 0x1FF0_0000) >> 20

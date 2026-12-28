@@ -3414,6 +3414,18 @@ struct Pace {
     gap_max: core::sync::atomic::AtomicU64,
 }
 
+/// How hot the card says it is, for the pacing line: a frame rate that
+/// falls while this climbs is the card slowing itself down. The raw
+/// register beside it, since what it means is not NVIDIA's word.
+fn heat() -> alloc::string::String {
+    let Some(card) = crate::commands::desktop_card() else { return "no card".into() };
+    let v = card.read(crate::nvidia::THERM_SENSOR);
+    match crate::nvidia::sensor_tenths(v) {
+        Some(t) => alloc::format!("card at {}.{} C ({:#010x})", t / 10, t % 10, v),
+        None => alloc::format!("card temperature unread ({:#010x})", v),
+    }
+}
+
 static PACE: Pace = Pace {
     since: core::sync::atomic::AtomicU64::new(0),
     presents: core::sync::atomic::AtomicU64::new(0),
@@ -3439,7 +3451,17 @@ impl Pace {
         self.fifo_max.fetch_max(waited, Ordering::Relaxed);
         let now = crate::time::cycles();
         let last = self.last.swap(now, Ordering::Relaxed);
-        if last != 0 {
+        // Nothing presented for two seconds: another program's first
+        // frame, or this one's after a rest. Counted from here, and the
+        // card's temperature before the work said.
+        if last == 0 || crate::time::ms_since(last) > 2000 {
+            for a in [&self.presents, &self.fence_us, &self.fifo_max, &self.acquire_us, &self.acquire_max,
+                      &self.slow_gaps, &self.gap_max] {
+                a.store(0, Ordering::Relaxed);
+            }
+            self.since.store(now, Ordering::Relaxed);
+            crate::log_println!("  gpu heat: {} as the first frame is presented", heat());
+        } else {
             let gap = crate::time::us_since(last);
             self.gap_max.fetch_max(gap, Ordering::Relaxed);
             if gap > 9_100 {
@@ -3448,17 +3470,15 @@ impl Pace {
         }
         let n = self.presents.fetch_add(1, Ordering::Relaxed) + 1;
         let since = self.since.load(Ordering::Relaxed);
-        if since == 0 {
-            self.since.store(now, Ordering::Relaxed);
-        } else if crate::time::ms_since(since) >= 5000 {
+        if crate::time::ms_since(since) >= 5000 {
             let take = |a: &core::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed);
             crate::log_println!("  gpu pacing: {} presents in {} ms on core {}; waited for the \
                 frame before {} us average, {} at most; acquire {} us average, {} at \
-                most; {} gaps over 9.1 ms, the longest {} us", n,
+                most; {} gaps over 9.1 ms, the longest {} us; {}", n,
                 crate::time::ms_since(since), crate::percpu::core_index(),
                 take(&self.fence_us) / n, take(&self.fifo_max),
                 take(&self.acquire_us) / n, take(&self.acquire_max),
-                take(&self.slow_gaps), take(&self.gap_max));
+                take(&self.slow_gaps), take(&self.gap_max), heat());
             self.presents.store(0, Ordering::Relaxed);
             self.since.store(crate::time::cycles(), Ordering::Relaxed);
         }

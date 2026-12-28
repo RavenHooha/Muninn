@@ -29,6 +29,7 @@
 extern crate alloc;
 
 mod capture;
+mod clock;
 mod cmd;
 mod descriptor;
 mod device;
@@ -411,6 +412,7 @@ table! {
     vkGetPhysicalDeviceExternalSemaphoreProperties => instance, vkGetPhysicalDeviceSparseImageFormatProperties => instance, vkGetPhysicalDeviceSparseImageFormatProperties2 => instance,
     vkGetImageSparseMemoryRequirements => image, vkGetImageSparseMemoryRequirements2 => image, vkGetDeviceMemoryCommitment => device,
     vkGetInstanceProcAddr => self_, vkGetDeviceProcAddr => self_,
+    vkGetIndirectFragmentMUNINN => cmd,
 }
 
 // ---- what DXVK names and the driver does not do --------------------------

@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+pub mod clock;
 pub mod compile;
 pub mod encode;
 pub mod sph;

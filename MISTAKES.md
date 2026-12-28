@@ -3974,3 +3974,17 @@ desktop's surfaces are never carved there. A bigger constant is a bigger
 allocation - find where it comes from and how much is left. Screen-sized
 surfaces are frames of their own now and may fail; the suite carves one
 at the laptop's size.
+
+## 2026-12-28: a fix that was never checked against the next boot
+
+The entry of 12/24 says why VKSYNC's indirect draw with card-written
+arguments drew nothing: the copy engine did not wait for the grid. The
+host wait it added is right to have, and it did not fix the draw - the
+same line has read WRONG in every boot log since, and nobody read it
+back. A cause is not found until the check it explains passes on the
+card; until then it is a guess with a commit.
+
+The test had also never been run anywhere but on the driver it tests.
+Made to run on Windows it passed whole on NVIDIA's driver on this same
+card, which settled in a minute that the test and its shaders are right.
+Every VK test can be proved that way before the laptop boots for it.

@@ -253,6 +253,8 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
                 if unsafe { muninn_gpu(op::PRESENT, sc.window, packed) } == REFUSED {
                     if lost() { vk::Result::ERROR_DEVICE_LOST } else { vk::Result::ERROR_OUT_OF_DATE_KHR }
                 } else {
+                    // Behind the frame, so it is no later for this.
+                    crate::clock::presented(dev);
                     vk::Result::SUCCESS
                 }
             }

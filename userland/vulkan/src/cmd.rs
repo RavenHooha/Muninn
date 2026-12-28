@@ -1783,6 +1783,8 @@ fn draw_indirect(b: &mut CommandBuffer, d: &draw::Draw<'_>, params: bool, ind: I
                 unsafe { core::ptr::write_volatile((at as *mut u32).add(k), w) };
             }
         }
+        LAST_FRAGMENT.0.store(cpu + (n as u64 - 1) * per as u64 * 4, Relaxed);
+        LAST_FRAGMENT.1.store(per as u32, Relaxed);
         wait_for_idle(b);
         let src = ind.va + first as u64 * ind.stride as u64;
         let mut w = Vec::with_capacity(8 + 17 * frag.patches.len());
@@ -1800,6 +1802,25 @@ fn draw_indirect(b: &mut CommandBuffer, d: &draw::Draw<'_>, params: bool, ind: I
     if b.shadowed() {
         b.recorder().forget(&report::fragment_methods(params));
     }
+}
+
+/// Where the last indirect draw recorded has its fragment, and its words.
+static LAST_FRAGMENT: (core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU32) =
+    (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU32::new(0));
+
+/// This driver's own, for VKSYNC: the last indirect draw's fragment as it
+/// stands in memory - after the draw has run, the methods and arguments
+/// the card fetched. The command buffer must still be there. Returns the
+/// words written to `out`, `max` at most.
+pub unsafe extern "system" fn vkGetIndirectFragmentMUNINN(out: *mut u32, max: u32) -> u32 {
+    let (at, n) = (LAST_FRAGMENT.0.load(Relaxed), LAST_FRAGMENT.1.load(Relaxed).min(max));
+    if at == 0 {
+        return 0;
+    }
+    for i in 0..n as usize {
+        unsafe { *out.add(i) = core::ptr::read_volatile((at as *const u32).add(i)) };
+    }
+    n
 }
 
 #[unsafe(no_mangle)]

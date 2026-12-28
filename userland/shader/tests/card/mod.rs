@@ -17,6 +17,19 @@ pub struct Card {
     pub memory: Vec<(u64, Vec<u8>)>,
 }
 
+/// The cycle counter and the nanosecond timer, and what an instruction
+/// adds to each: this test thread's card's.
+#[derive(Clone, Copy, Default)]
+pub struct Time {
+    pub clock: u64,
+    pub ns: u64,
+    pub per_instruction: (u64, u64),
+}
+
+std::thread_local! {
+    pub static TIME: std::cell::Cell<Time> = std::cell::Cell::default();
+}
+
 impl Card {
     pub fn at(&mut self, va: u64) -> &mut [u8] {
         for (base, m) in self.memory.iter_mut() {
@@ -64,6 +77,10 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
     let sext = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
     for _ in 0..1_000_000 {
         let w = code[t.pc];
+        let mut time = TIME.get();
+        time.clock += time.per_instruction.0;
+        time.ns += time.per_instruction.1;
+        TIME.set(time);
         t.pc += 1;
         t.r[255] = 0;
         t.p[7] = true;
@@ -217,6 +234,18 @@ fn step(card: &mut Card, shared: &mut [u8], code: &[u128], t: &mut Thread, tid: 
             // the model's stand-in for the interpolated value.
             0x326 => {
                 t.r[dst] = card.cb(31, f(w, 64, 8) * 4);
+                continue;
+            }
+            0x805 => {
+                let v = match f(w, 72, 8) {
+                    0x50 => time.clock,
+                    0x52 => time.ns,
+                    x => panic!("CS2R {x:#x}"),
+                };
+                t.r[dst] = v as u32;
+                if f(w, 80, 1) == 1 {
+                    t.r[dst + 1] = (v >> 32) as u32;
+                }
                 continue;
             }
             0x919 => {

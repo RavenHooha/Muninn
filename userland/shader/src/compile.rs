@@ -6708,7 +6708,7 @@ enum Class {
 fn class(op: &Op) -> Class {
     match op {
         Op::Mov { .. } | Op::UMov { .. } | Op::FMnMx { .. } | Op::Shf { .. } | Op::ShfR { .. }
-        | Op::Lop3 { .. } | Op::Nop
+        | Op::Lop3 { .. } | Op::Nop | Op::Cs2r { .. }
         | Op::FSetP { .. } | Op::ISetP { .. }
         | Op::Sel { .. } | Op::IMnMx { .. } | Op::PLop3 { .. } | Op::F2FP { .. } | Op::IAdd3 { .. } => Class::Alu,
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
@@ -6864,6 +6864,7 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
             (one(*dst), s)
         }
         Op::S2R { dst, .. } => (vec![*dst], vec![]),
+        Op::Cs2r { dst, wide, .. } => (if *wide { vec![*dst, *dst + 1] } else { vec![*dst] }, vec![]),
         Op::PopC { dst, src } | Op::BRev { dst, src } | Op::IAbs { dst, src } | Op::Flo { dst, src, .. } => (vec![*dst], r(src)),
         Op::BMsk { dst, pos, width } => (vec![*dst], { let mut v = r(pos); v.extend(r(width)); v }),
         Op::Bar | Op::MemBar { .. } | Op::CCtl { .. } => (vec![], vec![]),

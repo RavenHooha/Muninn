@@ -18,10 +18,14 @@
 //! - **indirect draws**: one draw, three from one buffer with a stride
 //!   (each colouring its cell by its draw index), an indexed one, one of
 //!   zero instances, and one whose arguments a compute shader wrote -
-//!   each cell's pixel read back.
+//!   each cell's pixel read back. Then the pairs, each in a pass of its
+//!   own: what one draw leaves behind for the next.
 //! - **indirect dispatches**: group counts from the host and from a
 //!   compute shader, checked by counting threads and reading
 //!   gl_NumWorkGroups.
+//!
+//! It runs on Windows too, on NVIDIA's own driver, which is how the
+//! wanted values themselves are proved.
 //!
 //! Exit codes: 0 every value right; 3 no card or no desktop; 5 a value
 //! came back wrong; 10 and up name the call that failed.
@@ -42,6 +46,8 @@ unsafe extern "system" {
     fn GetStdHandle(which: u32) -> Handle;
     fn WriteConsoleA(handle: Handle, buffer: *const u8, to_write: u32,
                      written: *mut u32, reserved: *mut c_void) -> i32;
+    fn WriteFile(handle: Handle, buffer: *const u8, to_write: u32,
+                 written: *mut u32, overlapped: *mut c_void) -> i32;
     fn ExitProcess(code: u32) -> !;
     fn GetProcessHeap() -> Handle;
     fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
@@ -56,6 +62,8 @@ type Cb = *const c_void;
 unsafe extern "system" {
     fn vkCreateInstance(info: *const vk::InstanceCreateInfo<'_>, cb: Cb, out: *mut vk::Instance) -> vk::Result;
     fn vkEnumeratePhysicalDevices(i: vk::Instance, n: *mut u32, out: *mut vk::PhysicalDevice) -> vk::Result;
+    fn vkGetPhysicalDeviceMemoryProperties(p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceMemoryProperties);
+    fn vkGetDeviceProcAddr(d: vk::Device, name: *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
     fn vkGetPhysicalDeviceProperties(p: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceProperties);
     fn vkGetPhysicalDeviceQueueFamilyProperties(p: vk::PhysicalDevice, n: *mut u32,
                                                 out: *mut vk::QueueFamilyProperties);
@@ -228,8 +236,11 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 fn say(text: &[u8]) {
     let mut written = 0u32;
     unsafe {
-        WriteConsoleA(GetStdHandle(-11i32 as u32), text.as_ptr(), text.len() as u32,
-                      &mut written, core::ptr::null_mut());
+        let out = GetStdHandle(-11i32 as u32);
+        // Redirected to a file or a pipe, it is not a console.
+        if WriteConsoleA(out, text.as_ptr(), text.len() as u32, &mut written, core::ptr::null_mut()) == 0 {
+            WriteFile(out, text.as_ptr(), text.len() as u32, &mut written, core::ptr::null_mut());
+        }
     }
 }
 
@@ -332,6 +343,7 @@ struct Gpu {
     device: vk::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
+    memory: vk::PhysicalDeviceMemoryProperties,
 }
 
 impl Gpu {
@@ -372,7 +384,9 @@ impl Gpu {
             let mut pool = vk::CommandPool::null();
             check(vkCreateCommandPool(device, &vk::CommandPoolCreateInfo::default(), null, &mut pool),
                   code + 1, b"vkCreateCommandPool");
-            Gpu { device, queue, pool }
+            let mut memory = vk::PhysicalDeviceMemoryProperties::default();
+            vkGetPhysicalDeviceMemoryProperties(physical, &mut memory);
+            Gpu { device, queue, pool, memory }
         }
     }
 
@@ -416,9 +430,19 @@ impl Gpu {
 
     unsafe fn memory(&self, req: &vk::MemoryRequirements, code: u32) -> vk::DeviceMemory {
         let mut m = vk::DeviceMemory::null();
+        // The first type the program can see that the resource takes.
+        let seen = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let ty = (0..self.memory.memory_type_count).find(|&i| {
+            req.memory_type_bits & (1 << i) != 0
+                && self.memory.memory_types[i as usize].property_flags.contains(seen)
+        });
+        let Some(ty) = ty else {
+            say(b"  WRONG: no memory the program can see for this\n");
+            unsafe { ExitProcess(code) }
+        };
         unsafe {
             check(vkAllocateMemory(self.device, &vk::MemoryAllocateInfo {
-                allocation_size: req.size, memory_type_index: 0, ..Default::default() }, core::ptr::null(), &mut m),
+                allocation_size: req.size, memory_type_index: ty, ..Default::default() }, core::ptr::null(), &mut m),
                   code, b"vkAllocateMemory");
         }
         m
@@ -1004,7 +1028,15 @@ unsafe fn indirect_draws(g: &Gpu, t: &Target) -> bool {
         vkCmdDraw(cmd, 6, 1, 48, 5);
         vkCmdEndRendering(cmd);
         right &= g.run(cmd);
-        right &= want(b"the arguments the compute shader wrote (first vertex 56)", 56, a.add(130).read_volatile() as u64);
+        // The last indirect draw's methods: the one with the card's
+        // arguments, right or wrong.
+        let words = fragment_words(g);
+        show_fragment(words);
+        for (k, v) in [6u64, 1, 56, 6].iter().enumerate() {
+            say(b"  argument ");
+            number(k as u64);
+            right &= want(b"as the compute shader wrote it", *v, a.add(128 + k).read_volatile() as u64);
+        }
         right &= want_cell(b"one draw, first instance 1:", t, 1, 1, Some(0));
         right &= want_cell(b"one draw, second instance:", t, 1, 2, Some(0));
         right &= want_cell(b"one draw, no third instance:", t, 1, 3, None);
@@ -1031,8 +1063,119 @@ unsafe fn indirect_draws(g: &Gpu, t: &Target) -> bool {
             number(g as u64);
             say(b"\n");
         }
+
+        // The pairs: a draw of {6, 1, 56, 6} - cell (7, 6) - each time in
+        // a pass and a submission of its own, after different things. The
+        // draw above whose arguments the card wrote never drew on Muninn
+        // from 2026-12-24 to 2026-12-28, and it differs from the ones
+        // that did in four ways at once; these take them one at a time.
+        say(b"indirect draws, one thing before each: cell (7, 6) every time\n");
+        for (k, v) in [6u32, 1, 56, 6].iter().enumerate() {
+            a.add(160 + k).write_volatile(*v);
+        }
+        // Byte 288: no vertices, one instance.
+        for (k, v) in [0u32, 1, 48, 4].iter().enumerate() {
+            a.add(72 + k).write_volatile(*v);
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Before { Nothing, Zero, ZeroTwice, NoVertices, Indexed, IndexedZero, Plain }
+        #[derive(Clone, Copy, PartialEq)]
+        enum How { Direct, Host, Card }
+        let cases: [(&[u8], Before, How); 16] = [
+            (b"direct, alone:", Before::Nothing, How::Direct),
+            (b"direct, after zero instances:", Before::Zero, How::Direct),
+            (b"direct, after an indexed one:", Before::Indexed, How::Direct),
+            (b"host's arguments, alone:", Before::Nothing, How::Host),
+            (b"host's arguments, after a plain one:", Before::Plain, How::Host),
+            (b"host's arguments, after zero instances:", Before::Zero, How::Host),
+            (b"host's arguments, after an indexed one:", Before::Indexed, How::Host),
+            (b"card's arguments, alone:", Before::Nothing, How::Card),
+            (b"card's arguments, after a plain one:", Before::Plain, How::Card),
+            (b"card's arguments, after zero instances:", Before::Zero, How::Card),
+            (b"card's arguments, after an indexed one:", Before::Indexed, How::Card),
+            // The order of the pass above, whole.
+            (b"direct, after an indexed one and zero instances:", Before::IndexedZero, How::Direct),
+            (b"host's arguments, after an indexed one and zero instances:", Before::IndexedZero, How::Host),
+            (b"card's arguments, after an indexed one and zero instances:", Before::IndexedZero, How::Card),
+            // If a draw of nothing takes the next one with it, two of
+            // them take each other; and whether no vertices does it too.
+            (b"host's arguments, after zero instances twice:", Before::ZeroTwice, How::Host),
+            (b"host's arguments, after no vertices:", Before::NoVertices, How::Host),
+        ];
+        for (n, &(what, before, how)) in cases.iter().enumerate() {
+            let at = 168 + 4 * n as u32;
+            let cmd = g.begin();
+            if how == How::Card {
+                // The shader writes eight words: the last four are the
+                // next case's, written again by its own dispatch.
+                vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, writer);
+                vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, writer_layout, 0, 1, &writer_set, 0,
+                                        core::ptr::null());
+                let push: [u32; 9] = [6, 1, 56, 6, 0, 0, 0, 0, at];
+                vkCmdPushConstants(cmd, writer_layout, vk::ShaderStageFlags::COMPUTE, 0, 36,
+                                   push.as_ptr() as *const c_void);
+                vkCmdDispatch(cmd, 1, 1, 1);
+                vkCmdPipelineBarrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT,
+                                     vk::DependencyFlags::empty(), 1, &mb, 0, core::ptr::null(), 0, core::ptr::null());
+            }
+            begin_pass(cmd, t);
+            if matches!(before, Before::Indexed | Before::IndexedZero) {
+                vkCmdBindIndexBuffer(cmd, index, 0, vk::IndexType::UINT16);
+                vkCmdDrawIndexedIndirect(cmd, args, 192, 1, 20);
+            }
+            match before {
+                Before::Nothing | Before::Indexed => {}
+                Before::Zero | Before::IndexedZero => vkCmdDrawIndirect(cmd, args, 256, 1, 16),
+                Before::ZeroTwice => {
+                    vkCmdDrawIndirect(cmd, args, 256, 1, 16);
+                    vkCmdDrawIndirect(cmd, args, 256, 1, 16);
+                }
+                Before::NoVertices => vkCmdDrawIndirect(cmd, args, 288, 1, 16),
+                Before::Plain => vkCmdDrawIndirect(cmd, args, 0, 1, 16),
+            }
+            match how {
+                How::Direct => vkCmdDraw(cmd, 6, 1, 56, 6),
+                How::Host => vkCmdDrawIndirect(cmd, args, 640, 1, 16),
+                How::Card => vkCmdDrawIndirect(cmd, args, at as u64 * 4, 1, 16),
+            }
+            vkCmdEndRendering(cmd);
+            right &= g.run(cmd);
+            let drew = want_cell(what, t, 7, 6, Some(0));
+            right &= drew;
+            right &= match before {
+                Before::Plain => want_cell(b"  and the plain one before it:", t, 1, 1, Some(0)),
+                Before::Indexed | Before::IndexedZero => want_cell(b"  and the indexed one before it:", t, 5, 3, Some(0)),
+                _ => true,
+            };
+            if !drew && how != How::Direct {
+                show_fragment(words);
+            }
+        }
     }
     right
+}
+
+/// Muninn's driver's own: the last indirect draw's methods as they stand
+/// in the memory the card fetched them from. None on another driver.
+type FragmentWords = unsafe extern "system" fn(*mut u32, u32) -> u32;
+
+unsafe fn fragment_words(g: &Gpu) -> Option<FragmentWords> {
+    unsafe {
+        vkGetDeviceProcAddr(g.device, c"vkGetIndirectFragmentMUNINN".as_ptr())
+            .map(|f| core::mem::transmute::<unsafe extern "system" fn(), FragmentWords>(f))
+    }
+}
+
+unsafe fn show_fragment(words: Option<FragmentWords>) {
+    let Some(f) = words else { return };
+    let mut w = [0u32; 32];
+    let n = unsafe { f(w.as_mut_ptr(), w.len() as u32) };
+    say(b"    what the card fetched for it:");
+    for x in w.iter().take(n as usize) {
+        say(b" ");
+        hex(*x as u64);
+    }
+    say(b"\n");
 }
 
 unsafe fn indirect_dispatches(g: &Gpu) -> bool {
@@ -1068,7 +1211,7 @@ unsafe fn indirect_dispatches(g: &Gpu) -> bool {
         vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, writer);
         vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, writer_layout, 0, 1, &writer_set, 0,
                                 core::ptr::null());
-        let push: [u32; 9] = [2, 2, 2, 0, 0, 0, 0, 0, 16];
+        let push: [u32; 9] = [2, 3, 4, 0, 0, 0, 0, 0, 16];
         vkCmdPushConstants(cmd, writer_layout, vk::ShaderStageFlags::COMPUTE, 0, 36, push.as_ptr() as *const c_void);
         vkCmdDispatch(cmd, 1, 1, 1);
         let mb = vk::MemoryBarrier {
@@ -1081,9 +1224,10 @@ unsafe fn indirect_dispatches(g: &Gpu) -> bool {
         vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, count_layout, 0, 1, &count_set, 0, core::ptr::null());
         vkCmdDispatchIndirect(cmd, args, 64);
         right &= g.run(cmd);
-        right &= want(b"card's groups (2, 2, 2): threads counted (8 x 4)", 32, w.read_volatile() as u64);
+        right &= want(b"card's groups (2, 3, 4): threads counted (24 x 4)", 96, w.read_volatile() as u64);
         right &= want(b"  gl_NumWorkGroups.x", 2, w.add(1).read_volatile() as u64);
-        right &= want(b"  gl_NumWorkGroups.z", 2, w.add(3).read_volatile() as u64);
+        right &= want(b"  gl_NumWorkGroups.y", 3, w.add(2).read_volatile() as u64);
+        right &= want(b"  gl_NumWorkGroups.z", 4, w.add(3).read_volatile() as u64);
     }
     right
 }
@@ -1132,10 +1276,19 @@ pub extern "win64" fn start() -> ! {
         let mut instance = vk::Instance::null();
         check(vkCreateInstance(&vk::InstanceCreateInfo { p_application_info: &app, ..Default::default() },
                                null, &mut instance), 10, b"vkCreateInstance");
-        let mut n = 1u32;
-        let mut physical = vk::PhysicalDevice::null();
-        check(vkEnumeratePhysicalDevices(instance, &mut n, &mut physical), 11, b"vkEnumeratePhysicalDevices");
+        let mut all = [vk::PhysicalDevice::null(); 8];
+        let mut n = all.len() as u32;
+        check(vkEnumeratePhysicalDevices(instance, &mut n, all.as_mut_ptr()), 11, b"vkEnumeratePhysicalDevices");
+        // NVIDIA's card where there are two (Windows on this laptop).
+        let mut physical = all[0];
         let mut props = vk::PhysicalDeviceProperties::default();
+        for &p in all.iter().take(n as usize) {
+            vkGetPhysicalDeviceProperties(p, &mut props);
+            if props.vendor_id == 0x10de {
+                physical = p;
+                break;
+            }
+        }
         vkGetPhysicalDeviceProperties(physical, &mut props);
         let mut families = [vk::QueueFamilyProperties::default(); 1];
         let mut nf = 1u32;

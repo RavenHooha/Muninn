@@ -151,6 +151,10 @@ pub mod sr {
     pub const CTAID_X: u8 = 0x25;
     pub const CTAID_Y: u8 = 0x26;
     pub const CTAID_Z: u8 = 0x27;
+    /// CS2R's: the core's cycle counter (NAK_SV_CLOCK) and the card's
+    /// nanosecond timer, low words, the high ones after them.
+    pub const CLOCK: u8 = 0x50;
+    pub const GLOBAL_TIMER: u8 = 0x52;
 }
 
 /// Which texture instruction: a sample (TEX), a fetch at integer
@@ -384,6 +388,9 @@ pub enum Op {
     AtomS { dst: u8, addr: u8, offset: i32, data: u8, cmp: Option<u8>, op: Atom, ty: AtomTy },
     /// A system register (thread and block ids) into `dst`.
     S2R { dst: u8, sr: u8 },
+    /// CS2R: a counter (`sr::CLOCK`, `sr::GLOBAL_TIMER`) into `dst`, or
+    /// `wide` its 64 bits into the pair - fixed latency, no scoreboard.
+    Cs2r { dst: u8, sr: u8, wide: bool },
     /// BAR.SYNC: wait for every thread of the workgroup.
     Bar,
     /// MEMBAR: order this thread's memory accesses before and after,
@@ -1140,6 +1147,13 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(0, 12, 0x919);
             e.set(16, 8, dst as u64);
             e.set(72, 8, sr as u64);
+        }
+        // NAK OpCS2R: 0x805, the register index at 79:72, .64 at 80.
+        Op::Cs2r { dst, sr, wide } => {
+            e.set(0, 12, 0x805);
+            e.set(16, 8, dst as u64);
+            e.set(72, 8, sr as u64);
+            e.bit(80, wide);
         }
         // NAK OpBar: 0xb1d, every other field zero - BAR.SYNC on
         // barrier 0 for every thread.

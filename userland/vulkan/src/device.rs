@@ -60,6 +60,8 @@ pub struct Device {
     /// (program address, card address), zeros for none - this device's
     /// compute shaders are then compiled without the check.
     pub shared_check: (u64, u64),
+    /// The card's clock, measured now and then (clock.rs).
+    pub clock: crate::clock::Probe,
 }
 
 /// `MUNINN_VK_STATE`: how draws send the 3D engine's state.
@@ -113,6 +115,7 @@ pub const PUSH_AT: u64 = 0x400;
 /// slot 0's 512 bytes (PUSH_AT + PUSH_BYTES), so the two never share a
 /// word.
 pub const DRAW_AT: u64 = 0x600;
+// From 0x800 the clock probe's (clock.rs), to 0xb00.
 
 /// Memory both sides see: (program address, card address).
 pub(crate) fn card_memory(bytes: u64) -> Option<(u64, u64)> {
@@ -235,6 +238,7 @@ pub unsafe extern "system" fn vkCreateDevice(
         queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
         draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
         events: crate::query::Slab::default(), shared_check: crate::shared_check::allocate(),
+        clock: crate::clock::Probe::default(),
     }));
     unsafe { crate::image::put_null_descriptors(&mut *device) };
     unsafe {
@@ -251,6 +255,12 @@ pub(crate) unsafe fn device<'a>(d: vk::Device) -> Option<&'a mut Device> {
 }
 
 impl Device {
+    /// Whether a submission now would find its ring slot free, and so not
+    /// wait for the card.
+    pub(crate) fn slot_free(&self) -> bool {
+        wait_for(self.ring_fences[self.next_slot], 0) == Waited::Reached
+    }
+
     /// Shader code into card memory, 256-aligned: where it is.
     pub fn place_code(&mut self, code: &[u8]) -> Option<u64> {
         let _held = self.lock.hold();
