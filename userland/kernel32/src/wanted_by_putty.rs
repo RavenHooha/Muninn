@@ -1299,92 +1299,6 @@ pub unsafe extern "win64" fn GetStringTypeW(kind: u32, src: *const u16, count: i
     }
 }
 
-const NORM_IGNORECASE: u32 = 1;
-const LCMAP_LOWERCASE: u32 = 0x100;
-const LCMAP_UPPERCASE: u32 = 0x200;
-const LCMAP_SORTKEY: u32 = 0x400;
-
-fn fold(c: u16, flags: u32) -> u16 {
-    if c < 0x80 {
-        let b = c as u8;
-        if flags & LCMAP_LOWERCASE != 0 || flags & NORM_IGNORECASE != 0 {
-            return b.to_ascii_lowercase() as u16;
-        }
-        if flags & LCMAP_UPPERCASE != 0 {
-            return b.to_ascii_uppercase() as u16;
-        }
-    }
-    c
-}
-
-/// Case mapping, and a sort key that is the string itself - the one
-/// locale sorts by code point, with case folded if asked.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn LCMapStringW(
-    _lcid: u32, flags: u32, src: *const u16, src_len: i32, into: *mut u16, room: i32,
-) -> i32 {
-    unsafe {
-        if src.is_null() {
-            set_error(EINVAL);
-            return 0;
-        }
-        let n = if src_len < 0 { wide_len(src) + 1 } else { src_len as usize };
-        if flags & LCMAP_SORTKEY != 0 {
-            // Bytes, one per character plus a terminator.
-            let needed = n + 1;
-            if room == 0 {
-                return needed as i32;
-            }
-            if (room as usize) < needed {
-                set_error(EBUFFER);
-                return 0;
-            }
-            let out = into as *mut u8;
-            for i in 0..n {
-                let c = fold(src.add(i).read_unaligned(), flags | NORM_IGNORECASE);
-                out.add(i).write(if c == 0 { 1 } else if c < 0x100 { c as u8 } else { b'?' });
-            }
-            out.add(n).write(0);
-            return needed as i32;
-        }
-        if room == 0 {
-            return n as i32;
-        }
-        if (room as usize) < n {
-            set_error(EBUFFER);
-            return 0;
-        }
-        for i in 0..n {
-            into.add(i).write_unaligned(fold(src.add(i).read_unaligned(), flags));
-        }
-        n as i32
-    }
-}
-
-/// CSTR_LESS_THAN 1, CSTR_EQUAL 2, CSTR_GREATER_THAN 3 - by code
-/// point, case folded if asked.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CompareStringW(
-    _lcid: u32, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32,
-) -> i32 {
-    unsafe {
-        if a.is_null() || b.is_null() {
-            set_error(EINVAL);
-            return 0;
-        }
-        let na = if a_len < 0 { wide_len(a) } else { a_len as usize };
-        let nb = if b_len < 0 { wide_len(b) } else { b_len as usize };
-        for i in 0..na.min(nb) {
-            let x = fold(a.add(i).read_unaligned(), flags);
-            let y = fold(b.add(i).read_unaligned(), flags);
-            if x != y {
-                return if x < y { 1 } else { 3 };
-            }
-        }
-        if na == nb { 2 } else if na < nb { 1 } else { 3 }
-    }
-}
-
 // ---- dates and times as text -----------------------------------------
 //
 // GetDateFormatW and GetTimeFormatW are in nls.rs, with the locale-named
@@ -1692,17 +1606,6 @@ pub unsafe extern "win64" fn InitializeCriticalSectionEx(
     section: *mut CriticalSection, spin: u32, _flags: u32,
 ) -> i32 {
     unsafe { InitializeCriticalSectionAndSpinCount(section, spin) }
-}
-
-/// LCMapString by locale name rather than number - the one locale
-/// either way.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn LCMapStringEx(
-    _locale: *const u16, flags: u32, src: *const u16, src_len: i32,
-    into: *mut u16, room: i32, _version: *mut c_void, _reserved: *mut c_void,
-    _sort_handle: usize,
-) -> i32 {
-    unsafe { LCMapStringW(0, flags, src, src_len, into, room) }
 }
 
 /// Where libraries are searched for is not a program's to say here:

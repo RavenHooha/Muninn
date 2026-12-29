@@ -11,9 +11,15 @@
 #[path = "../../../userland/kernel32/src/winpath.rs"]
 #[allow(dead_code)]
 pub mod winpath;
+#[path = "../../../userland/kernel32/src/codepage.rs"]
+#[allow(dead_code)]
+pub mod codepage;
+#[path = "../../../userland/kernel32/src/nlsdata.rs"]
+pub mod nlsdata;
 
 #[cfg(test)]
 mod tests {
+    use super::codepage::*;
     use super::winpath::*;
 
     fn wide(s: &str) -> Vec<u16> {
@@ -164,17 +170,49 @@ mod tests {
         let mut out = [0u16; 4];
         assert_eq!(utf16_from_utf8(&[0xC0, 0x80, b'a'], &mut out), 3);
         assert_eq!(out[..3], [0xFFFD, 0xFFFD, b'a' as u16]);
+        // What was begun and not finished is one, and so is a pair of
+        // bytes no character starts with.
+        let n = |hex: &[u8]| utf16_from_utf8(hex, &mut [0; 8]);
+        for (bytes, units) in [
+            (&[0xE2, 0x82, b'a'][..], 2), (&[0xF0, 0x9F, 0x98], 1), (&[0xED, 0xA0, 0x80], 2),
+            (&[0xE0, 0x9F, 0x80], 2), (&[0xF0, 0x8F, 0x80, 0x80], 3), (&[0xF4, 0x90, 0x80, 0x80], 3),
+            (&[0xF5, 0x80, 0x80, 0x80], 4), (&[0xF0, 0x9F, 0xC2, 0xA9], 2), (&[0xED, 0x9F, 0x80], 1),
+        ] {
+            assert_eq!(n(bytes), units, "{bytes:x?}");
+        }
     }
 
     #[test]
-    fn code_page_437() {
+    fn code_pages() {
         assert_eq!(wide_from_ansi(b'A'), b'A' as u16);
-        assert_eq!(wide_from_ansi(0x82), 'é' as u16);
-        assert_eq!(wide_from_ansi(0xE1), 'ß' as u16);
-        assert_eq!(ansi_from_wide('é' as u16), Some(0x82));
-        assert_eq!(ansi_from_wide('Ł' as u16), None);
-        for b in 0..=255u8 {
-            assert_eq!(ansi_from_wide(wide_from_ansi(b)), Some(b), "{b:#x}");
+        assert_eq!(wide_from_ansi(0xE9), 'é' as u16);
+        assert_eq!(wide_from_ansi(0x80), '€' as u16);
+        assert_eq!(ansi_from_wide('é' as u16), Some(0xE9));
+        assert_eq!(ansi_from_wide('Ł' as u16), Some(b'L'));
+        assert_eq!(ansi_from_wide('я' as u16), None);
+        let oem = page(number(1)).unwrap();
+        assert_eq!(oem.wide(0x82), 'é' as u16);
+        assert_eq!(oem.byte('©' as u16), Fit::Best(b'c'));
+        for p in super::nlsdata::PAGES {
+            assert!(p.fit.is_sorted(), "{}", p.number);
+            for b in 0..=255u8 {
+                // Latin-1 with the top bit lost has every byte twice.
+                if p.number != 20127 || b < 0x80 {
+                    assert_eq!(p.byte(p.wide(b)), Fit::Exact(b), "{} {b:#x}", p.number);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letters() {
+        let up = |c: char| char::from_u32(upper(c as u16) as u32).unwrap();
+        let low = |c: char| char::from_u32(lower(c as u16) as u32).unwrap();
+        for (a, b) in [('a', 'A'), ('é', 'É'), ('ÿ', 'Ÿ'), ('α', 'Α'), ('ё', 'Ё'), ('ł', 'Ł'), ('ա', 'Ա')] {
+            assert_eq!((up(a), low(b), up(b), low(a)), (b, a, b, a));
+        }
+        for c in ['ß', '÷', '×', 'µ', 'ı', '中', '1', '@', '[', '`', '{'] {
+            assert_eq!((up(c), low(c)), (c, c));
         }
     }
 

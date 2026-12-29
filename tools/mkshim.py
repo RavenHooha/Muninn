@@ -64,7 +64,7 @@ WANTED = [
     "WriteFile", "AreFileApisANSI", "CreateDirectoryA", "CreateFileA",
     "CreateFileMappingA", "CreatePipe", "CreateRemoteThread", "CreateToolhelp32Snapshot",
     "DeleteCriticalSection", "DeleteFileA", "DeviceIoControl", "EnterCriticalSection",
-    "FlushFileBuffers", "GenerateConsoleCtrlEvent", "GetACP", "GetCPInfo",
+    "FlushFileBuffers", "GenerateConsoleCtrlEvent", "GetACP", "GetCPInfo", "GetCPInfoExW",
     "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleWindow",
     "GetFileAttributesA", "GetFileSizeEx", "GetFileType", "GetNumberOfConsoleInputEvents",
     "GetOEMCP", "GetProcessAffinityMask", "GetProcessId", "GlobalFree",

@@ -51,6 +51,7 @@ rustflags = [
     "-C", "link-arg=--undefined=GenerateConsoleCtrlEvent",
     "-C", "link-arg=--undefined=GetACP",
     "-C", "link-arg=--undefined=GetCPInfo",
+    "-C", "link-arg=--undefined=GetCPInfoExW",
     "-C", "link-arg=--undefined=GetConsoleCP",
     "-C", "link-arg=--undefined=GetConsoleMode",
     "-C", "link-arg=--undefined=GetConsoleOutputCP",

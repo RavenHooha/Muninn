@@ -301,6 +301,25 @@ pub unsafe extern "win64" fn ToUnicode(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ToUnicodeEx(
+    vk: u32, scan: u32, state: *const u8, into: *mut u16, room: i32, flags: u32, _layout: Handle,
+) -> i32 {
+    unsafe { ToUnicode(vk, scan, state, into, room, flags) }
+}
+
+/// The one layout: US English, for the language US English.
+pub(crate) const US: usize = 0x0409_0409;
+
+/// How many layouts there are, and as many of them as there is room for.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetKeyboardLayoutList(room: i32, into: *mut Handle) -> i32 {
+    if room > 0 && !into.is_null() {
+        unsafe { into.write_unaligned(US as Handle) };
+    }
+    1
+}
+
 /// The names Windows gives the keys that do not make a character, on the
 /// US layout, by scan code; the extended keys in a list of their own.
 const NAMES: &[(u8, &[u8])] = &[

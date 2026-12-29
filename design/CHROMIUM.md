@@ -1,11 +1,12 @@
 # Chromium on Muninn: what it asks for (2026-12-29)
 
 Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
-process, no sandbox, no card) loads, reads its command line, and runs
-eight threads before it asks for a function that is not here. What it took
-to get there is under "What running it has found". The survey below came
-first: the import tables of a Chrome 159 for Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB)
-were read with `tools/importgaps.py`; nothing in them was changed.
+process, no sandbox, no card) loads, reads its command line, and runs ten
+threads before it asks for a function that is not here. What it took to
+get there is under "What running it has found". The survey below came
+first: the import tables of a Chrome 159 for Windows (`chrome_elf.dll`,
+and `chrome.dll`, 304 MiB) were read with `tools/importgaps.py`; nothing
+in them was changed.
 
 **[seen]** is read from a file. **[inferred]** is what is known of
 Chromium's design, to be settled by running it.
@@ -89,3 +90,13 @@ In the order it was met, by the headless shell in QEMU (2026-12-29):
 4. **Its checks stop with `int3`**, which arrived as a general protection
    fault and was reported as a privileged instruction. It is a breakpoint
    now, and `int 0x29` ends a program with STATUS_STACK_BUFFER_OVERRUN.
+5. **It loads libraries on first use and stops at the first name missing
+   from one** (0xc06d007f), so a gap that no import table check at load
+   would show ends it later. user32's were met first: suspend notices,
+   event hooks, hot keys, the clipboard's listeners. They are written in
+   clip.rs, notice.rs, points.rs and letters.rs, held to 79 answers from
+   Windows.
+6. **The ANSI code page was 437**, which is a console's, and letter case
+   stopped at Z. Testing the clipboard showed both. The page is 1252 now,
+   with 22 others by number, and case is Windows' own for every unit
+   (`tools/mknls.py` asks it; codepage.rs, convert.rs; 52 answers).

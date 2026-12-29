@@ -10,7 +10,7 @@
 //! conversion, `winpath::to_kernel`, makes the kernel's path from any of
 //! them, and the errors are the ones Windows gives.
 //!
-//! The narrow calls widen through the ANSI code page (437 here, as
+//! The narrow calls widen through the ANSI code page (1252, as
 //! `GetACP` says) and then are the wide ones, which is how Windows
 //! builds them too. Both stop at MAX_PATH unless the path begins `\\?\`,
 //! when they go to 32 767 units. Where Windows' answer was not certain,
@@ -20,6 +20,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::codepage;
 use crate::winpath::{self, Rules, LONGEST_PATH};
 use crate::{
     call, call_four, heap_alloc, heap_free, set_error, Handle, ERROR_INVALID_HANDLE,
@@ -162,7 +163,7 @@ pub fn widen_ansi(name: *const u8) -> Result<(Scratch<u16>, usize), u32> {
     }
     let mut wide = Scratch::new(n + 1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
     for (i, u) in wide.get_mut()[..n].iter_mut().enumerate() {
-        *u = winpath::wide_from_ansi(unsafe { name.add(i).read() });
+        *u = codepage::wide_from_ansi(unsafe { name.add(i).read() });
     }
     Ok((wide, n))
 }
@@ -1125,7 +1126,7 @@ pub(crate) fn answer(units: &[u16], into: *mut u16, room: u32) -> u32 {
 }
 
 /// The same into a narrow buffer, through the ANSI code page, `?` for
-/// anything it does not have. Code page 437 is one byte a unit, so the
+/// anything it does not have. Code page 1252 is one byte a unit, so the
 /// lengths are the wide ones.
 fn answer_ansi(units: &[u16], into: *mut u8, room: u32) -> u32 {
     let n = units.len();
@@ -1134,7 +1135,7 @@ fn answer_ansi(units: &[u16], into: *mut u8, room: u32) -> u32 {
     }
     unsafe {
         for (i, &u) in units.iter().enumerate() {
-            into.add(i).write(winpath::ansi_from_wide(u).unwrap_or(b'?'));
+            into.add(i).write(codepage::ansi_from_wide(u).unwrap_or(b'?'));
         }
         into.add(n).write(0);
     }
@@ -1323,7 +1324,7 @@ pub unsafe extern "win64" fn GetModuleFileNameA(module: Handle, into: *mut u8, r
     }
     match module_file(module) {
         Ok((path, n)) => module_answer(&path.get()[..n], room, |i, u| unsafe {
-            into.add(i).write(if u == 0 { 0 } else { winpath::ansi_from_wide(u).unwrap_or(b'?') })
+            into.add(i).write(if u == 0 { 0 } else { codepage::ansi_from_wide(u).unwrap_or(b'?') })
         }),
         Err(e) => fail(e, 0),
     }
@@ -1524,13 +1525,13 @@ fn narrow_find(from: &FindDataW, into: *mut FindData) {
             if u == 0 {
                 break;
             }
-            into.name[i] = winpath::ansi_from_wide(u).unwrap_or(b'?');
+            into.name[i] = codepage::ansi_from_wide(u).unwrap_or(b'?');
         }
         for (i, &u) in from.alternate.iter().enumerate().take(13) {
             if u == 0 {
                 break;
             }
-            into.alternate[i] = winpath::ansi_from_wide(u).unwrap_or(b'?');
+            into.alternate[i] = codepage::ansi_from_wide(u).unwrap_or(b'?');
         }
     }
 }

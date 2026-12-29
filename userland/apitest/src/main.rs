@@ -27,6 +27,8 @@ mod chromium;
 mod pipes;
 mod game;
 mod dbghelp;
+mod desk;
+mod text;
 mod handles;
 mod k32;
 mod libs;
@@ -201,6 +203,8 @@ pub extern "win64" fn start() -> ! {
     libs::run();
     user32::run();
     windows::run();
+    desk::run();
+    text::run();
     screen::run();
     nls::run();
     appmodel::run();

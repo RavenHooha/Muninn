@@ -688,7 +688,7 @@ pub unsafe extern "win64" fn CompareStringEx(
         }
         const LINGUISTIC_IGNORECASE: u32 = 0x10;
         let fold = if flags & LINGUISTIC_IGNORECASE != 0 { flags | 1 } else { flags };
-        wanted_by_putty::CompareStringW(0x0409, fold, a, a_len, b, b_len)
+        convert::CompareStringW(0x0409, fold, a, a_len, b, b_len)
     }
 }
 

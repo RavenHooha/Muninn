@@ -57,6 +57,10 @@ const ERRAND_RESIZE: u32 = 0x5A53_495A;
 const WAITING: u32 = 0;
 const ANSWERED: u32 = 1;
 
+/// Something of this library's own for a thread to do when it next looks for
+/// messages, as Windows brings a thread the events it hooked.
+type Errand = unsafe fn(usize);
+
 /// A call sent to another thread's window.
 pub(crate) struct Sent {
     window: usize,
@@ -89,6 +93,7 @@ pub(crate) struct Queue {
     posted: wm::Messages,
     input: wm::Messages,
     sent: alloc::collections::VecDeque<Arc<Sent>>,
+    errands: Vec<(Errand, usize)>,
     /// The calls being answered, the latest last.
     answering: Vec<Arc<Sent>>,
     quit: Option<i32>,
@@ -133,7 +138,7 @@ impl State {
         let Some(q) = self.queue(thread) else { return 0 };
         let mut bits = if paint { QS_PAINT } else { 0 };
         if !q.posted.is_empty() || q.quit.is_some() { bits |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE; }
-        if !q.sent.is_empty() { bits |= QS_SENDMESSAGE; }
+        if !q.sent.is_empty() || !q.errands.is_empty() { bits |= QS_SENDMESSAGE; }
         for m in q.input.iter() { bits |= kind(m.message); }
         for t in q.timers.iter_mut() {
             if t.due <= now {
@@ -176,7 +181,7 @@ pub(crate) fn own() -> usize {
     }
     let event = unsafe { CreateEventW(null_mut(), 0, 0, core::ptr::null()) } as usize;
     with(|s| s.queues.push(alloc::boxed::Box::new(Queue {
-        thread: me, event, posted: Default::default(), input: Default::default(), sent: Default::default(),
+        thread: me, event, posted: Default::default(), input: Default::default(), sent: Default::default(), errands: Vec::new(),
         answering: Vec::new(), quit: None, fresh: 0, timers: Vec::new(), next_timer: 0x7FFF, last_time: 0,
     })));
     event
@@ -520,6 +525,26 @@ pub extern "win64" fn ReplyMessage(answer: isize) -> i32 {
 
 // ---- posting -----------------------------------------------------------
 
+/// Gives a thread an errand. One without a queue never looks for messages,
+/// and it is not done.
+pub(crate) fn errand(thread: u32, f: Errand, data: usize) {
+    let event = with(|s| s.queue(thread).map(|q| {
+        q.errands.push((f, data));
+        q.fresh |= QS_SENDMESSAGE;
+        q.event
+    }));
+    wake(event.unwrap_or(0));
+}
+
+fn run_errands() {
+    let me = this_thread();
+    loop {
+        let next = with(|s| s.queue(me).and_then(|q| if q.errands.is_empty() { None } else { Some(q.errands.remove(0)) }));
+        let Some((f, data)) = next else { return };
+        unsafe { f(data) };
+    }
+}
+
 fn msg(window: Handle, message: u32, wp: usize, lp: isize) -> Msg {
     let p = crate::pointer_was();
     Msg {
@@ -684,6 +709,12 @@ fn collect() {
             // wants.
             let code = match (key & 0xFFFF_FFFF) as u32 { 10 => 13, c => c };
             let window = crate::input_window(key >> 32);
+            if code < crate::CLOSE_CODE {
+                crate::input::seen_now();
+                if crate::notice::hot_key(code) {
+                    continue;
+                }
+            }
             if code == crate::CLOSE_CODE {
                 post_message(window, crate::WM_CLOSE, 0, 0);
             } else if code & crate::RESIZE_FLAG != 0 {
@@ -702,6 +733,7 @@ fn collect() {
         }
         let mut m = msg(null_mut(), 0, 0, 0);
         if unsafe { crate::mouse_message(&mut m) } {
+            crate::input::seen_now();
             input(m);
         }
     }
@@ -811,6 +843,7 @@ fn next(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<M
     loop {
         if kinds & QS_SENDMESSAGE != 0 {
             answer_sent();
+            run_errands();
         }
         collect();
         // Dialogs paint themselves; their windows have no procedure to

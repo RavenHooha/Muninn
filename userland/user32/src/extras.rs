@@ -1,15 +1,12 @@
 //! The rest of what a Windows program asks `user32` for.
 //!
 //! None of these is a subsystem on its own, which is why they are
-//! together: the clipboard, the caret, menus, cursors, system metrics and
-//! the handful of window queries a program makes before it decides how to
-//! lay itself out.
+//! together: the caret, menus, cursors, system metrics and the handful of
+//! window queries a program makes before it decides how to lay itself out.
 //!
-//! Two of them are real rather than polite. The **clipboard** keeps
-//! what it is given and gives it back, so a program copying and
-//! pasting within itself works. And **scroll information** is stored and
-//! returned, because a program that sets a range and reads it back
-//! expecting something else will lay itself out wrongly.
+//! **Scroll information** is stored and returned, because a program that
+//! sets a range and reads it back expecting something else will lay itself
+//! out wrongly.
 //!
 //! The rest answer with what is true here: there is no menu bar, so a
 //! menu remembers its items and shows nothing; there is one cursor and
@@ -25,87 +22,6 @@ use crate::{dialog, Handle};
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetTickCount() -> u32;
-}
-
-// ---- the clipboard ---------------------------------------------------
-
-const CLIP_MAX: usize = 16 * 1024;
-static mut CLIPBOARD: [u8; CLIP_MAX] = [0; CLIP_MAX];
-static CLIP_LEN: AtomicUsize = AtomicUsize::new(0);
-static CLIP_OPEN: AtomicUsize = AtomicUsize::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn OpenClipboard(owner: Handle) -> i32 {
-    CLIP_OPEN.store(owner as usize | 1, Ordering::Relaxed);
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CloseClipboard() -> i32 {
-    CLIP_OPEN.store(0, Ordering::Relaxed);
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn EmptyClipboard() -> i32 {
-    CLIP_LEN.store(0, Ordering::Relaxed);
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetClipboardOwner() -> Handle {
-    (CLIP_OPEN.load(Ordering::Relaxed) & !1) as Handle
-}
-
-/// The text that was put on the clipboard, as the memory a program
-/// expects to be handed. There is no global heap here, so this is the
-/// clipboard's own buffer - which a program must not free, and none
-/// of them do: `CloseClipboard` is what they call instead.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetClipboardData(format: u32) -> Handle {
-    // CF_TEXT and CF_OEMTEXT are the same bytes here; anything else
-    // is not held.
-    if format != 1 && format != 7 {
-        return core::ptr::null_mut();
-    }
-    if CLIP_LEN.load(Ordering::Relaxed) == 0 {
-        return core::ptr::null_mut();
-    }
-    (&raw const CLIPBOARD) as *const u8 as Handle
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetClipboardData(
-    format: u32, data: Handle,
-) -> Handle {
-    unsafe {
-        if (format != 1 && format != 7) || data.is_null() {
-            return core::ptr::null_mut();
-        }
-        let from = data as *const u8;
-        let into = &raw mut CLIPBOARD as *mut u8;
-        let mut n = 0;
-        while n + 1 < CLIP_MAX {
-            let b = from.add(n).read_volatile();
-            into.add(n).write_volatile(b);
-            if b == 0 {
-                break;
-            }
-            n += 1;
-        }
-        into.add(n).write_volatile(0);
-        CLIP_LEN.store(n, Ordering::Relaxed);
-        data
-    }
-}
-
-/// Whether the clipboard holds a format: text (`CF_TEXT`, and
-/// `CF_OEMTEXT`, which are the same bytes here) when something has been
-/// put on it, and nothing else ever - the same answer `GetClipboardData`
-/// gives.
-#[unsafe(no_mangle)]
-pub extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
-    ((format == 1 || format == 7) && CLIP_LEN.load(Ordering::Relaxed) != 0) as i32
 }
 
 // ---- the caret -------------------------------------------------------
@@ -443,23 +359,6 @@ pub unsafe extern "win64" fn GetCursorPos(into: *mut i32) -> i32 {
     }
 }
 
-/// A window's pixels are already what a program is given, so screen
-/// and client coordinates are the same thing here and this moves
-/// nothing. Said rather than silently returning success.
-#[unsafe(no_mangle)]
-pub extern "win64" fn ScreenToClient(
-    _window: Handle, _point: *mut i32,
-) -> i32 {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn ClientToScreen(
-    _window: Handle, _point: *mut i32,
-) -> i32 {
-    1
-}
-
 static CAPTURE: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
@@ -651,7 +550,8 @@ pub unsafe extern "win64" fn SetWindowPlacement(window: Handle, placement: *cons
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetKeyboardLayout(_thread: u32) -> Handle {
-    0x0409 as Handle  // US English, which is the only layout here
+    // US English, the layout and the language: the only one here.
+    crate::keyboard::US as Handle
 }
 
 /// Every key's state, as `GetKeyState` would answer each one (see

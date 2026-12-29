@@ -855,3 +855,30 @@ pub extern "win64" fn GetPointerPenInfo(_id: u32, _info: *mut u8) -> i32 {
 pub extern "win64" fn GetPointerPenInfoHistory(_id: u32, _count: *mut u32, _info: *mut u8) -> i32 {
     no_such_pointer()
 }
+
+/// What `DefWindowProc` is to messages, for raw input: nothing is done with
+/// it. The size is the header's, and a wrong one is refused.
+#[unsafe(no_mangle)]
+pub extern "win64" fn DefRawInputProc(_data: *const *const u8, _n: i32, header: u32) -> isize {
+    if header == 24 { 0 } else { -1 }
+}
+
+/// When a key or the pointer last did something, as this process saw it: the
+/// keyboard and pointer go to the program in front. Its start until then.
+static LAST: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn seen_now() {
+    LAST.store(crate::extras::ticks(), Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetLastInputInfo(info: *mut [u32; 2]) -> i32 {
+    unsafe {
+        if info.is_null() || (info as *const u32).read_unaligned() != 8 {
+            crate::fail(crate::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        (info as *mut u32).add(1).write_unaligned(LAST.load(Ordering::Relaxed));
+    }
+    1
+}

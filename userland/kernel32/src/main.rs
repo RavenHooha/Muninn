@@ -41,6 +41,9 @@ mod loader;
 mod sync;
 mod wanted_by_dxvk;
 mod winpath;
+mod codepage;
+mod nlsdata;
+mod convert;
 mod files;
 mod wanted_by_unity;
 mod nls;
@@ -62,6 +65,7 @@ use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
 use files::*;
+use convert::{MultiByteToWideChar, WideCharToMultiByte};
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -266,10 +270,10 @@ pub extern "win64" fn WriteConsoleA(
 
 /// Bytes to the console, however many: the kernel's write takes at most
 /// 4096 bytes of UTF-8 at a time and refuses anything else, so a longer
-/// write is given to it in pieces cut between characters, and a piece
-/// that is not UTF-8 - code page 437's upper half - goes with its bytes
-/// past ASCII as question marks rather than not at all. How many bytes
-/// were written, which is all of them, or REFUSED.
+/// write is given to it in pieces cut between characters. A piece that
+/// is not UTF-8 is in the page the console was given, 437 unless the
+/// program said otherwise, and is turned into it. How many bytes were
+/// written, which is all of them, or REFUSED.
 fn console_write(buffer: *const u8, len: usize) -> u64 {
     if len == 0 {
         return 0;
@@ -295,12 +299,16 @@ fn console_write(buffer: *const u8, len: usize) -> u64 {
         if core::str::from_utf8(piece).is_ok() {
             unsafe { call(SYS_WRITE, piece.as_ptr() as u64, piece.len() as u64, 0) };
         } else {
-            let mut plain = [0u8; 256];
+            let page = convert::console_page();
+            // A unit of a single-byte page is three bytes at the most.
+            let mut text = [0u8; 256 * 3];
             for chunk in piece.chunks(256) {
-                for (i, &b) in chunk.iter().enumerate() {
-                    plain[i] = if b < 0x80 { b } else { b'?' };
+                let mut n = 0;
+                for &b in chunk {
+                    let c = page.and_then(|p| char::from_u32(p.wide(b) as u32)).unwrap_or('?');
+                    n += c.encode_utf8(&mut text[n..]).len();
                 }
-                unsafe { call(SYS_WRITE, plain.as_ptr() as u64, chunk.len() as u64, 0) };
+                say(&text[..n]);
             }
         }
         done = end;
@@ -308,29 +316,34 @@ fn console_write(buffer: *const u8, len: usize) -> u64 {
     len as u64
 }
 
-/// Narrowed a character at a time. Anything outside ASCII becomes a
-/// question mark: this kernel's font has 128 glyphs and pretending
-/// otherwise puts mojibake on the screen rather than an honest
-/// substitute.
+/// UTF-16 to the console, as the UTF-8 the kernel takes. A pair of
+/// surrogates is one character and is never cut in half by a piece's
+/// end; half a pair on its own is U+FFFD.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WriteConsoleW(
-    _handle: Handle,
+    handle: Handle,
     buffer: *const u16,
     to_write: u32,
     written: *mut u32,
     _reserved: *mut c_void,
 ) -> i32 {
-    const CHUNK: usize = 256;
-    let mut buf = [0u8; CHUNK];
+    if is_pipe(handle) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if buffer.is_null() && to_write != 0 {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut buf = [0u8; 512];
     let mut held = 0usize;
-    for i in 0..to_write as usize {
-        let wide = unsafe { *buffer.add(i) };
-        buf[held] = if wide < 0x80 { wide as u8 } else { b'?' };
-        held += 1;
-        if held == CHUNK {
+    let units = (0..to_write as usize).map(|i| unsafe { buffer.add(i).read_unaligned() });
+    for c in char::decode_utf16(units) {
+        if held + 4 > buf.len() {
             say(&buf[..held]);
             held = 0;
         }
+        held += c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut buf[held..]).len();
     }
     if held > 0 {
         say(&buf[..held]);
@@ -431,178 +444,6 @@ pub extern "win64" fn RtlNtStatusToDosError(status: i32) -> u32 {
 }
 
 // ---- text conversion -------------------------------------------------
-
-const CP_UTF8: u32 = 65_001;
-const MB_ERR_INVALID_CHARS: u32 = 0x08;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
-
-/// Whether a code page is UTF-8. Every other one a program names is
-/// taken as the ANSI code page, 437: `CP_ACP`, `CP_OEMCP`, the thread's,
-/// 437 itself - and any other, which used to be ignored entirely and is
-/// now at least the one single-byte page there is rather than a refusal
-/// a program written for a Western Windows has never seen.
-fn is_utf8(code_page: u32) -> bool {
-    code_page == CP_UTF8
-}
-
-/// Text in a code page to UTF-16.
-///
-/// It turned every byte past ASCII into `?`, whatever the code page -
-/// UTF-8 included, so a name with an `é` in it came out as two question
-/// marks, and a program converting a path before opening it opened a
-/// different path. Now the ANSI page is code page 437, as `GetACP` has
-/// always said, and UTF-8 is UTF-8.
-///
-/// The counts are the documented ones: asked how much room, the answer
-/// is the whole length; given too little, nothing useful is promised and
-/// the call fails with ERROR_INSUFFICIENT_BUFFER rather than returning a
-/// short count a caller would take for the whole.
-#[unsafe(no_mangle)]
-pub extern "win64" fn MultiByteToWideChar(
-    code_page: u32,
-    flags: u32,
-    narrow: *const u8,
-    narrow_len: i32,
-    wide: *mut u16,
-    wide_len: i32,
-) -> i32 {
-    if narrow.is_null() || narrow_len == 0 || wide_len < 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let n = if narrow_len < 0 {
-        let mut i = 0usize;
-        while unsafe { *narrow.add(i) } != 0 {
-            i += 1;
-        }
-        i + 1
-    } else {
-        narrow_len as usize
-    };
-    let from = unsafe { core::slice::from_raw_parts(narrow, n) };
-    let room = if wide.is_null() { 0 } else { wide_len as usize };
-    let out = |i: usize, u: u16| {
-        if i < room {
-            unsafe { *wide.add(i) = u };
-        }
-    };
-    let mut count = 0usize;
-    if is_utf8(code_page) {
-        let mut i = 0;
-        while i < n {
-            let (c, len) = winpath::next_char(&from[i..]);
-            if c == 0xFFFD && flags & MB_ERR_INVALID_CHARS != 0
-                && !from[i..].starts_with("\u{FFFD}".as_bytes())
-            {
-                set_error(ERROR_NO_UNICODE_TRANSLATION);
-                return 0;
-            }
-            i += len;
-            if c >= 0x10000 {
-                let v = c - 0x10000;
-                out(count, 0xD800 + (v >> 10) as u16);
-                out(count + 1, 0xDC00 + (v & 0x3FF) as u16);
-                count += 2;
-            } else {
-                out(count, c as u16);
-                count += 1;
-            }
-        }
-    } else {
-        for (i, &b) in from.iter().enumerate() {
-            out(i, winpath::wide_from_ansi(b));
-        }
-        count = n;
-    }
-    if wide_len != 0 && count > room {
-        set_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    count as i32
-}
-
-/// UTF-16 to a code page: UTF-8, or the ANSI page with the caller's
-/// default character (or `?`) for whatever it does not have, and
-/// `used_default` saying whether that happened.
-#[unsafe(no_mangle)]
-pub extern "win64" fn WideCharToMultiByte(
-    code_page: u32,
-    _flags: u32,
-    wide: *const u16,
-    wide_len: i32,
-    narrow: *mut u8,
-    narrow_len: i32,
-    default: *const u8,
-    used_default: *mut i32,
-) -> i32 {
-    if wide.is_null() || wide_len == 0 || narrow_len < 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let n = if wide_len < 0 {
-        let mut i = 0usize;
-        while unsafe { *wide.add(i) } != 0 {
-            i += 1;
-        }
-        i + 1
-    } else {
-        wide_len as usize
-    };
-    let from = unsafe { core::slice::from_raw_parts(wide, n) };
-    let room = if narrow.is_null() { 0 } else { narrow_len as usize };
-    let mut count = 0usize;
-    let mut put = |b: u8| {
-        if count < room {
-            unsafe { *narrow.add(count) = b };
-        }
-        count += 1;
-    };
-    let mut defaulted = false;
-    if is_utf8(code_page) {
-        let mut i = 0;
-        while i < n {
-            // A lone surrogate has no UTF-8; U+FFFD stands in, as it does
-            // on Windows.
-            let u = from[i] as u32;
-            let c = if (0xD800..0xDC00).contains(&u) && i + 1 < n
-                && (0xDC00..0xE000).contains(&(from[i + 1] as u32))
-            {
-                i += 1;
-                0x10000 + ((u - 0xD800) << 10) + (from[i] as u32 - 0xDC00)
-            } else if (0xD800..0xE000).contains(&u) {
-                0xFFFD
-            } else {
-                u
-            };
-            i += 1;
-            let mut bytes = [0u8; 4];
-            let s = char::from_u32(c).unwrap_or('\u{FFFD}').encode_utf8(&mut bytes);
-            for &b in s.as_bytes() {
-                put(b);
-            }
-        }
-    } else {
-        let fallback = if default.is_null() { b'?' } else { unsafe { *default } };
-        for &u in from {
-            match winpath::ansi_from_wide(u) {
-                Some(b) => put(b),
-                None => {
-                    defaulted = true;
-                    put(fallback);
-                }
-            }
-        }
-    }
-    if !used_default.is_null() {
-        unsafe { *used_default = defaulted as i32 };
-    }
-    if narrow_len != 0 && count > room {
-        set_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    count as i32
-}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn lstrlenW(s: *const u16) -> i32 {
@@ -2190,7 +2031,7 @@ pub unsafe extern "win64" fn CreateProcessA(
     };
     let mut wide = [0u16; 256];
     for (w, &b) in wide.iter_mut().zip(word) {
-        *w = winpath::wide_from_ansi(b);
+        *w = codepage::wide_from_ansi(b);
     }
     let mut program = [0u8; 1024];
     let program_len = match winpath::to_kernel(&wide[..word.len()], winpath::OPEN, &mut program) {
@@ -2302,60 +2143,9 @@ pub unsafe extern "win64" fn ReadConsoleA(
 // plausible zero - a program that is told "no" can take another path,
 // and a program that is told "yes" falsely cannot.
 
-/// Code page 437, the original IBM PC set, which is what a console with
-/// 128 glyphs and no locale is closest to.
-const CP_OEM: u32 = 437;
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetACP() -> u32 { CP_OEM }
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetOEMCP() -> u32 { CP_OEM }
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetConsoleCP() -> u32 { CP_OEM }
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetConsoleOutputCP() -> u32 { CP_OEM }
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetConsoleCP(_cp: u32) -> i32 { 1 }
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetConsoleOutputCP(_cp: u32) -> i32 { 1 }
-
-/// The two code pages that convert as themselves: 437 and UTF-8.
-/// Saying another is valid would invite a program to switch to it.
-#[unsafe(no_mangle)]
-pub extern "win64" fn IsValidCodePage(cp: u32) -> i32 {
-    if cp == CP_OEM || cp == CP_UTF8 { 1 } else { 0 }
-}
-
 /// File APIs are the narrow ones here, which is what this answers.
 #[unsafe(no_mangle)]
 pub extern "win64" fn AreFileApisANSI() -> i32 { 1 }
-
-/// No multi-byte lead bytes, because there is one single-byte code page.
-#[unsafe(no_mangle)]
-pub extern "win64" fn IsDBCSLeadByteEx(_cp: u32, _b: u8) -> i32 { 0 }
-
-/// `CPINFO`: one byte per character, a default of '?', and no lead byte
-/// ranges. The shape matters more than the values - a program reads
-/// `MaxCharSize` to decide whether to walk a string one byte at a time.
-#[repr(C)]
-pub struct CpInfo {
-    pub max_char_size: u32,
-    pub default_char: [u8; 2],
-    pub lead_byte: [u8; 12],
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetCPInfo(cp: u32, into: *mut CpInfo) -> i32 {
-    if into.is_null() {
-        return 0;
-    }
-    unsafe {
-        (*into).max_char_size = if is_utf8(cp) { 4 } else { 1 };
-        (*into).default_char = [b'?', 0];
-        (*into).lead_byte = [0; 12];
-    }
-    1
-}
 
 // Critical sections are in sync.rs, with the other locks.
 

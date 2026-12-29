@@ -814,7 +814,7 @@ pub unsafe extern "win64" fn GetTempFileNameA(path: *const u8, prefix: *const u8
         for (i, c) in wide_prefix[..3].iter_mut().enumerate() {
             match unsafe { prefix.add(i).read() } {
                 0 => break,
-                b => *c = winpath::wide_from_ansi(b),
+                b => *c = codepage::wide_from_ansi(b),
             }
         }
     }
@@ -823,7 +823,7 @@ pub unsafe extern "win64" fn GetTempFileNameA(path: *const u8, prefix: *const u8
         let n = wanted_by_dxvk::GetTempFileNameW(wide_path.get().as_ptr(), wide_prefix.as_ptr(), unique, name.as_mut_ptr());
         if n != 0 {
             for (i, &c) in name[..wlen(name.as_ptr(), 259) + 1].iter().enumerate() {
-                into.add(i).write(winpath::ansi_from_wide(c).unwrap_or(b'?'));
+                into.add(i).write(codepage::ansi_from_wide(c).unwrap_or(b'?'));
             }
         }
         n
@@ -938,7 +938,7 @@ unsafe fn whole_text(name: *const u16) -> Option<(Scratch<u16>, usize)> {
             rest.len() / 2
         } else {
             for (to, &b) in text.get_mut().iter_mut().zip(bytes) {
-                *to = winpath::wide_from_ansi(b);
+                *to = codepage::wide_from_ansi(b);
             }
             bytes.len()
         };
@@ -1197,8 +1197,8 @@ pub unsafe extern "win64" fn GetGeoInfoW(place: i32, what: u32, into: *mut u16, 
     need
 }
 
-/// By the numbers of the characters and nothing else, case folded the way
-/// file names are if asked. CSTR_LESS_THAN, _EQUAL and _GREATER_THAN are
+/// By the numbers of the characters and nothing else, in capitals if
+/// asked. CSTR_LESS_THAN, _EQUAL and _GREATER_THAN are
 /// 1, 2 and 3.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CompareStringOrdinal(
@@ -1211,7 +1211,7 @@ pub unsafe extern "win64" fn CompareStringOrdinal(
         let text = |s: *const u16, n: i32| {
             core::slice::from_raw_parts(s, if n < 0 { wide_len(s) } else { n as usize })
         };
-        let fold = |&c: &u16| if ignore_case != 0 { winpath::upcase(c as u32) } else { c as u32 };
+        let fold = |&c: &u16| if ignore_case != 0 { codepage::upper(c) } else { c };
         let order = text(a, a_len).iter().map(fold).cmp(text(b, b_len).iter().map(fold));
         order as i32 + 2
     }
@@ -1224,7 +1224,7 @@ unsafe fn in_order(a: *const u16, b: *const u16, flags: u32) -> i32 {
         (true, true) => 0,
         (true, false) => -1,
         (false, true) => 1,
-        _ => unsafe { wanted_by_putty::CompareStringW(LANG_US as u32, flags, a, -1, b, -1) - 2 },
+        _ => unsafe { convert::CompareStringW(LANG_US as u32, flags, a, -1, b, -1) - 2 },
     }
 }
 
@@ -1243,7 +1243,7 @@ pub unsafe extern "win64" fn lstrcmpiA(a: *const u8, b: *const u8) -> i32 {
         _ => {
             let mut i = 0;
             loop {
-                let of = |s: *const u8| winpath::upcase(winpath::wide_from_ansi(unsafe { s.add(i).read() }) as u32);
+                let of = |s: *const u8| codepage::lower(codepage::wide_from_ansi(unsafe { s.add(i).read() }));
                 let (x, y) = (of(a), of(b));
                 if x != y {
                     return if x < y { -1 } else { 1 };

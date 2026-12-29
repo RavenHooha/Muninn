@@ -757,6 +757,19 @@ impl State {
         self.windows.iter_mut().filter_map(|s| s.window.as_mut())
     }
 
+    /// Last, which is on top.
+    fn raise(&mut self, h: u32) {
+        let parent = self.window(as_handle(h)).map_or(0, |w| if w.style & WS_CHILD != 0 { w.parent } else { 0 });
+        if let Some(p) = self.window(as_handle(parent)) {
+            // A child's list is the other way about: the first is on top.
+            p.children.retain(|&c| c != h);
+            p.children.insert(0, h);
+        } else if !self.message_only.contains(&h) {
+            self.top.retain(|&c| c != h);
+            self.top.push(h);
+        }
+    }
+
     /// The windows beside this one, itself among them, oldest first.
     fn beside(&mut self, h: Handle) -> Vec<u32> {
         let Some((parent, child, only)) = self.window(h).map(|w| (w.parent, w.style & WS_CHILD != 0, w.message_only))
@@ -768,6 +781,24 @@ impl State {
         }
         if only { self.message_only.clone() } else { self.top.clone() }
     }
+}
+
+pub(crate) fn raise(h: Handle) {
+    with(|s| s.raise(h as usize as u32));
+}
+
+/// A window's children, the one on top first.
+pub(crate) fn children(h: Handle) -> Vec<Handle> {
+    with(|s| s.window(h).map(|w| w.children.iter().map(|&c| as_handle(c)).collect()).unwrap_or_default())
+}
+
+/// How many windows this process has, or drawing objects: gdi32 keeps none
+/// that it counts. Of another process nothing is known.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetGuiResources(_process: Handle, which: u32) -> u32 {
+    const GR_USEROBJECTS: u32 = 1;
+    const GR_USEROBJECTS_PEAK: u32 = 4;
+    if which == GR_USEROBJECTS || which == GR_USEROBJECTS_PEAK { with(|s| s.all().count() as u32) } else { 0 }
 }
 
 pub(crate) fn as_handle(h: u32) -> Handle {
@@ -1004,6 +1035,7 @@ pub(crate) unsafe fn create(mut m: Making) -> Handle {
             take_down(window, true);
             return null_mut();
         }
+        crate::notice::window_did(crate::notice::EVENT_OBJECT_CREATE, window);
         if !overlapped {
             with(|s| if let Some(w) = s.window(window) { w.sized = true; });
             let (w, ht) = (m.w as isize, m.h as isize);
@@ -1049,12 +1081,18 @@ unsafe fn take_down(window: Handle, told: bool) {
     unsafe {
         if told {
             for h in family(window) {
+                crate::clip::window_ending(as_handle(h));
+            }
+            for h in family(window) {
                 queue::call_own(as_handle(h), WM_DESTROY, 0, 0);
             }
         }
         for h in family(window).into_iter().rev() {
             let h = as_handle(h);
             crate::input::window_gone(h);
+            crate::clip::window_gone(h);
+            crate::notice::window_gone(h);
+            crate::notice::window_did(crate::notice::EVENT_OBJECT_DESTROY, h);
             queue::call_own(h, WM_NCDESTROY, 0, 0);
             let glass = with(|s| {
                 let g = s.window(h).and_then(|w| w.glass);
@@ -1636,13 +1674,17 @@ pub(crate) fn text_of(h: Handle) -> Option<Vec<u16>> {
 }
 
 pub(crate) fn set_text(h: Handle, text: Vec<u16>) -> bool {
-    with(|s| match s.window(h) {
+    let had = with(|s| match s.window(h) {
         Some(w) => {
             w.text = text;
             true
         }
         None => false,
-    })
+    });
+    if had {
+        crate::notice::window_did(crate::notice::EVENT_OBJECT_NAMECHANGE, h);
+    }
+    had
 }
 
 /// What `DefWindowProc` does with the messages text comes and goes by.

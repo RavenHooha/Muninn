@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use wm::{WS_CHILD, WS_POPUP, WS_THICKFRAME, WS_VISIBLE};
 
+mod clip;
 mod dialog;
 mod display;
 mod dpi;
@@ -47,6 +48,9 @@ mod game;
 mod hooks;
 mod input;
 mod keyboard;
+mod letters;
+mod notice;
+mod points;
 mod queue;
 mod resource;
 mod station;
@@ -259,6 +263,9 @@ unsafe fn set_shown(window: Handle, show: bool) -> bool {
                 muninn_window(PRESENT, g as u64, 0, 0);
             }
         }
+    }
+    if changed {
+        notice::window_did(if show { notice::EVENT_OBJECT_SHOW } else { notice::EVENT_OBJECT_HIDE }, window);
     }
     changed
 }
@@ -810,7 +817,9 @@ pub(crate) const CLOSE_CODE: u32 = 0x11_0000;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn set_active(i: usize) {
-    ACTIVE.store(i + 1, Ordering::Relaxed);
+    if ACTIVE.swap(i + 1, Ordering::Relaxed) != i + 1 {
+        notice::window_did(notice::EVENT_SYSTEM_FOREGROUND, wm::handle_of(i));
+    }
 }
 
 pub(crate) fn clear_active(i: usize) {
@@ -1041,6 +1050,8 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
     const THREAD_DETACH: u32 = 3;
     if reason == THREAD_DETACH {
         unsafe { wm::thread_ends() };
+        clip::thread_ends();
+        notice::thread_ends();
         station::thread_ends(wm::this_thread());
     }
     1
