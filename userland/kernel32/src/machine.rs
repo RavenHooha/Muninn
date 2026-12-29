@@ -179,6 +179,7 @@ const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 const STATUS_PORT_NOT_SET: i32 = 0xC000_0353u32 as i32;
 const STATUS_PENDING: u32 = 0x103;
@@ -308,10 +309,12 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(
     if !length_fits(&size, length) {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let this = process as isize == -1 || (handles::process_of(process).is_some() && GetProcessId(process) == GetCurrentProcessId());
-    if !this && handles::process_of(process).is_none() {
-        return STATUS_INVALID_HANDLE;
-    }
+    let about = match tasks::process(process) {
+        Ok(a) => a,
+        Err(5) => return STATUS_ACCESS_DENIED,
+        Err(_) => return STATUS_INVALID_HANDLE,
+    };
+    let this = about.pid == GetCurrentProcessId();
     if info.is_null() {
         return STATUS_ACCESS_VIOLATION;
     }
@@ -327,7 +330,6 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(
                 put32(&mut out, 0, 1);
                 give(&out[..4], info, returned)
             }
-            _ if !this => STATUS_NOT_SUPPORTED,
             0 => {
                 let at = if length == 64 { 8 } else { 0 };
                 if length == 64 {
@@ -336,12 +338,13 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(
                 let mut mask = 0usize;
                 let mut system = 0usize;
                 GetProcessAffinityMask(process, &mut mask, &mut system);
-                put32(&mut out, at, STILL_ACTIVE);
+                put32(&mut out, at, about.code);
+                // At the same address in every process.
                 put64(&mut out, at + 8, peb());
                 put64(&mut out, at + 16, mask as u64);
                 put32(&mut out, at + 24, 8);
-                put64(&mut out, at + 32, GetCurrentProcessId() as u64);
-                put64(&mut out, at + 40, 0);
+                put64(&mut out, at + 32, about.pid as u64);
+                put64(&mut out, at + 40, about.parent as u64);
                 give(&out[..length as usize], info, returned)
             }
             26 => give(&out[..8], info, returned),
@@ -349,9 +352,13 @@ pub unsafe extern "win64" fn NtQueryInformationProcess(
             27 => STATUS_NOT_SUPPORTED,
             43 => {
                 let mut path = [0u16; 520];
-                let n = GetModuleFileNameW(core::ptr::null_mut(), path.as_mut_ptr(), 520) as usize;
-                give_string(&path[..n.min(520)], info, length, returned)
+                match tasks::image(process, path.as_mut_ptr(), 520) {
+                    Ok(n) => give_string(&path[..n.min(520)], info, length, returned),
+                    Err(_) => STATUS_NOT_SUPPORTED,
+                }
             }
+            // Another's line is in that one's memory, and is not fetched.
+            _ if !this => STATUS_NOT_SUPPORTED,
             _ => {
                 let line = GetCommandLineW();
                 let n = wcslen(line).min(32767);
@@ -368,8 +375,7 @@ pub unsafe extern "win64" fn ZwQueryInformationProcess(
     unsafe { NtQueryInformationProcess(process, class, info, length, returned) }
 }
 
-/// `NtQueryInformationThread`, for this process's threads - the
-/// pseudo-handle or a thread handle.
+/// `NtQueryInformationThread`.
 ///
 /// - ThreadBasicInformation (0), 48 bytes: STILL_ACTIVE or the exit
 ///   code, the thread block's real address (0 once the thread has
@@ -394,16 +400,12 @@ pub unsafe extern "win64" fn NtQueryInformationThread(
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     // Which thread, and whether it has finished.
-    let (id, finished) = if thread as isize == -2 {
-        (GetCurrentThreadId(), false)
-    } else {
-        match handles::thread_of(thread) {
-            Some(which) if handles::process_of(thread).is_none() => {
-                (which as u32 + 1, unsafe { call(SYS_JOINED, which, 0, 0) } != 0)
-            }
-            _ => return STATUS_INVALID_HANDLE,
-        }
+    let about = match tasks::thread(thread) {
+        Ok(a) => a,
+        Err(5) => return STATUS_ACCESS_DENIED,
+        Err(_) => return STATUS_INVALID_HANDLE,
     };
+    let (id, finished) = (about.tid, about.over != 0);
     if info.is_null() {
         return STATUS_ACCESS_VIOLATION;
     }
@@ -411,23 +413,21 @@ pub unsafe extern "win64" fn NtQueryInformationThread(
     unsafe {
         match class {
             0 => {
-                let mut code = STILL_ACTIVE;
-                if finished {
-                    GetExitCodeThread(thread, &mut code);
-                }
                 let block = if id == GetCurrentThreadId() {
                     loader::teb() as u64
                 } else if finished {
                     0
                 } else {
+                    // Zero for another process's too, whose are not known
+                    // here.
                     loader::teb_of_thread(id).unwrap_or(0)
                 };
                 let mut mask = 0usize;
                 let mut system = 0usize;
                 GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut system);
-                put32(&mut out, 0, code);
+                put32(&mut out, 0, about.code);
                 put64(&mut out, 8, block);
-                put64(&mut out, 16, GetCurrentProcessId() as u64);
+                put64(&mut out, 16, about.pid as u64);
                 put64(&mut out, 24, id as u64);
                 put64(&mut out, 32, mask as u64);
                 put32(&mut out, 40, 8);

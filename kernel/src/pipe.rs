@@ -155,7 +155,7 @@ fn me() -> u64 {
 }
 
 fn known_as() -> u32 {
-    crate::process::current().map_or(0, |p| p.main_thread.load(core::sync::atomic::Ordering::Relaxed) as u32)
+    crate::process::current().map_or(0, |p| p.body.pid)
 }
 
 /// What to wake once the lock is let go: a woken thread runs straight

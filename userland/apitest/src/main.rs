@@ -51,6 +51,7 @@ mod sections;
 mod security;
 mod shell;
 mod start;
+mod tasks;
 mod traps;
 mod user32;
 mod windows;
@@ -245,7 +246,8 @@ const GROUPS: &[(&str, fn())] = &[
     ("dbghelp", dbghelp::run),
     ("net", net::run),
     ("family", family::run),
-        ("times", times::run),
+    ("tasks", tasks::run),
+    ("times", times::run),
 ];
 
 /// Whether to run a group: all of them, or after `only` those named.
@@ -270,6 +272,7 @@ pub extern "win64" fn start() -> ! {
     traps::child();
     start::child();
     family::child();
+    tasks::child();
     explorer::child();
     for &(name, run) in GROUPS {
         if asked_for(name) {

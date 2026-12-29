@@ -76,8 +76,9 @@ pub struct Made {
     pub thread_id: u32,
 }
 
+const PARENT_PROCESS: usize = 0x2_0000;
 const HANDLE_LIST: usize = 0x2_0002;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 8;
 const EXTENDED: u32 = 0x8_0000;
 const INPUT: u32 = 0xFFFF_FFF6;
@@ -97,16 +98,35 @@ const TYPES: usize = 35;
 const WORDS: usize = 64;
 
 /// Page of words both programs can see.
-pub struct Words(*mut u64);
+pub struct Words(*mut u64, Handle);
 
 impl Words {
-    fn get(&self, i: usize) -> u64 {
+    /// Makes it, or in the child finds it.
+    pub fn new(name: &[u16], child: bool) -> Option<Words> {
+        let at = unsafe {
+            let h = if child {
+                OpenFileMappingW(6, 0, name.as_ptr())
+            } else {
+                CreateFileMappingW(-1isize as Handle, null(), 4, 0, 4096, name.as_ptr())
+            };
+            (MapViewOfFile(h, 6, 0, 0, 0), h)
+        };
+        // The name is there for as long as a handle is.
+        (!at.0.is_null()).then_some(Words(at.0 as *mut u64, at.1))
+    }
+    pub fn done(self) {
+        unsafe {
+            UnmapViewOfFile(self.0 as *const c_void);
+            CloseHandle(self.1);
+        }
+    }
+    pub fn get(&self, i: usize) -> u64 {
         unsafe { self.0.add(i).read_volatile() }
     }
-    fn set(&self, i: usize, v: u64) {
+    pub fn set(&self, i: usize, v: u64) {
         unsafe { self.0.add(i).write_volatile(v) };
     }
-    fn clear(&self) {
+    pub fn clear(&self) {
         (0..WORDS).for_each(|i| self.set(i, 0));
     }
 }
@@ -118,25 +138,23 @@ fn flags(h: u64) -> u64 {
     if unsafe { GetHandleInformation(h as usize as Handle, &mut flags) } != 0 { 0x100 | flags as u64 } else { last_error() as u64 }
 }
 
-/// If this is a program one of these tests started.
-pub fn child() {
+/// Whether this program was started as that.
+pub fn is(word: &[u8]) -> bool {
     let line = unsafe { GetCommandLineW() };
     let mut n = 0;
     while unsafe { line.add(n).read_volatile() } != 0 {
         n += 1;
     }
-    let has = |word: &[u8]| {
-        (0..n).any(|i| word.iter().enumerate().all(|(k, &b)| unsafe { line.add(i + k).read() } == b as u16))
-    };
-    if !has(b" family-child ") {
+    (0..n).any(|i| word.iter().enumerate().all(|(k, &b)| unsafe { line.add(i + k).read() } == b as u16))
+}
+
+/// If this is a program one of these tests started.
+pub fn child() {
+    if !is(b" family-child ") {
         return;
     }
     unsafe {
-        let h = OpenFileMappingW(6, 0, w!("apitestFamily").as_ptr());
-        let words = Words(MapViewOfFile(h, 6, 0, 0, 0) as *mut u64);
-        if words.0.is_null() {
-            ExitProcess(99);
-        }
+        let Some(words) = Words::new(w!("apitestFamily"), true) else { ExitProcess(99) };
         for i in 0..8 {
             words.set(ANSWERED + i, flags(words.get(ASKED + i)));
         }
@@ -156,21 +174,30 @@ pub fn child() {
 
 // ---- starting one --------------------------------------------------------------------
 
-struct How<'a> {
-    inherit: bool,
-    flags: u32,
-    list: Option<&'a [Handle]>,
+pub struct How<'a> {
+    /// What the child finds in its line, with a space on both sides.
+    pub what: &'a [u8],
+    pub inherit: bool,
+    pub flags: u32,
+    pub list: Option<&'a [Handle]>,
     /// STARTF_USESTDHANDLES, and these.
-    standard: Option<[Handle; 3]>,
+    pub standard: Option<[Handle; 3]>,
+    /// Another process for it to be a child of.
+    pub parent: Option<Handle>,
+}
+
+impl How<'_> {
+    pub const USUAL: How<'static> =
+        How { what: b" family-child ", inherit: false, flags: 0, list: None, standard: None, parent: None };
 }
 
 /// Starts this program as a child. Error 0 and what was made, or the error.
-unsafe fn start(how: &How) -> (u32, Made) {
+pub unsafe fn start(how: &How) -> (u32, Made) {
     unsafe {
         let mut line = [0u16; 400];
         line[0] = b'"' as u16;
         let n = GetModuleFileNameW(null_mut(), line.as_mut_ptr().add(1), 300) as usize;
-        for (i, &b) in b"\" family-child x".iter().enumerate() {
+        for (i, &b) in b"\"".iter().chain(how.what).chain(b"x").enumerate() {
             line[1 + n + i] = b as u16;
         }
         let mut startup = Startup {
@@ -182,20 +209,28 @@ unsafe fn start(how: &How) -> (u32, Made) {
         }
         let mut place = [0u64; 32];
         let mut flags = how.flags;
-        if let Some(list) = how.list {
+        let more = how.list.is_some() || how.parent.is_some();
+        if more {
             let mut size = 256usize;
-            InitializeProcThreadAttributeList(place.as_mut_ptr(), 1, 0, &mut size);
-            UpdateProcThreadAttribute(place.as_mut_ptr(), 0, HANDLE_LIST, list.as_ptr() as *const c_void, list.len() * 8,
-                                      null_mut(), null_mut());
+            InitializeProcThreadAttributeList(place.as_mut_ptr(), 2, 0, &mut size);
             startup.list = place.as_mut_ptr();
             flags |= EXTENDED;
+        }
+        let mut say = |attribute: usize, value: *const c_void, size: usize| {
+            UpdateProcThreadAttribute(place.as_mut_ptr(), 0, attribute, value, size, null_mut(), null_mut());
+        };
+        if let Some(list) = how.list {
+            say(HANDLE_LIST, list.as_ptr() as *const c_void, list.len() * 8);
+        }
+        if let Some(parent) = &how.parent {
+            say(PARENT_PROCESS, &raw const *parent as *const c_void, 8);
         }
         let mut made = Made { process: null_mut(), thread: null_mut(), process_id: 0, thread_id: 0 };
         set_last_error(777);
         let ok = CreateProcessW(null(), line.as_mut_ptr(), null(), null(), how.inherit as i32, flags, null(), null(), &startup,
                                 &mut made);
         let error = if ok == 0 { last_error() } else { 0 };
-        if how.list.is_some() {
+        if more {
             DeleteProcThreadAttributeList(place.as_mut_ptr());
         }
         (error, made)
@@ -257,21 +292,21 @@ unsafe fn inheriting(words: &Words) {
         let quiet = CREATE_NO_WINDOW;
 
         ask(write);
-        let code = run_one(&How { inherit: true, flags: quiet, list: None, standard: None });
+        let code = run_one(&How { inherit: true, flags: quiet, ..How::USUAL });
         check_val(code == 7 && answers([0x101, 6, 0x101, 6, 0x101, 6]),
                   b"a child has what is marked, at the same number and marked, and nothing else", code as u64);
         check(byte(read) == b'c', b"and what it writes to an inherited pipe arrives");
 
         ask(null_mut());
-        let code = run_one(&How { inherit: false, flags: quiet, list: None, standard: None });
+        let code = run_one(&How { flags: quiet, ..How::USUAL });
         check_val(code == 7 && answers([6; 6]), b"without bInheritHandles it has none of them", code as u64);
 
         ask(write);
-        let code = run_one(&How { inherit: true, flags: quiet, list: Some(&[write, memory]), standard: None });
+        let code = run_one(&How { inherit: true, flags: quiet, list: Some(&[write, memory]), ..How::USUAL });
         check_val(code == 7 && answers([0x101, 6, 6, 6, 0x101, 6]), b"with a list it has what is in it and no more", code as u64);
         check(byte(read) == b'c', b"and can use it");
 
-        let refused = |inherit: bool, list: &[Handle]| run_one(&How { inherit, flags: quiet, list: Some(list), standard: None });
+        let refused = |inherit: bool, list: &[Handle]| run_one(&How { inherit, flags: quiet, list: Some(list), ..How::USUAL });
         check(refused(true, &[write, kept]) == 1087, b"a list with one that is not marked: ERROR_INVALID_PARAMETER");
         check(refused(true, &[write, write]) == 1087, b"with one twice");
         check(refused(true, &[write, 0x0FF0_0000 as Handle]) == 1087, b"with one that is no handle");
@@ -296,7 +331,7 @@ unsafe fn standard(words: &Words) {
         let types = || (words.get(TYPES), words.get(TYPES + 1), words.get(TYPES + 2));
         let run = |inherit: bool, flags: u32, given: bool| {
             words.clear();
-            run_one(&How { inherit, flags, list: None, standard: given.then_some([null_mut(), write, write]) })
+            run_one(&How { inherit, flags, standard: given.then_some([null_mut(), write, write]), ..How::USUAL })
         };
 
         run(true, CREATE_NO_WINDOW, true);
@@ -335,18 +370,14 @@ unsafe fn standard(words: &Words) {
 }
 
 pub fn run() {
+    let words = Words::new(w!("apitestFamily"), false);
+    check(words.is_some(), b"a section both programs know by name");
+    let Some(words) = words else { return };
     unsafe {
-        let h = CreateFileMappingW(-1isize as Handle, null(), 4, 0, 4096, w!("apitestFamily").as_ptr());
-        let at = MapViewOfFile(h, 6, 0, 0, 0);
-        let words = Words(at as *mut u64);
-        if !check(!words.0.is_null(), b"a section both programs know by name") {
-            return;
-        }
         section(b"what a child is given");
         inheriting(&words);
         section(b"a child's standard handles");
         standard(&words);
-        UnmapViewOfFile(at);
-        CloseHandle(h);
     }
+    words.done();
 }

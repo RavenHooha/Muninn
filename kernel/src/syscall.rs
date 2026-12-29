@@ -65,7 +65,8 @@ pub const SYS_READ: u64 = 6;
 pub const SYS_CLOSE: u64 = 7;
 pub const SYS_SIZE: u64 = 8;
 pub const SYS_SEEK: u64 = 9;
-/// `spawn(entry, arg, stack)` - a thread in this process, or REFUSED.
+/// `spawn(entry, arg, stack, how)` - a thread in this process: a handle to
+/// it, and its number in the high half; or REFUSED.
 /// `stack` is how many bytes of stack it wants; zero means what the
 /// program's image asks for, as `CreateThread` means by zero.
 pub const SYS_SPAWN: u64 = 10;
@@ -100,8 +101,6 @@ pub const SYS_APPEND: u64 = 18;
 /// a directory is quadratic in its length, which for a directory nothing
 /// here fills with thousands of files is a cost nobody pays.
 pub const SYS_ENTRY: u64 = 19;
-/// `status(thread)` - what the program that thread ran exited with.
-pub const SYS_STATUS: u64 = 20;
 /// `pipe()` - a pipe's two ends, the read end in the low 32 bits and the
 /// write end in the high ones.
 pub const SYS_PIPE: u64 = 24;
@@ -138,12 +137,11 @@ pub const SYS_TRUNCATE: u64 = 31;
 /// height in the high ones. With a null buffer it reports the size of a
 /// character cell and writes nothing.
 pub const SYS_GLYPH: u64 = 32;
-/// `rest(what, which)` - give up the core until something happens.
+/// `rest(1, ms)` - give up the core for a number of milliseconds.
 ///
-/// `what` 0 waits for a thread to finish, 1 waits for a number of
-/// milliseconds. Both used to be a spin: `WaitForSingleObject` asked
-/// whether a thread was done in a loop, and `Sleep` watched the clock -
-/// so a program that waited held the processor for as long as it waited.
+/// It used to be a spin: `Sleep` watched the clock, so a program that
+/// waited held the processor for as long as it waited. Waiting for a
+/// thing rather than a time is `wait::SYS_WAIT`.
 pub const SYS_REST: u64 = 33;
 /// `section(op, a, b)` - handles on memory two processes can both see
 /// (`shm.rs`). A failure is `vm::FAILED` with the Win32 error in it.
@@ -248,21 +246,6 @@ pub const SYS_HANDLER: u64 = 35;
 /// followed them; the deciding - which handler to call, where to
 /// transfer - is ring 3's, because it means running the program's code.
 pub const SYS_UNWIND: u64 = 36;
-/// `self()` - which thread is asking.
-///
-/// `GetCurrentThreadId` answered 1 for every thread, which is fine until
-/// something keys on it. The C++ runtime does: the exception a `throw;`
-/// re-throws is the one *this* thread is handling, and with one id for
-/// all of them two threads in catch blocks would rethrow each other's.
-///
-/// One higher than the thread's handle, so that zero can mean "could not
-/// tell" rather than naming the first thread. The handle rather than the
-/// slot, because a slot is reused once its thread finishes and names a
-/// different thread on every core: a thread that inherited a slot must
-/// not be mistaken for the one that held a lock before it, and the id
-/// `CreateThread` reports for a thread - its handle plus one - must be
-/// the id that thread then sees for itself.
-pub const SYS_SELF: u64 = 37;
 /// `module(at)` - the base of the image an address is in, or zero.
 ///
 /// A C++ throw carries the image its type tables are offsets into,
@@ -378,43 +361,6 @@ pub const SYS_WALLCLOCK: u64 = 56;
 /// Numbered well clear of the last call so that a call added on another
 /// branch at 56 does not collide with this one.
 pub const SYS_ADDRESS: u64 = 60;
-/// `suspend(thread, more)`: raise (more = 1) or lower (0) a thread's
-/// suspend count, and return the count before - `SuspendThread` and
-/// `ResumeThread`. `u64::MAX` names the calling thread. Only a thread of
-/// the caller's own process; anything else is refused.
-///
-/// Raising another thread's count does not return until that thread has
-/// stopped: off the processor, in the kernel, with its registers in its
-/// trap frame and its vector registers saved (`thread::hold_still`). A
-/// count past 127 is `TOO_SUSPENDED`, Windows' limit.
-pub const SYS_SUSPEND: u64 = 61;
-/// What `suspend` answers for a count already at the limit, which
-/// kernel32 reports as ERROR_SIGNAL_REFUSED.
-pub const TOO_SUSPENDED: u64 = u64::MAX - 1;
-/// `context(thread, write, at)`: another thread's registers, as the
-/// Windows CONTEXT at `at` (1232 bytes, sixteen-byte aligned) asks for
-/// them by its ContextFlags - read into it (`write = 0`) or written from
-/// it (`write = 1`). The thread is held still for the length of the call
-/// whether or not it was suspended, the way Windows' own call is. Only a
-/// thread of the caller's process, and not the caller itself, which
-/// kernel32 answers in ring 3 (it is `RtlCaptureContext`). 0 when done;
-/// REFUSED for a handle that names none of the caller's threads (another
-/// process's answer the same, running or finished),
-/// `BAD_CONTEXT` for a CONTEXT that is not readable and writable or not
-/// aligned, `THREAD_GONE` for a thread that has finished, and
-/// `BAD_VALUES` for a write whose `Rip` or `Rsp` is not a user address.
-///
-/// Numbered far from the rest so a call added on another branch does
-/// not land on it.
-pub const SYS_CONTEXT: u64 = 92;
-/// `terminate(thread, code)` - tell a thread of the caller's process to
-/// end with this exit code, the caller itself included. 0 when told,
-/// whether or not it has ended yet; REFUSED for a handle that names none of
-/// the caller's threads.
-pub const SYS_TERMINATE: u64 = 93;
-pub const BAD_CONTEXT: u64 = u64::MAX - 1;
-pub const THREAD_GONE: u64 = u64::MAX - 2;
-pub const BAD_VALUES: u64 = u64::MAX - 3;
 /// `fileinfo(what, path, len, into)`, about a path:
 ///
 /// - `what = 0`: 48 bytes into `into` - FILE_ATTRIBUTE_* bits at 0, flags
@@ -465,11 +411,6 @@ pub const SYS_FLUSH: u64 = 84;
 /// handle's access bits, its flags shifted left 8, and bit 16 if its
 /// volume cannot be written.
 pub const SYS_FCTL: u64 = 85;
-/// `ran(which, of)` - cycles a program's thread has held a core since it
-/// joined the program: `which` a thread, or u64::MAX for this one. With
-/// `of` 1, all the program's threads, ended ones too. REFUSED for a thread
-/// that has gone, or one that is not a program's.
-pub const SYS_RAN: u64 = 86;
 /// `functions(table, count, base, end, most)` - a function table for code
 /// the program made, so a walk of its stack can cross it. `end` 0: a full
 /// one, and `count` 0 forgets the one at `table`. Otherwise one that can
@@ -721,22 +662,23 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_SEEK => "seek", SYS_SPAWN => "spawn", SYS_JOINED => "joined",
         SYS_LEAVE => "leave", crate::start::SYS_CREATE => "create process", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
-        SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_STATUS => "status",
+        SYS_APPEND => "append", SYS_ENTRY => "entry",
         SYS_SECTION => "section", crate::handles::SYS_HANDLE => "handle",
         SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to",
         SYS_MAP => "map", SYS_WINDOW => "window",
         SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
         SYS_REST => "rest", SYS_HANDLER => "handler",
-        SYS_UNWIND => "unwind", SYS_SELF => "self", SYS_MODULE => "module",
+        SYS_UNWIND => "unwind", SYS_MODULE => "module",
         SYS_SOCKET => "socket", SYS_CONNECT => "connect", SYS_SEND => "send",
         SYS_RECV => "recv", SYS_SHUT => "shut", SYS_RESOLVE => "resolve",
         SYS_BIND => "bind", SYS_LISTEN => "listen", SYS_ACCEPT => "accept",
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_WALLCLOCK => "wallclock", SYS_ADDRESS => "address",
-        SYS_SUSPEND => "suspend", SYS_TERMINATE => "terminate", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
+        crate::life::SYS_PROCESS => "process", crate::wait::SYS_SYNC => "sync",
+        crate::wait::SYS_WAIT => "wait", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
-        SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl", SYS_RAN => "ran", SYS_FUNCTIONS => "functions",
+        SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl", SYS_FUNCTIONS => "functions",
         SYS_PIPES => "pipes", SYS_SENDTO => "sendto", SYS_RECVFROM => "recvfrom",
         SYS_SOCKSTATE => "sockstate", SYS_SOCKWAIT => "sockwait", SYS_SOCKNEWS => "socknews",
         SYS_SOCKSET => "sockset", SYS_SOCKEND => "sockend", SYS_ACCEPTINTO => "acceptinto",
@@ -853,7 +795,6 @@ extern "C" fn dispatch(r: *mut Regs) {
 pub unsafe fn end_here() -> ! {
     if let Some(code) = crate::thread::told_to_end().filter(|_| !crate::process::ending()) {
         crate::thread::set_status(crate::thread::current_handle(), code as u64);
-        crate::thread::finish_thread();
     }
     // As `exit` does: the kernel's block back in KERNEL_GS_BASE, since
     // the way out below does not pass the stub's `swapgs`.
@@ -985,7 +926,7 @@ fn serve(r: &mut Regs) {
         },
         // One program starts another (start.rs).
         crate::start::SYS_CREATE => match unsafe { crate::start::create(r.rdi, r.rsi) } {
-            Ok(thread) => thread.as_u64(),
+            Ok(()) => 0,
             Err(code) => crate::vm::FAILED | code as u64,
         },
         // The third argument, if not zero, is where to write the size:
@@ -1093,13 +1034,21 @@ fn serve(r: &mut Regs) {
         SYS_SPAWN => unsafe {
             // Bit 0 of the fourth: created suspended. Bits 8-15: one more
             // than the core the program would like it on, or zero for
-            // this one - `PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR`.
+            // this one - `PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR`. Bit 1:
+            // its handle is marked for a child.
             let core = match (r.r10 >> 8) & 0xFF {
                 0 => None,
                 n => Some(n as usize - 1),
             };
             crate::user::spawn_thread(r.rdi, r.rsi, r.rdx, r.r10 & 1 != 0, core)
-                .map_or(REFUSED, |h| h.as_u64())
+                .and_then(|strand| {
+                    let p = crate::process::current()?;
+                    let tid = strand.tid();
+                    let h = crate::handles::add(p, crate::handles::Object::Thread(strand),
+                                                crate::life::may::ALL, r.r10 & 2 != 0).ok()?;
+                    Some((tid as u64) << 32 | h as u64)
+                })
+                .unwrap_or(REFUSED)
         },
         SYS_FUNCTIONS => {
             let done = crate::process::current().is_some_and(|p| {
@@ -1113,23 +1062,12 @@ fn serve(r: &mut Regs) {
             });
             if done { 0 } else { REFUSED }
         }
-        SYS_RAN => {
-            let which = match r.rdi {
-                u64::MAX => crate::thread::current_handle(),
-                n => crate::thread::Handle::from_u64(n),
-            };
-            let whose = crate::thread::owner_of(which);
-            if whose.is_null() {
-                REFUSED
-            } else if r.rsi == 1 {
-                crate::process::spent_in(whose).unwrap_or(REFUSED)
-            } else {
-                crate::thread::ran(which).unwrap_or(REFUSED)
-            }
-        }
-        SYS_SUSPEND => suspend_call(r.rdi, r.rsi != 0),
-        SYS_TERMINATE => terminate_call(r.rdi, r.rsi as u32),
-        SYS_CONTEXT => context_call(r.rdi, r.rsi != 0, r.rdx),
+        crate::life::SYS_PROCESS => crate::life::call(r.rdi, r.rsi, r.rdx, r.r10)
+            .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
+        crate::wait::SYS_SYNC => crate::wait::sync(r.rdi, r.rsi)
+            .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
+        crate::wait::SYS_WAIT => crate::wait::wait(r.rdi, r.rsi, r.rdx)
+            .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         SYS_FILEINFO => file_info(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_JOINED => {
             if crate::thread::finished(crate::thread::Handle::from_u64(r.rdi)) { 1 } else { 0 }
@@ -1137,7 +1075,6 @@ fn serve(r: &mut Regs) {
         // What a finished program exited with. Asked after `joined`
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
-        SYS_STATUS => crate::thread::status(crate::thread::Handle::from_u64(r.rdi)),
         SYS_SECTION => section_call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         SYS_PIPE => match crate::pipe::make(r.rdi as usize) {
             Some((read_end, write_end)) => {
@@ -1206,7 +1143,6 @@ fn serve(r: &mut Regs) {
             None => REFUSED,
         },
         SYS_UNWIND => unwind_one(r.rdi, r.rsi, r.rdx),
-        SYS_SELF => crate::thread::current_handle().as_u64() + 1,
         SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
         SYS_LIBRARY => library_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_LOG => log_line(r.rdi, r.rsi),
@@ -1351,18 +1287,6 @@ fn serve(r: &mut Regs) {
 
         SYS_NETINFO => crate::net::info(r.rdi),
         SYS_REST => match r.rdi {
-            0 => {
-                // Armed first for the same reason a pipe read is: the
-                // thread may finish between the question and the sleep.
-                crate::thread::arm(crate::thread::Wait::Thread(crate::thread::Handle::from_u64(r.rsi)));
-                if crate::thread::finished(crate::thread::Handle::from_u64(r.rsi)) {
-                    crate::thread::disarm();
-                } else {
-                    crate::thread::sleep();
-                    crate::thread::disarm();
-                }
-                0
-            }
             1 => {
                 let until =
                     crate::time::cycles() + r.rsi.saturating_mul(crate::time::ms(1).max(1));
@@ -1428,16 +1352,14 @@ fn serve(r: &mut Regs) {
         // into ring 3 rather than where some other one did.
         SYS_LEAVE => {
             // The thread's exit code, which `GetExitCodeThread` reads
-            // back through SYS_STATUS. It was dropped: every thread ended
-            // with 0, whatever its routine returned or `ExitThread` was
-            // given.
+            // back. It was dropped: every thread ended with 0, whatever
+            // its routine returned or `ExitThread` was given.
             crate::thread::set_status(crate::thread::current_handle(), r.rdi);
             unsafe {
                 x86_64::registers::model_specific::KernelGsBase::write(
                     x86_64::VirtAddr::new(crate::percpu::block_address()),
                 );
             }
-            crate::thread::finish_thread();
             unsafe { leave_user() }
         }
         _ => REFUSED,
@@ -1450,7 +1372,7 @@ fn serve(r: &mut Regs) {
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
                          | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES
-                         | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT);
+                         | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT | crate::wait::SYS_WAIT);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }
@@ -2414,7 +2336,7 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         9 => {
             let Some(process) = crate::process::current() else { return 0 };
             let path = if a == crate::user::PE_PROGRAM {
-                process.image_path.clone()
+                process.body.image()
             } else if a == crate::user::PE_SHIM {
                 alloc::string::String::from("\\KERNEL32.SHM")
             } else {
@@ -2459,79 +2381,29 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
     }
 }
 
-/// `SYS_SUSPEND`. The thread must be one of the caller's own: a program
-/// that could hold another program's threads off their cores could stop
-/// any program on the machine.
-fn suspend_call(which: u64, more: bool) -> u64 {
-    let me = crate::thread::current_handle();
-    let thread = if which == u64::MAX { me } else { crate::thread::Handle::from_u64(which) };
-    // Whose it is, first, and by the owner that outlives the thread: a
-    // thread of another process answers the same whether it is running
-    // or finished, so the answer says nothing about it.
-    let mine = crate::process::current_ptr();
-    if mine.is_null() || crate::thread::owner_of(thread) != mine {
-        return REFUSED;
-    }
-    // A thread of ours that has finished has no count to change, and
-    // Windows answers zero for one rather than failing - the handle is
-    // still good.
-    if crate::thread::finished(thread) {
-        return 0;
-    }
-    match crate::thread::suspend(thread, more) {
-        None => 0,
-        Some(crate::thread::Suspended::TooMany) => TOO_SUSPENDED,
-        Some(crate::thread::Suspended::Was(was)) => {
-            // Not back until it has stopped - unless it is this thread,
-            // which stops on this call's own way out.
-            if more && thread != me {
-                crate::thread::wait_until_stopped(thread);
-            }
-            was as u64
-        }
-    }
-}
-
-/// `SYS_TERMINATE`. Same ownership rule as `suspend`. A thread that has
-/// finished has nothing to be told, and its exit code stays its own.
-fn terminate_call(which: u64, code: u32) -> u64 {
-    let thread = crate::thread::Handle::from_u64(which);
-    let mine = crate::process::current_ptr();
-    if mine.is_null() || crate::thread::owner_of(thread) != mine {
-        return REFUSED;
-    }
-    if !crate::thread::finished(thread) {
-        crate::thread::terminate(thread, code);
-    }
-    0
-}
-
-/// `SYS_CONTEXT`. Same ownership rule as `suspend`, for the same reason
-/// and more: these are the registers.
-fn context_call(which: u64, write: bool, at: u64) -> u64 {
-    let thread = crate::thread::Handle::from_u64(which);
-    let mine = crate::process::current_ptr();
-    if thread == crate::thread::current_handle() || mine.is_null() {
-        return REFUSED;
-    }
-    // Ownership before anything else, by the owner that outlives the
-    // thread (`suspend_call`), so that another process's threads all
-    // answer REFUSED, finished or not.
-    if crate::thread::owner_of(thread) != mine {
-        return REFUSED;
-    }
-    if crate::thread::finished(thread) {
-        return THREAD_GONE;
+/// Reads or writes a stopped thread's registers, as a CONTEXT in the
+/// caller's memory (`life.rs`, which has asked whether it may). Refused
+/// with Windows' error: 998 for a CONTEXT that is not all there or not
+/// aligned, 5 for a thread that has finished, 87 for a write whose `Rip`
+/// or `Rsp` is no address of a program's, and 50 for the running thread,
+/// which knows its own.
+pub fn context_call(thread: crate::thread::Handle, write: bool, at: u64) -> Result<(), u32> {
+    const BAD_CONTEXT: u32 = 998;
+    const THREAD_GONE: u32 = 5;
+    const BAD_VALUES: u32 = 87;
+    const ITSELF: u32 = 50;
+    if thread == crate::thread::current_handle() {
+        return Err(ITSELF);
     }
     let size = crate::context::SIZE as u64;
     if at % 16 != 0 || !crate::user::writable(at, size) {
-        return BAD_CONTEXT;
+        return Err(BAD_CONTEXT);
     }
     // Copied in whole first: the parts the flags do not name go back
     // out as they came, which is what Windows does with them.
     let mut ctx = [0u8; crate::context::SIZE];
     if !crate::vm::copy_from_user(&mut ctx, at) {
-        return BAD_CONTEXT;
+        return Err(BAD_CONTEXT);
     }
     // The extended state, when the CONTEXT asks for it and there is any
     // (`context.rs`): found through the CONTEXT_EX after the CONTEXT, as
@@ -2568,7 +2440,7 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
             };
             if well_formed {
                 if !reachable {
-                    return BAD_CONTEXT;
+                    return Err(BAD_CONTEXT);
                 }
                 ext_at = Some(chunk_at);
             }
@@ -2577,7 +2449,7 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
     let mut chunk = [0u8; crate::context::CHUNK_LEN];
     if let Some(chunk_at) = ext_at {
         if !crate::vm::copy_from_user(&mut chunk, chunk_at) {
-            return BAD_CONTEXT;
+            return Err(BAD_CONTEXT);
         }
     }
     // The closure says whether it changed the vector registers, so that
@@ -2609,22 +2481,22 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
         }
     });
     if done.is_none() {
-        return THREAD_GONE;
+        return Err(THREAD_GONE);
     }
     if refused {
-        return BAD_VALUES;
+        return Err(BAD_VALUES);
     }
     if !write {
         if !crate::vm::copy_to_user(at, &ctx) {
-            return BAD_CONTEXT;
+            return Err(BAD_CONTEXT);
         }
         if let Some(chunk_at) = ext_at {
             if !crate::vm::copy_to_user(chunk_at, &chunk) {
-                return BAD_CONTEXT;
+                return Err(BAD_CONTEXT);
             }
         }
     }
-    0
+    Ok(())
 }
 
 /// `SYS_ADDRESS`: sleep while a word holds a value, or wake whoever is.
@@ -2636,7 +2508,7 @@ fn context_call(which: u64, write: bool, at: u64) -> u64 {
 /// backstop, a millisecond later, on every contended acquire.
 fn address_wait(size: u64, at: u64, value: u64) -> u64 {
     if size == 0 {
-        crate::thread::wake(crate::thread::Wait::Address(at));
+        crate::thread::wake(crate::thread::word_of_ours(at));
         return 0;
     }
     if !matches!(size, 1 | 2 | 4 | 8) || at % size != 0 || !crate::user::readable(at, size) {
@@ -2653,7 +2525,7 @@ fn address_wait(size: u64, at: u64, value: u64) -> u64 {
         u64::from_le_bytes(word)
     };
     let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
-    crate::thread::arm(crate::thread::Wait::Address(at));
+    crate::thread::arm(crate::thread::word_of_ours(at));
     // The arm is a store and the read below is a load of a different
     // address, and x86 lets a load pass an earlier store. Without a
     // full fence the word can be read before the wait is visible: a

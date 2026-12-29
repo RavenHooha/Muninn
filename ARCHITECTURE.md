@@ -811,15 +811,18 @@ thing it names, and each kind keeps a table of handles that name
 objects (`userland/kernel32/src/handles.rs` says which is where). The
 point of the table is that two handles can name one object and be
 closed independently: `DuplicateHandle`, a second `CreateEvent` or
-`OpenEvent` of a name, `CONOUT$` opened twice. Files, pipe ends, sockets
-and file mappings are in the kernel's tables (`SYS_FCTL` 3,
-`SYS_CLONE`); events, mutexes, semaphores, waitable timers, completion
-ports, threads, processes and console handles are in the shim's, each
-object counting its handles. A closed handle is refused everywhere,
-waits included. Another process's handles are not reachable, and
-`DuplicateHandle` says so (ERROR_NOT_SUPPORTED) rather than pretending.
-`HANDLE_FLAG_INHERIT` and `HANDLE_FLAG_PROTECT_FROM_CLOSE` are kept per
-handle; a child is still given only its standard handles.
+`OpenEvent` of a name, `CONOUT$` opened twice. Files, pipe ends, sockets,
+file mappings, the console, processes and threads are in the kernel's
+tables (`SYS_HANDLE`, `kernel/src/handles.rs`), by process, with what each
+handle allows and its two flags; events, mutexes, semaphores, waitable
+timers and completion ports are in the shim's, each object counting its
+handles. A closed handle is refused everywhere, waits included.
+
+A child is given what its parent marked `HANDLE_FLAG_INHERIT`, or the
+handles in an attribute list, at the same numbers. `DuplicateHandle`
+reaches into any process there is a handle to that allows it, for what is
+in the kernel's tables; for the shim's it says ERROR_NOT_SUPPORTED.
+`design/PROCESSES.md` has the whole of it, and what Windows does.
 
 `CONIN$`, `CONOUT$` and `CON` open the console, not a file, whatever
 standard output points at. A module's file name is the path the loader
@@ -847,10 +850,19 @@ three deep.
 
 ## Processes, pipes and shared memory (`shm.rs`, `pipe.rs`)
 
-A program can start another, wait for it, and read its exit status. The
-status is kept on the thread that ran it, because "it finished" without
-"it finished with what" is not enough to decide whether the next command
-should run — which is the whole of `$?`.
+A program can start another, wait for it, and read its exit status. A
+process and a thread are each an object (`life.rs`) that is there for as
+long as somebody has a handle to it, with its number, its times and its
+exit code, while the memory and the slot of what has ended are free for
+the next. A process ends with its last thread or when it is ended, closes
+its handles, and is then signalled, in that order: who waited for it finds
+its pipes broken. Opening one by its number asks `life::may_open`, which
+says yes to everything now and is where a sandbox will say no.
+
+**Waiting** is one sleep on everything waited for (`wait.rs`): the kernel's
+objects by handle and the program's own words by address. A thread is
+marked as waiting for each first and looks at them after, so nothing that
+changes in between is slept through.
 
 **Shared memory** is one named region's frames mapped into two address
 spaces. It is the deliberate exception to every other mapping being
@@ -869,19 +881,12 @@ rather than a wait queue, which is the right amount of machinery for a
 scheduler this size and the wrong amount for one with many blocked
 readers.
 
-**The descriptor table is the process's, held by the kernel.** It was a
-static array inside `msvcrt.dll`, and every process maps its own copy of
-that — so a child handed a pipe end by descriptor number looked it up in
-a table that had never heard of it. On Windows the runtime passes its
-table to a child through a reserved field of the startup record, which
-works because the runtime is what calls `CreateProcess`; a program that
-calls it directly, as this shell does, gets none of that.
-
-The accounting rule that makes pipelines work is one line: **a process
-holds a pipe end once, however many of its descriptors name it.**
-Counting slots instead had `dup2` hold the read end twice and never let
-go; closing by handle as well as by descriptor dropped the hold twice and
-freed the pipe with its bytes still unread.
+**The descriptor table is `msvcrt.dll`'s**, and a child's runtime is told
+of its parent's through the reserved field of the startup record
+(lpReserved2), as Microsoft's runtimes do it. The kernel kept that table
+for a while, for a shell that calls `CreateProcess` directly and names no
+descriptors; what such a child needs are its standard handles, and those
+it has.
 
 ## Windows on screen (`window.rs`, `userland/user32`, `userland/gdi32`)
 

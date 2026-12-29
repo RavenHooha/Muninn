@@ -60,6 +60,7 @@ mod threadpool;
 mod wanted_by_game;
 mod context;
 mod handles;
+mod tasks;
 mod machine;
 mod io_ex;
 mod wanted_by_chromium;
@@ -104,8 +105,6 @@ const SYS_SIZE: u64 = 8;
 const SYS_SEEK: u64 = 9;
 const SYS_YIELD: u64 = 2;
 const SYS_SPAWN: u64 = 10;
-const SYS_SUSPEND: u64 = 61;
-const SYS_TERMINATE: u64 = 93;
 const SYS_JOINED: u64 = 11;
 const SYS_LEAVE: u64 = 12;
 const SYS_STAT: u64 = 14;
@@ -634,7 +633,7 @@ pub extern "win64" fn GetFileSize(handle: Handle, high: *mut u32) -> u32 {
 
 // Threads and processes, the console's own handles, and what every
 // handle is: handles.rs.
-pub use handles::{process_handle, process_of, thread_handle, thread_of};
+pub use tasks::{GetCurrentProcessId, GetCurrentThreadId, GetProcessId};
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
@@ -658,16 +657,6 @@ fn close_handle(handle: Handle) -> i32 {
     // on Windows either, and closing one succeeds.
     if h == u64::MAX || h == u64::MAX - 1 {
         return 1;
-    }
-    // Threads and processes: a place in a table of this library's. A thread holds nothing the handle could
-    // release - the kernel recycles a finished thread's slot itself - but
-    // the handle is closed, and using it afterwards is refused.
-    if let Some(open) = handles::close_own(handle) {
-        if open {
-            return 1;
-        }
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
     }
     // A pipe, before it stops being associated with a port: calls left
     // waiting on it are reported there.
@@ -1013,9 +1002,6 @@ pub static DLL_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// wrong about it later.
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
-    // The process's id is its first thread's, which is what the parent's
-    // CreateProcess was told it was (PROCESS_INFORMATION.dwProcessId).
-    MAIN_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
     // Where the kernel should send a fault instead of ending the
     // program. Registered before any of the program's own code runs,
     // including a library's `DllMain` - a fault in one of those is as
@@ -1090,28 +1076,6 @@ pub extern "win64" fn GetCurrentThread() -> Handle {
 }
 
 /// The id of the thread the process began on (see `muninn_start`).
-static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
-
-/// The process's id: its first thread's id, which is the id its parent
-/// was given for it, so a handle opened on it (`OpenProcess`, or a
-/// duplicate of `GetCurrentProcess()`) names this process's first thread
-/// to the kernel. It answered 1 for every process, which named no
-/// process in particular - a process handle made from it asked the
-/// kernel about whatever thread had that number.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetCurrentProcessId() -> u32 {
-    match MAIN_THREAD.load(Ordering::Relaxed) {
-        0 => 1,
-        id => id,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetCurrentThreadId() -> u32 {
-    // Asked of the kernel rather than answered with 1, which is what
-    // this returned until something keyed on it. See `SYS_SELF`.
-    unsafe { call(SYS_SELF, 0, 0, 0) as u32 }
-}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsThreadAFiber() -> i32 {
@@ -1745,23 +1709,22 @@ pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
     }
 }
 
-/// `CreateThread`. The handle is the kernel's thread number plus one, so
-/// that zero stays available to mean failure the way Windows uses it.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateThread(
-    _security: *mut c_void,
+    security: *mut c_void,
     stack_size: u64,
     routine: *mut c_void,
     parameter: *mut c_void,
     flags: u32,
     thread_id: *mut u32,
 ) -> Handle {
-    unsafe { create_thread(stack_size, routine, parameter, flags, thread_id, None) }
+    unsafe { create_thread(security, stack_size, routine, parameter, flags, thread_id, None) }
 }
 
 /// `CreateThread`, and `CreateRemoteThreadEx` on this process with the
 /// core it would like the thread on (`core`, counting from zero).
 unsafe fn create_thread(
+    security: *const c_void,
     stack_size: u64,
     routine: *mut c_void,
     parameter: *mut c_void,
@@ -1802,17 +1765,18 @@ unsafe fn create_thread(
     // read it half written.
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     let suspended = (flags & CREATE_SUSPENDED != 0) as u64;
+    let inherited = unsafe { handles::inherits(security) } as u64;
     // And where: bits 8-15, one more than the core, zero for the
     // creator's (the kernel's `SYS_SPAWN`).
-    let placed = suspended | core.map_or(0, |c| (c as u64 + 1) << 8);
+    let placed = suspended | inherited << 1 | core.map_or(0, |c| (c as u64 + 1) << 8);
 
     // The kernel starts it at `muninn_thread` with the slot, not at the
     // program's routine with its parameter, because of the argument
     // register mismatch described above.
-    let which = unsafe {
+    let made = unsafe {
         call_four(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack, placed)
     };
-    if which == REFUSED {
+    if made == REFUSED {
         // Nothing will ever read that slot, so nothing else would ever
         // give it back.
         release_start(slot);
@@ -1820,9 +1784,9 @@ unsafe fn create_thread(
         return core::ptr::null_mut();
     }
     if !thread_id.is_null() {
-        unsafe { *thread_id = which as u32 + 1 };
+        unsafe { *thread_id = (made >> 32) as u32 };
     }
-    thread_handle(which)
+    made as u32 as usize as Handle
 }
 
 /// `ExitThread`. Ends this thread and nothing else.
@@ -1835,26 +1799,6 @@ pub unsafe extern "win64" fn ExitThread(code: u32) -> ! {
     loop {
         core::hint::spin_loop();
     }
-}
-
-/// `TerminateThread`. The thread ends where it stands: no library hears of
-/// it, nothing it held is let go - a lock of this library's included, as
-/// one of Windows' own heap is there - and this does not wait for it. An
-/// exit code of its own, if it had finished already, stays.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn TerminateThread(thread: Handle, code: u32) -> i32 {
-    if thread as isize == -2 {
-        unsafe { call(SYS_LEAVE, code as u64, 0, 0) };
-    }
-    let told = match thread_of(thread) {
-        Some(which) => unsafe { call(SYS_TERMINATE, which as u64, code as u64, 0) },
-        None => REFUSED,
-    };
-    if told == REFUSED {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    1
 }
 
 // ---- starting another program ----------------------------------------
@@ -2003,23 +1947,6 @@ pub extern "win64" fn DeviceIoControl(
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn OpenProcess(_access: u32, _inherit: i32, id: u32) -> Handle {
-    // A process's id and its handle are the same number here (see
-    // CreateProcessA), so opening one by id is handing the id back.
-    //
-    // It refused every id. busybox-w32's waitpid opens the child by id
-    // to wait on it, so every wait failed at once and the shell treated
-    // a running child as finished: `cat | wc` gave the prompt back before
-    // wc had printed, and a check reading the output caught "70" of
-    // "707072". On one core the child had usually finished anyway.
-    if id == 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return core::ptr::null_mut();
-    }
-    process_handle(id as u64 - 1)
-}
-
-#[unsafe(no_mangle)]
 pub extern "win64" fn CreateToolhelp32Snapshot(_flags: u32, _id: u32) -> Handle {
     set_error(ERROR_NOT_SUPPORTED);
     (-1isize) as Handle
@@ -2028,7 +1955,7 @@ pub extern "win64" fn CreateToolhelp32Snapshot(_flags: u32, _id: u32) -> Handle 
 // ReadProcessMemory is in wanted_by_chromium.rs, with WriteProcessMemory.
 
 /// A thread in another process is not something one program may make
-/// here; in its own process - the pseudo-handle - it is `CreateThread`.
+/// here; in its own process it is `CreateThread`.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateRemoteThread(
     handle: Handle, security: *mut c_void, stack: usize, start: *mut c_void,
@@ -2053,10 +1980,10 @@ const ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x0003_0005;
 /// accepted and have no effect, as they had none before this read them.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateRemoteThreadEx(
-    handle: Handle, _security: *mut c_void, stack: usize, start: *mut c_void,
+    handle: Handle, security: *mut c_void, stack: usize, start: *mut c_void,
     param: *mut c_void, flags: u32, attributes: *mut u8, id: *mut u32,
 ) -> Handle {
-    if handle as isize != -1 {
+    if !tasks::is_this_process(handle) {
         set_error(ERROR_NOT_SUPPORTED);
         return core::ptr::null_mut();
     }
@@ -2085,7 +2012,7 @@ pub extern "win64" fn CreateRemoteThreadEx(
             }
         }
     }
-    unsafe { create_thread(stack as u64, start, param, flags, id, core) }
+    unsafe { create_thread(security, stack as u64, start, param, flags, id, core) }
 }
 
 #[unsafe(no_mangle)]
@@ -2113,8 +2040,8 @@ pub extern "win64" fn IsWow64Process(_handle: Handle, into: *mut i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsWow64Process2(process: Handle, theirs: *mut u16, ours: *mut u16) -> i32 {
     const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
-    if process as isize != -1 && handles::process_of(process).is_none() {
-        set_error(ERROR_INVALID_HANDLE);
+    if let Err(code) = tasks::process(process) {
+        set_error(code);
         return 0;
     }
     if theirs.is_null() {
@@ -2128,23 +2055,6 @@ pub extern "win64" fn IsWow64Process2(process: Handle, theirs: *mut u16, ours: *
         }
     }
     1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetProcessId(handle: Handle) -> u32 {
-    // The pseudo-handle for this process is -1; any other process handle
-    // is its own id. It answered 1 for every handle, which made every
-    // child of a busybox shell the same process.
-    if handle as isize == -1 {
-        return GetCurrentProcessId();
-    }
-    match thread_of(handle) {
-        Some(which) => which as u32 + 1,
-        None => {
-            set_error(ERROR_INVALID_HANDLE);
-            0
-        }
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -2375,7 +2285,6 @@ const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 // ---- enumerating a directory -----------------------------------------
 
 const SYS_ENTRY: u64 = 19;
-const SYS_STATUS: u64 = 20;
 const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
 const SYS_WINDOW: u64 = 29;
@@ -2389,7 +2298,6 @@ const SYS_REST: u64 = 33;
 const SYS_SHUT: u64 = 43;
 const SYS_HANDLER: u64 = 35;
 const SYS_UNWIND: u64 = 36;
-const SYS_SELF: u64 = 37;
 const SYS_MODULE: u64 = 38;
 
 /// A handle with this in its high byte is one end of a pipe, and the
@@ -2770,88 +2678,6 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const u64, into: *mut c_v
             .write_unaligned(wanted_by_putty::civil_of(ft.read_unaligned()));
     }
     1
-}
-
-#[unsafe(no_mangle)]
-/// How long a program's threads have run, ended ones too, as
-/// `GetThreadTimes` gives one thread's.
-pub unsafe extern "win64" fn GetProcessTimes(
-    handle: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
-) -> i32 {
-    let Some(cycles) = wanted_by_chromium::process_cycles(handle) else { return 0 };
-    unsafe {
-        for (p, v) in [(creation, 0), (exit, 0), (kernel, 0), (user, wanted_by_chromium::filetime_units(cycles))] {
-            if !p.is_null() {
-                p.write_unaligned(v);
-            }
-        }
-    }
-    1
-}
-
-/// A finished thread's exit code, which `std::thread::join` wants.
-///
-/// The same question as for a process and answered the same way, through
-/// the kernel's record of what a thread exited with.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetExitCodeThread(handle: Handle, code: *mut u32) -> i32 {
-    unsafe {
-        if code.is_null() {
-            return 0;
-        }
-        let Some(slot) = thread_of(handle) else {
-            if handle as isize == -2 {
-                *code = 259; // STILL_ACTIVE: the thread asking is running.
-                return 1;
-            }
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        };
-        if call(SYS_JOINED, slot as u64, 0, 0) == 0 {
-            *code = 259;
-            return 1;
-        }
-        *code = call(SYS_STATUS, slot as u64, 0, 0) as u32;
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32 {
-    unsafe {
-        if code.is_null() {
-            return 0;
-        }
-        let Some(slot) = thread_of(handle) else {
-            if handle as isize == -1 {
-                *code = 259; // STILL_ACTIVE: the process asking is running.
-                return 1;
-            }
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        };
-        if call(SYS_JOINED, slot as u64, 0, 0) == 0 {
-            *code = 259;
-            return 1;
-        }
-        // The real answer, now that a finished program's exit status is
-        // kept rather than discarded. This used to always say
-        // STILL_ACTIVE, which a shell reads as "the command has not
-        // finished" forever.
-        *code = call(SYS_STATUS, slot as u64, 0, 0) as u32;
-    }
-    1
-}
-
-/// Ending this process is `ExitProcess`, which now ends every thread of
-/// it. Ending another one is not offered to programs yet.
-#[unsafe(no_mangle)]
-pub extern "win64" fn TerminateProcess(handle: Handle, code: u32) -> i32 {
-    if handle as isize == -1 {
-        unsafe { call(SYS_EXIT, code as u64, 0, 0) };
-    }
-    set_error(ERROR_NOT_SUPPORTED);
-    0
 }
 
 #[unsafe(no_mangle)]

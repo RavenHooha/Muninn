@@ -3,7 +3,7 @@
 //!
 //! Another thread's registers are the kernel's to read - it holds the
 //! thread still and fills the CONTEXT from the thread's trap frame and
-//! saved vector registers (the kernel's `context.rs`, `SYS_CONTEXT`).
+//! saved vector registers (the kernel's `context.rs`).
 //! The calling thread's own are not anywhere the kernel could read them:
 //! they are in the processor, so they are taken here, at the call, the
 //! way `RtlCaptureContext` takes them.
@@ -26,16 +26,6 @@ use super::*;
 use core::sync::atomic::AtomicU64;
 
 const ERROR_NOACCESS: u32 = 998;
-const ERROR_SIGNAL_REFUSED: u32 = 156;
-const ERROR_ACCESS_DENIED: u32 = 5;
-
-const SYS_CONTEXT: u64 = 92;
-/// What the kernel answers, besides 0 and REFUSED (see its
-/// `SYS_CONTEXT` and `SYS_SUSPEND`).
-const BAD_CONTEXT: u64 = u64::MAX - 1;
-const THREAD_GONE: u64 = u64::MAX - 2;
-const BAD_VALUES: u64 = u64::MAX - 3;
-const TOO_SUSPENDED: u64 = u64::MAX - 1;
 
 const AMD64: u32 = 0x0010_0000;
 const CONTROL: u32 = AMD64 | 0x01;
@@ -243,8 +233,7 @@ fn is_me(thread: Handle) -> bool {
     if thread as isize == -2 {
         return true;
     }
-    let me = unsafe { call(SYS_SELF, 0, 0, 0) }.wrapping_sub(1);
-    crate::thread_of(thread) == Some(me)
+    tasks::thread(thread).is_ok_and(|a| a.tid == GetCurrentThreadId())
 }
 
 // The two calls, as their first instructions: the caller's registers
@@ -350,57 +339,7 @@ unsafe extern "win64" fn context_body(thread: Handle, context: *mut u8, captured
             crate::RtlRestoreContext(captured, core::ptr::null_mut())
         }
     }
-    let Some(which) = crate::thread_of(thread) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    match unsafe { call(SYS_CONTEXT, which, write as u64, context as u64) } {
-        0 => 1,
-        BAD_CONTEXT => {
-            set_error(ERROR_NOACCESS);
-            0
-        }
-        THREAD_GONE => {
-            set_error(ERROR_ACCESS_DENIED);
-            0
-        }
-        BAD_VALUES => {
-            set_error(ERROR_INVALID_PARAMETER);
-            0
-        }
-        _ => {
-            set_error(ERROR_INVALID_HANDLE);
-            0
-        }
-    }
-}
-
-/// `SuspendThread` and `ResumeThread`'s shared half: the kernel's count,
-/// the count before as the answer, (DWORD)-1 for failure.
-pub fn suspend_call(thread: Handle, more: bool) -> u32 {
-    let which = if thread as isize == -2 {
-        u64::MAX
-    } else {
-        match crate::thread_of(thread) {
-            Some(which) => which,
-            None => {
-                set_error(ERROR_INVALID_HANDLE);
-                return u32::MAX;
-            }
-        }
-    };
-    match unsafe { call(crate::SYS_SUSPEND, which, more as u64, 0) } {
-        REFUSED => {
-            set_error(ERROR_INVALID_HANDLE);
-            u32::MAX
-        }
-        // Past MAXIMUM_SUSPEND_COUNT, 127: Windows' code for it.
-        TOO_SUSPENDED if more => {
-            set_error(ERROR_SIGNAL_REFUSED);
-            u32::MAX
-        }
-        was => was as u32,
-    }
+    tasks::registers(thread, write != 0, context)
 }
 
 // ---- sizing and picking apart a CONTEXT ---------------------------------------

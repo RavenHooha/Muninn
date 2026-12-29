@@ -164,25 +164,6 @@ fn processor_feature(feature: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "win64" fn EncodePointer(p: *mut c_void) -> *mut c_void { p }
 
-/// How long the thread has run, all of it given as user time: the kernel
-/// counts what a thread spends on a core and not which side of a system
-/// call it was on. When it began and ended is not kept, and is zero.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetThreadTimes(
-    thread: Handle, creation: *mut u64, exit: *mut u64,
-    kernel: *mut u64, user: *mut u64,
-) -> i32 {
-    let Some(cycles) = wanted_by_chromium::thread_cycles(thread) else { return 0 };
-    unsafe {
-        for (p, v) in [(creation, 0), (exit, 0), (kernel, 0), (user, wanted_by_chromium::filetime_units(cycles))] {
-            if !p.is_null() {
-                p.write_unaligned(v);
-            }
-        }
-    }
-    1
-}
-
 /// `(a * b) / c`, rounded to nearest, in 64 bits so the product cannot
 /// overflow. -1 for a zero divisor, as documented.
 #[unsafe(no_mangle)]

@@ -8,6 +8,7 @@
 //! conventions - which error, which structure, which field.
 
 use super::*;
+use tasks::is_this_process;
 use section::Opened;
 use crate::heap;
 use core::sync::atomic::AtomicU32;
@@ -122,13 +123,8 @@ pub mod heap_os {
         crate::sync::mutex_unlock(word);
     }
 
-    /// This thread's id, out of its own thread block (ClientId at 0x48),
-    /// because the heap asks on every call and a system call each time
-    /// would cost more than the allocation.
     pub fn thread_id() -> u32 {
-        let id: u64;
-        unsafe { core::arch::asm!("mov {}, gs:[0x48]", out(reg) id, options(nostack, readonly)) };
-        if id != 0 { id as u32 } else { unsafe { call(SYS_SELF, 0, 0, 0) as u32 } }
+        crate::GetCurrentThreadId()
     }
 }
 
@@ -149,20 +145,19 @@ pub unsafe extern "win64" fn VirtualAlloc(
     }
 }
 
-/// Another process's memory is not something one process can reach
-/// here; the current process's is, by any handle that names it.
-fn is_this_process(process: Handle) -> bool {
-    !process.is_null()
-}
+// The same for a process by its handle, which may be another one.
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn VirtualAllocEx(
     process: Handle, at: *mut c_void, bytes: usize, kind: u32, protect: u32,
 ) -> *mut c_void {
-    if !is_this_process(process) {
-        return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+    if is_this_process(process) {
+        return unsafe { VirtualAlloc(at, bytes, kind, protect) };
     }
-    unsafe { VirtualAlloc(at, bytes, kind, protect) }
+    match tasks::vm(process, OP_ALLOC, at as u64, bytes as u64, kind as u64, protect as u64) {
+        Ok(a) => a as *mut c_void,
+        Err(e) => fail(e, core::ptr::null_mut()),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -175,10 +170,13 @@ pub extern "win64" fn VirtualFree(at: *mut c_void, bytes: usize, kind: u32) -> i
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn VirtualFreeEx(process: Handle, at: *mut c_void, bytes: usize, kind: u32) -> i32 {
-    if !is_this_process(process) {
-        return fail(ERROR_ACCESS_DENIED, 0);
+    if is_this_process(process) {
+        return VirtualFree(at, bytes, kind);
     }
-    VirtualFree(at, bytes, kind)
+    match tasks::vm(process, OP_FREE, at as u64, bytes as u64, kind as u64, 0) {
+        Ok(_) => 1,
+        Err(e) => fail(e, 0),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -200,10 +198,18 @@ pub unsafe extern "win64" fn VirtualProtect(
 pub unsafe extern "win64" fn VirtualProtectEx(
     process: Handle, at: *mut c_void, bytes: usize, protect: u32, old: *mut u32,
 ) -> i32 {
-    if !is_this_process(process) {
-        return fail(ERROR_ACCESS_DENIED, 0);
+    if is_this_process(process) {
+        return unsafe { VirtualProtect(at, bytes, protect, old) };
     }
-    unsafe { VirtualProtect(at, bytes, protect, old) }
+    match tasks::vm(process, OP_PROTECT, at as u64, bytes as u64, protect as u64, 0) {
+        Ok(was) => {
+            if !old.is_null() {
+                unsafe { old.write_unaligned(was as u32) };
+            }
+            1
+        }
+        Err(e) => fail(e, 0),
+    }
 }
 
 /// MEMORY_BASIC_INFORMATION, all 48 bytes of it, from the kernel.
@@ -222,10 +228,16 @@ pub unsafe extern "win64" fn VirtualQuery(at: *const c_void, into: *mut c_void, 
 pub unsafe extern "win64" fn VirtualQueryEx(
     process: Handle, at: *const c_void, into: *mut c_void, size: usize,
 ) -> usize {
-    if !is_this_process(process) {
-        return fail(ERROR_ACCESS_DENIED, 0);
+    if is_this_process(process) {
+        return unsafe { VirtualQuery(at, into, size) };
     }
-    unsafe { VirtualQuery(at, into, size) }
+    if size < 48 {
+        return fail(ERROR_BAD_LENGTH, 0);
+    }
+    match tasks::vm(process, OP_QUERY, at as u64, into as u64, 0, 0) {
+        Ok(_) => 48,
+        Err(e) => fail(e, 0),
+    }
 }
 
 /// Nothing is ever paged out, so every page is as locked as it gets.

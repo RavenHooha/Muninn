@@ -179,6 +179,10 @@ pub struct Thread {
     ///
     /// Zero means nothing. See `Wait::pack`.
     pub waiting: core::sync::atomic::AtomicU64,
+    /// Where `waiting` says any of several, which: packed as it is. Only
+    /// this thread writes them, and only before it says so there.
+    any: Box<[core::sync::atomic::AtomicU64; crate::wait::MOST]>,
+    any_of: core::sync::atomic::AtomicUsize,
     /// When to stop waiting regardless of whether anything woke this.
     ///
     /// Waiting has a race that no amount of care in the waker removes: a
@@ -353,6 +357,8 @@ impl Thread {
             done: core::sync::atomic::AtomicBool::new(false),
             asleep: core::sync::atomic::AtomicBool::new(false),
             waiting: core::sync::atomic::AtomicU64::new(0),
+            any: Box::new([const { core::sync::atomic::AtomicU64::new(0) }; crate::wait::MOST]),
+            any_of: core::sync::atomic::AtomicUsize::new(0),
             waiting_until: 0,
             last_wait: core::sync::atomic::AtomicU64::new(0),
             last_armed: core::sync::atomic::AtomicU64::new(0),
@@ -398,6 +404,8 @@ impl Thread {
             done: core::sync::atomic::AtomicBool::new(false),
             asleep: core::sync::atomic::AtomicBool::new(false),
             waiting: core::sync::atomic::AtomicU64::new(0),
+            any: Box::new([const { core::sync::atomic::AtomicU64::new(0) }; crate::wait::MOST]),
+            any_of: core::sync::atomic::AtomicUsize::new(0),
             waiting_until: 0,
             last_wait: core::sync::atomic::AtomicU64::new(0),
             last_armed: core::sync::atomic::AtomicU64::new(0),
@@ -591,7 +599,7 @@ const NONE_RETIRING: usize = usize::MAX;
 static mut THREADS: [*mut Threads; crate::percpu::MAX_CPUS] =
     [core::ptr::null_mut(); crate::percpu::MAX_CPUS];
 
-fn which_core() -> usize {
+pub fn which_core() -> usize {
     // Not through GS. This read `percpu::this().index`, which works
     // until kernel code is reached from an interrupt rather than from a
     // system call: a handler does not swap GS, so it sees whatever the
@@ -1649,10 +1657,16 @@ pub enum Wait {
     /// variable in `kernel32` is built on: a thread that finds a lock
     /// taken sleeps here, and the thread that releases it wakes whoever
     /// named the same address. The waiter re-reads the word on waking,
-    /// so memory stays the authority - which is why two processes that
-    /// happen to use the same virtual address costing each other a
-    /// spurious wake is harmless rather than wrong.
+    /// so memory stays the authority. A program's own is named with
+    /// `word_of_ours`, because two programs' locks are often at the same
+    /// address and each would wake the other's.
     Address(u64),
+    /// Something of the kernel's that a program has a handle to
+    /// (`life.rs`), by its place in the kernel's memory.
+    Object(u64),
+    /// Any of several of these, which the thread has a list of
+    /// (`arm_any`). Not a reason to wake anybody by.
+    Any,
     /// Something to happen to a socket, by its number, or to any socket
     /// a process watches (`socket.rs`).
     Net(u64),
@@ -1681,6 +1695,8 @@ impl Wait {
             Wait::Address(at) => (7, at),
             Wait::Net(who) => (9, who),
             Wait::PipeNews(who) => (8, who),
+            Wait::Object(at) => (10, at),
+            Wait::Any => (11, 0),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
@@ -1701,6 +1717,8 @@ impl Wait {
             6 => Wait::Gpu,
             7 => Wait::Address(subject),
             9 => Wait::Net(subject),
+            10 => Wait::Object(subject),
+            11 => Wait::Any,
             8 => Wait::PipeNews(subject),
             _ => return None,
         })
@@ -1791,6 +1809,43 @@ pub fn arm(reason: Wait) {
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
+/// `arm`, for whichever of several things happens first, each as
+/// `Wait::pack` has it. One that a waker names is all this is for: a
+/// moment goes to `sleep_until`.
+pub fn arm_any(reasons: &[u64]) {
+    use core::sync::atomic::Ordering;
+    let Some(me) = me() else { return };
+    let th = unsafe { &*me };
+    let reason = match reasons {
+        [one] => *one,
+        _ => {
+            for (to, &r) in th.any.iter().zip(reasons) {
+                to.store(r, Ordering::Relaxed);
+            }
+            th.any_of.store(reasons.len().min(crate::wait::MOST), Ordering::Relaxed);
+            Wait::Any.pack()
+        }
+    };
+    th.asleep.store(false, Ordering::Release);
+    th.waiting.store(reason, Ordering::Release);
+    th.last_wait.store(reason, Ordering::Relaxed);
+    th.last_armed.store(crate::time::cycles(), Ordering::Relaxed);
+    // As in `arm`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// A word of the running program's memory, to be woken by.
+pub fn word_of_ours(at: u64) -> Wait {
+    // A program's addresses end below bit 44. Above it goes which program,
+    // as far as there is room: two of 4096 share a name, and wake each
+    // other for nothing.
+    let who = crate::process::current().map_or(0, |p| p.id);
+    Wait::Address(at & WORD_ADDRESS | (who & 0xFFF) << 44)
+}
+
+/// Where such a word is.
+pub const WORD_ADDRESS: u64 = (1 << 44) - 1;
+
 /// Gives up the core, if nothing has cancelled the wait since it was
 /// armed.
 ///
@@ -1811,7 +1866,11 @@ pub fn sleep() {
 /// before, which at a millisecond would wake a thousand times a second
 /// to find neither.
 pub fn sleep_at_most(ms: u64) {
-    let bound = crate::time::ms(ms).max(1);
+    sleep_until(crate::time::cycles() + crate::time::ms(ms).max(1));
+}
+
+/// `sleep`, with its backstop as a moment.
+pub fn sleep_until(when: u64) {
     let armed = unsafe {
         use core::sync::atomic::Ordering;
         let t = threads();
@@ -1823,7 +1882,7 @@ pub fn sleep_at_most(ms: u64) {
                     // An `Until` already holds its own deadline and must
                     // not have it shortened to the backstop.
                     if !Wait::packed_is_until(packed) {
-                        th.waiting_until = crate::time::cycles() + bound;
+                        th.waiting_until = when;
                     }
                     th.asleep.store(true, Ordering::Release);
                     // Asleep inside a system call is stopped, for anyone
@@ -1890,11 +1949,19 @@ pub fn wake(reason: Wait) {
             let Some(th) = t.list[slot].as_ref() else {
                 continue;
             };
-            if th
-                .waiting
-                .compare_exchange(want, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
+            // The exchange is a full fence, whether or not it is made: what
+            // was changed before this call is seen by a thread that says
+            // after it that it waits.
+            let woken = match th.waiting.compare_exchange(want, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => true,
+                Err(now) if now == Wait::Any.pack() => {
+                    let n = th.any_of.load(Ordering::Relaxed).min(crate::wait::MOST);
+                    th.any[..n].iter().any(|r| r.load(Ordering::Relaxed) == want)
+                        && th.waiting.compare_exchange(now, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                }
+                Err(_) => false,
+            };
+            if woken {
                 th.asleep.store(false, Ordering::Release);
                 crate::idle::kick(cpu);
             }
@@ -2831,16 +2898,5 @@ pub fn return_point() -> u64 {
     unsafe {
         let t = threads();
         t.list[t.current].as_ref().map(|th| th.return_rsp).unwrap_or(0)
-    }
-}
-
-/// Marks this thread finished without ending the process.
-pub fn finish_thread() {
-    unsafe {
-        let t = threads();
-        let i = t.current;
-        if let Some(th) = t.list[i].as_mut() {
-            th.done.store(true, core::sync::atomic::Ordering::Release);
-        }
     }
 }

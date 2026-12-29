@@ -827,9 +827,13 @@ fn try_take(o: &Object, me: u32) -> bool {
 /// its objects and not the rest.
 fn give_back(o: &Object) {
     match o.kind.load(Ordering::Acquire) {
-        KIND_EVENT_AUTO | KIND_TIMER_AUTO => {
+        KIND_EVENT_AUTO => {
             o.state.store(1, Ordering::Release);
             wake(o.state.as_ptr() as *const c_void);
+        }
+        KIND_TIMER_AUTO => {
+            o.state.store(1, Ordering::Release);
+            wake(o.due.as_ptr() as *const c_void);
         }
         KIND_SEMAPHORE => {
             o.state.fetch_add(1, Ordering::Release);
@@ -849,95 +853,145 @@ fn release_mutex(o: &Object) {
     wake(o.state.as_ptr() as *const c_void);
 }
 
-/// Whether a thread or process handle has finished. The pseudo-handles
-/// for this thread and this process never have - the caller is running -
-/// so a wait on one is a wait for its timeout, as on Windows; it returned
-/// at once. Anything else a wait was allowed (`waitable`) - a file, a
-/// pipe, the console - counts as signalled, as it always did here.
-fn thread_finished(handle: Handle) -> bool {
-    match crate::thread_of(handle) {
-        Some(which) => (unsafe { call(SYS_JOINED, which, 0, 0) }) != 0,
-        None => !matches!(handle as isize, -1 | -2),
-    }
+// ---- waiting ---------------------------------------------------------------
+
+/// The kernel's part of a wait on something of its own (kernel/src/wait.rs):
+/// takes it if it can be had, or says whether it may be waited on.
+const SYS_SYNC: u64 = 114;
+const TAKE: u64 = 0;
+const MAY_WAIT: u64 = 1;
+const SYS_WAIT: u64 = 115;
+const FAILED: u64 = 0xFFFF_FFFF_0000_0000;
+
+fn kernels(op: u64, handle: Handle) -> Result<bool, u32> {
+    let answer = unsafe { call(SYS_SYNC, op, handle as u64, 0) };
+    if answer & FAILED == FAILED { Err(answer as u32) } else { Ok(answer == 0) }
 }
 
-/// Whether a wait may be given a handle: one that is open, of any kind,
-/// or a pseudo-handle. A closed handle, or a number that was never one, is
-/// WAIT_FAILED with ERROR_INVALID_HANDLE - a closed thread handle used to
-/// count as a finished thread, and a closed event as nothing at all.
-fn waitable(handle: Handle) -> bool {
-    match handle as isize {
-        -1 | -2 => true,
-        _ if is_sync_handle(handle) => object(handle).is_some(),
-        _ => crate::handles::kind_of(handle).is_some(),
-    }
+/// One thing a sleep ends by, as the kernel has it: a handle of its own, or
+/// a word that no longer holds what it did.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Item {
+    /// 0 for a handle, or how many bytes the word has.
+    what: u64,
+    at: u64,
+    seen: u64,
 }
 
-/// One wait for one handle, whatever kind: for a sync object, consume
-/// it if possible; for a thread, see whether it has finished.
-fn take(handle: Handle, me: u32) -> bool {
-    match object(handle) {
-        Some(o) => try_take(o, me),
-        None if is_sync_handle(handle) => false,
-        None => thread_finished(handle),
-    }
+/// Every handle there can be in one wait, and this thread's APCs.
+const MOST: usize = 65;
+
+/// One sleep, for whichever of several things is first.
+///
+/// What a word held is read before it is looked at whether to wait at all,
+/// so a change in between ends the sleep before it begins.
+pub struct Sleep {
+    items: [core::mem::MaybeUninit<Item>; MOST],
+    n: usize,
+    until: u64,
 }
 
-/// Sleeps briefly on whatever the first unsatisfied handle is: its word
-/// if it is a sync object, its end if it is a thread. Only that one can
-/// wake the sleeper early; the others are noticed within the kernel's
-/// one-millisecond backstop, which is the price of not registering a
-/// sleeper on several words at once.
-fn nap_on(handle: Handle, alertable: bool) {
-    match object(handle) {
-        Some(o) => {
-            let seen = o.state.load(Ordering::Acquire);
-            // A mutex or semaphore that is now available, or an event
-            // that is set, is not worth sleeping on - look again.
-            let blocked = match o.kind.load(Ordering::Relaxed) {
-                KIND_SEMAPHORE => seen == 0,
-                KIND_MUTEX => seen != 0,
-                _ => seen == 0,
-            };
-            // Alertable, the word is recorded first so that an APC
-            // queued meanwhile wakes this sleep (apc.rs) - and if one is
-            // already waiting, there is no sleep at all.
-            let at = o.state.as_ptr() as u64;
-            if blocked && (!alertable || crate::apc::about_to_nap(at)) {
-                unsafe { call(SYS_ADDRESS, 4, at, seen as u64) };
-            }
-            if alertable {
-                crate::apc::about_to_nap(0);
-            }
+impl Sleep {
+    /// Until the clock says so, if nothing else comes: a `moment`.
+    pub fn until(until: u64) -> Sleep {
+        Sleep { items: [const { core::mem::MaybeUninit::uninit() }; MOST], n: 0, until }
+    }
+
+    fn on(&mut self, what: u64, at: u64, seen: u64) {
+        self.items[self.n].write(Item { what, at, seen });
+        self.n += 1;
+    }
+
+    pub fn word(&mut self, word: &AtomicU32, seen: u32) {
+        self.on(4, word.as_ptr() as u64, seen as u64);
+    }
+
+    /// This thread's APCs too. False where one is waiting already.
+    pub fn apcs(&mut self) -> bool {
+        if let Some(due) = next_apc_timer() {
+            self.until = self.until.min(due);
         }
-        // A thread's end cannot wake an APC's sleep and an APC cannot
-        // wake a thread's, so an alertable wait on a thread sleeps on
-        // its own APC word and looks at the thread again within the
-        // kernel's millisecond backstop.
-        None if alertable && crate::thread_of(handle).is_some() => {
-            if let Some(word) = crate::apc::my_word() {
-                if word.load(Ordering::Acquire) == 0 {
-                    unsafe { call(SYS_ADDRESS, 4, word.as_ptr() as u64, 0) };
-                }
-            }
-        }
-        None if is_sync_handle(handle) => unsafe {
-            call(SYS_YIELD, 0, 0, 0);
-        },
-        // "Me", which will not finish while it waits: a millisecond's
-        // sleep rather than a spin until the timeout.
-        None if matches!(handle as isize, -1 | -2) => unsafe {
-            call(SYS_REST, 1, 1, 0);
-        },
-        None => match crate::thread_of(handle) {
-            Some(which) => unsafe {
-                call(SYS_REST, 0, which, 0);
-            },
-            None => unsafe {
-                call(SYS_YIELD, 0, 0, 0);
-            },
-        },
+        let Some(word) = crate::apc::my_word() else { return true };
+        self.word(word, 0);
+        word.load(Ordering::Acquire) == 0
     }
+
+    /// One handle of a wait that was not satisfied. False where it is by
+    /// now.
+    fn handle(&mut self, handle: Handle) -> bool {
+        let Some(o) = object(handle) else {
+            self.on(0, handle as u64, 0);
+            return true;
+        };
+        let kind = o.kind.load(Ordering::Relaxed);
+        if is_timer(kind) {
+            // It changes when it fires as well as when it is set.
+            let due = o.due.load(Ordering::Acquire);
+            self.on(8, o.due.as_ptr() as u64, due);
+            if due != 0 {
+                self.until = self.until.min(due);
+            }
+            return o.state.load(Ordering::Acquire) == 0;
+        }
+        let seen = o.state.load(Ordering::Acquire);
+        self.word(&o.state, seen);
+        // Held is what a mutex is waited for in; the others are at zero.
+        if kind == KIND_MUTEX { seen != 0 } else { seen == 0 }
+    }
+
+    /// Sleeps. Afterwards it is worth looking again, whatever ended it.
+    pub fn now(self) {
+        let answer = unsafe { call(SYS_WAIT, self.items.as_ptr() as u64, self.n as u64, self.until) };
+        if self.n == 0 || answer & FAILED == FAILED {
+            // A handle closed meanwhile, which whoever looks again finds
+            // out. Not a spin until then.
+            unsafe { call(SYS_REST, 1, 1, 0) };
+        }
+    }
+}
+
+fn cycles_now() -> u64 {
+    unsafe { call(SYS_UPTIME, 0, 0, 0) }
+}
+
+/// When a wait of `ms` milliseconds begun now is over, by the clock the
+/// kernel keeps; `u64::MAX` for never.
+pub fn moment(ms: u32) -> u64 {
+    if ms == INFINITE {
+        return u64::MAX;
+    }
+    cycles_now() + (ms as u128 * clock_hz() as u128 / 1000) as u64
+}
+
+pub fn is_past(until: u64) -> bool {
+    until != u64::MAX && cycles_now() >= until
+}
+
+/// Whether a wait may be given a handle: one that is open, of a kind that
+/// can be waited on, and that allows it. A closed handle, or a number that
+/// was never one, is WAIT_FAILED with ERROR_INVALID_HANDLE.
+fn waitable(handle: Handle) -> Result<(), u32> {
+    if is_sync_handle(handle) {
+        object(handle).map(|_| ()).ok_or(ERROR_INVALID_HANDLE)
+    } else if crate::handles::is_task(handle) {
+        kernels(MAY_WAIT, handle).map(|_| ())
+    } else {
+        crate::handles::kind_of(handle).map(|_| ()).ok_or(ERROR_INVALID_HANDLE)
+    }
+}
+
+/// Takes what a wait on a handle takes, if it can be had now.
+fn take(handle: Handle, me: u32) -> Result<bool, u32> {
+    if let Some(o) = object(handle) {
+        return Ok(try_take(o, me));
+    }
+    if crate::handles::is_task(handle) {
+        return kernels(TAKE, handle);
+    }
+    // A file, a pipe or the console is always signalled here; an object
+    // that is gone never.
+    if is_sync_handle(handle) { Err(ERROR_INVALID_HANDLE) } else { Ok(true) }
 }
 
 /// Waiting for any returns the index of the first that is satisfied;
@@ -974,48 +1028,60 @@ pub unsafe fn wait_for(
         return WAIT_FAILED;
     }
     let list = unsafe { core::slice::from_raw_parts(handles, count as usize) };
-    for &h in list {
-        if !waitable(h) {
-            set_error(ERROR_INVALID_HANDLE);
-            return WAIT_FAILED;
+    match wait_on(list, all != 0, ms, alertable) {
+        Ok(answer) => answer,
+        Err(code) => {
+            set_error(code);
+            WAIT_FAILED
         }
     }
+}
+
+fn wait_on(list: &[Handle], all: bool, ms: u32, alertable: bool) -> Result<u32, u32> {
+    for &h in list {
+        waitable(h)?;
+    }
     let me = GetCurrentThreadId();
-    let until = deadline(ms);
+    let mut until = None;
     loop {
-        if all != 0 {
-            let mut got = 0;
-            while got < list.len() && take(list[got], me) {
+        // How many could be had, where it takes all of them.
+        let mut got = 0;
+        if all {
+            while got < list.len() && take(list[got], me)? {
                 got += 1;
             }
             if got == list.len() {
-                return 0;
+                return Ok(0);
             }
             for &h in &list[..got] {
                 if let Some(o) = object(h) {
                     give_back(o);
                 }
             }
-            if alertable && crate::apc::deliver() {
-                return crate::apc::WAIT_IO_COMPLETION;
-            }
-            if expired(until) {
-                return WAIT_TIMEOUT;
-            }
-            nap_on(list[got], alertable);
         } else {
             for (i, &h) in list.iter().enumerate() {
-                if take(h, me) {
-                    return i as u32;
+                if take(h, me)? {
+                    return Ok(i as u32);
                 }
             }
-            if alertable && crate::apc::deliver() {
-                return crate::apc::WAIT_IO_COMPLETION;
-            }
-            if expired(until) {
-                return WAIT_TIMEOUT;
-            }
-            nap_on(list[0], alertable);
+        }
+        if alertable && crate::apc::deliver() {
+            return Ok(crate::apc::WAIT_IO_COMPLETION);
+        }
+        // The clock is asked only by a wait that has to go on.
+        if ms == 0 {
+            return Ok(WAIT_TIMEOUT);
+        }
+        let until = *until.get_or_insert_with(|| moment(ms));
+        if is_past(until) {
+            return Ok(WAIT_TIMEOUT);
+        }
+        let mut sleep = Sleep::until(until);
+        // All of them cannot be had before the one that could not.
+        let missing = if all { &list[got..=got] } else { list };
+        let wait = missing.iter().all(|&h| sleep.handle(h)) && (!alertable || sleep.apcs());
+        if wait {
+            sleep.now();
         }
     }
 }
@@ -1421,11 +1487,9 @@ fn open_named(name: *const u16, kind_ok: fn(u32) -> bool) -> Handle {
 // ---- waitable timers ----------------------------------------------------------
 //
 // A due time in the processor's clock (the one `QueryPerformanceCounter`
-// reads), checked by whoever waits: a wait on a timer naps on its state
-// word, and the kernel's one-millisecond backstop wakes it to look again,
-// so a timer fires within a millisecond of its time. That is the
-// resolution Windows promises an ordinary timer, and what
-// CREATE_WAITABLE_TIMER_HIGH_RESOLUTION asks for is accepted with it.
+// reads), checked by whoever waits: a wait on a timer sleeps no longer than
+// to when it is due, and fires it itself. Setting or stopping one wakes
+// those who sleep, to work that out again.
 
 /// Fires a timer whose time has come: signalled, and moved on by its
 /// period (past now, so a late look does not fire it a dozen times) or
@@ -1444,7 +1508,7 @@ fn fire_if_due(o: &Object) {
         let next = if period == 0 { 0 } else { due + period * ((now - due) / period + 1) };
         if o.due.compare_exchange(due, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
             o.state.store(1, Ordering::Release);
-            wake(o.state.as_ptr() as *const c_void);
+            wake(o.due.as_ptr() as *const c_void);
             queue_timer_apc(o);
             return;
         }
@@ -1507,6 +1571,19 @@ pub fn fire_my_apc_timers() {
             fire_if_due(o);
         }
     }
+}
+
+/// When the first of this thread's timers with a routine is due.
+fn next_apc_timer() -> Option<u64> {
+    if APC_TIMERS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let me = GetCurrentThreadId();
+    OBJECTS.iter()
+        .filter(|o| o.apc_thread.load(Ordering::Acquire) == me && is_timer(o.kind.load(Ordering::Acquire)))
+        .map(|o| o.due.load(Ordering::Acquire))
+        .filter(|&due| due != 0)
+        .min()
 }
 
 fn set_timer_routine(o: &Object, routine: u64, argument: u64) {
@@ -1597,6 +1674,8 @@ pub unsafe extern "win64" fn SetWaitableTimer(
     o.state.store(0, Ordering::Release);
     o.period.store((period as u128 * hz / 1000) as u64, Ordering::Relaxed);
     o.due.store((now + cycles).max(1), Ordering::Release);
+    // Whoever waits for it slept until it was due before.
+    wake(o.due.as_ptr() as *const c_void);
     if resume != 0 {
         set_error(ERROR_NOT_SUPPORTED);
     } else {
@@ -1614,6 +1693,7 @@ pub extern "win64" fn CancelWaitableTimer(timer: Handle) -> i32 {
         return 0;
     };
     o.due.store(0, Ordering::Release);
+    wake(o.due.as_ptr() as *const c_void);
     set_timer_routine(o, 0, 0);
     1
 }

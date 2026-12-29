@@ -22,6 +22,7 @@
 //!   (kernel/src/apiset.rs) - the same one the loader substitutes from.
 
 use super::*;
+use tasks::is_this_process;
 
 const SYS_LIBRARY: u64 = 51;
 
@@ -30,10 +31,6 @@ const SYS_LIBRARY: u64 = 51;
 unsafe extern "C" {
     static __shim_table: u8;
     static __shim_end: u8;
-}
-
-pub(super) fn is_this_process(process: Handle) -> bool {
-    process as isize == -1 || GetProcessId(process) == GetCurrentProcessId()
 }
 
 /// The `i`th module: 0 is the program, then the libraries in the order
@@ -286,17 +283,13 @@ pub extern "win64" fn K32GetModuleFileNameExA(process: Handle, module: Handle, i
     module_call(process, module, true).map_or(0, |(t, n)| give_narrow(&t[..n], into, room))
 }
 
-/// `QueryFullProcessImageNameW`: this process's path, in its Win32 form.
-/// The native form (`\Device\HarddiskVolume1\...`) names a device this
-/// system does not have and is refused.
+/// `QueryFullProcessImageNameW`: a process's path, in its Win32 form. The
+/// native form (`\Device\HarddiskVolume1\...`) names a device this system
+/// does not have and is refused.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn QueryFullProcessImageNameW(
     process: Handle, flags: u32, into: *mut u16, size: *mut u32,
 ) -> i32 {
-    if !is_this_process(process) {
-        set_error(ERROR_ACCESS_DENIED);
-        return 0;
-    }
     if flags != 0 {
         set_error(ERROR_NOT_SUPPORTED);
         return 0;
@@ -305,20 +298,16 @@ pub unsafe extern "win64" fn QueryFullProcessImageNameW(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let mut wide = [0u16; 520];
-    let n = unsafe { GetModuleFileNameW(core::ptr::null_mut(), wide.as_mut_ptr(), 520) } as usize;
-    unsafe {
-        if (*size as usize) <= n {
-            set_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
+    match tasks::image(process, into, unsafe { size.read_unaligned() } as usize) {
+        Ok(n) => {
+            unsafe { size.write_unaligned(n as u32) };
+            1
         }
-        for (i, &c) in wide[..n].iter().enumerate() {
-            into.add(i).write_unaligned(c);
+        Err(code) => {
+            set_error(code);
+            0
         }
-        into.add(n).write_unaligned(0);
-        *size = n as u32;
     }
-    1
 }
 
 #[unsafe(no_mangle)]

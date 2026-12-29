@@ -261,6 +261,20 @@ pub struct Info {
     pub kind: u32,
 }
 
+impl Info {
+    /// As a MEMORY_BASIC_INFORMATION, the 64-bit layout.
+    pub fn as_windows(&self) -> [u64; 6] {
+        [
+            self.base,
+            self.alloc_base,
+            self.alloc_protect as u64,
+            self.size,
+            self.state as u64 | (self.protect as u64) << 32,
+            self.kind as u64,
+        ]
+    }
+}
+
 /// The answer to "what is at this address".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Query {

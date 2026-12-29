@@ -16,8 +16,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// One program starts another: the record's address and its size. The
-/// first thread's number (`thread::Handle`), or `vm::FAILED` and why not.
+use crate::handles::Object;
+use crate::life::may;
+
+/// One program starts another: the record's address and its size. Zero, and
+/// what was made in the record, or `vm::FAILED` and why not.
 pub const SYS_CREATE: u64 = 111;
 
 // The record, by word. Lengths are in bytes for the image and the runtime
@@ -40,8 +43,14 @@ const FLAGS: usize = 22;
 /// The handles to pass on, four bytes each, and how many. An address of
 /// zero is no list, which is not the same as an empty one.
 const LIST: usize = 23;
+/// A handle to the process it is to be a child of, and to have handles
+/// from; zero for the caller.
+const PARENT: usize = 25;
+/// Written back: a handle to the process, one to its first thread, and
+/// the numbers of both.
+const ANSWER: usize = 26;
 /// How many words there are.
-pub const WORDS: usize = 25;
+pub const WORDS: usize = 30;
 
 /// bInheritHandles.
 const INHERIT: u64 = 1;
@@ -54,10 +63,18 @@ const CHOSEN: u64 = 2;
 const OWN_CONSOLE: u64 = 4;
 /// DETACHED_PROCESS.
 const NO_CONSOLE: u64 = 8;
+/// CREATE_SUSPENDED: its first thread runs once it is resumed.
+const SUSPENDED: u64 = 16;
+/// The handles answered are marked for a child: the process's, and the
+/// thread's.
+const MARK_PROCESS: u64 = 32;
+const MARK_THREAD: u64 = 64;
 
 /// The most handles a list may name.
 const LONGEST_LIST: u64 = 4096;
 
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
@@ -192,6 +209,8 @@ pub struct Given {
     /// Whether the parent chose those, or they are its own.
     pub chosen: bool,
     pub console: Console,
+    /// Whether it is to wait before its first instruction.
+    pub suspended: bool,
 }
 
 impl Given {
@@ -261,7 +280,7 @@ fn text<T: Copy + Default>(ptr: u64, len: u64, most: u64) -> Result<Vec<T>, u32>
 ///
 /// # Safety
 /// Called from a system call, with the caller's tables active.
-pub unsafe fn create(record: u64, size: u64) -> Result<crate::thread::Handle, u32> {
+pub unsafe fn create(record: u64, size: u64) -> Result<(), u32> {
     if size != (WORDS * 8) as u64 {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -295,8 +314,41 @@ pub unsafe fn create(record: u64, size: u64) -> Result<crate::thread::Handle, u3
             (_, true) => Console::Own,
             _ => Console::Shared,
         },
+        suspended: flag(SUSPENDED),
     };
-    unsafe { crate::user::spawn_process_on(&image, start, given, crate::thread::another_core()) }
+    let me = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
+    let named = match r[PARENT] {
+        0 => None,
+        h => Some(match crate::handles::named(h)? {
+            (_, access) if access & may::process::CREATE_PROCESS == 0 => return Err(ERROR_ACCESS_DENIED),
+            (Object::Process(body), _) => crate::process::pin(&body).ok_or(ERROR_ACCESS_DENIED)?,
+            _ => return Err(ERROR_INVALID_HANDLE),
+        }),
+    };
+    let parent = named.as_deref().unwrap_or(me);
+    // Asked before there is a program that nobody could be told of.
+    let answer = record + (ANSWER * 8) as u64;
+    if !crate::user::writable(answer, 32) {
+        return Err(ERROR_NOACCESS);
+    }
+    let made = unsafe {
+        crate::user::spawn_process_on(&image, start, Some(parent), given, crate::thread::another_core())
+    }?;
+    let (pid, tid) = (made.body.pid, made.strand.tid());
+    let handles = crate::handles::add(me, Object::Process(made.body.clone()), may::ALL, flag(MARK_PROCESS))
+        .and_then(|p| Ok((p, crate::handles::add(me, Object::Thread(made.strand), may::ALL, flag(MARK_THREAD))?)));
+    let told = handles.and_then(|(process, thread)| {
+        let words = [process as u64, thread as u64, pid as u64, tid as u64];
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, 32) };
+        if crate::vm::copy_to_user(answer, bytes) { Ok(()) } else { Err(ERROR_NOACCESS) }
+    });
+    if told.is_err() {
+        // It has no owner, so it does not stay.
+        if let Some(p) = crate::process::pin(&made.body) {
+            p.end(1);
+        }
+    }
+    told
 }
 
 /// Error 8, for the places that start programs.

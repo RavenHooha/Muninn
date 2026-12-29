@@ -648,8 +648,15 @@ impl Process {
         let _ = self.exited.compare_exchange(u64::MAX, status, Ordering::AcqRel,
                                              Ordering::Acquire);
         self.ending.store(true, Ordering::Release);
+        crate::thread::wake(self.fewer());
         crate::thread::rouse(self);
         crate::thread::nudge_cores_of(self);
+    }
+
+    /// What its first thread waits for once it has left, for as long as the
+    /// program goes on without it: another thread gone, or the end.
+    pub fn fewer(&self) -> crate::thread::Wait {
+        crate::thread::Wait::Object(&raw const self.threads_used as u64)
     }
 
     /// What the program was started as: the first word of its command
@@ -806,9 +813,19 @@ pub struct Process {
     /// thread block, its thread-local storage and its stack - see
     /// `user::PE_THREADS`.
     pub threads_used: AtomicU64,
-    /// The id the program goes by to itself and to others: its first
-    /// thread's, as `GetCurrentThreadId` says it. Zero until it runs.
-    pub main_thread: AtomicU64,
+    /// What a handle to it names, which outlives it.
+    pub body: alloc::sync::Arc<crate::life::Body>,
+    /// The same for its first thread.
+    pub strand: alloc::sync::Arc<crate::life::Strand>,
+    /// How many `Pinned` there are.
+    pins: AtomicU64,
+    /// Whether what it is started with is in its memory.
+    pub start_written: core::sync::atomic::AtomicBool,
+    /// The exit code of whichever thread left last: the program's, if it
+    /// ends by running out of threads.
+    pub left_with: AtomicU64,
+    /// Cycles its first thread ran, once that has left.
+    pub first_ran: AtomicU64,
     /// Cycles spent by its threads that have ended (`thread::detach_process`).
     pub spent: AtomicU64,
     /// Function tables for code the program made itself, which is in no
@@ -1030,6 +1047,7 @@ pub fn refuse_network(what: &str) -> bool {
 
 impl Process {
     pub fn new(id: u64, space: AddressSpace, teb: u64) -> Self {
+        let body = crate::life::Body::new(id);
         Self {
             id,
             space,
@@ -1042,7 +1060,12 @@ impl Process {
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
-            main_thread: AtomicU64::new(0),
+            strand: crate::life::Strand::new(body.clone()),
+            body,
+            pins: AtomicU64::new(0),
+            start_written: core::sync::atomic::AtomicBool::new(false),
+            left_with: AtomicU64::new(0),
+            first_ran: AtomicU64::new(0),
             spent: AtomicU64::new(0),
             function_tables: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             thread_slots: crate::lock::Mutex::new(crate::user::ThreadSlots::new()),
@@ -1171,13 +1194,51 @@ static LIVE: crate::lock::Mutex<alloc::vec::Vec<usize>> = crate::lock::Mutex::ne
 
 /// Puts a freshly laid out process on the list.
 pub fn register(p: *mut Process) {
-    crate::thread::hold(&LIVE).push(p as usize);
+    let mut held = crate::thread::hold(&LIVE);
+    unsafe { &*p }.body.running.store(p, Ordering::Release);
+    held.push(p as usize);
+}
+
+/// A process that is not freed while this is held. For another's: one's
+/// own is not freed while its threads are in the kernel.
+pub struct Pinned(*const Process);
+
+impl core::ops::Deref for Pinned {
+    type Target = Process;
+    fn deref(&self) -> &Process {
+        unsafe { &*self.0 }
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        self.pins.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The process behind what a handle names, if it has not been taken apart.
+/// It may have been told to end.
+pub fn pin(body: &crate::life::Body) -> Option<Pinned> {
+    let _held = crate::thread::hold(&LIVE);
+    let p = body.running.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    unsafe { &*p }.pins.fetch_add(1, Ordering::Acquire);
+    Some(Pinned(p))
 }
 
 /// Takes a process off the list, before it is freed. Waits for anybody
 /// still looking at it.
 pub fn unregister(p: *mut Process) {
-    crate::thread::hold(&LIVE).retain(|&q| q != p as usize);
+    {
+        let mut held = crate::thread::hold(&LIVE);
+        unsafe { &*p }.body.running.store(core::ptr::null_mut(), Ordering::Release);
+        held.retain(|&q| q != p as usize);
+    }
+    while unsafe { &*p }.pins.load(Ordering::Acquire) != 0 {
+        crate::thread::yield_now();
+    }
 }
 
 /// Cycles a live process's threads have spent in it, the ended ones'

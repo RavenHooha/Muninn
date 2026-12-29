@@ -144,10 +144,6 @@ fn wake(word: &AtomicU32) {
     unsafe { call(SYS_ADDRESS, 0, word.as_ptr() as u64, 0) };
 }
 
-fn now_ms() -> u64 {
-    (unsafe { call(SYS_UPTIME, 0, 0, 0) }) / (clock_hz() / 1000).max(1)
-}
-
 /// The slot a port handle names, if it is an open handle on a live port.
 fn port_of(handle: Handle) -> Option<(usize, &'static Port)> {
     let h = handle as usize;
@@ -279,7 +275,7 @@ enum Waited {
 /// Waits for packets on a port: as many as there are, up to the room,
 /// once there is at least one.
 fn wait_packets(p: &Port, out: &mut [Packet], ms: u32, alertable: bool) -> Waited {
-    let until = if ms == u32::MAX { None } else { Some(now_ms() + ms as u64) };
+    let until = crate::sync::moment(ms);
     p.waiters.fetch_add(1, Ordering::AcqRel);
     let result = loop {
         // Read before looking, so a post between the look and the sleep
@@ -295,15 +291,13 @@ fn wait_packets(p: &Port, out: &mut [Packet], ms: u32, alertable: bool) -> Waite
         if alertable && crate::apc::deliver() {
             break Waited::Apc;
         }
-        if matches!(until, Some(d) if now_ms() >= d) {
+        if ms == 0 || crate::sync::is_past(until) {
             break Waited::TimedOut;
         }
-        let at = p.posted.as_ptr() as u64;
-        if !alertable || crate::apc::about_to_nap(at) {
-            unsafe { call(SYS_ADDRESS, 4, at, seen as u64) };
-        }
-        if alertable {
-            crate::apc::about_to_nap(0);
+        let mut sleep = crate::sync::Sleep::until(until);
+        sleep.word(&p.posted, seen);
+        if !alertable || sleep.apcs() {
+            sleep.now();
         }
     };
     p.waiters.fetch_sub(1, Ordering::AcqRel);

@@ -1563,21 +1563,18 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
     unsafe {
         crate::process::become_current(process);
         crate::thread::attach_process(process);
-        (*process).main_thread.store(crate::thread::current_handle().as_u64() + 1,
-                                     core::sync::atomic::Ordering::Relaxed);
+        (*process).strand.placed(crate::thread::current_handle());
         crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
         crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
         (*process).space.activate();
 
-        // The command line and the rest of what it is started with, now
-        // that the program's memory is reachable. Written here rather than during layout because this is the
-        // first moment the destination exists as an address rather than
-        // as a page table entry, and because a program started twice
-        // should get the line it was started with each time.
         if (*process).teb != 0 {
-            // Mapped already for a program another started, which is told
-            // when there is no memory for it.
-            if !map_start(process) {
+            // The command line and the rest of what it is started with,
+            // for a program the kernel runs itself. For one another
+            // started they are there already: that one may look at them,
+            // or be told that there is no memory for them.
+            let written = (*process).start_written.swap(true, core::sync::atomic::Ordering::AcqRel);
+            if !written && !map_start(process) {
                 crate::serial_println!("  no memory for what process {} is started with", (*process).id);
                 crate::process::become_current(core::ptr::null_mut());
                 crate::thread::detach_process();
@@ -1586,39 +1583,14 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
                 }
                 return None;
             }
-            write_start(process);
+            if !written {
+                write_start(process);
+            }
             // Which thread this is, in the block, as the same number
             // `GetCurrentThreadId` asks the kernel for. Only known now:
             // the thread that runs a program is not the one that laid
             // it out.
             name_thread_in_block((*process).teb);
-            // The one place that writes the active base. `enter` crosses
-            // into ring 3 without a `swapgs`, so the pair is arranged
-            // here the way ring 3 expects it: the program's block
-            // active, this core's parked for the stub to swap back.
-            //
-            // The second line is not redundant. `install` leaves the
-            // program's block in KERNEL_GS_BASE, which is what the
-            // kernel wants while the program is merely scheduled.
-            // Entering ring 3 without putting this core's block back
-            // means the stub's `swapgs` exchanges a thread block for
-            // the same thread block, and the parked stack pointer is
-            // read out of the program's own memory.
-            //
-            // And with interrupts off from here to the `iretq`, which
-            // turns them back on in ring 3. A thread started to run a
-            // program begins with them on, and a timer tick between this
-            // and the descent switched threads with the program's block
-            // as the active base: `install` only ever writes the parked
-            // one, so the next thread to come back through a `swapgs`
-            // got the program's block parked where this core's belonged.
-            x86_64::instructions::interrupts::disable();
-            x86_64::registers::model_specific::GsBase::write(
-                VirtAddr::new((*process).teb),
-            );
-            x86_64::registers::model_specific::KernelGsBase::write(
-                VirtAddr::new(crate::percpu::block_address()),
-            );
         }
         // Checked rather than assumed, because the failure this
         // catches does not look like itself. A zero entry point sends
@@ -1644,14 +1616,50 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
             }
             return None;
         }
-        crate::trace!(Enter, entry, stack, (*process).id);
-        enter(
-            entry,
-            stack,
-            (*process).entry_arg,
-            crate::syscall::return_slot(),
-        );
+        // Created suspended: held here, as `user_thread_start` holds its
+        // threads and for the reasons given there.
+        let frame = first_registers(entry, stack, (*process).entry_arg);
+        crate::thread::park_while_suspended();
+        if let Some(code) = crate::thread::told_to_end() {
+            crate::thread::set_status(crate::thread::current_handle(), code as u64);
+        }
+        if !crate::thread::leaving() {
+            // The one place that writes the active base. `enter_frame`
+            // crosses into ring 3 without a `swapgs`, so the pair is
+            // arranged here the way ring 3 expects it: the program's block
+            // active, this core's parked for the stub to swap back.
+            //
+            // The second line is not redundant. `install` leaves the
+            // program's block in KERNEL_GS_BASE, which is what the
+            // kernel wants while the program is merely scheduled.
+            // Entering ring 3 without putting this core's block back
+            // means the stub's `swapgs` exchanges a thread block for
+            // the same thread block, and the parked stack pointer is
+            // read out of the program's own memory.
+            //
+            // And with interrupts off from here to the `iretq`, which
+            // turns them back on in ring 3. A thread started to run a
+            // program begins with them on, and a timer tick between this
+            // and the descent switched threads with the program's block
+            // as the active base: `install` only ever writes the parked
+            // one, so the next thread to come back through a `swapgs`
+            // got the program's block parked where this core's belonged.
+            x86_64::instructions::interrupts::disable();
+            if (*process).teb != 0 {
+                x86_64::registers::model_specific::GsBase::write(
+                    VirtAddr::new((*process).teb),
+                );
+                x86_64::registers::model_specific::KernelGsBase::write(
+                    VirtAddr::new(crate::percpu::block_address()),
+                );
+            }
+            crate::trace!(Enter, (*frame).rip, (*frame).rsp, (*process).id);
+            enter_frame(frame, crate::syscall::return_slot());
+        }
     }
+
+    let (code, spent) = unsafe { left(&*process) };
+    unsafe { (*process).first_ran.store(spent, core::sync::atomic::Ordering::Relaxed) };
 
     unsafe {
         crate::process::become_current(core::ptr::null_mut());
@@ -1667,10 +1675,26 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         }
     }
 
-    match unsafe { (*process).exited.load(core::sync::atomic::Ordering::Acquire) } {
-        u64::MAX => None,
-        status => Some(status),
+    // The program goes on for as long as it has other threads and has not
+    // been ended. A thread waiting for this one need not wait for that.
+    let p = unsafe { &*process };
+    let goes_on = || {
+        p.exited.load(core::sync::atomic::Ordering::Acquire) == u64::MAX
+            && p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1 != 0
+    };
+    if goes_on() {
+        p.strand.life.end(code, spent);
+        while goes_on() {
+            crate::thread::arm(p.fewer());
+            if goes_on() {
+                crate::thread::sleep_at_most(1000);
+            }
+            crate::thread::disarm();
+        }
     }
+    // Out of threads is ended, with the last one's code.
+    p.end(p.left_with.load(core::sync::atomic::Ordering::Acquire));
+    Some(p.exited.load(core::sync::atomic::Ordering::Acquire))
 }
 
 /// Runs `f` inside another process's address space, from a kernel
@@ -1724,6 +1748,8 @@ pub unsafe fn release(
     // thread is the one here.
     let p = unsafe { &*raw };
     p.end(KILLED);
+    let (body, strand) = (p.body.clone(), p.strand.clone());
+    let code = p.exited.load(core::sync::atomic::Ordering::Acquire) as u32;
     let began = crate::time::cycles();
     while p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1 != 0 {
         if crate::time::ms_since(began) > LEAVING_MS {
@@ -1737,12 +1763,17 @@ pub unsafe fn release(
                 p.id, p.name(), p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1,
                 LEAVING_MS);
             crate::process::unregister(raw);
+            strand.life.end(code, 0);
+            body.life.end(code, 0);
             return;
         }
         crate::thread::yield_now();
     }
+    let spent = crate::process::spent_in(raw).unwrap_or(0);
+    let first_ran = p.first_ran.load(core::sync::atomic::Ordering::Relaxed);
     crate::process::unregister(raw);
     let process = unsafe { alloc::boxed::Box::from_raw(raw) };
+    crate::handles::close_all(&process);
     // Whatever it still holds on a shared region, dropped - before the
     // address space goes, because closing the last handle is what frees
     // the frames and the page tables are about to stop referring to
@@ -1776,6 +1807,10 @@ pub unsafe fn release(
     crate::vm::forget(&process);
     let crate::process::Process { space, .. } = *process;
     unsafe { space.release(frames) };
+    // The last of it, so that whoever waits for its end finds its files
+    // closed and its memory free.
+    strand.life.end(code, first_ran);
+    body.life.end(code, spent);
 }
 
 /// Lay one out, run it, and give the memory back. What a single
@@ -2880,6 +2915,8 @@ struct ThreadStart {
     slot: u64,
     /// Its own thread block, in that slot.
     teb: u64,
+    /// What a handle to it names.
+    strand: alloc::sync::Arc<crate::life::Strand>,
 }
 
 /// Where a thread created by a program begins, on the kernel side.
@@ -2891,13 +2928,11 @@ struct ThreadStart {
 /// this function's first job, exactly as it is for the main thread.
 extern "C" fn user_thread_start() -> ! {
     let start = crate::thread::start_arg() as *mut ThreadStart;
-    let (process, entry, arg, stack_top, slot, teb) = unsafe {
-        ((*start).process, (*start).entry, (*start).arg, (*start).stack_top,
-         (*start).slot, (*start).teb)
-    };
-    // Read, so the description is finished with. It was leaked, one per
-    // thread for the life of the process.
-    drop(unsafe { alloc::boxed::Box::from_raw(start) });
+    // Taken back, so the description is finished with. It was leaked, one
+    // per thread for the life of the process.
+    let ThreadStart { process, entry, arg, stack_top, slot, teb, strand } =
+        *unsafe { alloc::boxed::Box::from_raw(start) };
+    strand.placed(crate::thread::current_handle());
 
     unsafe {
         crate::process::become_current(process);
@@ -2926,24 +2961,7 @@ extern "C" fn user_thread_start() -> ! {
         // its system call stack got the program's stack, and the kernel
         // went on running on it under its own page tables.
         //
-        // Its first registers go into a trap frame at the top of its
-        // landing stack, the one every later way into the kernel builds
-        // (`interrupts::Frame`), and it descends from that frame. So a
-        // thread held here before its first instruction is a stopped
-        // thread like any other: `GetThreadContext` reads where it will
-        // start, and `SetThreadContext` changes it.
-        let frame = crate::interrupts::frame_on(crate::thread::landing_stack_top());
-        frame.write(crate::interrupts::Frame {
-            r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
-            rbp: 0, rdi: arg, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
-            error: 0,
-            rip: entry,
-            cs: USER_CS,
-            rflags: 0x202,
-            rsp: stack_top,
-            ss: USER_SS,
-        });
-        crate::thread::came_from_user(frame);
+        let frame = first_registers(entry, stack_top, arg);
         crate::thread::park_while_suspended();
         // A thread terminated before its first instruction runs none, and
         // still has the exit code it was given.
@@ -2962,6 +2980,9 @@ extern "C" fn user_thread_start() -> ! {
             enter_frame(frame, crate::syscall::return_slot());
         }
     }
+
+    // Before it is out of the process, which is where the time goes.
+    let (code, spent) = unsafe { left(&*process) };
 
     // Back from ring 3, by this thread's own exit, by a fault, or
     // because the process ended. Out of the process first, the way the
@@ -2985,20 +3006,62 @@ extern "C" fn user_thread_start() -> ! {
     // is the whole difference between a limit on threads at once and a
     // limit on threads ever.
     unsafe {
-        if !process.is_null() {
-            (*process)
-                .threads_used
-                .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
-        }
+        // Asked before: the process may be freed as soon as the bit is off.
+        let fewer = (*process).fewer();
+        (*process)
+            .threads_used
+            .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
+        crate::thread::wake(fewer);
     }
 
     // The process is not over - another thread may still be running it -
-    // so only this thread finishes.
+    // so only this thread finishes. Whoever waits for it finds everything
+    // above done.
+    strand.life.end(code, spent);
+    drop(strand);
     crate::thread::finish()
 }
 
-/// Creates a thread in the running process. Returns which kernel thread
-/// it became, which is what a program waits on.
+/// A thread's first registers, in a trap frame at the top of its landing
+/// stack, the one every later way into the kernel builds
+/// (`interrupts::Frame`). It descends from that frame, so a thread held
+/// before its first instruction is a stopped thread like any other:
+/// `GetThreadContext` reads where it will start, and `SetThreadContext`
+/// changes it. Every other register is zero: nothing the kernel was
+/// holding goes down.
+fn first_registers(entry: u64, stack: u64, arg: u64) -> *mut crate::interrupts::Frame {
+    let frame = crate::interrupts::frame_on(crate::thread::landing_stack_top());
+    unsafe {
+        frame.write(crate::interrupts::Frame {
+            r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+            rbp: 0, rdi: arg, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
+            error: 0,
+            rip: entry,
+            cs: USER_CS,
+            rflags: 0x202,
+            rsp: stack,
+            ss: USER_SS,
+        });
+    }
+    crate::thread::came_from_user(frame);
+    frame
+}
+
+/// The running thread has left its program for good: its exit code, which
+/// is the program's where the program is over, and the cycles it ran.
+fn left(process: &crate::process::Process) -> (u32, u64) {
+    use core::sync::atomic::Ordering;
+    let me = crate::thread::current_handle();
+    let code = match process.exited.load(Ordering::Acquire) {
+        u64::MAX => crate::thread::status(me),
+        code => code,
+    };
+    process.left_with.store(code, Ordering::Release);
+    (code as u32, crate::thread::ran(me).unwrap_or(0))
+}
+
+/// Creates a thread in the running process. Returns what a handle to it
+/// is to name.
 ///
 /// `stack` is how many bytes of stack it asked for, zero meaning what
 /// the program's image says - the same default Windows applies.
@@ -3009,7 +3072,7 @@ extern "C" fn user_thread_start() -> ! {
 /// Called from a system call, with a process current.
 pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
                            core: Option<usize>)
-    -> Option<crate::thread::Handle>
+    -> Option<alloc::sync::Arc<crate::life::Strand>>
 {
     let process = crate::process::current_ptr();
     if process.is_null() {
@@ -3063,6 +3126,7 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
     // space a caller leaves above it.
     let rsp = ((top - 64) & !0xF) - 8;
 
+    let strand = crate::life::Strand::new(p.body.clone());
     let start = alloc::boxed::Box::leak(alloc::boxed::Box::new(ThreadStart {
         process,
         entry,
@@ -3070,6 +3134,7 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
         stack_top: rsp,
         slot,
         teb,
+        strand: strand.clone(),
     }));
 
     // On the core the program asked for, if it asked and that core can
@@ -3103,13 +3168,14 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
     // Its process, now: the program has its handle as soon as this call
     // returns, and may suspend it before it has ever run.
     crate::thread::set_process(which, process);
+    strand.placed(which);
     // Created suspended, it was placed with its count already at one -
     // before any core could schedule it, which on another core a suspend
     // from here afterwards could not promise.
     crate::serial_println!("  thread {} starts at {:#x} in slot {} ({} KiB of stack)",
                            which, entry, slot,
                            (top - (teb_read(teb, teb::STACK_LIMIT))) / 1024);
-    Some(which)
+    Some(strand)
 }
 
 // ---- thread slots and implicit thread-local storage --------------------
@@ -3241,8 +3307,9 @@ fn teb_write(teb: u64, field: u64, value: u64) {
 }
 
 /// Writes the running thread's id into its block: ClientId's thread
-/// half, as the number `GetCurrentThreadId` gets from `SYS_SELF`, so the
-/// two never disagree.
+/// half, which is where `GetCurrentThreadId` reads it. One higher than the
+/// thread's handle, so that zero names nobody; and the handle rather than
+/// the slot, which another thread has after this one, on every core.
 ///
 /// # Safety
 /// The block must be mapped in the active tables.
@@ -3447,9 +3514,9 @@ where
     teb_write(teb, teb::STACK_BASE, top);
     teb_write(teb, teb::STACK_LIMIT, floor);
     teb_write(teb, teb::SELF, teb);
-    // The process half of ClientId is the number `GetCurrentProcessId`
-    // gives, which the shim answers itself.
-    teb_write(teb, teb::CLIENT_PROCESS, 1);
+    // The process half of ClientId, which is what `GetCurrentProcessId`
+    // reads. The thread's half it writes itself (`name_thread_in_block`).
+    teb_write(teb, teb::CLIENT_PROCESS, unsafe { &*process }.body.pid as u64);
     teb_write(teb, teb::TLS_POINTER, base + SLOT_TLS_ARRAY);
     teb_write(teb, teb::PEB, PE_PEB);
     teb_write(teb, teb::DEALLOCATION_STACK, floor);
@@ -3483,6 +3550,14 @@ extern "C" fn process_runner() -> ! {
     crate::thread::finish()
 }
 
+/// A program that has been started: the kernel's thread for it, and what
+/// handles to it and to its first thread are to name.
+pub struct Started {
+    pub thread: crate::thread::Handle,
+    pub body: alloc::sync::Arc<crate::life::Body>,
+    pub strand: alloc::sync::Arc<crate::life::Strand>,
+}
+
 /// Loads a program by name and starts it in a process of its own.
 ///
 /// This is the call that turns a program loader into an operating
@@ -3506,7 +3581,9 @@ extern "C" fn process_runner() -> ! {
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<crate::thread::Handle> {
     let start = crate::start::Start::with_line(command_line);
-    unsafe { spawn_process_on(name, start, Default::default(), crate::thread::another_core()) }.ok()
+    unsafe { spawn_process_on(name, start, crate::process::current(), Default::default(), crate::thread::another_core()) }
+        .ok()
+        .map(|started| started.thread)
 }
 
 /// Starts a program on this core rather than another - for the shell's
@@ -3520,7 +3597,7 @@ pub unsafe fn spawn_process_here(name: &str, command_line: &str)
     -> Option<crate::thread::Handle>
 {
     let start = crate::start::Start::with_line(command_line);
-    unsafe { spawn_process_on(name, start, Default::default(), None) }.ok()
+    unsafe { spawn_process_on(name, start, crate::process::current(), Default::default(), None) }.ok().map(|started| started.thread)
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -3530,16 +3607,18 @@ const ERROR_BAD_EXE_FORMAT: u32 = 193;
 /// The two above, and `start::create`: on `core`, or on this one if none
 /// is named. What was wrong, as Windows numbers it, when it cannot.
 ///
-/// `given` is what it is to have of its parent's handles.
+/// `parent` is the program it is to be a child of, and `given` what it is
+/// to have of that one's handles.
 ///
 /// # Safety
 /// As `spawn_process`.
 pub unsafe fn spawn_process_on(
     name: &str,
     start: crate::start::Start,
+    parent: Option<&crate::process::Process>,
     given: crate::start::Given,
     core: Option<usize>,
-) -> Result<crate::thread::Handle, u32> {
+) -> Result<Started, u32> {
     // Opened, not read: a Windows program is read where it lies, like
     // its libraries. Only an ELF program, which comes from Muninn's own
     // volume and is small, is still read whole.
@@ -3547,7 +3626,6 @@ pub unsafe fn spawn_process_on(
         // A directory is there, and is not a program.
         if crate::vfs::stat(name) == Some(true) { ERROR_ACCESS_DENIED } else { ERROR_FILE_NOT_FOUND }
     })?;
-    let parent = crate::process::current();
     given.check(parent)?;
     // Its libraries are looked for beside it first.
     let _search = crate::dllpath::laying_out(name);
@@ -3588,7 +3666,7 @@ pub unsafe fn spawn_process_on(
     };
     unsafe {
         let p = process as *mut crate::process::Process;
-        (*p).image_path = rooted(name);
+        (*p).body.set_image(rooted(name));
         (*p).command_line = alloc::string::String::from_utf16_lossy(&start.line);
         (*p).start = start;
         if (*p).teb != 0 && !map_start(p) {
@@ -3602,6 +3680,18 @@ pub unsafe fn spawn_process_on(
         let p = process as *mut crate::process::Process;
         crate::dllpath::adopt((*p).id, name);
         [(*p).std_in, (*p).std_out, (*p).std_err] = given.hand_over(parent, &*p);
+        if let Some(parent) = parent {
+            (&*p).body.parent.store(parent.body.pid, core::sync::atomic::Ordering::Relaxed);
+            // Kept from the network with whichever of the two is: neither
+            // the one that asks nor the one it names is a way out.
+            (*p).offline |= parent.offline;
+        }
+        // Now, and not by its first thread: whoever started it may read
+        // all of this before that has run.
+        if (*p).teb != 0 {
+            borrow_space(p, || write_start(p));
+            (*p).start_written.store(true, core::sync::atomic::Ordering::Release);
+        }
     }
     // A child goes on another core when there is one.
     //
@@ -3615,10 +3705,12 @@ pub unsafe fn spawn_process_on(
     //
     // A handle now carries the core with the slot, so there is no longer
     // a bare number to use in the wrong place.
-    let which = match core {
-        Some(cpu) => crate::thread::spawn_with_on(cpu, "program", process_runner, process),
-        None => crate::thread::spawn_with("program", process_runner, process),
+    let (body, strand) = unsafe {
+        let p = &*(process as *const crate::process::Process);
+        (p.body.clone(), p.strand.clone())
     };
+    let cpu = core.unwrap_or_else(crate::thread::which_core);
+    let which = crate::thread::spawn_held_on(cpu, "program", process_runner, process, given.suspended);
     if which.is_none() {
         // No thread to run it on. Released rather than leaked, and said
         // no to - a handle that names nothing reads as a program that
@@ -3627,18 +3719,19 @@ pub unsafe fn spawn_process_on(
         unsafe { release(process, &mut crate::memory::GlobalFrames) };
         return Err(crate::start::NO_MEMORY);
     }
+    strand.placed(which);
     crate::serial_println!("  started {} as thread {}", name, which);
-    Ok(which)
+    Ok(Started { thread: which, body, strand })
 }
 
 /// The path of a process's image as Windows spells it: `C:` and the
 /// kernel's.
 fn image_as_named(process: &crate::process::Process) -> alloc::vec::Vec<u16> {
-    let path = if process.image_path.is_empty() {
-        rooted(process.name())
-    } else {
-        process.image_path.clone()
-    };
+    let mut path = process.body.image();
+    if path.is_empty() {
+        path = rooted(process.name());
+        process.body.set_image(path.clone());
+    }
     "C:".encode_utf16().chain(path.encode_utf16()).collect()
 }
 

@@ -1321,18 +1321,7 @@ pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             if !crate::user::writable(b, 48) {
                 return FAILED | ERROR_NOACCESS as u64;
             }
-            // MEMORY_BASIC_INFORMATION, the 64-bit layout.
-            unsafe {
-                let m = b as *mut u8;
-                core::ptr::write_bytes(m, 0, 48);
-                (m as *mut u64).write_unaligned(info.base);
-                (m.add(8) as *mut u64).write_unaligned(info.alloc_base);
-                (m.add(16) as *mut u32).write_unaligned(info.alloc_protect);
-                (m.add(24) as *mut u64).write_unaligned(info.size);
-                (m.add(32) as *mut u32).write_unaligned(info.state);
-                (m.add(36) as *mut u32).write_unaligned(info.protect);
-                (m.add(40) as *mut u32).write_unaligned(info.kind);
-            }
+            unsafe { (b as *mut [u64; 6]).write_unaligned(info.as_windows()) };
             0
         }
         OP_VIEW => {

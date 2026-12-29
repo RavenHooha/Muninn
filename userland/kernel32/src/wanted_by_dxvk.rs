@@ -86,23 +86,6 @@ pub extern "win64" fn SetThreadPriority(_thread: Handle, _priority: i32) -> i32 
     1
 }
 
-/// Lowers a thread's suspend count and returns what it was; at zero the
-/// thread goes on - which for one created suspended is its first
-/// instruction. (DWORD)-1 is the documented failure.
-#[unsafe(no_mangle)]
-pub extern "win64" fn ResumeThread(thread: Handle) -> u32 {
-    crate::context::suspend_call(thread, false)
-}
-
-/// Raises a thread's suspend count and returns what it was. Another
-/// thread is stopped - out of the program, its registers saved - by the
-/// time this returns; this thread stops on the call's own way out, and
-/// stays stopped until the count is back to zero.
-#[unsafe(no_mangle)]
-pub extern "win64" fn SuspendThread(thread: Handle) -> u32 {
-    crate::context::suspend_call(thread, true)
-}
-
 // `GetThreadContext` and `SetThreadContext` are in context.rs.
 
 /// A process's threads all run on one core - the kernel places a whole
@@ -360,14 +343,10 @@ fn release_descriptions() {
     DESCRIPTIONS_HELD.store(false, core::sync::atomic::Ordering::Release);
 }
 
-/// The id of the thread a handle names: the pseudo-handle for "this
-/// thread", or a handle `CreateThread` gave out. Ids are the kernel's
-/// handle plus one (see `THREAD_MARK`).
+/// Which thread to describe. The names are kept in this process, so it is
+/// one of this process's.
 fn described_thread(handle: Handle) -> Option<u32> {
-    if handle as isize == -2 {
-        return Some(GetCurrentThreadId() & 0x00FF_FFFF);
-    }
-    thread_of(handle).map(|which| ((which + 1) & 0x00FF_FFFF) as u32)
+    crate::tasks::own_thread(handle).ok()
 }
 
 #[unsafe(no_mangle)]

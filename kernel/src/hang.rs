@@ -143,6 +143,7 @@ fn wait(p: &Process, w: Wait) -> alloc::string::String {
     use alloc::format;
     match w {
         Wait::Address(at) => {
+            let at = at & crate::thread::WORD_ADDRESS;
             // The word's value now, which is what it is waiting to
             // change from - and where it is, if it is a library's own.
             let value = if crate::user::readable(at & !3, 4) {
@@ -187,6 +188,8 @@ fn wait(p: &Process, w: Wait) -> alloc::string::String {
         Wait::PipeRoom(n) => format!("room in pipe {} for its {}", n / 2, ["server", "client"][n % 2]),
         Wait::PipeNews(0) => alloc::string::String::from("a named pipe to be free"),
         Wait::PipeNews(_) => alloc::string::String::from("its overlapped pipe calls to have something to do"),
+        Wait::Object(_) => alloc::string::String::from("something of the kernel's it has a handle to"),
+        Wait::Any => alloc::string::String::from("any of several things"),
         Wait::Disk(q) => format!("the disk, queue {}", q),
     }
 }

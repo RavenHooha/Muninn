@@ -11,21 +11,22 @@
 //! name one object and be closed independently: the object lives until
 //! the last one goes. Every kind does that now -
 //!
-//! - open files, pipe ends, sockets, file mappings and the console, in the
-//!   kernel's tables (`SYS_HANDLE`, kernel/src/handles.rs), which hold their
-//!   flags too and give a child what is marked for it;
-//! - events, mutexes, semaphores and waitable timers (sync.rs), completion
-//!   ports (iocp.rs), threads and processes (here), each a table of handles
-//!   naming a table of objects, with a count of handles on each object.
+//! - open files, pipe ends, sockets, file mappings, the console, processes
+//!   and threads, in the kernel's tables (`SYS_HANDLE`,
+//!   kernel/src/handles.rs), which hold their flags too and give a child
+//!   what is marked for it;
+//! - events, mutexes, semaphores and waitable timers (sync.rs) and
+//!   completion ports (iocp.rs), each a table of handles naming a table of
+//!   objects, with a count of handles on each object.
 //!
 //! `DuplicateHandle` handed most of these back as the same number, so
 //! closing the "duplicate" closed the original (MISTAKES.md, 2026-12-24).
 //!
 //! What is not offered, and fails rather than pretends:
 //!
-//! - Another process's handles, either side. A process handle that names
-//!   another process is ERROR_NOT_SUPPORTED; anything that is not a
-//!   process handle at all is ERROR_INVALID_HANDLE.
+//! - Another process's events, mutexes, semaphores, timers and ports, or
+//!   one of this process's for another: ERROR_NOT_SUPPORTED, for those are
+//!   not the kernel's.
 //! - The sound device, which is one handle by design (the kernel's
 //!   `AUDIO_MARK`): ERROR_NOT_SUPPORTED.
 //! - A directory search, a heap, a module or a window, which are not
@@ -42,6 +43,8 @@ const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 
 const DUPLICATE_CLOSE_SOURCE: u32 = 1;
 const DUPLICATE_SAME_ACCESS: u32 = 2;
+/// Of the kernel's own: what bInheritHandle says.
+const DUPLICATE_INHERITED: u32 = 0x100;
 
 pub const HANDLE_FLAG_INHERIT: u32 = 0x1;
 pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
@@ -67,8 +70,14 @@ fn kernel(op: u64, a: u64, b: u64) -> Result<u64, u32> {
 fn is_kernels(handle: Handle) -> bool {
     let h = handle as usize;
     is_file(handle)
-        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK)
+        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK | LIFE_MARK)
         || h & 0xFFFF_0000 == SOCKET_MARK
+}
+
+/// Whether a handle is one a process or a thread would have, open or not:
+/// the two that are always this process and this thread among them.
+pub fn is_task(handle: Handle) -> bool {
+    matches!(handle as isize, -1 | -2) || handle as usize & !0x00FF_FFFF == LIFE_MARK
 }
 
 /// What it is asked for another handle with.
@@ -92,84 +101,16 @@ pub fn second(file: u64) -> Option<u64> {
     kernel(OP_DUPLICATE, &raw const ask as u64, 0).ok()
 }
 
-/// Marks a new handle for a child, where a SECURITY_ATTRIBUTES says so:
-/// the last of its three fields.
+/// Whether a SECURITY_ATTRIBUTES, where one is given, says that a new handle
+/// is marked for a child: the last of its three fields.
+pub unsafe fn inherits(security: *const c_void) -> bool {
+    !security.is_null() && unsafe { (security as *const i32).add(4).read_unaligned() } != 0
+}
+
+/// Marks it if so.
 pub unsafe fn apply_security(handle: Handle, security: *const c_void) {
-    if !security.is_null() && unsafe { (security as *const i32).add(4).read_unaligned() } != 0 {
+    if unsafe { inherits(security) } {
         set_flags(handle, HANDLE_FLAG_INHERIT);
-    }
-}
-
-// ---- threads and processes -------------------------------------------
-//
-// A thread, or a process - which here is its first thread - is the
-// kernel's number for that thread, twenty-four bits. The handle was that
-// number under a mark, so every handle on one thread was the same number
-// and closing one closed nothing (a thread holds nothing a handle could
-// release), which made a closed handle still work and a duplicate
-// indistinguishable from its original. Now a handle is a place in this
-// table, which holds the thread's number and whether the handle is to
-// the thread or to its process.
-
-const THREAD_MARK: usize = 0x5400_0000;
-const THREAD_HANDLES: usize = 4096;
-const IN_USE: u64 = 1 << 63;
-const PROCESS: u64 = 1 << 32;
-
-static THREAD_TABLE: [AtomicU64; THREAD_HANDLES] = [const { AtomicU64::new(0) }; THREAD_HANDLES];
-
-fn new_thread_entry(entry: u64) -> Handle {
-    for (i, e) in THREAD_TABLE.iter().enumerate() {
-        if e.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return (THREAD_MARK | i << 2) as Handle;
-        }
-    }
-    set_error(ERROR_NOT_ENOUGH_MEMORY);
-    core::ptr::null_mut()
-}
-
-/// A new handle to a kernel thread.
-pub fn thread_handle(which: u64) -> Handle {
-    new_thread_entry(IN_USE | (which & 0x00FF_FFFF))
-}
-
-/// A new handle to the process whose first thread that is.
-pub fn process_handle(which: u64) -> Handle {
-    new_thread_entry(IN_USE | PROCESS | (which & 0x00FF_FFFF))
-}
-
-/// Whether some open handle here is to that thread, and not to a process.
-/// A finished thread can still be opened while one is.
-pub fn thread_is_held(which: u64) -> bool {
-    THREAD_TABLE.iter().any(|e| e.load(Ordering::Acquire) == IN_USE | (which & 0x00FF_FFFF))
-}
-
-fn thread_entry(handle: Handle) -> Option<u64> {
-    let h = handle as usize;
-    if h & 0xFF00_0000 != THREAD_MARK {
-        return None;
-    }
-    let e = THREAD_TABLE.get((h & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire);
-    (e & IN_USE != 0).then_some(e)
-}
-
-/// The kernel thread behind a thread or process handle, or None if it is
-/// not an open one. The pseudo-handles for this thread and this process
-/// are not: they mean "me", and the callers that accept them say so.
-pub fn thread_of(handle: Handle) -> Option<u64> {
-    thread_entry(handle).map(|e| e & 0x00FF_FFFF)
-}
-
-/// The same for a handle to a process, and only a process.
-pub fn process_of(handle: Handle) -> Option<u64> {
-    thread_entry(handle).filter(|e| e & PROCESS != 0).map(|e| e & 0x00FF_FFFF)
-}
-
-fn close_thread(handle: Handle) -> bool {
-    let h = handle as usize;
-    match THREAD_TABLE.get((h & 0x00FF_FFFF) >> 2) {
-        Some(e) if h & 0xFF00_0000 == THREAD_MARK => e.swap(0, Ordering::AcqRel) & IN_USE != 0,
-        _ => false,
     }
 }
 
@@ -230,6 +171,8 @@ pub fn meant(handle: Handle) -> Handle {
 
 /// The kernel's marks for the handles it hands out that are not files.
 const PIPE_MARK: usize = 0x5000_0000;
+/// A process or a thread.
+const LIFE_MARK: usize = 0x5400_0000;
 const SOCKET_MARK: usize = 0x6000_0000;
 pub const AUDIO_MARK: usize = 0x6800_0000;
 
@@ -241,6 +184,7 @@ pub enum Kind {
     Audio,
     Mapping,
     Sync,
+    Process,
     Thread,
     Port,
     Console,
@@ -257,11 +201,12 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
             2 => Kind::Mapping,
             3 => Kind::Pipe,
             4 => Kind::Socket,
-            _ => Kind::Console,
+            5 => Kind::Console,
+            6 => Kind::Process,
+            _ => Kind::Thread,
         });
     }
     match h & 0xFF00_0000 {
-        THREAD_MARK => thread_entry(handle).map(|_| Kind::Thread),
         AUDIO_MARK => (h == AUDIO_MARK).then_some(Kind::Audio),
         _ if crate::sync::is_open(handle) => Some(Kind::Sync),
         _ if crate::iocp::is_open(handle) => Some(Kind::Port),
@@ -393,18 +338,6 @@ pub fn protected(handle: Handle) -> bool {
     !is_kernels(handle) && flags_of(handle) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0
 }
 
-// ---- closing, for CloseHandle ------------------------------------------
-
-/// Closes a thread or process handle. None for a handle of
-/// another kind; otherwise whether it was open.
-pub fn close_own(handle: Handle) -> Option<bool> {
-    let h = handle as usize;
-    match h & 0xFF00_0000 {
-        THREAD_MARK => Some(close_thread(handle)),
-        _ => None,
-    }
-}
-
 /// Whether a socket handle - which `CloseHandle` closes, as on Windows,
 /// though Winsock asks for `closesocket`.
 pub fn is_socket(handle: Handle) -> bool {
@@ -413,179 +346,145 @@ pub fn is_socket(handle: Handle) -> bool {
 
 // ---- duplicating -------------------------------------------------------
 
-/// Whether a process handle is this process: the pseudo-handle, or a
-/// handle opened on this process's id. Err with the reason otherwise.
-fn this_process(process: Handle) -> Result<(), u32> {
-    if process as isize == -1 {
-        return Ok(());
+/// What a duplicate is to allow, in the words the kernel has for the kind of
+/// thing that `source` is; None for what the first does. All there is to be
+/// had is what the first has.
+fn in_its_words(source: Handle, access: u32, options: u32) -> Option<u32> {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    if options & DUPLICATE_SAME_ACCESS != 0 || access & MAXIMUM_ALLOWED != 0 {
+        return None;
     }
-    match process_of(process) {
-        Some(which) if which as u32 + 1 == GetCurrentProcessId() => Ok(()),
-        Some(_) => Err(ERROR_NOT_SUPPORTED),
-        None => Err(ERROR_INVALID_HANDLE),
-    }
+    Some(match source as usize & 0xFF00_0000 {
+        0 => crate::files::kernel_access(access, false),
+        PIPE_MARK => crate::pipes::kernel_access(access),
+        crate::mem::MAPPING_MARK => crate::section::specific(access),
+        _ => access,
+    })
 }
 
-/// A second handle on what `source` names, of the same kind.
-fn duplicate(kind: Kind, source: Handle, access: Option<u32>) -> Result<Handle, u32> {
-    let h = source as usize;
-    let made = match kind {
-        Kind::File | Kind::Pipe | Kind::Socket | Kind::Mapping | Kind::Console => {
-            // What was asked for in the words the kernel has for that kind.
-            // All there is to be had is what the first has.
-            const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-            let access = access.filter(|a| a & MAXIMUM_ALLOWED == 0).map(|a| match kind {
-                Kind::File => crate::files::kernel_access(a, false),
-                Kind::Pipe => crate::pipes::kernel_access(a),
-                Kind::Mapping => crate::section::specific(a),
-                _ => a,
-            });
-            let ask = Duplicate {
-                from: u64::MAX, source: h as u64, to: u64::MAX,
-                access: access.unwrap_or(0),
-                options: if access.is_none() { DUPLICATE_SAME_ACCESS } else { 0 },
-            };
-            let made = kernel(OP_DUPLICATE, &raw const ask as u64, 0)? as usize as Handle;
-            match kind {
-                Kind::File => crate::files::copy_handle_name(source, made),
-                Kind::Mapping => {
-                    if let Err(code) = crate::mem::duplicated(source, made) {
-                        close_kernels(made);
-                        return Err(code);
-                    }
-                }
-                _ => {}
-            }
-            made
-        }
-        Kind::Audio => return Err(ERROR_NOT_SUPPORTED),
-        Kind::Sync => crate::sync::duplicate(source)?,
-        Kind::Port => crate::iocp::duplicate(source)?,
-        Kind::Thread => {
-            let e = thread_entry(source).ok_or(ERROR_INVALID_HANDLE)?;
-            let made = new_thread_entry(e);
-            if made.is_null() {
-                return Err(ERROR_NOT_ENOUGH_MEMORY);
-            }
-            made
-        }
+/// Another handle on something of the kernel's, from one process's into
+/// another's, either of which may be this one.
+fn another(from: Handle, source: Handle, to: Handle, access: u32, options: u32) -> Result<Handle, u32> {
+    let words = in_its_words(source, access, options);
+    let ask = Duplicate {
+        from: from as u64, source: source as u64, to: to as u64,
+        access: words.unwrap_or(0),
+        options: options & !DUPLICATE_SAME_ACCESS | if words.is_none() { DUPLICATE_SAME_ACCESS } else { 0 },
     };
+    kernel(OP_DUPLICATE, &raw const ask as u64, 0).map(|h| h as usize as Handle)
+}
+
+/// One of this process's, within it. What this library knows of the first
+/// goes with it.
+fn duplicate_here(source: Handle, access: u32, options: u32) -> Result<Handle, u32> {
+    const HERE: Handle = -1isize as Handle;
+    let kind = kind_of(source);
+    let made = match kind {
+        Some(Kind::Audio) => return Err(ERROR_NOT_SUPPORTED),
+        Some(Kind::Sync) => crate::sync::duplicate(source)?,
+        Some(Kind::Port) => crate::iocp::duplicate(source)?,
+        Some(_) => another(HERE, source, HERE, access, options)?,
+        None if is_task(source) => return another(HERE, source, HERE, access, options),
+        None => return Err(ERROR_INVALID_HANDLE),
+    };
+    match kind {
+        Some(Kind::File) => crate::files::copy_handle_name(source, made),
+        Some(Kind::Mapping) => {
+            if let Err(code) = crate::mem::duplicated(source, made) {
+                close_kernels(made);
+                return Err(code);
+            }
+        }
+        _ => {}
+    }
     // An association with a completion port belongs to the file, socket
     // or pipe, not to one number for it; a duplicate's I/O completes to
     // the same port.
-    if matches!(kind, Kind::File | Kind::Pipe | Kind::Socket) {
+    if matches!(kind, Some(Kind::File | Kind::Pipe | Kind::Socket)) {
         crate::iocp::copy_link(source, made);
+    }
+    if options & DUPLICATE_INHERITED != 0 && !is_kernels(made) && !set_flags(made, HANDLE_FLAG_INHERIT) {
+        CloseHandle(made);
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     Ok(made)
 }
 
-/// `DuplicateHandle`, within this process.
+/// `DuplicateHandle`: a second handle on what the first names, in any
+/// process there is a handle to that allows it (PROCESS_DUP_HANDLE).
 ///
-/// A real second handle for every kind of handle there is (see the top),
-/// closed independently of the first. DUPLICATE_CLOSE_SOURCE closes the
-/// source whether or not the duplicate could be made, as Microsoft
-/// documents; a source that is not an open handle has nothing to close
-/// and is ERROR_INVALID_HANDLE. bInheritHandle sets the duplicate's
-/// HANDLE_FLAG_INHERIT. A null target makes nothing - the duplicate
-/// could never be closed - and with DUPLICATE_CLOSE_SOURCE is a close.
+/// Within this process it is made of every kind of handle there is (see the
+/// top). Between two it is made of the kernel's kinds, by the kernel: the
+/// other process is not asked, and may not have run yet.
+///
+/// The pseudo-handles become real ones: a duplicate of "this thread" can be
+/// used by another to suspend, read or wait on the thread that made it. A
+/// garbage collector registering a thread keeps one, and its stop-the-world
+/// later suspends each registered thread through it. Handed back unchanged
+/// it was -2 for all of them, and the collector's SuspendThread on another
+/// thread suspended the collector itself - IL2CPP's Boehm collector did
+/// exactly that in Monsters & Memories and never woke.
+///
+/// DUPLICATE_CLOSE_SOURCE closes the source whether or not the duplicate
+/// could be made, as Microsoft documents. One that is protected stays, and
+/// that is no error. With nowhere to say what was made it is made all the
+/// same.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn DuplicateHandle(
     source_process: Handle, source: Handle, target_process: Handle,
     target: *mut Handle, access: u32, inherit: i32, options: u32,
 ) -> i32 {
-    let close_source = options & DUPLICATE_CLOSE_SOURCE != 0;
-    let refuse = |code: u32| -> i32 {
-        crate::report(false, |l| {
-            use core::fmt::Write;
-            let _ = l.write_str("DuplicateHandle ");
-            l.handle(source);
-            let _ = write!(l, " (options {:#x})", options);
-            l.error(code);
-        });
-        set_error(code);
-        0
-    };
-    // Another process's handle cannot be reached, so neither duplicated
-    // nor closed.
-    if let Err(code) = this_process(source_process) {
-        return refuse(code);
+    let mut options = options & (DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS);
+    if inherit != 0 {
+        options |= DUPLICATE_INHERITED;
     }
-
-    // The pseudo-handle for "this thread" means whichever thread is
-    // asking; its duplicate is a real handle to the thread that made it,
-    // which another thread can then suspend, read or wait on. That is the
-    // whole reason a program duplicates it: a garbage collector
-    // registering a thread keeps the duplicate, and its stop-the-world
-    // later suspends each registered thread through it. Handed back
-    // unchanged, every thread's "own handle" was -2, and the collector's
-    // SuspendThread on another thread suspended the collector itself -
-    // IL2CPP's Boehm collector did exactly that in Monsters & Memories
-    // and never woke. The pseudo-handle for this process likewise gives a
-    // real handle to this process. Neither is closed by
-    // DUPLICATE_CLOSE_SOURCE: a pseudo-handle is not a handle.
-    let pseudo = match source as isize {
-        -2 => Some(false),
-        -1 => Some(true),
-        _ => None,
-    };
-    let kind = match pseudo {
-        Some(_) => None,
-        None => match kind_of(source) {
-            Some(k) => Some(k),
-            None => return refuse(ERROR_INVALID_HANDLE),
-        },
-    };
-    if close_source && kind.is_some() && protected(source) {
-        // CloseHandle would refuse it, and so does this, before anything
-        // is made.
-        return refuse(ERROR_INVALID_HANDLE);
-    }
-    let finish_close = || {
-        if close_source && kind.is_some() {
+    let closes = options & DUPLICATE_CLOSE_SOURCE != 0;
+    let to_us = tasks::is_this_process(target_process);
+    let made = if tasks::is_this_process(source_process) {
+        let made = if to_us {
+            duplicate_here(source, access, options)
+        } else if target_process.is_null() && closes && kind_of(source).is_some() {
+            Ok(core::ptr::null_mut())
+        } else {
+            match kind_of(source) {
+                None if !is_task(source) => Err(ERROR_INVALID_HANDLE),
+                // Not something another process could use: what is behind
+                // the number is in this one's memory.
+                Some(Kind::Sync | Kind::Port | Kind::Audio) => {
+                    tasks::process(target_process).and(Err(ERROR_NOT_SUPPORTED))
+                }
+                // Closed below, by way of what else is known of it here.
+                _ => another(source_process, source, target_process, access, options & !DUPLICATE_CLOSE_SOURCE),
+            }
+        };
+        if closes && !matches!(source as isize, -1 | -2) {
+            let error = GetLastError();
             CloseHandle(source);
+            set_error(error);
         }
+        made
+    } else {
+        another(source_process, source, target_process, access, options)
     };
-    // No target process at all is allowed with DUPLICATE_CLOSE_SOURCE,
-    // and is then only the close.
-    if target_process.is_null() && close_source {
-        finish_close();
-        return 1;
-    }
-    if let Err(code) = this_process(target_process) {
-        finish_close();
-        return refuse(code);
-    }
-    if target.is_null() {
-        finish_close();
-        return 1;
-    }
-    let made = match (pseudo, kind) {
-        (Some(false), _) => {
-            let h = thread_handle(GetCurrentThreadId() as u64 - 1);
-            if h.is_null() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(h) }
+    match made {
+        Ok(made) => {
+            if !target.is_null() && !made.is_null() {
+                unsafe { target.write_unaligned(made) };
+            }
+            1
         }
-        (Some(true), _) => {
-            let h = process_handle(GetCurrentProcessId() as u64 - 1);
-            if h.is_null() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(h) }
-        }
-        (None, Some(k)) => duplicate(k, source, (options & DUPLICATE_SAME_ACCESS == 0).then_some(access)),
-        (None, None) => Err(ERROR_INVALID_HANDLE),
-    };
-    let made = match made {
-        Ok(h) => h,
         Err(code) => {
-            finish_close();
-            return refuse(code);
+            crate::report(false, |l| {
+                use core::fmt::Write;
+                let _ = l.write_str("DuplicateHandle ");
+                l.handle(source);
+                let _ = write!(l, " (options {:#x})", options);
+                l.error(code);
+            });
+            set_error(code);
+            0
         }
-    };
-    if inherit != 0 && !set_flags(made, HANDLE_FLAG_INHERIT) {
-        CloseHandle(made);
-        finish_close();
-        return refuse(ERROR_NOT_ENOUGH_MEMORY);
     }
-    finish_close();
-    unsafe { *target = made };
-    1
 }
 
 /// The flags `SetHandleInformation` set: HANDLE_FLAG_INHERIT and

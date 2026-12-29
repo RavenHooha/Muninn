@@ -37,62 +37,6 @@ fn no(code: u32) -> i32 {
     0
 }
 
-// ---- how long things have run ---------------------------------------------
-
-const SYS_RAN: u64 = 86;
-
-/// Cycles a thread has held a core in this program. None, with the error
-/// set, for a handle to no thread.
-pub(super) fn thread_cycles(thread: Handle) -> Option<u64> {
-    let which = if thread as isize == THIS_THREAD {
-        Some(u64::MAX)
-    } else {
-        thread_of(thread).filter(|_| handles::process_of(thread).is_none())
-    };
-    ran(which, 0)
-}
-
-/// The same for all of a process's threads, the ended ones too.
-pub(super) fn process_cycles(process: Handle) -> Option<u64> {
-    let which = if process as isize == THIS_PROCESS { Some(u64::MAX) } else { handles::process_of(process) };
-    ran(which, 1)
-}
-
-fn ran(which: Option<u64>, of: u64) -> Option<u64> {
-    match which.map(|w| unsafe { call(SYS_RAN, w, of, 0) }) {
-        Some(n) if n != REFUSED => Some(n),
-        _ => {
-            set_error(ERROR_INVALID_HANDLE);
-            None
-        }
-    }
-}
-
-/// Cycles as the hundreds of nanoseconds a FILETIME counts in.
-pub(super) fn filetime_units(cycles: u64) -> u64 {
-    (cycles as u128 * 10_000_000 / clock_hz().max(1) as u128) as u64
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn QueryThreadCycleTime(thread: Handle, cycles: *mut u64) -> i32 {
-    if cycles.is_null() {
-        return no(ERROR_INVALID_PARAMETER);
-    }
-    let Some(n) = thread_cycles(thread) else { return 0 };
-    unsafe { cycles.write_unaligned(n) };
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn QueryProcessCycleTime(process: Handle, cycles: *mut u64) -> i32 {
-    if cycles.is_null() {
-        return no(ERROR_INVALID_PARAMETER);
-    }
-    let Some(n) = process_cycles(process) else { return 0 };
-    unsafe { cycles.write_unaligned(n) };
-    1
-}
-
 // ---- threads ----------------------------------------------------------------
 
 /// This thread's stack: from the lowest address it was given to one past
@@ -115,17 +59,6 @@ pub unsafe extern "win64" fn GetCurrentThreadStackLimits(low: *mut u64, high: *m
         if !high.is_null() {
             high.write_unaligned(word(STACK_BASE));
         }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetThreadId(thread: Handle) -> u32 {
-    if thread as isize == THIS_THREAD {
-        return GetCurrentThreadId();
-    }
-    match thread_of(thread).filter(|_| handles::process_of(thread).is_none()) {
-        Some(which) => which as u32 + 1,
-        None => no(ERROR_INVALID_HANDLE) as u32,
     }
 }
 
@@ -174,8 +107,10 @@ pub unsafe extern "win64" fn GetThreadGroupAffinity(thread: Handle, affinity: *m
     if affinity.is_null() {
         return no(ERROR_INVALID_PARAMETER);
     }
-    let which = if thread as isize == THIS_THREAD { Some(this_thread()) } else { thread_of(thread) };
-    let Some(which) = which else { return no(ERROR_INVALID_HANDLE) };
+    let which = match tasks::thread(thread) {
+        Ok(a) => a.tid as u64 - 1,
+        Err(code) => return no(code),
+    };
     unsafe {
         core::ptr::write_bytes(affinity, 0, 16);
         (affinity as *mut u64).write_unaligned(1 << (core_of(which) & 63));
@@ -185,7 +120,7 @@ pub unsafe extern "win64" fn GetThreadGroupAffinity(thread: Handle, affinity: *m
 
 /// The kernel's number for this thread, its core in the second byte.
 fn this_thread() -> u64 {
-    (unsafe { call(SYS_SELF, 0, 0, 0) }).wrapping_sub(1)
+    GetCurrentThreadId() as u64 - 1
 }
 
 fn core_of(thread: u64) -> u32 {
@@ -293,7 +228,7 @@ pub extern "win64" fn SetPriorityClass(process: Handle, class: u32) -> i32 {
     match class {
         BACKGROUND_BEGIN | BACKGROUND_END => 1,
         0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000 => {
-            if wanted_by_game::is_this_process(process) {
+            if tasks::is_this_process(process) {
                 PRIORITY_CLASS.store(class, Ordering::Relaxed);
             }
             1
@@ -304,7 +239,7 @@ pub extern "win64" fn SetPriorityClass(process: Handle, class: u32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetPriorityClass(process: Handle) -> u32 {
-    if wanted_by_game::is_this_process(process) {
+    if tasks::is_this_process(process) {
         PRIORITY_CLASS.load(Ordering::Relaxed)
     } else {
         NORMAL_PRIORITY_CLASS
@@ -343,7 +278,7 @@ pub unsafe extern "win64" fn GetProcessMitigationPolicy(
     process: Handle, policy: u32, into: *mut u8, size: usize,
 ) -> i32 {
     const LAST_POLICY: u32 = 20;
-    if !wanted_by_game::is_this_process(process) {
+    if !tasks::is_this_process(process) {
         return no(ERROR_ACCESS_DENIED);
     }
     let want = if policy == POLICY_DEP { 8 } else { 4 };
@@ -437,14 +372,17 @@ const PAGE_READABLE: u32 = 0x02 | 0x10 << 1 | PAGE_WRITABLE;
 /// that is not writable is made so for the write and put back, which is
 /// what the real call does and what a program patching itself relies on -
 /// if the write begins there. Windows looks at the protection of where it
-/// begins and no further, so one that runs into code stops at it.
-/// Another process's memory is not one program's to write here.
+/// begins and no further, so one that runs into code stops at it. Another
+/// process's memory is the kernel's to write (tasks.rs).
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn WriteProcessMemory(
     process: Handle, at: *mut c_void, from: *const c_void, size: usize, written: *mut usize,
 ) -> i32 {
     unsafe {
-        across(process, at as u64, size, written, &mut |start, n, done, protection| {
+        if !tasks::is_this_process(process) {
+            return tasks::move_memory(process, true, at as u64, from as u64, size, written);
+        }
+        across(at as u64, size, written, &mut |start, n, done, protection| {
             let source = (from as *const u8).add(done);
             let target = start as *mut u8;
             if protection & PAGE_WRITABLE != 0 {
@@ -467,13 +405,17 @@ pub unsafe extern "win64" fn WriteProcessMemory(
 }
 
 /// Reads this process's own memory, stopping at what cannot be read - what
-/// a crash handler uses it for: looking at memory it does not trust.
+/// a crash handler uses it for: looking at memory it does not trust - or
+/// another's, by way of the kernel.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ReadProcessMemory(
     process: Handle, at: *const c_void, into: *mut c_void, size: usize, read: *mut usize,
 ) -> i32 {
     unsafe {
-        across(process, at as u64, size, read, &mut |start, n, done, protection| {
+        if !tasks::is_this_process(process) {
+            return tasks::move_memory(process, false, at as u64, into as u64, size, read);
+        }
+        across(at as u64, size, read, &mut |start, n, done, protection| {
             if protection & PAGE_READABLE == 0 {
                 return false;
             }
@@ -487,12 +429,9 @@ pub unsafe extern "win64" fn ReadProcessMemory(
 /// long it is, how much came before it and its protection; and answers the
 /// way both calls above do, saying how far it got.
 unsafe fn across(
-    process: Handle, at: u64, size: usize, moved: *mut usize,
+    at: u64, size: usize, moved: *mut usize,
     each: &mut dyn FnMut(u64, usize, usize, u32) -> bool,
 ) -> i32 {
-    if !wanted_by_game::is_this_process(process) {
-        return no(ERROR_ACCESS_DENIED);
-    }
     let Some(end) = at.checked_add(size as u64) else { return no(ERROR_NOACCESS) };
     let mut now = at;
     while now < end {
@@ -581,7 +520,7 @@ pub unsafe extern "win64" fn K32GetPerformanceInfo(into: *mut u8, size: u32) -> 
 /// the two things known without asking the kernel about each page.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn K32QueryWorkingSetEx(process: Handle, pages: *mut u64, bytes: u32) -> i32 {
-    if !wanted_by_game::is_this_process(process) {
+    if !tasks::is_this_process(process) {
         return no(ERROR_ACCESS_DENIED);
     }
     if pages.is_null() || bytes < 16 {

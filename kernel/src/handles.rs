@@ -17,9 +17,11 @@
 //! No two of the tables are locked at once.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::process::{Held, Process};
+use crate::life::{may, Body, Strand};
+use crate::process::Process;
 use crate::thread::NoPreempt;
 
 /// `handle(op, a, b)`; `vm::FAILED` and Windows' error where it is
@@ -34,9 +36,9 @@ use crate::thread::NoPreempt;
 /// 5. a new handle on the console: `a` is `CONSOLE_INPUT` or _OUTPUT.
 pub const SYS_HANDLE: u64 = 112;
 
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOACCESS: u32 = 998;
 
@@ -48,6 +50,8 @@ pub const PROTECT: u8 = 2;
 /// The marks, which kernel32 has too.
 const SECTION_MARK: u32 = 0x1200_0000;
 const CONSOLE_MARK: u32 = 0x4400_0000;
+/// A process or a thread.
+const LIFE_MARK: u32 = 0x5400_0000;
 const SOCKET_MARK: u32 = 0x6000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,16 +62,28 @@ pub enum Kind {
     Pipe = 3,
     Socket = 4,
     Console = 5,
+    Process = 6,
+    Thread = 7,
 }
 
-/// The kind a number says it is. Not that there is such a handle.
-fn kind(h: u32) -> Option<Kind> {
+/// Whose table a number would be in. Not that there is such a handle.
+#[derive(Clone, Copy)]
+enum Place {
+    File,
+    Section,
+    Pipe(usize),
+    Socket,
+    /// `Table`, here.
+    Here,
+}
+
+fn place(h: u32) -> Option<Place> {
     Some(match h & 0xFF00_0000 {
-        0 if h > 2 => Kind::File,
-        SECTION_MARK => Kind::Section,
-        CONSOLE_MARK => Kind::Console,
-        m if m == crate::syscall::PIPE_MARK as u32 => Kind::Pipe,
-        SOCKET_MARK if h & 0x00FF_0000 == 0 => Kind::Socket,
+        0 if h > 2 => Place::File,
+        SECTION_MARK => Place::Section,
+        CONSOLE_MARK | LIFE_MARK => Place::Here,
+        m if m == crate::syscall::PIPE_MARK as u32 => Place::Pipe(crate::syscall::pipe_slot(h as u64)?),
+        SOCKET_MARK if h & 0x00FF_0000 == 0 => Place::Socket,
         _ => return None,
     })
 }
@@ -90,8 +106,51 @@ const CONSOLE_ACCESS: u32 = 0xC000_0000;
 
 /// What a handle in `Table` names.
 #[derive(Clone)]
-enum Object {
+pub enum Object {
     Console,
+    Process(Arc<Body>),
+    Thread(Arc<Strand>),
+}
+
+impl Object {
+    fn kind(&self) -> Kind {
+        match self {
+            Object::Console => Kind::Console,
+            Object::Process(_) => Kind::Process,
+            Object::Thread(_) => Kind::Thread,
+        }
+    }
+
+    /// The first number its handles may have, and how far apart they are.
+    fn numbers(&self) -> (u32, u32) {
+        match self {
+            Object::Console => (CONSOLE_MARK, 0x10),
+            Object::Process(_) | Object::Thread(_) => (LIFE_MARK | 4, 4),
+        }
+    }
+
+    /// What asking for `access` comes to: the general rights said in the
+    /// object's own, and a right that comes with another.
+    pub fn rights(&self, access: u32) -> u32 {
+        const ALL: u32 = 0x1000_0000;
+        const MAXIMUM: u32 = 0x0200_0000;
+        if access & (ALL | MAXIMUM) != 0 {
+            return may::ALL;
+        }
+        let own = access & may::ALL;
+        // GENERIC_READ, _WRITE and _EXECUTE, and the full right to ask,
+        // which has the limited one in it.
+        let (read, write, execute, ask, limited) = match self {
+            Object::Console => return access,
+            Object::Process(_) => (0x0002_0410, 0x0002_0BEA, 0x0012_1001,
+                                   may::process::QUERY_INFORMATION, may::process::QUERY_LIMITED),
+            Object::Thread(_) => (0x0002_0048, 0x0002_0437, 0x0012_1800,
+                                  may::thread::QUERY_INFORMATION, may::thread::QUERY_LIMITED),
+        };
+        let own = [(31, read), (30, write), (29, execute)].iter()
+            .fold(own, |own, &(bit, means)| if access >> bit & 1 != 0 { own | means } else { own });
+        if own & ask != 0 { own | limited } else { own }
+    }
 }
 
 #[derive(Clone)]
@@ -148,15 +207,47 @@ fn number(h: u64) -> Result<u32, u32> {
 
 /// What an open handle is and what it allows, in its own kind's terms.
 pub fn about(p: &Process, h: u32) -> Option<(Kind, u32)> {
-    let kind = kind(h)?;
-    let access = match kind {
-        Kind::File => crate::vfs::info_in(h as u64, p.id)?.0,
-        Kind::Section => p.mapping(h as u64 & 0x00FF_FFFF)?.access,
-        Kind::Pipe => crate::pipe::is_open(crate::syscall::pipe_slot(h as u64)?, p.id)?,
-        Kind::Socket => crate::socket::is_open(h as u64, p.id).then_some(0)?,
-        Kind::Console => with(p, |t| t.entries.get(&h).map(|e| e.access))?,
-    };
-    Some((kind, access))
+    Some(match place(h)? {
+        Place::File => (Kind::File, crate::vfs::info_in(h as u64, p.id)?.0),
+        Place::Section => (Kind::Section, p.mapping(h as u64 & 0x00FF_FFFF)?.access),
+        Place::Pipe(slot) => (Kind::Pipe, crate::pipe::is_open(slot, p.id)?),
+        Place::Socket => (Kind::Socket, crate::socket::is_open(h as u64, p.id).then_some(0)?),
+        Place::Here => with(p, |t| t.entries.get(&h).map(|e| (e.object.kind(), e.access)))?,
+    })
+}
+
+/// A new handle of a process's.
+pub fn add(p: &Process, object: Object, access: u32, inherit: bool) -> Result<u32, u32> {
+    let (first, step) = object.numbers();
+    let h = with(p, |t| {
+        let h = t.add(first, step, Entry { object, access })?;
+        if inherit {
+            t.flags.insert(h, INHERIT);
+        }
+        Some(h)
+    });
+    h.ok_or(ERROR_NOT_ENOUGH_MEMORY)
+}
+
+/// What a handle of the running program's names, and what it allows. -1
+/// is its process and -2 this thread, and they allow everything.
+pub fn named(h: u64) -> Result<(Object, u32), u32> {
+    let p = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
+    if let Some(object) = pseudo(p, h) {
+        return Ok((object, may::ALL));
+    }
+    let h = number(h)?;
+    with(p, |t| t.entries.get(&h).map(|e| (e.object.clone(), e.access))).ok_or(ERROR_INVALID_HANDLE)
+}
+
+/// -1 is the process whose handles are asked about. -2 is a thread, and
+/// the only one it can mean is the one that asks.
+fn pseudo(of: &Process, h: u64) -> Option<Object> {
+    match h as i64 {
+        -1 => Some(Object::Process(of.body.clone())),
+        -2 => crate::life::this_strand().map(Object::Thread),
+        _ => None,
+    }
 }
 
 fn flags(p: &Process, h: u32) -> u8 {
@@ -187,15 +278,16 @@ pub fn close(p: &Process, h: u32) -> Result<(), u32> {
     if flags(p, h) & PROTECT != 0 {
         return Err(ERROR_INVALID_HANDLE);
     }
-    let done = match kind(h).ok_or(ERROR_INVALID_HANDLE)? {
-        Kind::File => crate::vfs::close_in(p.id, h as u64),
-        Kind::Section => match p.take_mapping(h as u64 & 0x00FF_FFFF) {
+    let done = match place(h).ok_or(ERROR_INVALID_HANDLE)? {
+        Place::File => crate::vfs::close_in(p.id, h as u64),
+        Place::Section => match p.take_mapping(h as u64 & 0x00FF_FFFF) {
             Some(region) => crate::shm::close(region),
             None => false,
         },
-        Kind::Pipe => crate::syscall::pipe_slot(h as u64).is_some_and(|s| crate::pipe::close_in(s, p.id)),
-        Kind::Socket => crate::socket::close_in(h as u64, p.id).is_some(),
-        Kind::Console => with(p, |t| t.entries.remove(&h)).is_some(),
+        Place::Pipe(slot) => crate::pipe::close_in(slot, p.id),
+        Place::Socket => crate::socket::close_in(h as u64, p.id).is_some(),
+        // Dropped once the table is unlocked, like anything taken out of it.
+        Place::Here => with(p, |t| t.entries.remove(&h)).is_some(),
     };
     closed(p, h as u64);
     if done { Ok(()) } else { Err(ERROR_INVALID_HANDLE) }
@@ -205,28 +297,39 @@ pub fn close(p: &Process, h: u32) -> Result<(), u32> {
 /// the same process. It allows `access`, in that kind's own terms, or what
 /// the first does.
 pub fn duplicate(from: &Process, h: u32, to: &Process, access: Option<u32>) -> Result<u32, u32> {
-    let made = match kind(h).ok_or(ERROR_INVALID_HANDLE)? {
-        Kind::File => crate::vfs::duplicate(h as u64, from.id, to.id, access).map_err(|e| e.win32())?,
-        Kind::Section => {
+    let made = match place(h).ok_or(ERROR_INVALID_HANDLE)? {
+        Place::File => crate::vfs::duplicate(h as u64, from.id, to.id, access).map_err(|e| e.win32())?,
+        Place::Section => {
             let held = from.hold_section(h as u64 & 0x00FF_FFFF, access)?;
             SECTION_MARK as u64 | to.add_mapping(held)
         }
-        Kind::Pipe => {
-            let slot = crate::syscall::pipe_slot(h as u64).ok_or(ERROR_INVALID_HANDLE)?;
+        Place::Pipe(slot) => {
             crate::syscall::PIPE_MARK | crate::pipe::duplicate(slot, from.id, to.id, access)? as u64
         }
-        Kind::Socket => crate::socket::duplicate(h as u64, from.id, to.id).map_err(|f| match f {
+        Place::Socket => crate::socket::duplicate(h as u64, from.id, to.id).map_err(|f| match f {
             crate::socket::Fault::NotSocket => ERROR_INVALID_HANDLE,
             _ => ERROR_NOT_ENOUGH_MEMORY,
         })?,
-        Kind::Console => {
+        Place::Here => {
             let entry = with(from, |t| t.entries.get(&h).cloned()).ok_or(ERROR_INVALID_HANDLE)?;
-            // Of the same side, which is in the number.
-            let first = CONSOLE_MARK | 0x10 | (h & 0xC);
-            with(to, |t| t.add(first, 0x10, entry)).ok_or(ERROR_NOT_ENOUGH_MEMORY)? as u64
+            duplicate_entry(entry, h, to, access)? as u64
         }
     };
     number(made)
+}
+
+fn duplicate_entry(mut entry: Entry, h: u32, to: &Process, access: Option<u32>) -> Result<u32, u32> {
+    // More than the first allows is had where the object gives it, and
+    // these give anybody everything (`life::may_open`).
+    if let Some(access) = access {
+        entry.access = entry.object.rights(access);
+    }
+    let (mut first, step) = entry.object.numbers();
+    if let Object::Console = entry.object {
+        // Of the same side, which is in the number.
+        first |= 0x10 | (h & 0xC);
+    }
+    with(to, |t| t.add(first, step, entry)).ok_or(ERROR_NOT_ENOUGH_MEMORY)
 }
 
 /// A child's own of one of its parent's standard handles, with the first's
@@ -250,6 +353,12 @@ pub fn give_consoles(p: &Process) {
     });
 }
 
+/// The program is over: what it still has here is let go.
+pub fn close_all(p: &Process) {
+    let all = with(p, core::mem::take);
+    drop(all);
+}
+
 // ---- a child's ---------------------------------------------------------------
 
 /// Whether a list of handles to pass on is one: each open and marked for
@@ -269,17 +378,16 @@ pub fn pass_on(from: &Process, to: &Process, list: Option<&[u32]>) {
         None => with(from, |t| t.flags.iter().filter(|(_, &f)| f & INHERIT != 0).map(|(&h, _)| h).collect()),
     };
     for h in marked {
-        let Some(kind) = kind(h) else { continue };
-        let done = match kind {
-            Kind::File => crate::vfs::inherit(h as u64, from.id, to.id),
-            Kind::Section => match from.hold_section(h as u64 & 0x00FF_FFFF, None) {
+        let Some(place) = place(h) else { continue };
+        let done = match place {
+            Place::File => crate::vfs::inherit(h as u64, from.id, to.id),
+            Place::Section => match from.hold_section(h as u64 & 0x00FF_FFFF, None) {
                 Ok(held) => to.put_mapping(h as u64 & 0x00FF_FFFF, held),
                 Err(_) => false,
             },
-            Kind::Pipe => crate::syscall::pipe_slot(h as u64)
-                .is_some_and(|s| crate::pipe::inherit(s, from.id, to.id)),
-            Kind::Socket => crate::socket::inherit(h as u64, from.id, to.id),
-            Kind::Console => match with(from, |t| t.entries.get(&h).cloned()) {
+            Place::Pipe(slot) => crate::pipe::inherit(slot, from.id, to.id),
+            Place::Socket => crate::socket::inherit(h as u64, from.id, to.id),
+            Place::Here => match with(from, |t| t.entries.get(&h).cloned()) {
                 Some(entry) => {
                     with(to, |t| t.entries.insert(h, entry));
                     true
@@ -298,7 +406,8 @@ pub fn pass_on(from: &Process, to: &Process, list: Option<&[u32]>) {
 // ---- the call ----------------------------------------------------------------
 
 /// What a program asks for another handle with. The processes are handles
-/// too, or -1 for its own.
+/// too, or -1 for its own; with `CLOSE_SOURCE` there need be none to give
+/// it to.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Duplicate {
@@ -310,27 +419,75 @@ struct Duplicate {
     options: u32,
 }
 
+const CLOSE_SOURCE: u32 = 1;
 const SAME_ACCESS: u32 = 2;
 /// The new one is marked for a child. Not one of Windows' options, whose
 /// call has a place of its own for it.
 const INHERITED: u32 = 0x100;
 
+/// A process whose handles are to be reached: the caller's own, or another
+/// that stays for as long as this does.
+enum Reached<'a> {
+    Own(&'a Process),
+    Other(crate::process::Pinned),
+}
+
+impl core::ops::Deref for Reached<'_> {
+    type Target = Process;
+    fn deref(&self) -> &Process {
+        match self {
+            Reached::Own(p) => p,
+            Reached::Other(p) => p,
+        }
+    }
+}
+
+/// By a handle to it that allows its handles to be reached.
+fn reach(me: &Process, h: u64) -> Result<Reached<'_>, u32> {
+    match named(h)? {
+        (Object::Process(_), access) if access & may::process::DUP_HANDLE == 0 => Err(ERROR_ACCESS_DENIED),
+        (Object::Process(body), _) if body.pid == me.body.pid => Ok(Reached::Own(me)),
+        (Object::Process(body), _) => crate::process::pin(&body).map(Reached::Other).ok_or(ERROR_ACCESS_DENIED),
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
 fn duplicate_call(at: u64) -> Result<u64, u32> {
-    let p = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
+    let me = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
     let mut bytes = [0u8; core::mem::size_of::<Duplicate>()];
     if !crate::vm::copy_from_user(&mut bytes, at) {
         return Err(ERROR_NOACCESS);
     }
     let ask = unsafe { (bytes.as_ptr() as *const Duplicate).read_unaligned() };
-    if ask.from != u64::MAX || ask.to != u64::MAX {
-        return Err(ERROR_NOT_SUPPORTED);
+    let from = reach(me, ask.from)?;
+    let pseudo = pseudo(&from, ask.source);
+    let source = match pseudo {
+        Some(_) => 0,
+        None => number(ask.source)?,
+    };
+    let closes = ask.options & CLOSE_SOURCE != 0;
+    let made = if ask.to == 0 && closes && about(&from, source).is_some() {
+        // Into no process: it is only closed.
+        Ok(0)
+    } else {
+        reach(me, ask.to).and_then(|to| {
+            let access = (ask.options & SAME_ACCESS == 0).then_some(ask.access);
+            let made = match pseudo {
+                Some(object) => duplicate_entry(Entry { object, access: may::ALL }, 0, &to, access)?,
+                None => duplicate(&from, source, &to, access)?,
+            };
+            if ask.options & INHERITED != 0 {
+                set_flags(&to, made, INHERIT, INHERIT);
+            }
+            Ok(made as u64)
+        })
+    };
+    // Whatever came of the rest. One that is not to be closed is not, and
+    // that is no error.
+    if closes && source != 0 {
+        let _ = close(&from, source);
     }
-    let access = (ask.options & SAME_ACCESS == 0).then_some(ask.access);
-    let made = duplicate(p, number(ask.source)?, p, access)?;
-    if ask.options & INHERITED != 0 {
-        set_flags(p, made, INHERIT, INHERIT);
-    }
-    Ok(made as u64)
+    made
 }
 
 /// `SYS_HANDLE`.

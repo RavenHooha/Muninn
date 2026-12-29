@@ -642,6 +642,7 @@ rustflags = [
     "-C", "link-arg=--undefined=QueryProcessCycleTime",
     "-C", "link-arg=--undefined=GetCurrentThreadStackLimits",
     "-C", "link-arg=--undefined=GetThreadId",
+    "-C", "link-arg=--undefined=GetProcessIdOfThread",
     "-C", "link-arg=--undefined=GetThreadPriorityBoost",
     "-C", "link-arg=--undefined=SetThreadPriorityBoost",
     "-C", "link-arg=--undefined=SetThreadInformation",

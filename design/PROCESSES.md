@@ -9,8 +9,7 @@ beside itself. This is the plan for doing that as Windows does.
 Lines are of main at 3e2b4ad. What Windows itself does was asked first and
 is at the end.
 
-Done so far (2026-12-29): stages 0 and 1, but for a program made
-suspended.
+Done so far (2026-12-29): stages 0 to 3.
 
 - A program finds what it was started with where Windows puts it
   (`kernel/src/start.rs`), and kernel32's env.rs and process.rs read and
@@ -24,8 +23,29 @@ suspended.
 - msvcrt keeps descriptors in a table of its own and tells a child of them
   in lpReserved2, as Microsoft's runtimes do (msvcrt/src/descriptors.rs).
   The kernel's table of descriptors is gone.
-- An event, a thread or a port that is marked for a child is not given to
-  it yet. kernel32 says so in the log when a program is started.
+- A process and a thread are objects that outlive what they name
+  (`kernel/src/life.rs`), by handles of the kernel's. A program ends with
+  its last thread, not its first. apitest's `tasks` group.
+- One sleep waits for any number of the kernel's handles and of words of
+  the program's own at once (`kernel/src/wait.rs`, `SYS_WAIT`), which is
+  most of stage 6. A wait satisfied at once makes no call for an event, a
+  semaphore, a mutex or a timer, and one for a process or a thread.
+- `DuplicateHandle` works between processes, both ways, for everything
+  the kernel keeps. The other process does not take part, so it may be
+  suspended or not have run yet.
+- An event or a port that is marked for a child is not given to it yet,
+  and a duplicate of one into another process is error 50. kernel32 says
+  both in the log.
+
+Not as on Windows, and known:
+
+- Writing a changed file mapping back to its file is done by kernel32 in
+  the process that made the mapping. What another process writes through a
+  section it was given reaches the file only if the maker still has its
+  own view or handle when it is written back.
+- kernel32 keeps, by number, the port that a file or a pipe completes to.
+  If another process closes such a handle with DUPLICATE_CLOSE_SOURCE and
+  the number is used again, the new handle has the old one's port.
 
 ## What there is, and what is wrong with it
 
@@ -158,9 +178,7 @@ Limits that will be met: 64 threads in a process, and 64 on a core.
 
 | What | On | Where |
 |---|---|---|
-| busybox `waitpid` | `OpenProcess` of a child that has ended | kernel32 main.rs:2251 |
 | PIPETEST | the write end is the read end plus one | pipetest:184 |
-| apitest | `OpenProcess(0x7777)` works | apitest handles.rs:425 |
 
 ## What Windows said
 
@@ -243,6 +261,9 @@ was given.
   No access asked for: 5.
 - Ending one that has ended: 5. Its code stays what it was.
 - PROCESS_QUERY_LIMITED_INFORMATION gives the exit code but no waiting (5).
+- Suspending a thread that has ended: 5. Resuming one: 0, and no error.
+- Writing to another process's page that may only be read: 998, and the
+  count is left as it was.
 - A dead process's pipes are broken by the time its handle signals, 8 of 8.
 
 Still to ask: what `UnityCrashHandler64.exe` is started with, and calls.

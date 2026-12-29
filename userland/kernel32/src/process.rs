@@ -616,6 +616,9 @@ const GIVE_INHERIT: u64 = 1;
 const GIVE_CHOSEN: u64 = 2;
 const GIVE_OWN_CONSOLE: u64 = 4;
 const GIVE_NO_CONSOLE: u64 = 8;
+const GIVE_SUSPENDED: u64 = 16;
+const GIVE_MARKED_PROCESS: u64 = 32;
+const GIVE_MARKED_THREAD: u64 = 64;
 
 /// The attribute list a STARTUPINFOEX has, as `UpdateProcThreadAttribute`
 /// filled it.
@@ -623,6 +626,8 @@ const GIVE_NO_CONSOLE: u64 = 8;
 struct Attributes<'a> {
     /// The handles to inherit, and no others.
     list: Option<&'a [u64]>,
+    /// The process to be started by instead of this one, zero for none.
+    parent: u64,
 }
 
 impl Attributes<'_> {
@@ -640,10 +645,11 @@ impl Attributes<'_> {
             }
             for (attribute, value, size) in wanted_by_unity::attributes((startup.add(104) as *const *const u8).read_unaligned()) {
                 match attribute {
+                    PARENT_PROCESS => out.parent = (value as *const u64).read_unaligned(),
                     HANDLE_LIST => out.list = Some(core::slice::from_raw_parts(value as *const u64, size / 8)),
-                    // A program that asks for one of these goes on to
-                    // something that needs it.
-                    PARENT_PROCESS | JOB_LIST => return Err(ERROR_NOT_SUPPORTED),
+                    // A program that asks for this goes on to something
+                    // that needs it.
+                    JOB_LIST => return Err(ERROR_NOT_SUPPORTED),
                     // Mostly how much less than usual the child may do.
                     _ => crate::files::report(false, |l| {
                         use core::fmt::Write;
@@ -659,11 +665,13 @@ impl Attributes<'_> {
 
 /// A list of handles as the kernel takes it, four bytes each, without those
 /// it does not have.
-fn attributes_handles(given: &[u64]) -> Result<Run<u32>, u32> {
+///
+/// Those of another process, which is to be the parent, are as they are.
+fn attributes_handles(given: &[u64], ours: bool) -> Result<Run<u32>, u32> {
     let list = Run::<u32>::new(given.len()).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
     let mut n = 0;
     for &h in given {
-        if handles::stays(h as usize as Handle)? {
+        if ours && handles::stays(h as usize as Handle)? {
             continue;
         }
         unsafe { list.at.add(n).write(u32::try_from(h).map_err(|_| ERROR_INVALID_PARAMETER)?) };
@@ -698,14 +706,14 @@ struct Asked<'a> {
 }
 
 unsafe fn create(
-    asked: Asked, inherit: bool, flags: u32, startup: *const u8, info: *mut ProcessInformation,
+    asked: Asked, inherit: bool, marks: u64, flags: u32, startup: *const u8, info: *mut ProcessInformation,
 ) -> Result<(), u32> {
     if info.is_null() || startup.is_null() {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    // Neither is there yet, and a program that asks for one goes on to
+    // There is no debugging, and a program that asks for it goes on to
     // something that needs it.
-    if flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED) != 0 {
+    if flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
         return Err(ERROR_NOT_SUPPORTED);
     }
     // The application's name is taken as it is. Its line, where it has
@@ -755,7 +763,10 @@ unsafe fn create(
         if chosen { word(80 + 8 * i) } else { (block().add(STANDARD + 8 * i) as *const u64).read_volatile() }
     });
     let attributes = unsafe { Attributes::of(startup, flags) }?;
-    let mut giving = (inherit as u64) * GIVE_INHERIT | (chosen as u64) * GIVE_CHOSEN;
+    let mut giving = marks | (inherit as u64) * GIVE_INHERIT | (chosen as u64) * GIVE_CHOSEN;
+    if flags & CREATE_SUSPENDED != 0 {
+        giving |= GIVE_SUSPENDED;
+    }
     if flags & DETACHED_PROCESS != 0 {
         giving |= GIVE_NO_CONSOLE;
     } else if flags & (CREATE_NO_WINDOW | CREATE_NEW_CONSOLE) != 0 {
@@ -763,8 +774,8 @@ unsafe fn create(
     }
     // Before the kernel is asked, for the log to say it of a child that is
     // then made.
-    let list = attributes.list.map(|given| attributes_handles(given)).transpose()?;
-    if inherit && list.is_none() {
+    let list = attributes.list.map(|given| attributes_handles(given, attributes.parent == 0)).transpose()?;
+    if inherit && list.is_none() && attributes.parent == 0 {
         handles::say_what_stays();
     }
     let runtime = if word(72) == 0 { 0 } else { half(66) };
@@ -772,7 +783,7 @@ unsafe fn create(
     let wide = |s: &[u16]| [s.as_ptr() as u64, s.len() as u64];
     let [line, environment, directory, title, desktop] =
         [line, environment.all(), directory, asked.title, asked.desktop].map(wide);
-    let record: [u64; 25] = [
+    let mut record: [u64; 30] = [
         image.bytes().as_ptr() as u64, image.bytes().len() as u64,
         line[0], line[1], environment[0], environment[1], directory[0], directory[1],
         title[0], title[1], desktop[0], desktop[1], word(72), runtime,
@@ -780,22 +791,34 @@ unsafe fn create(
         standard[0], standard[1], standard[2],
         giving,
         list.as_ref().map_or(0, |l| l.at as u64), list.as_ref().map_or(0, |l| l.all().len() as u64),
+        attributes.parent,
+        0, 0, 0, 0,
     ];
-    let which = unsafe { call(SYS_CREATE, record.as_ptr() as u64, core::mem::size_of_val(&record) as u64, 0) };
-    if which >= FAILED {
-        return Err(which as u32);
+    let made = unsafe { call(SYS_CREATE, record.as_mut_ptr() as u64, core::mem::size_of_val(&record) as u64, 0) };
+    if made >= FAILED {
+        return Err(made as u32);
     }
+    let [.., process, thread, pid, tid] = unsafe { (&raw const record).read_volatile() };
     unsafe {
         // Two handles, closed separately, as Windows gives: a program
         // closes the thread's at once and keeps the process's to wait on.
         info.write_unaligned(ProcessInformation {
-            process: process_handle(which),
-            thread: thread_handle(which),
-            process_id: which as u32 + 1,
-            thread_id: which as u32 + 1,
+            process: process as usize as Handle,
+            thread: thread as usize as Handle,
+            process_id: pid as u32,
+            thread_id: tid as u32,
         });
     }
     Ok(())
+}
+
+/// Which of the two handles are marked for a child, by the
+/// SECURITY_ATTRIBUTES for each.
+unsafe fn marks(process: *const c_void, thread: *const c_void) -> u64 {
+    unsafe {
+        handles::inherits(process) as u64 * GIVE_MARKED_PROCESS
+            | handles::inherits(thread) as u64 * GIVE_MARKED_THREAD
+    }
 }
 
 /// The call's answer, and in the log what could not be started.
@@ -814,11 +837,11 @@ unsafe fn maybe<'a>(s: *const u16) -> Option<&'a [u16]> {
     if s.is_null() { None } else { Some(unsafe { text(s) }) }
 }
 
-/// The security records are not looked at: nothing here is refused to
-/// anyone yet, and handles to the child are not inherited.
+/// Of the security records, what they say about inheriting the two handles
+/// is done. Who may do what is not: nothing here is refused to anyone yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateProcessW(
-    application: *const u16, line: *const u16, _process: *mut c_void, _thread: *mut c_void, inherit: i32,
+    application: *const u16, line: *const u16, process: *mut c_void, thread: *mut c_void, inherit: i32,
     flags: u32, environment: *mut c_void, directory: *const u16, startup: *mut c_void,
     info: *mut ProcessInformation,
 ) -> i32 {
@@ -833,7 +856,7 @@ pub unsafe extern "win64" fn CreateProcessW(
                 application, line, environment, directory: maybe(directory),
                 title: of(24).unwrap_or(&[]), desktop: of(16).unwrap_or(&[]),
             };
-            create(asked, inherit != 0, flags, startup, info)
+            create(asked, inherit != 0, marks(process, thread), flags, startup, info)
         });
         answer(made, application.or(line).unwrap_or(&[]))
     }
@@ -859,7 +882,7 @@ unsafe fn given_environment(at: *const c_void, flags: u32) -> Result<Option<Run<
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateProcessA(
-    application: *const u8, line: *const u8, _process: *mut c_void, _thread: *mut c_void, inherit: i32,
+    application: *const u8, line: *const u8, process: *mut c_void, thread: *mut c_void, inherit: i32,
     flags: u32, environment: *mut c_void, directory: *const u8, startup: *mut c_void,
     info: *mut ProcessInformation,
 ) -> i32 {
@@ -880,7 +903,7 @@ pub unsafe extern "win64" fn CreateProcessA(
                     application: view(&application), line: view(&line), environment, directory: view(&directory),
                     title: view(&title).unwrap_or(&[]), desktop: view(&desktop).unwrap_or(&[]),
                 };
-                let made = create(asked, inherit != 0, flags, startup, info);
+                let made = create(asked, inherit != 0, marks(process, thread), flags, startup, info);
                 answer(made, view(&application).or(view(&line)).unwrap_or(&[]))
             }
             Err(code) => answer(Err(code), &[]),

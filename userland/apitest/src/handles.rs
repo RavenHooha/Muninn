@@ -501,12 +501,10 @@ fn close_source() {
               b"  with no target process it only closes the source");
 
         let e = CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null());
-        let other = OpenProcess(0x1F_FFFF, 0, 0x7777);
         set_last_error(0);
-        check(DuplicateHandle(me(), e, other, &mut x, 0, 0, DUPLICATE_CLOSE_SOURCE) == 0
-                  && last_error() == ERROR_NOT_SUPPORTED && SetEvent(e) == 0,
-              b"  into another process: ERROR_NOT_SUPPORTED, and the source closed regardless");
-        CloseHandle(other);
+        check(DuplicateHandle(me(), e, e, &mut x, 0, 0, DUPLICATE_CLOSE_SOURCE) == 0
+                  && last_error() == ERROR_INVALID_HANDLE && SetEvent(e) == 0,
+              b"  into what is no process: ERROR_INVALID_HANDLE, and the source closed regardless");
     }
 }
 
@@ -554,16 +552,13 @@ fn refusals() {
               b"  so is a directory search, which is not a kernel object");
         FindClose(find);
         let e = CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null());
-        let other = OpenProcess(0x1F_FFFF, 0, 0x7777);
         set_last_error(0);
-        check(DuplicateHandle(other, e, me(), &mut d, 0, 0, DUPLICATE_SAME_ACCESS) == 0
-                  && last_error() == ERROR_NOT_SUPPORTED && SetEvent(e) == 1,
-              b"  from another process: ERROR_NOT_SUPPORTED, and nothing closed");
+        check(OpenProcess(0x1F_FFFF, 0, 0x7777).is_null() && last_error() == 87,
+              b"  a process that is not there cannot be opened, to take a handle from");
         set_last_error(0);
         check(DuplicateHandle(GetCurrentThread(), e, me(), &mut d, 0, 0, DUPLICATE_SAME_ACCESS) == 0
                   && last_error() == ERROR_INVALID_HANDLE,
               b"  a thread where a process goes is ERROR_INVALID_HANDLE");
-        CloseHandle(other);
         CloseHandle(e);
     }
 }

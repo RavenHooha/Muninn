@@ -233,7 +233,7 @@ WANTED = [
     "RtlAnsiStringToUnicodeString", "RtlUnicodeStringToAnsiString", "RtlFreeUnicodeString",
     "RtlFreeAnsiString", "ApiSetQueryApiSetPresence", "ApiSetQueryApiSetPresenceEx",
     # Chromium's (wanted_by_chromium.rs, ntkeys.rs).
-    "QueryThreadCycleTime", "QueryProcessCycleTime", "GetCurrentThreadStackLimits", "GetThreadId",
+    "QueryThreadCycleTime", "QueryProcessCycleTime", "GetCurrentThreadStackLimits", "GetThreadId", "GetProcessIdOfThread",
     "GetThreadPriorityBoost", "SetThreadPriorityBoost", "SetThreadInformation", "GetThreadGroupAffinity",
     "GetActiveProcessorCount", "GetMaximumProcessorCount", "GetMaximumProcessorGroupCount", "GetCurrentProcessorNumber",
     "GetLogicalProcessorInformation", "SetPriorityClass", "GetPriorityClass", "SetProcessInformation",

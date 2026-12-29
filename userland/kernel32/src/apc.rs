@@ -21,14 +21,10 @@
 //! queued to it, and taken back from a thread that has finished when
 //! the table needs the room.
 //!
-//! Waking a sleeper: an alertable wait records the word it is about to
-//! sleep on (`napping_on`), and queuing wakes that word after the call
-//! is in the queue. The sleeper then loops, finds the queue non-empty,
-//! and runs it. Whichever order the two happen in, the call is seen: the
-//! wait looks at the queue after recording the word and before sleeping,
-//! and the kernel refuses a sleep on a word that has changed - and if
-//! the queuer read the record too early to see it, the sleeper had not
-//! yet looked at the queue.
+//! Waking a sleeper: every alertable wait sleeps on its thread's count of
+//! waiting calls besides what it waits for (`sync::Sleep`), and queuing a
+//! call changes that and wakes it. The kernel does not begin a sleep on a
+//! word that has changed, so whichever is first the call is seen.
 
 use super::*;
 use core::sync::atomic::AtomicU64;
@@ -54,11 +50,9 @@ struct Queue {
     lock: AtomicU32,
     head: AtomicU32,
     tail: AtomicU32,
-    /// How many calls are waiting; also the word an alertable `SleepEx`
-    /// sleeps on, so a queued call wakes it directly.
+    /// How many calls are waiting; also the word an alertable wait sleeps
+    /// on, so a queued call wakes it.
     waiting: AtomicU32,
-    /// The word the thread is asleep on in an alertable wait, 0 if none.
-    napping_on: AtomicU64,
     /// Places promised to I/O completion routines that have not been
     /// queued yet (`reserve`): `ReadFileEx` makes sure its routine will
     /// fit before it moves any bytes, because a read that has happened
@@ -82,7 +76,6 @@ static TABLE: [Queue; QUEUES] = [const {
         head: AtomicU32::new(0),
         tail: AtomicU32::new(0),
         waiting: AtomicU32::new(0),
-        napping_on: AtomicU64::new(0),
         reserved: AtomicU32::new(0),
         items: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; DEPTH],
     }
@@ -127,7 +120,6 @@ fn claim(id: u32) -> Option<&'static Queue> {
                 q.head.store(0, Ordering::Relaxed);
                 q.tail.store(0, Ordering::Relaxed);
                 q.waiting.store(0, Ordering::Release);
-                q.napping_on.store(0, Ordering::Relaxed);
                 q.reserved.store(0, Ordering::Relaxed);
                 unlock(q);
                 return Some(q);
@@ -185,21 +177,8 @@ pub fn deliver() -> bool {
     }
 }
 
-/// Records the word the calling thread is about to sleep on in an
-/// alertable wait (0 when it stops), so a queuer can wake it. Returns
-/// false if a call is already waiting, in which case the caller must not
-/// sleep.
-pub fn about_to_nap(at: u64) -> bool {
-    let Some(q) = claim(GetCurrentThreadId()) else { return true };
-    q.napping_on.store(at, Ordering::SeqCst);
-    if at != 0 && q.waiting.load(Ordering::SeqCst) != 0 {
-        q.napping_on.store(0, Ordering::SeqCst);
-        return false;
-    }
-    true
-}
-
-/// The calling thread's waiting-count word, for a `SleepEx` to sleep on.
+/// The calling thread's waiting-count word, which every alertable wait
+/// sleeps on besides what it waits for.
 pub fn my_word() -> Option<&'static AtomicU32> {
     claim(GetCurrentThreadId()).map(|q| &q.waiting)
 }
@@ -238,15 +217,7 @@ fn push(q: &Queue, function: u64, argument: u64) {
     q.tail.store(tail.wrapping_add(1), Ordering::Relaxed);
     q.waiting.fetch_add(1, Ordering::SeqCst);
     unlock(q);
-    // Wake it wherever it sleeps: its own word (an alertable `SleepEx`)
-    // and whatever object it is waiting on.
-    unsafe {
-        call(SYS_ADDRESS, 0, q.waiting.as_ptr() as u64, 0);
-        let at = q.napping_on.load(Ordering::SeqCst);
-        if at != 0 {
-            call(SYS_ADDRESS, 0, at, 0);
-        }
-    }
+    unsafe { call(SYS_ADDRESS, 0, q.waiting.as_ptr() as u64, 0) };
 }
 
 /// Promises the calling thread one place in its queue for an I/O
@@ -312,18 +283,13 @@ pub extern "win64" fn QueueUserAPC(function: usize, thread: Handle, data: usize)
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let id = if thread as isize == -2 {
-        GetCurrentThreadId()
-    } else {
-        match thread_of(thread) {
-            Some(which) => which as u32 + 1,
-            None => {
-                set_error(ERROR_INVALID_HANDLE);
-                return 0;
-            }
+    match crate::tasks::own_thread(thread) {
+        Ok(id) => queue(id, function, data) as u32,
+        Err(code) => {
+            set_error(code);
+            0
         }
-    };
-    queue(id, function, data) as u32
+    }
 }
 
 /// `QueueUserAPC2` (Windows 11): the same, with flags. Only the plain
@@ -349,31 +315,21 @@ pub extern "win64" fn SleepEx(ms: u32, alertable: i32) -> u32 {
         Sleep(ms);
         return 0;
     }
-    let per_ms = (clock_hz() / 1000).max(1);
-    let until = if ms == u32::MAX {
-        u64::MAX
-    } else {
-        unsafe { call(SYS_UPTIME, 0, 0, 0) }.saturating_add(ms as u64 * per_ms)
-    };
-    let Some(word) = my_word() else {
-        Sleep(ms);
-        return 0;
-    };
+    let until = crate::sync::moment(ms);
     loop {
         if deliver() {
             return WAIT_IO_COMPLETION;
         }
-        let now = unsafe { call(SYS_UPTIME, 0, 0, 0) };
-        if now >= until {
+        if crate::sync::is_past(until) {
             if ms == 0 {
                 // "Let somebody else go now", as for `Sleep(0)`.
                 unsafe { call(SYS_YIELD, 0, 0, 0) };
             }
             return 0;
         }
-        // Asleep while nothing is queued. The kernel's backstop brings
-        // it back within a millisecond regardless, which is how the
-        // deadline is noticed.
-        unsafe { call(SYS_ADDRESS, 4, word.as_ptr() as u64, 0) };
+        let mut sleep = crate::sync::Sleep::until(until);
+        if sleep.apcs() {
+            sleep.now();
+        }
     }
 }
