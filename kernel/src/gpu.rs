@@ -1452,6 +1452,9 @@ pub fn vram_boot() {
             VRAM_WITNESS.store(w, Ordering::Release);
         }
     }
+    // What was drawn straight to the glass since the firmware took BAR1 over
+    // went to addresses it does not map.
+    bar1_mend(&card, "before the pool is mapped");
     let mut built = bar1_build(&card);
     if built.is_err() {
         // What the card's BAR1 is, said once, and one more try after a
@@ -1463,6 +1466,15 @@ pub fn vram_boot() {
             BAR1_READY.store(true, Ordering::Release);
             crate::log_println!("  gpu: BAR1 maps the pool - {} MiB at offset = card address, checked through \
                 BAR1 in every 512 MiB - programs may have VRAM the processor writes", bytes >> 20);
+            match picture_build(&card) {
+                Ok(at) => {
+                    PICTURE_READY.store(true, Ordering::Release);
+                    crate::log_println!("  gpu: BAR1 maps the first picture at {:#x} - the console reaches the \
+                        glass again", at);
+                }
+                Err(why) => crate::log_println!("  gpu: BAR1 does not map the first picture ({})", why),
+            }
+            bar1_mend(&card, "after the pool is mapped");
         }
         Err(why) => crate::log_println!("  gpu: BAR1 does not map the pool ({}) - no VRAM the processor writes", why),
     }
@@ -1595,6 +1607,152 @@ fn bar1_rebind(card: &crate::nvidia::Card) -> bool {
     false
 }
 
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_ADDR_LO`, `_ADDR_HI`, `_INST_LO`,
+/// `_INFO` and `_STATUS` (tu102 dev_vm.h; the fields are gv100 dev_fb.h's,
+/// both MIT): the address in 31:12, the engine in INST_LO 8:0 (128 is BAR1),
+/// the kind of fault in INFO 4:0, and VALID, STATUS bit 31, which is cleared
+/// by writing it.
+const VF_FAULT_ADDR_LO: u64 = 0xB8_3080;
+const VF_FAULT_ADDR_HI: u64 = 0xB8_3084;
+const VF_FAULT_INST_LO: u64 = 0xB8_3088;
+const VF_FAULT_INFO: u64 = 0xB8_3090;
+const VF_FAULT_STATUS: u64 = 0xB8_3094;
+const FAULT_ENGINE_BAR1: u32 = 128;
+
+/// A BAR1 fault, if there was one: said, BAR1 bound again and the fault
+/// cleared, which is what NVIDIA's own driver does with one
+/// (`kgmmuServicePriFaults_GV100`). An access to a BAR1 address nothing
+/// maps is such a fault. True when there was one.
+pub fn bar1_mend(card: &crate::nvidia::Card, when: &str) -> bool {
+    let status = card.read(VF_FAULT_STATUS);
+    if status & 0xfff0_0000 == 0xbad0_0000 || status == u32::MAX || status >> 31 == 0 {
+        return false;
+    }
+    let at = (card.read(VF_FAULT_ADDR_HI) as u64) << 32 | (card.read(VF_FAULT_ADDR_LO) & !0xfff) as u64;
+    let (engine, info) = (card.read(VF_FAULT_INST_LO) & 0x1ff, card.read(VF_FAULT_INFO));
+    crate::log_println!("  gpu: A FAULT IS HELD ({}): status {:#010x}, address {:#x}, engine {}{}, type {}, info {:#010x}",
+        when, status, at, engine, if engine == FAULT_ENGINE_BAR1 { " (BAR1)" } else { "" }, info & 0x1f, info);
+    if engine != FAULT_ENGINE_BAR1 {
+        return false;
+    }
+    let bound = bar1_rebind(card);
+    card.write(VF_FAULT_STATUS, status);
+    crate::log_println!("  gpu: BAR1 bound again: {}, the fault's status now {:#010x}", bound,
+        card.read(VF_FAULT_STATUS));
+    true
+}
+
+/// Where BAR1 maps the picture the UEFI left at the bottom of the card's
+/// memory. BAR1 offset 0 was that until the firmware took BAR1 over; since
+/// then nothing is mapped there (2026-12-28: writing there jammed BAR1).
+/// Past the pool, below BAR1's 8 GiB.
+const PICTURE_AT: u64 = 7 << 30;
+static PICTURE_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the console's framebuffer is mapped (`picture_build` passed).
+pub fn picture_ready() -> bool {
+    PICTURE_READY.load(Ordering::Acquire) && bar1_ready()
+}
+
+/// The UEFI's picture mapped through BAR1 at `PICTURE_AT`, checked with a
+/// word beside the picture that is never shown, and the console moved there.
+/// Its BAR1 offset.
+fn picture_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
+    use crate::gsp::regs::pramin;
+    use crate::nvmmu::{self, Aperture, TWO_MEG};
+    let root = crate::commands::bar1_root().ok_or("no BAR1 root reported")?;
+    let (bar_phys, bar_virt, bar_len) = crate::nvidia::bar1().ok_or("BAR1 is not mapped")?;
+    let (lo, hi) = crate::commands::vram_bounds().ok_or("no pool")?;
+    let (fb, bytes) = crate::screen::where_it_is();
+    let fb_phys = {
+        use x86_64::structures::paging::Translate;
+        let m = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
+        m.translate_addr(x86_64::VirtAddr::new(fb)).map(|p| p.as_u64())
+    };
+    if fb_phys != Some(bar_phys) || bytes == 0 || bytes > lo {
+        return Err("the picture is not at the bottom of this card's memory");
+    }
+    let info = crate::screen::console_info().ok_or("no screen")?;
+    let (pitch, shown) = ((info.stride * info.bytes_per_pixel) as u64, (info.width * info.bytes_per_pixel) as u64);
+    if shown + 4 > pitch {
+        return Err("no word beside the picture to check with");
+    }
+    let pages = bytes.div_ceil(TWO_MEG);
+    if hi.div_ceil(1 << 29) << 29 > PICTURE_AT || PICTURE_AT + pages * TWO_MEG > bar_len || pages > 256 {
+        return Err("no room in BAR1 past the pool");
+    }
+    let rd64 = |at: u64| -> Option<u64> {
+        Some(pramin::read(card, at)? as u64 | (pramin::read(card, at + 4)? as u64) << 32)
+    };
+    let wr64 = |at: u64, v: u64| -> bool { pramin::write(card, at, &v.to_le_bytes()) && rd64(at) == Some(v) };
+    let follow = |e: u64| -> Option<u64> {
+        let t = ((e >> 8) & 0x1ff_ffff) << 12;
+        (e & 1 == 0 && (e >> 1) & 3 == 1 && !(lo..hi).contains(&t)).then_some(t)
+    };
+    let pd2 = rd64(root).and_then(follow).ok_or("PD3[0] is not a table in the card's memory")?;
+    let pd1 = rd64(pd2).and_then(follow).ok_or("PD2[0] is not a table in the card's memory")?;
+    let pd1e = pd1 + (PICTURE_AT >> 29) * 8;
+    if rd64(pd1e) != Some(0) {
+        return Err("BAR1 already maps something there");
+    }
+    let pd0 = crate::commands::vram_take(4096, 4096, "a BAR1 table").ok_or("no room for a BAR1 table")?;
+    crate::thread::hold(&BAR1_TABLES).push(pd0);
+    if !pramin::fill(card, pd0, 4096, 0) {
+        return Err("a new BAR1 table could not be zeroed");
+    }
+    for i in 0..pages {
+        let want = nvmmu::entry(i * TWO_MEG, Aperture::Video, true, false, false, nvmmu::KIND_GENERIC);
+        if !wr64(pd0 + i * 16, want) {
+            return Err("a BAR1 entry did not read back");
+        }
+    }
+    if !wr64(pd1e, nvmmu::directory(pd0, Aperture::Video)) {
+        return Err("a PD1 entry did not read back");
+    }
+    bar1_flush(card, root)?;
+    // The first row's end and the last row's, past what is shown.
+    for at in [pitch - 4, bytes - 4] {
+        let word = (bar_virt + PICTURE_AT + at) as *mut u32;
+        let (was, got) = unsafe {
+            let was = core::ptr::read_volatile(word);
+            core::ptr::write_volatile(word, 0xb1a5_00ff);
+            core::arch::x86_64::_mm_mfence();
+            let got = core::ptr::read_volatile(word);
+            core::ptr::write_volatile(word, 0);
+            core::arch::x86_64::_mm_mfence();
+            (was, got)
+        };
+        crate::log_println!("  gpu: BAR1 at the picture's {:#x}: {:#x} there, 0xb1a500ff written, {:#x} read back",
+            at, was, got);
+        if got != 0xb1a5_00ff {
+            return Err("a word did not travel to the picture");
+        }
+    }
+    // Mapped for as long as the kernel runs, and as long as the picture was.
+    unsafe { crate::screen::move_to(bar_virt + PICTURE_AT) };
+    crate::screen::console(|s| {
+        let h = s.height();
+        s.touch_all(h);
+    });
+    Ok(PICTURE_AT)
+}
+
+/// What BAR1 has remembered of its tables dropped, after they changed. BAR1
+/// translates through the hub's TLB, which the invalidate from a channel
+/// need not reach on this generation: BAR1 bound again through its own block
+/// register, then the hub TLB told through the MMU's invalidate registers -
+/// the order a GA106 bring-up elsewhere needed.
+fn bar1_flush(card: &crate::nvidia::Card, root: u64) -> Result<(), &'static str> {
+    invalidate_pdb(root, PDB_VID_MEM).map_err(|_| "the BAR1 directory could not be invalidated")?;
+    if !bar1_rebind(card) {
+        return Err("BAR1 could not be bound again");
+    }
+    if !hub_invalidate(card, root) {
+        return Err("the hub's TLB could not be invalidated for BAR1");
+    }
+    Ok(())
+}
+
 /// The PD0 tables `bar1_build` took from the pool: the kernel's for
 /// good, and the only pool memory a BAR1 directory entry may point at.
 static BAR1_TABLES: crate::lock::Mutex<Vec<u64>> = crate::lock::Mutex::new(Vec::new());
@@ -1679,17 +1837,7 @@ fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
             return Err("a PD1 entry did not read back");
         }
     }
-    invalidate_pdb(root, PDB_VID_MEM).map_err(|_| "the BAR1 directory could not be invalidated")?;
-    // BAR1 translates through the hub's TLB, which the invalidate from a
-    // channel need not reach on this generation: BAR1 bound again through
-    // its own block register, then the hub TLB told through the MMU's
-    // invalidate registers - the order a GA106 bring-up elsewhere needed.
-    if !bar1_rebind(card) {
-        return Err("BAR1 could not be bound again");
-    }
-    if !hub_invalidate(card, root) {
-        return Err("the hub's TLB could not be invalidated for BAR1");
-    }
+    bar1_flush(card, root)?;
     // A place in every 512 MiB the pool spans, each 64 KiB free: through
     // BAR1 a word written and read back (the translation, and the
     // processor's path), then the copy engine's zero-fill of its page -
@@ -2151,6 +2299,11 @@ pub fn open(owner: u64) -> Result<usize, Refusal> {
     // No program channel without the kernel's: it is what every change
     // to this channel's tables will be invalidated through.
     kernel_channel_up(&card)?;
+    // A program's shaders reach the card through BAR1: with it jammed the
+    // card runs whatever lay in that memory before.
+    if bar1_ready() {
+        bar1_mend(&card, "a program asks for a channel");
+    }
 
     let (Some(userd), Some(method), Some(page), Some(fence_page), Some(witness)) = (
         host(512, 512, Caching::Uncached),

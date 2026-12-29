@@ -640,6 +640,25 @@ the first picture before the channels are freed.
 
 **Second half, to come:** two surfaces and flips instead of the copy.
 
+**46d3cdb (2026-12-28): the switch went right, and every program after it
+lost its channel** - "Shader Program Header 11 Error" and 18, compression on
+or off, four of four. The clearing of the picture at 0 went through BAR1
+offset 0, and BAR1 has mapped nothing there since the firmware took it over:
+the boot log's survey of BAR1 shows one live PD0 entry, whose first page is
+not valid. The clearing did not land (the first word read back as a pixel of
+the wallpaper). An access to an address BAR1 does not map is an MMU fault of
+engine 128, after which NVIDIA's driver binds BAR1 again
+(`kgmmuServicePriFaults_GV100`); we did not look for one. Programs' shaders
+are written through BAR1, so with it jammed the card would run whatever lay
+in that memory: that fits all four, and is not yet seen for itself.
+
+Since: the picture is mapped through BAR1 at 7 GiB (`picture_build`), the
+console draws there, the clearing is read back before compression is allowed,
+and a held BAR1 fault is said and mended at boot, after the clearing and
+when a program opens a channel (`bar1_mend`). "A FAULT IS HELD (before the
+pool is mapped)" in the next boot log proves the cause: the console drew at
+offset 0 until then.
+
 ### Pure pieces, to be written with their steps
 
 Listed, not written yet:

@@ -4094,3 +4094,12 @@ in that region: the boot log prints both addresses, sixty lines of it
 apart. It cost a day of looking for a fault in the images, and the card's
 slow speed was blamed for lines that were this. A claim that memory is
 free is checked against everything that lives in it.
+
+## 2026-12-28: a check that said no, printed and passed
+
+Moving the desktop to its own memory ended by clearing the old picture. The
+code read a word back, printed it - a pixel of the wallpaper, not zero - and
+said the step went well. The clearing had gone through a window address that
+nothing maps, which the same boot log says a few thousand lines earlier, and
+the next four programs all lost the card. A value that is read back is
+compared, and the step fails on it.

@@ -693,6 +693,11 @@ fn desktop(card: &Card, o: &mut Ours) -> bool {
         crate::println!("  display: no memory for a screen of our own, or no way to it");
         return false;
     };
+    if !crate::gpu::picture_ready() {
+        // The way back draws there, and the clearing below goes there.
+        crate::println!("  display: the first picture is not mapped - the desktop stays on it");
+        return false;
+    }
     let began = crate::time::cycles();
     if !crate::commands::desktop_draws_to(true) {
         crate::println!("  display: the desktop did not draw into {:#x}", at);
@@ -719,9 +724,19 @@ fn desktop(card: &Card, o: &mut Ours) -> bool {
         ::core::ptr::write_bytes(first as *mut u8, 0, bytes as usize);
         ::core::arch::asm!("sfence", options(nostack, preserves_flags));
     }
-    crate::log_println!("  display: {} KiB at 0 cleared: {:?} {:?}", bytes >> 10, pramin::read(card, 0),
-        pramin::read(card, bytes - 4));
-    crate::compression::set_in_the_way(false);
+    // Read back the way it was written, a word in every 4 KiB: what did not
+    // land leaves the tags full of the picture.
+    let left = (0..bytes / 4096).filter(|i| unsafe {
+        ::core::ptr::read_volatile((first + i * 4096) as *const u32) != 0
+    }).count();
+    let jammed = crate::gpu::bar1_mend(card, "the old picture is cleared");
+    crate::log_println!("  display: {} KiB at 0 cleared: {} of {} words looked at are not zero; from the side {:?} {:?}",
+        bytes >> 10, left, bytes / 4096, pramin::read(card, 0), pramin::read(card, bytes - 4));
+    if left == 0 && !jammed {
+        crate::compression::set_in_the_way(false);
+    } else {
+        crate::println!("  display: the old picture did not clear - compression stays off");
+    }
     well(card, "the old picture is cleared")
 }
 
