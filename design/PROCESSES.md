@@ -6,8 +6,8 @@ over named pipes, and pass each other handles - shared memory, events,
 pipes, files, processes. A Unity game starts `UnityCrashHandler64.exe`
 beside itself. This is the plan for doing that as Windows does.
 
-Lines are of main at 3e2b4ad. **[probe]** is something to ask the real
-Windows before writing the code that depends on it.
+Lines are of main at 3e2b4ad. What Windows itself does was asked first and
+is at the end.
 
 ## What there is, and what is wrong with it
 
@@ -73,8 +73,8 @@ once:
 Completion ports and waitable timers are not shared: a duplicate into
 another process is refused, and says so in the log.
 
-**Rights.** A duplicate never has more than its source, but where the
-object itself grants it, as sections do now. Taking a handle out of a
+**Rights.** A duplicate has more than its source only where the object
+itself grants it, as sections do now. Taking a handle out of a
 process or putting one in needs PROCESS_DUP_HANDLE on it. Opening a
 process by its number goes through one function in the kernel,
 `may_open(opener, target, access)`. It says yes to everything at first,
@@ -142,21 +142,59 @@ Limits that will be met: 64 threads in a process, and 64 on a core.
 | PIPETEST | the write end is the read end plus one | pipetest:184 |
 | apitest | `OpenProcess(0x7777)` works | apitest handles.rs:425 |
 
-## To ask Windows first **[probe]**
+## What Windows said
 
-1. A handle not marked in the handle list; a list with bInheritHandles
-   FALSE.
-2. bInheritHandles FALSE and no standard handles given, the parent's own
-   output a pipe: what the child writes to.
-3. A standard handle given that is not marked: what `GetStdHandle` says
-   there, and how a write fails.
-4. `C:\a b\c.exe x` with no quotes; a directory that is not there; a line
-   too long.
-5. `OpenProcess` of an ended process, with a handle to it open and
-   without.
-6. Whether a dead process's pipe is broken by the time its handle signals.
-7. A duplicate asking for more than its source has, of an event with no
-   name.
-8. DUPLICATE_CLOSE_SOURCE on another process's protected handle.
-9. A process made suspended and terminated: its code.
-10. What `UnityCrashHandler64.exe` is started with, and calls.
+Asked of Windows 11 on 2026-12-29, with a child that wrote down what it
+was given.
+
+**Inheriting.**
+- A handle in the list that is not marked for inheriting, one listed
+  twice, one that is not a handle, or a list with bInheritHandles FALSE:
+  error 87, and no process.
+- With a list, only what is in it goes over, standard handles included.
+- An inherited handle has the same number and is itself marked.
+- A standard handle given but not inherited: the child's `GetStdHandle`
+  still says the number, and writing to it fails with error 6. With
+  bInheritHandles FALSE a child with a console gets the console instead,
+  whatever was given and marked.
+- With nothing given and bInheritHandles FALSE, a parent's own output that
+  is a pipe is not passed on by `CreateProcessW` to a child with a new
+  console of its own (CREATE_NO_WINDOW). One that shares the parent's
+  console was not asked about.
+
+**The line.**
+- 32,766 characters and the zero is the most; one more is error 206.
+- `C:\a b\c.exe x` with no quotes finds `C:\a b\c.exe`. `.exe` is added
+  where the name has no extension; a quoted file without one is found as it
+  is. A quote never closed is closed at the end. Forward slashes will do.
+- An empty line, or one that begins with a space: error 87. Not there: 2.
+  A directory: 5. A file that is no program: 193.
+- The application's name gets no `.exe` and is not looked for on the path.
+- The parent's current directory is searched for a bare name, unless its
+  environment has NoDefaultCurrentDirectoryInExePath.
+- The child's directory given is not searched. Not there, or a file: 267.
+- An ANSI environment is turned to Unicode. A given environment is all the
+  child has.
+
+**Duplicating.**
+- A duplicate may have more than its source, named or not, where the
+  object grants it. A new event of one's own grants everything.
+- Both ways work with a process made suspended that has not run at all.
+- Source 0, one that is not there, or a process handle that is none: 6. No
+  PROCESS_DUP_HANDLE on it, or the process has ended: 5.
+- -1 from another process is that process; -2 is error-free too.
+- No place for the answer: it succeeds, and the handle is made.
+- DUPLICATE_CLOSE_SOURCE with no target process closes the source, in
+  another process as well. A protected source is duplicated and stays.
+- The copy has neither flag, but inherit where that was asked for.
+
+**Ending.**
+- A process made suspended ends when told to, with the code given.
+- `OpenProcess` finds an ended process while someone has a handle to it;
+  after that 87. Number 0: 87. The low two bits of a number are ignored.
+  No access asked for: 5.
+- Ending one that has ended: 5. Its code stays what it was.
+- PROCESS_QUERY_LIMITED_INFORMATION gives the exit code but no waiting (5).
+- A dead process's pipes are broken by the time its handle signals, 8 of 8.
+
+Still to ask: what `UnityCrashHandler64.exe` is started with, and calls.
