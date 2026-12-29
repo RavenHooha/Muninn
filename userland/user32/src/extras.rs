@@ -1,18 +1,15 @@
 //! The rest of what a Windows program asks `user32` for.
 //!
 //! None of these is a subsystem on its own, which is why they are
-//! together: the clipboard, the caret, timers, menus, cursors, system
-//! metrics and the handful of window queries a program makes before it
-//! decides how to lay itself out.
+//! together: the clipboard, the caret, menus, cursors, system metrics and
+//! the handful of window queries a program makes before it decides how to
+//! lay itself out.
 //!
-//! Three of them are real rather than polite. The **clipboard** keeps
+//! Two of them are real rather than polite. The **clipboard** keeps
 //! what it is given and gives it back, so a program copying and
-//! pasting within itself works. **Timers** are real too: this message
-//! loop is polled, so a timer is a deadline that the next poll notices
-//! - which is the one shape of timer a polled loop can honestly offer.
-//! And **scroll information** is stored and returned, because a
-//! program that sets a range and reads it back expecting something
-//! else will lay itself out wrongly.
+//! pasting within itself works. And **scroll information** is stored and
+//! returned, because a program that sets a range and reads it back
+//! expecting something else will lay itself out wrongly.
 //!
 //! The rest answer with what is true here: there is no menu bar, so a
 //! menu remembers its items and shows nothing; there is one cursor and
@@ -20,9 +17,10 @@
 //! pointer"; and the window metrics are the screen's real numbers
 //! rather than invented ones.
 
-use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::{dialog, window_index, Handle};
+use crate::wm::{GetWindowLongPtrA, GWL_STYLE};
+use crate::{dialog, Handle};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -110,19 +108,6 @@ pub extern "win64" fn IsClipboardFormatAvailable(format: u32) -> i32 {
     ((format == 1 || format == 7) && CLIP_LEN.load(Ordering::Relaxed) != 0) as i32
 }
 
-/// A format nobody else will ask for, which is all a private
-/// clipboard format has to be.
-#[unsafe(no_mangle)]
-pub extern "win64" fn RegisterClipboardFormatA(_name: *const u8) -> u32 {
-    0xC000
-}
-
-/// Likewise for a private window message.
-#[unsafe(no_mangle)]
-pub extern "win64" fn RegisterWindowMessageA(_name: *const u8) -> u32 {
-    0xC100
-}
-
 // ---- the caret -------------------------------------------------------
 //
 // Where it is, kept so a program reading its own caret back gets what
@@ -195,108 +180,9 @@ pub extern "win64" fn MessageBeep(_kind: u32) -> i32 {
     1
 }
 
-// ---- timers ----------------------------------------------------------
-//
-// Real, because this loop polls: a timer is a deadline, and the next
-// poll notices it has passed. That is the honest shape for a system
-// with no interrupt behind the message queue, and it is what a
-// program asking for a fifty-millisecond tick actually gets.
-
-const MAX_TIMERS: usize = 8;
-#[derive(Clone, Copy)]
-struct Timer {
-    window: usize,
-    id: usize,
-    period: u32,
-    due: u32,
-    proc_: usize,
-}
-
-static mut TIMERS: [Timer; MAX_TIMERS] = [Timer {
-    window: 0,
-    id: 0,
-    period: 0,
-    due: 0,
-    proc_: 0,
-}; MAX_TIMERS];
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetTimer(
-    window: Handle, id: usize, period: u32, proc_: usize,
-) -> usize {
-    unsafe {
-        let now = GetTickCount();
-        // Stored as the window's index, or as "no window" - a timer
-        // with no window is allowed, and its messages carry a null.
-        let w = window_index(window).unwrap_or(usize::MAX);
-        // An id that already exists is reset rather than duplicated,
-        // which is what Windows does and what a program restarting
-        // its own timer relies on.
-        for i in 0..MAX_TIMERS {
-            let at = (&raw mut TIMERS as *mut Timer).add(i);
-            if (*at).period != 0 && (*at).id == id && (*at).window == w {
-                (*at).period = period.max(1);
-                (*at).due = now.wrapping_add(period.max(1));
-                (*at).proc_ = proc_;
-                return id;
-            }
-        }
-        for i in 0..MAX_TIMERS {
-            let at = (&raw mut TIMERS as *mut Timer).add(i);
-            if (*at).period == 0 {
-                *at = Timer {
-                    window: w,
-                    id,
-                    period: period.max(1),
-                    due: now.wrapping_add(period.max(1)),
-                    proc_,
-                };
-                return id;
-            }
-        }
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn KillTimer(window: Handle, id: usize) -> i32 {
-    unsafe {
-        let w = window_index(window).unwrap_or(usize::MAX);
-        for i in 0..MAX_TIMERS {
-            let at = (&raw mut TIMERS as *mut Timer).add(i);
-            if (*at).period != 0 && (*at).id == id && (*at).window == w {
-                (*at).period = 0;
-                return 1;
-            }
-        }
-        0
-    }
-}
-
 /// The clock the timers run on, for whoever calls a timer procedure.
 pub(crate) fn ticks() -> u32 {
     unsafe { GetTickCount() }
-}
-
-/// The timer that is due, if any - asked by the message loop.
-pub fn due_timer() -> Option<(usize, usize, usize)> {
-    unsafe {
-        let now = GetTickCount();
-        for i in 0..MAX_TIMERS {
-            let at = (&raw mut TIMERS as *mut Timer).add(i);
-            if (*at).period == 0 {
-                continue;
-            }
-            // Wrapping arithmetic, because a tick count comes back
-            // round after seven weeks and a timer should not stop
-            // then.
-            if now.wrapping_sub((*at).due) < 0x8000_0000 {
-                (*at).due = now.wrapping_add((*at).period);
-                return Some(((*at).window, (*at).id, (*at).proc_));
-            }
-        }
-        None
-    }
 }
 
 // ---- menus -----------------------------------------------------------
@@ -616,11 +502,10 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN.
         0 | 16 | 59 | 61 | 78 => crate::screen().w,
         1 | 17 | 60 | 62 | 79 => crate::screen().h,
-        // SM_CXMINTRACK, SM_CYMINTRACK: the smallest pane the desktop
-        // lets a window be dragged to, which WM_GETMINMAXINFO also
+        // SM_CXMINTRACK, SM_CYMINTRACK, which WM_GETMINMAXINFO also
         // starts from.
-        34 => crate::screen().min_w,
-        35 => crate::screen().min_h,
+        34 => crate::MIN_TRACK.0,
+        35 => crate::MIN_TRACK.1,
         2 | 3 => 16,  // scrollbar thickness
         4 => 24,    // SM_CYCAPTION
         5 | 6 => 1, // border width and height
@@ -693,35 +578,9 @@ pub extern "win64" fn AllowSetForegroundWindow(_process: u32) -> i32 {
     1
 }
 
-/// A thread's desktop. There are no desktop objects here - one screen,
-/// no window stations, nothing to switch between - so there is no handle
-/// to give, and the call fails rather than invent one.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetThreadDesktop(_thread: u32) -> Handle {
-    crate::fail(crate::ERROR_NOT_SUPPORTED);
-    core::ptr::null_mut()
-}
-
-/// About a desktop or window station. No handle to either exists here
-/// (see above), so whatever is passed is not one.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetUserObjectInformationA(
-    _object: Handle, _index: i32, _into: *mut u8, _size: u32, _needed: *mut u32,
-) -> i32 {
-    crate::fail(crate::ERROR_INVALID_HANDLE);
-    0
-}
-
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetActiveWindow(window: Handle) -> Handle {
     window
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn FindWindowA(
-    _class: *const u8, _title: *const u8,
-) -> Handle {
-    core::ptr::null_mut()
 }
 
 #[unsafe(no_mangle)]
@@ -745,7 +604,7 @@ pub extern "win64" fn IsZoomed(_window: Handle) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetWindowPlacement(window: Handle, placement: *mut u8) -> i32 {
     unsafe {
-        if window_index(window).is_none() {
+        if crate::wm::IsWindow(window) == 0 {
             crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         }
@@ -771,10 +630,10 @@ pub unsafe extern "win64" fn GetWindowPlacement(window: Handle, placement: *mut 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SetWindowPlacement(window: Handle, placement: *const u8) -> i32 {
     unsafe {
-        let Some(i) = window_index(window) else {
+        if crate::wm::IsWindow(window) == 0 {
             crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
             return 0;
-        };
+        }
         if placement.is_null() || (placement as *const u32).read_unaligned() != 44 {
             crate::fail(crate::ERROR_INVALID_PARAMETER);
             return 0;
@@ -782,25 +641,12 @@ pub unsafe extern "win64" fn SetWindowPlacement(window: Handle, placement: *cons
         let get = |n: usize| (placement.add(4 * n) as *const i32).read_unaligned();
         let (show, l, t, r, b) = (get(2), get(7), get(8), get(9), get(10));
         if r > l && b > t {
-            crate::set_window_pos(i, l, t, r - l, b - t,
+            crate::set_window_pos(window, l, t, r - l, b - t,
                                   crate::SWP_NOMOVE | crate::SWP_NOZORDER | crate::SWP_NOACTIVATE);
         }
         crate::ShowWindow(window, show);
         1
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetMessageTime() -> i32 {
-    unsafe { GetTickCount() as i32 }
-}
-
-/// Whether anything is waiting. Something always might be, and a
-/// program that believes "nothing" will sleep instead of polling -
-/// which on this system means it stops hearing.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetQueueStatus(_flags: u32) -> u32 {
-    0x0001_0001
 }
 
 #[unsafe(no_mangle)]
@@ -845,147 +691,6 @@ pub extern "win64" fn ToAsciiEx(
     }
 }
 
-// ---- window words ----------------------------------------------------
-//
-// What a program keeps in a window and asks for back, by index: its own
-// pointer (GWLP_USERDATA), the style it was made with, its id, and the
-// extra bytes a class asks for (a positive index is an offset into
-// them). Each index has its own place. There was one slot for all of
-// them once, and PuTTY - which keeps its state in GWLP_USERDATA and
-// reads and rewrites GWL_STYLE when its window is resized - had its
-// state pointer replaced by a style.
-
-const GWLP_WNDPROC: i32 = -4;
-const GWLP_HINSTANCE: i32 = -6;
-const GWLP_ID: i32 = -12;
-const GWL_STYLE: i32 = -16;
-const GWL_EXSTYLE: i32 = -20;
-const GWLP_USERDATA: i32 = -21;
-/// Extra bytes kept per window, as eight-byte words. Windows allows a
-/// class up to 40 bytes of them.
-const EXTRA_WORDS: usize = 5;
-const NAMED: usize = 5;
-const WORDS: usize = NAMED + EXTRA_WORDS;
-
-static WINDOW_WORDS: [[AtomicIsize; WORDS]; crate::MAX_WINDOWS] =
-    [const { [const { AtomicIsize::new(0) }; WORDS] }; crate::MAX_WINDOWS];
-
-/// Where an index lives, or None for one this system does not keep.
-/// GWLP_WNDPROC is not here: the procedure is the one dispatch calls.
-fn word_slot(index: i32) -> Option<usize> {
-    match index {
-        GWLP_USERDATA => Some(0),
-        GWL_STYLE => Some(1),
-        GWL_EXSTYLE => Some(2),
-        GWLP_ID => Some(3),
-        GWLP_HINSTANCE => Some(4),
-        // A positive index is a byte offset into the extra bytes. Every
-        // program seen keeps whole, aligned words there.
-        n if n >= 0 && (n as usize) % 8 == 0 && (n as usize) / 8 < EXTRA_WORDS =>
-            Some(NAMED + n as usize / 8),
-        _ => None,
-    }
-}
-
-/// A new window starts with what it was made with and nothing else:
-/// the place may have held a window that was destroyed.
-pub(crate) fn window_words_made(i: usize, style: u32, extended: u32, id: usize, instance: usize) {
-    if i >= crate::MAX_WINDOWS {
-        return;
-    }
-    for w in &WINDOW_WORDS[i] {
-        w.store(0, Ordering::Relaxed);
-    }
-    WINDOW_WORDS[i][1].store(style as i32 as isize, Ordering::Relaxed);
-    WINDOW_WORDS[i][2].store(extended as i32 as isize, Ordering::Relaxed);
-    WINDOW_WORDS[i][3].store(id as isize, Ordering::Relaxed);
-    WINDOW_WORDS[i][4].store(instance as isize, Ordering::Relaxed);
-}
-
-/// A window's style word, set by the window system itself: WS_VISIBLE
-/// follows the window onto and off the glass.
-pub(crate) fn set_style_word(i: usize, style: u32) {
-    if i < crate::MAX_WINDOWS {
-        WINDOW_WORDS[i][1].store(style as i32 as isize, Ordering::Relaxed);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetWindowLongPtrA(window: Handle, index: i32) -> isize {
-    let Some(i) = window_index(window) else { return 0 };
-    if i >= crate::MAX_WINDOWS {
-        return 0;
-    }
-    if index == GWLP_WNDPROC {
-        return unsafe { (&raw const crate::WINDOW_PROCS as *const usize).add(i).read() as isize };
-    }
-    match word_slot(index) {
-        Some(s) => WINDOW_WORDS[i][s].load(Ordering::Relaxed),
-        None => 0,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowLongPtrA(window: Handle, index: i32, value: isize) -> isize {
-    let Some(i) = window_index(window) else { return 0 };
-    if i >= crate::MAX_WINDOWS {
-        return 0;
-    }
-    if index == GWLP_WNDPROC {
-        // Subclassing: the new procedure is the one dispatch calls, and
-        // the old one is given back for the new one to pass things on to.
-        unsafe {
-            let at = (&raw mut crate::WINDOW_PROCS as *mut usize).add(i);
-            let old = at.read();
-            if value != 0 {
-                at.write(value as usize);
-            }
-            return old as isize;
-        }
-    }
-    match word_slot(index) {
-        Some(s) => WINDOW_WORDS[i][s].swap(value, Ordering::Relaxed),
-        None => 0,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetWindowLongA(window: Handle, index: i32) -> i32 {
-    GetWindowLongPtrA(window, index) as i32
-}
-
-/// The 32-bit form; styles are sign-extended into the place, as Windows
-/// keeps them.
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowLongA(window: Handle, index: i32, value: i32) -> i32 {
-    SetWindowLongPtrA(window, index, value as isize) as i32
-}
-
-/// The wide forms. A window's words are numbers and pointers, not text,
-/// so there is nothing for the character width to change: these are the
-/// narrow ones under the other name. DXVK reads and rewrites a window's
-/// `GWL_STYLE` and `GWL_EXSTYLE` through `GetWindowLongW` and
-/// `SetWindowLongW` when it takes the window fullscreen and back.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetWindowLongPtrW(window: Handle, index: i32) -> isize {
-    GetWindowLongPtrA(window, index)
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize {
-    SetWindowLongPtrA(window, index, value)
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetWindowLongW(window: Handle, index: i32) -> i32 {
-    GetWindowLongPtrA(window, index) as i32
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowLongW(window: Handle, index: i32, value: i32) -> i32 {
-    SetWindowLongPtrA(window, index, value as isize) as i32
-}
-
 /// A top-level window's menu is the handle it was made with - the place
 /// `CreateWindowEx` keeps as the id, since for a child that argument is
 /// the id and for a top-level window it is the menu. A child has no
@@ -994,20 +699,13 @@ pub extern "win64" fn SetWindowLongW(window: Handle, index: i32, value: i32) -> 
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetMenu(window: Handle) -> Handle {
     const WS_CHILD: isize = 0x4000_0000;
-    if window_index(window).is_none() {
+    if crate::wm::IsWindow(window) == 0 {
         return core::ptr::null_mut();
     }
     if GetWindowLongPtrA(window, GWL_STYLE) & WS_CHILD != 0 {
         return core::ptr::null_mut();
     }
-    GetWindowLongPtrA(window, GWLP_ID) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetClassLongPtrA(
-    _window: Handle, _index: i32, _value: isize,
-) -> isize {
-    0
+    GetWindowLongPtrA(window, -12) as Handle
 }
 
 // ---- rectangles ------------------------------------------------------
@@ -1221,68 +919,36 @@ pub unsafe extern "win64" fn DrawEdge(
 // back something else lays itself out wrongly. Nothing draws a
 // scrollbar; what is kept is the arithmetic.
 
-const MAX_SCROLL: usize = 8;
-#[derive(Clone, Copy)]
-struct Scroll {
-    min: i32,
-    max: i32,
-    page: u32,
-    pos: i32,
-}
-static mut SCROLLS: [Scroll; MAX_SCROLL] = [Scroll {
-    min: 0,
-    max: 0,
-    page: 0,
-    pos: 0,
-}; MAX_SCROLL];
-
+/// A window's two scroll bars, kept with the window: SB_HORZ 0, SB_VERT 1.
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetScrollInfo(
-    window: Handle, _bar: i32, info: *const u32, redraw: i32,
-) -> i32 {
-    unsafe {
-        let _ = redraw;
-        let Some(i) = window_index(window) else { return 0 };
-        if info.is_null() || i >= MAX_SCROLL {
-            return 0;
-        }
-        // SCROLLINFO: cbSize, fMask, nMin, nMax, nPage, nPos, nTrackPos
-        let mask = info.add(1).read_unaligned();
-        let at = (&raw mut SCROLLS as *mut Scroll).add(i);
-        if mask & 1 != 0 {
-            // SIF_RANGE
-            (*at).min = info.add(2).read_unaligned() as i32;
-            (*at).max = info.add(3).read_unaligned() as i32;
-        }
-        if mask & 2 != 0 {
-            // SIF_PAGE
-            (*at).page = info.add(4).read_unaligned();
-        }
-        if mask & 4 != 0 {
-            // SIF_POS
-            (*at).pos = info.add(5).read_unaligned() as i32;
-        }
-        (*at).pos
+pub unsafe extern "win64" fn SetScrollInfo(window: Handle, bar: i32, info: *const u32, _redraw: i32) -> i32 {
+    if info.is_null() || !(0..=1).contains(&bar) {
+        return 0;
     }
+    // SCROLLINFO: cbSize, fMask, nMin, nMax, nPage, nPos, nTrackPos
+    let v: [u32; 6] = core::array::from_fn(|i| unsafe { info.add(i).read_unaligned() });
+    crate::wm::with(|s| s.window(window).map(|w| {
+        let b = &mut w.scroll[bar as usize];
+        if v[1] & 1 != 0 {
+            b.min = v[2] as i32;
+            b.max = v[3] as i32;
+        }
+        if v[1] & 2 != 0 { b.page = v[4]; }
+        if v[1] & 4 != 0 { b.pos = v[5] as i32; }
+        b.pos
+    })).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetScrollInfo(
-    window: Handle, _bar: i32, info: *mut u32,
-) -> i32 {
-    unsafe {
-        let Some(i) = window_index(window) else { return 0 };
-        if info.is_null() || i >= MAX_SCROLL {
-            return 0;
-        }
-        let s = (&raw const SCROLLS as *const Scroll).add(i).read();
-        info.add(2).write_unaligned(s.min as u32);
-        info.add(3).write_unaligned(s.max as u32);
-        info.add(4).write_unaligned(s.page);
-        info.add(5).write_unaligned(s.pos as u32);
-        info.add(6).write_unaligned(s.pos as u32);
-        1
+pub unsafe extern "win64" fn GetScrollInfo(window: Handle, bar: i32, info: *mut u32) -> i32 {
+    if info.is_null() || !(0..=1).contains(&bar) {
+        return 0;
     }
+    let Some(b) = crate::wm::with(|s| s.window(window).map(|w| w.scroll[bar as usize])) else { return 0 };
+    for (i, v) in [b.min as u32, b.max as u32, b.page, b.pos as u32, b.pos as u32].into_iter().enumerate() {
+        unsafe { info.add(2 + i).write_unaligned(v) };
+    }
+    1
 }
 
 // ---- a message box ---------------------------------------------------

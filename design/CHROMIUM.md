@@ -1,7 +1,10 @@
 # Chromium on Muninn: what it asks for (2026-12-29)
 
-Status: a survey. Nothing of Chromium has run here yet. The import tables
-of a Chrome 159 for Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB)
+Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
+process, no sandbox, no card) loads, reads its command line, and runs
+eight threads before it asks for a function that is not here. What it took
+to get there is under "What running it has found". The survey below came
+first: the import tables of a Chrome 159 for Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB)
 were read with `tools/importgaps.py`; nothing in them was changed.
 
 **[seen]** is read from a file. **[inferred]** is what is known of
@@ -64,3 +67,21 @@ only when used: Bluetooth, printing, USB, smart cards. The 185 **[seen]**:
 4. Several processes.
 5. The window, the keyboard and mouse, the card.
 6. Video, and its sound.
+
+## What running it has found
+
+In the order it was met, by the headless shell in QEMU (2026-12-29):
+
+1. **The loader read 256 imports of one library and stopped**, without
+   saying so. Chromium asks kernel32 for 354. The first call past the end
+   jumped to the import's name.
+2. **It needs message-only windows, on several threads.** user32 had eight
+   windows, one queue and no thread of its own for a window. Its core is
+   new: wm.rs, queue.rs and station.rs, held to 161 answers Windows gave.
+3. **It splits its command line with shcore's `CommandLineToArgvW`**, by
+   way of `api-ms-win-downlevel-shell32-l1-1-0`. Without it the program
+   saw no arguments, so not `--no-sandbox`, and stopped at a check of its
+   own.
+4. **Its checks stop with `int3`**, which arrived as a general protection
+   fault and was reported as a privileged instruction. It is a breakpoint
+   now, and `int 0x29` ends a program with STATUS_STACK_BUFFER_OVERRUN.

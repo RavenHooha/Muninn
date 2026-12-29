@@ -309,12 +309,16 @@ unsafe fn windows_and_messages() {
               b"SendMessageTimeoutA to no window fails with ERROR_INVALID_WINDOW_HANDLE");
         check(GetMessageExtraInfo() == 0, b"GetMessageExtraInfo is 0: no input carried extra information");
 
-        // A new window is owed a paint; validating it settles that, and
-        // validating only part of it does not.
+        // A hidden window is owed no paint, as on Windows. Shown, it is;
+        // validating it settles that, and validating only part of it does
+        // not.
         let mut msg = empty_msg();
-        let first = PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE);
+        check(PeekMessageW(&mut msg, core::ptr::null_mut(), WM_PAINT, WM_PAINT, PM_REMOVE) == 0,
+              b"a window not yet shown is offered no WM_PAINT");
+        ShowWindow(window, 1);
+        let first = PeekMessageW(&mut msg, core::ptr::null_mut(), WM_PAINT, WM_PAINT, PM_REMOVE);
         check(first != 0 && msg.message == WM_PAINT && msg.window == window,
-              b"a new window is offered WM_PAINT");
+              b"a window just shown is offered WM_PAINT");
         check(ValidateRect(window, core::ptr::null()) != 0, b"ValidateRect(window, NULL) succeeds");
         check(PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) == 0,
               b"after ValidateRect nothing is waiting - the paint is no longer owed");
@@ -344,8 +348,7 @@ unsafe fn windows_and_messages() {
         check(refused(ValidateRect(BOGUS, core::ptr::null()) == 0, ERROR_INVALID_WINDOW_HANDLE),
               b"ValidateRect of no window fails with ERROR_INVALID_WINDOW_HANDLE");
 
-        // Showing a window activates it.
-        ShowWindow(window, 1);
+        // Showing a window activated it.
         check(GetActiveWindow() == window, b"GetActiveWindow is the window just shown");
         check(GetDpiForWindow(window) == 96, b"GetDpiForWindow is 96");
 
@@ -787,8 +790,7 @@ unsafe fn refusals() {
         check(AllowSetForegroundWindow(0xFFFF_FFFF) != 0,
               b"AllowSetForegroundWindow succeeds: every process may already");
         set_last_error(0);
-        check(refused(GetThreadDesktop(GetCurrentThreadId()).is_null(), ERROR_NOT_SUPPORTED),
-              b"GetThreadDesktop fails with ERROR_NOT_SUPPORTED: there are no desktop objects");
+        check(!GetThreadDesktop(GetCurrentThreadId()).is_null(), b"GetThreadDesktop gives this thread's desktop");
         let mut name = [0u8; 64];
         let mut needed = 0u32;
         set_last_error(0);

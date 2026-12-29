@@ -4103,3 +4103,12 @@ said the step went well. The clearing had gone through a window address that
 nothing maps, which the same boot log says a few thousand lines earlier, and
 the next four programs all lost the card. A value that is read back is
 compared, and the step fails on it.
+
+## 2026-12-29: the desktop's limit taken for the window's
+
+The desktop does not let a pane be dragged smaller than 320 by 200, and
+user32 gave that as the smallest a window may be. Nothing used it at
+creation, so it did no harm. The new window core applied it there, as
+Windows applies its own, and a program that asked for 256 by 160 was given
+320 by 200. The quick checks passed; only the full suite, which starts a
+program that measures its window, said so.

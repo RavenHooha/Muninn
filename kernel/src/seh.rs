@@ -59,11 +59,9 @@ pub fn code_for(vector: u8, error: u64) -> u32 {
         0 => DIVIDE_BY_ZERO,
         6 => ILLEGAL_INSTRUCTION,
         13 => {
-            // A general protection fault with no selector is usually a
-            // privileged instruction or a non-canonical address; with
-            // one it is a bad segment. Neither has a better code than
-            // this, and `PRIVILEGED_INSTRUCTION` is what Windows
-            // reports for the common case.
+            // An instruction only the kernel may use. The other causes
+            // are told apart where the fault is delivered
+            // (`interrupts::privileged_at`).
             let _ = error;
             PRIVILEGED_INSTRUCTION
         }
@@ -156,6 +154,9 @@ pub unsafe fn deliver(
             (record.add(24) as *mut u32).write_unaligned(2);
             (record.add(32) as *mut u64).write_unaligned(writing as u64);
             (record.add(40) as *mut u64).write_unaligned(addr);
+        } else if code == BREAKPOINT {
+            // One parameter, zero: a plain breakpoint.
+            (record.add(24) as *mut u32).write_unaligned(1);
         }
 
         // Called as a function, so the stack must look as it does just

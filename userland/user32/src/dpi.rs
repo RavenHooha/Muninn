@@ -16,7 +16,7 @@
 
 use core::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use crate::{dialog, extras, fail, Handle, ERROR_INVALID_PARAMETER};
+use crate::{extras, fail, Handle, ERROR_INVALID_PARAMETER};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -59,7 +59,7 @@ pub extern "win64" fn GetDpiForSystem() -> u32 {
 /// that is not a window, as documented.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetDpiForWindow(window: Handle) -> u32 {
-    if window == crate::DESKTOP || dialog::IsWindow(window) != 0 {
+    if window == crate::DESKTOP || crate::wm::IsWindow(window) != 0 {
         SYSTEM_DPI
     } else {
         fail(crate::ERROR_INVALID_WINDOW_HANDLE);

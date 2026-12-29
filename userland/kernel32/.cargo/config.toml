@@ -68,6 +68,7 @@ rustflags = [
     "-C", "link-arg=--undefined=IsDBCSLeadByteEx",
     "-C", "link-arg=--undefined=IsValidCodePage",
     "-C", "link-arg=--undefined=IsWow64Process",
+    "-C", "link-arg=--undefined=IsWow64Process2",
     "-C", "link-arg=--undefined=LeaveCriticalSection",
     "-C", "link-arg=--undefined=LocalFree",
     "-C", "link-arg=--undefined=LockFileEx",

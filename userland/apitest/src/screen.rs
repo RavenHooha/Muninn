@@ -235,7 +235,7 @@ unsafe fn metrics() {
               b"maximized, largest dragged and full-screen client sizes are the screen: no frame");
         let (min_w, min_h) = (GetSystemMetrics(34), GetSystemMetrics(35));
         check(min_w > 0 && min_h > 0 && min_w <= sw && min_h <= sh,
-              b"SM_CXMINTRACK and SM_CYMINTRACK: the desktop's smallest pane, within the screen");
+              b"SM_CXMINTRACK and SM_CYMINTRACK: a window's smallest size, within the screen");
         // Unity's own arithmetic, at 0x180ef22e4 in UnityPlayer.dll:
         // the size wanted, held within the virtual screen, at least 1.
         let want = (1280, 720);

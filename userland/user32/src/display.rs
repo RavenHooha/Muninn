@@ -212,7 +212,7 @@ pub unsafe extern "win64" fn GetMonitorInfoA(monitor: Handle, info: *mut u8) -> 
 /// is placed on the one screen, so there is no window off it.
 #[unsafe(no_mangle)]
 pub extern "win64" fn MonitorFromWindow(window: Handle, flags: u32) -> Handle {
-    let known = window == crate::DESKTOP || crate::dialog::IsWindow(window) != 0;
+    let known = window == crate::DESKTOP || crate::wm::IsWindow(window) != 0;
     if !known && flags == MONITOR_DEFAULTTONULL {
         return core::ptr::null_mut();
     }

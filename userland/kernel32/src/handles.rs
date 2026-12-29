@@ -79,6 +79,12 @@ pub fn process_handle(which: u64) -> Handle {
     new_thread_entry(IN_USE | PROCESS | (which & 0x00FF_FFFF))
 }
 
+/// Whether some open handle here is to that thread, and not to a process.
+/// A finished thread can still be opened while one is.
+pub fn thread_is_held(which: u64) -> bool {
+    THREAD_TABLE.iter().any(|e| e.load(Ordering::Acquire) == IN_USE | (which & 0x00FF_FFFF))
+}
+
 fn thread_entry(handle: Handle) -> Option<u64> {
     let h = handle as usize;
     if h & 0xFF00_0000 != THREAD_MARK {

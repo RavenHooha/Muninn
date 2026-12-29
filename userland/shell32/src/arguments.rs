@@ -186,10 +186,10 @@ pub unsafe extern "win64" fn CommandLineToArgvW(line: *const u16, count: *mut i3
         }
         // An empty line is the program's own path: parsed as a line of
         // its own, quoted so that spaces in the path keep it whole.
-        let mut own_path = [0u16; 264];
+        let mut own_path = core::mem::MaybeUninit::<[u16; 264]>::uninit();
         let mut line = line;
         if line.is_null() || line.read_unaligned() == 0 {
-            let own = own_path.as_mut_ptr();
+            let own = own_path.as_mut_ptr() as *mut u16;
             let n = GetModuleFileNameW(core::ptr::null_mut(), own.add(1), 260) as usize;
             own.write(QUOTE);
             own.add(n + 1).write(QUOTE);

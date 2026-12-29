@@ -13,6 +13,8 @@ use crate::{apic, gdt, serial_println};
 
 /// Vectors above 32 are ours; 0..31 belong to the CPU.
 pub const TIMER_VECTOR: u8 = 0x40;
+/// `__fastfail`: `int 0x29`, with why in `ecx`.
+const FAST_FAIL_VECTOR: u8 = 0x29;
 /// One core telling the others to drop cached translations.
 pub const SHOOTDOWN_VECTOR: u8 = 0x41;
 /// One core asking another to bring its ring 3 thread into the kernel -
@@ -139,7 +141,14 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     // before calling in - so whichever way a thread left ring 3, its
     // registers are at the top of its landing stack in one layout.
     unsafe {
-        idt.breakpoint.set_handler_addr(stub_addr(stub_breakpoint));
+        // These two a program may ask for by name, so their gates open to
+        // ring 3. At the usual gate `int3` was a general protection
+        // fault: a program's own breakpoint - DebugBreak, a failed check
+        // in Chromium - was reported as a privileged instruction.
+        idt.breakpoint.set_handler_addr(stub_addr(stub_breakpoint))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        idt[FAST_FAIL_VECTOR].set_handler_addr(stub_addr(stub_fast_fail))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
         idt[TIMER_VECTOR].set_handler_addr(stub_addr(stub_timer));
         idt[SHOOTDOWN_VECTOR].set_handler_addr(stub_addr(stub_shootdown));
         idt[NUDGE_VECTOR].set_handler_addr(stub_addr(stub_nudge));
@@ -390,7 +399,6 @@ trap_stub!(stub_timer -> timer_entry);
 trap_stub!(stub_nudge -> nudge_entry);
 trap_stub!(stub_shootdown -> shootdown);
 trap_stub!(stub_spurious -> spurious);
-trap_stub!(stub_breakpoint -> breakpoint);
 
 // One stub per device vector, written out by a macro rather than by
 // hand, so that raising the count is one line here and not sixteen.
@@ -413,6 +421,8 @@ fault_stub!(stub_general_protection -> on_general_protection, error);
 fault_stub!(stub_page_fault -> on_page_fault, error);
 fault_stub!(stub_double_fault -> on_double_fault, error);
 fault_stub!(stub_debug -> on_debug, no_error);
+fault_stub!(stub_breakpoint -> on_breakpoint, no_error);
+fault_stub!(stub_fast_fail -> on_fast_fail, no_error);
 fault_stub!(stub_x87 -> on_x87, no_error);
 fault_stub!(stub_alignment -> on_alignment, error);
 fault_stub!(stub_simd -> on_simd, no_error);
@@ -573,11 +583,33 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
 
 // ---- handlers -------------------------------------------------------
 
-extern "C" fn breakpoint(f: *mut Frame) {
-    if EXPECT_BREAKPOINT.swap(0, Ordering::SeqCst) != 0 {
-        return;
+extern "C" fn on_breakpoint(f: *mut Frame) -> ! {
+    if unsafe { (*f).cs } & 3 == 3 {
+        // The processor has gone past the instruction. Windows says where
+        // it is: the exception's address and the context's Rip are the
+        // `int3` itself, and a handler that goes on steps over it.
+        unsafe { (*f).rip -= 1 };
+        fault("breakpoint", 3, f, false)
     }
-    serial_println!("  int3 at {:#x}", unsafe { (*f).rip });
+    if EXPECT_BREAKPOINT.swap(0, Ordering::SeqCst) == 0 {
+        serial_println!("  int3 at {:#x}", unsafe { (*f).rip });
+    }
+    unsafe { resume(f) }
+}
+
+/// `__fastfail`: a program that has found itself damaged and wants none of
+/// its own code run again. No handler is offered it, as on Windows; it ends
+/// with STATUS_STACK_BUFFER_OVERRUN whatever the reason was.
+extern "C" fn on_fast_fail(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
+    if frame.cs & 3 == 3 {
+        open_the_output();
+        serial_println!("");
+        serial_println!("  fast fail {} at {:#x}: the program ended itself", frame.rcx as u32, frame.rip - 2);
+        unwound(frame);
+        unsafe { crate::user::kill_with("fast fail", 0xC000_0409) }
+    }
+    fault("fast fail", 6, f, false)
 }
 
 /// The invariant this keeps, and why it is worth a `swapgs`.
@@ -748,7 +780,15 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
         return;
     }
 
-    let faulting = x86_64::registers::control::Cr2::read_raw();
+    // An address no page could ever be at faults this way too, and the
+    // processor does not say which it was. Windows calls that an access
+    // violation reading -1; only an instruction ring 3 may not use is a
+    // privileged one.
+    let (faulting, code) = match vector {
+        14 => (Some(x86_64::registers::control::Cr2::read_raw()), code),
+        13 if !privileged_at(frame.rip) => (Some(u64::MAX), code.or(Some(crate::seh::ACCESS_VIOLATION))),
+        _ => (None, code),
+    };
     let writing = vector == 14 && frame.error & 2 != 0;
     // The program's vector registers are still the processor's: the
     // kernel never touches them, so the fault left them as they were.
@@ -761,7 +801,7 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
         crate::seh::deliver(
             dispatcher,
             code.unwrap_or_else(|| crate::seh::code_for(vector, frame.error)),
-            if vector == 14 { Some(faulting) } else { None },
+            faulting,
             writing,
             &regs,
         )
@@ -779,6 +819,33 @@ fn offer_code(vector: u8, code: Option<u32>, f: *mut Frame) {
         (*f).rcx = delivery.record;
         (*f).rdx = delivery.context;
         resume(f)
+    }
+}
+
+/// Whether the instruction there is one only the kernel may use.
+fn privileged_at(rip: u64) -> bool {
+    let mut bytes = [0u8; 15];
+    let mut n = 0;
+    while n < bytes.len() && crate::user::readable(rip + n as u64, 1) {
+        bytes[n] = unsafe { ((rip + n as u64) as *const u8).read_volatile() };
+        n += 1;
+    }
+    let mut b = bytes[..n].iter().copied().skip_while(|b| {
+        matches!(b, 0x26 | 0x2E | 0x36 | 0x3E | 0x40..=0x4F | 0x64..=0x67 | 0xF0 | 0xF2 | 0xF3)
+    });
+    match b.next() {
+        // INS, OUTS, IN, OUT, HLT, CLI, STI.
+        Some(0x6C..=0x6F | 0xE4..=0xE7 | 0xEC..=0xEF | 0xF4 | 0xFA | 0xFB) => true,
+        Some(0x0F) => match b.next() {
+            // CLTS, INVD, WBINVD, MOV to and from control and debug
+            // registers, WRMSR, RDMSR, SYSEXIT.
+            Some(0x06 | 0x08 | 0x09 | 0x20..=0x23 | 0x30 | 0x32 | 0x35) => true,
+            // SLDT and its group's LLDT and LTR; LGDT, LIDT, LMSW, INVLPG.
+            Some(0x00) => b.next().is_some_and(|m| matches!(m >> 3 & 7, 2 | 3)),
+            Some(0x01) => b.next().is_some_and(|m| m < 0xC0 && matches!(m >> 3 & 7, 2 | 3 | 6 | 7) || m == 0xF8),
+            _ => false,
+        },
+        _ => false,
     }
 }
 

@@ -22,15 +22,40 @@
 //! (`GetMonitorInfoW`): one user32 does not recognise is E_INVALIDARG, as
 //! are a DPI type past MDT_RAW_DPI and NULL out-pointers - the failures
 //! Microsoft documents.
+//!
+//! `CommandLineToArgvW` is here as well as in shell32, as on Windows:
+//! Chromium takes it from this library (as
+//! `api-ms-win-downlevel-shell32-l1-1-0`) so as not to load the shell. It
+//! found none, saw no arguments at all, and stopped at a check that
+//! `--no-sandbox` would have kept it from.
 
 #![no_std]
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
 
+/// shell32's own, source and all: one set of rules for both names.
+#[path = "../../shell32/src/arguments.rs"]
+mod arguments;
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetMonitorInfoW(monitor: *mut c_void, info: *mut u8) -> i32;
+    fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+
+
+}
+
+const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+
+/// The process's word on scaling, given once: 0 unaware, 1 the system's
+/// scale, 2 each monitor's. The same word user32 takes as a context.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetProcessDpiAwareness(awareness: i32) -> i32 {
+    if !(0..=2).contains(&awareness) {
+        return E_INVALIDARG;
+    }
+    if unsafe { SetProcessDpiAwarenessContext(-1 - awareness as isize) } != 0 { S_OK } else { E_ACCESSDENIED }
 }
 
 const S_OK: i32 = 0;

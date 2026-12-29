@@ -1304,7 +1304,10 @@ pub extern "win64" fn SetThreadAffinityMask(_thread: Handle, mask: usize) -> usi
 /// way `OpenProcess` makes one.
 #[unsafe(no_mangle)]
 pub extern "win64" fn OpenThread(_access: u32, _inherit: i32, id: u32) -> Handle {
-    if id == 0 {
+    // An id no thread has is refused, as is one whose thread has ended
+    // with nothing holding it. It gave a handle to any number.
+    let gone = |which: u64| unsafe { call(SYS_JOINED, which, 0, 0) } != 0 && !crate::handles::thread_is_held(which);
+    if id == 0 || gone(id as u64 - 1) {
         set_error(ERROR_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }

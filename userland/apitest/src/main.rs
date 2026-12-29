@@ -33,7 +33,9 @@ mod libs;
 mod net;
 mod nls;
 mod screen;
+mod traps;
 mod user32;
+mod windows;
 mod winsock_db;
 mod wwise;
 
@@ -46,7 +48,7 @@ unsafe extern "system" {
         handle: Handle, buffer: *const u8, to_write: u32,
         written: *mut u32, reserved: *mut c_void,
     ) -> i32;
-    fn ExitProcess(code: u32) -> !;
+    pub fn ExitProcess(code: u32) -> !;
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
 }
@@ -189,13 +191,16 @@ macro_rules! w {
 #[unsafe(no_mangle)]
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
+    traps::child();
     k32::run();
+    traps::run();
     chromium::run();
     pipes::run();
     wwise::run();
     handles::run();
     libs::run();
     user32::run();
+    windows::run();
     screen::run();
     nls::run();
     appmodel::run();

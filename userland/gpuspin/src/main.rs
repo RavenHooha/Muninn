@@ -95,6 +95,7 @@ unsafe extern "system" {
     fn DispatchMessageA(msg: *const Msg) -> isize;
     fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: i32);
+    fn muninn_glass(window: Handle) -> u64;
 }
 
 #[unsafe(no_mangle)]
@@ -132,9 +133,6 @@ const INFO: u64 = 6;
 const MAP_WINDOW: u64 = 7;
 const ACQUIRE: u64 = 8;
 const PRESENT: u64 = 9;
-
-/// user32's window handles are this mark or'd with the kernel's.
-const WINDOW_MARK: usize = 0x1300_0000;
 
 fn say(text: &[u8]) {
     let mut written = 0u32;
@@ -282,7 +280,8 @@ pub extern "win64" fn start() -> ! {
     }
     unsafe { ShowWindow(window, 5) };
     pump();
-    let handle = window as usize & !WINDOW_MARK;
+    // The kernel's own number for the window.
+    let handle = unsafe { muninn_glass(window) } as usize;
 
     // The window's swapchain, into the channel: image 0's address,
     // pitch, size, how many images and how far apart.

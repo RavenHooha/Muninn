@@ -54,15 +54,17 @@ struct Msg {
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn PeekMessageW(msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32) -> i32;
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+                       parent: Handle, menu: Handle, instance: Handle, param: *mut c_void) -> Handle;
+    fn DestroyWindow(window: Handle) -> i32;
 }
 
 const WSAEINVAL: u32 = 10022;
 const WSAENOBUFS: u32 = 10055;
 const WSANO_DATA: u32 = 11004;
 const WM_USER: u32 = 0x400;
-/// A window handle the replies are addressed to. Nothing dispatches
-/// them - the check reads them off the queue - so it need not exist.
-const WINDOW: usize = 0x4D55;
+/// `HWND_MESSAGE`, the parent of a window that is only for messages.
+const HWND_MESSAGE: isize = -3;
 
 unsafe fn c_eq(p: *const u8, s: &[u8]) -> bool {
     unsafe { !p.is_null() && core::slice::from_raw_parts(p, s.len()) == s && p.add(s.len()).read() == 0 }
@@ -70,14 +72,14 @@ unsafe fn c_eq(p: *const u8, s: &[u8]) -> bool {
 
 /// Pumps the queue until the reply for `task` comes, noting whether a
 /// reply for `never` came first. Returns its lParam.
-unsafe fn reply_for(task: usize, message: u32, never: usize, saw_never: &mut bool) -> Option<isize> {
+unsafe fn reply_for(window: Handle, task: usize, message: u32, never: usize, saw_never: &mut bool) -> Option<isize> {
     unsafe {
         let mut m: Msg = core::mem::zeroed();
         for _ in 0..500 {
             if PeekMessageW(&mut m, core::ptr::null_mut(), 0, 0, 1) == 0 {
                 continue;
             }
-            if m.message == message && m.window as usize == WINDOW {
+            if m.message == message && m.window == window {
                 if m.wparam == never {
                     *saw_never = true;
                 }
@@ -143,11 +145,15 @@ pub fn run() {
         let message = WM_USER + 7;
         let mut buffer = [0u64; 128];
         let base = buffer.as_mut_ptr() as *mut u8;
-        let window = WINDOW as Handle;
+        // The replies are messages, so they need a window to go to.
+        let window = CreateWindowExW(0, crate::w!("STATIC").as_ptr(), core::ptr::null(), 0, 0, 0, 0, 0,
+                                     HWND_MESSAGE as Handle, core::ptr::null_mut(), core::ptr::null_mut(),
+                                     core::ptr::null_mut());
+        check(!window.is_null(), b"a window for the answers, for messages only");
         let first = WSAAsyncGetHostByName(window, message, b"127.0.0.1\0".as_ptr(), base, 1024);
         check(first != 0, b"WSAAsyncGetHostByName(\"127.0.0.1\") gives a task handle");
         let mut ignored = false;
-        let reply = reply_for(first, message, 0, &mut ignored);
+        let reply = reply_for(window, first, message, 0, &mut ignored);
         // The HOSTENT (32 bytes), its alias list (8), its address list
         // (16), the address (4) and the name with its NUL (10): 70.
         check_val(reply == Some(70), b"  the message comes, lParam: 70 bytes needed, no error",
@@ -159,12 +165,12 @@ pub fn run() {
               b"  the HOSTENT in the buffer: the name, AF_INET, 127.0.0.1, no aliases");
 
         let short = WSAAsyncGetHostByName(window, message, b"10.0.2.15\0".as_ptr(), base, 16);
-        let reply = reply_for(short, message, 0, &mut ignored);
+        let reply = reply_for(window, short, message, 0, &mut ignored);
         check_val(reply == Some(70 | ((WSAENOBUFS as isize) << 16)),
                   b"  a 16-byte buffer: WSAENOBUFS, and the 70 it needed", reply.unwrap_or(-1) as u64);
 
         let unknown = WSAAsyncGetHostByName(window, message, b"\0".as_ptr(), base, 1024);
-        let reply = reply_for(unknown, message, 0, &mut ignored);
+        let reply = reply_for(window, unknown, message, 0, &mut ignored);
         check_val(reply == Some((11001isize) << 16), b"  no name: WSAHOST_NOT_FOUND in the message",
                   reply.unwrap_or(-1) as u64);
 
@@ -179,12 +185,13 @@ pub fn run() {
               b"  cancelling one whose message came: WSAEINVAL, as on Windows");
         let after = WSAAsyncGetProtoByName(window, message, b"udp\0".as_ptr(), base, 1024);
         let mut saw_cancelled = false;
-        let reply = reply_for(after, message, cancelled, &mut saw_cancelled);
+        let reply = reply_for(window, after, message, cancelled, &mut saw_cancelled);
         check(!saw_cancelled, b"  and the cancelled task's message never comes");
         // PROTOENT (24), alias list (16), "udp" and "UDP" with NULs: 48.
         let proto = &*(base as *const ProtoEnt);
         check(reply == Some(48) && c_eq(proto.name, b"udp") && proto.proto == 17 && c_eq(*proto.aliases, b"UDP"),
               b"WSAAsyncGetProtoByName(\"udp\"): a PROTOENT in the buffer, 48 bytes");
+        check(DestroyWindow(window) != 0, b"the answers' window is put away");
     }
 }
 

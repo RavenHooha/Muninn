@@ -16,10 +16,9 @@ use ash::vk;
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetClientRect(window: isize, rect: *mut [i32; 4]) -> i32;
+    /// The kernel's number for a window, given it now if it had none.
+    fn muninn_glass(window: isize) -> u64;
 }
-
-/// user32's window handles are this mark or'd with the kernel's.
-const WINDOW_MARK: isize = 0x1300_0000;
 
 pub struct Surface {
     pub hwnd: isize,
@@ -148,7 +147,7 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     if unsafe { device(d) }.is_none() {
         return vk::Result::ERROR_DEVICE_LOST;
     }
-    let window = (surface.hwnd & !WINDOW_MARK) as u64;
+    let window = unsafe { muninn_glass(surface.hwnd) };
     let mut shape = [0u32; 8];
     if unsafe { muninn_gpu(op::MAP_WINDOW, window, shape.as_mut_ptr() as u64) } == REFUSED {
         log!("vulkan: the window has no surface to present to - not on the desktop");

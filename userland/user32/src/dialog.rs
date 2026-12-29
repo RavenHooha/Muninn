@@ -35,9 +35,7 @@
 
 
 use crate::{
-    muninn_window, window_index, Handle, Msg, LOCATE,
-    MAKE, MAX_WINDOWS, PRESENT, REFUSED, RELEASE, SHOW, WINDOW_DIRTY,
-    WINDOW_MARK, WINDOW_PROCS,
+    muninn_window, Handle, Msg, LOCATE, PRESENT, REFUSED, RELEASE, SHOW, WINDOW_DIRTY,
 };
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -446,7 +444,7 @@ fn with_dialog<T>(i: usize, f: impl FnOnce(&mut Dialog) -> T) -> Option<T> {
 
 /// Which dialog a window handle belongs to.
 pub(crate) fn dialog_of_window(window: Handle) -> Option<usize> {
-    let i = window_index(window)?;
+    let i = crate::wm::glass(window)?;
     unsafe {
         for d in 0..MAX_DIALOGS {
             let at = (&raw const DIALOGS as *const Dialog).add(d).read();
@@ -515,8 +513,6 @@ unsafe fn build(template: *const u8, proc_: usize, modal: bool)
         }
 
         // The dialog's own window, sized from its units.
-        let probe = MAKE;
-        let _ = probe;
         let slot = free_dialog()?;
         // A dialog is measured against the font, so the font has to be
         // asked before the window exists - any device context will do,
@@ -525,14 +521,7 @@ unsafe fn build(template: *const u8, proc_: usize, modal: bool)
         let w = du_x(dcx, base_x).max(64);
         let h = du_y(dcy, base_y).max(48);
 
-        let handle = muninn_window(MAKE, 64, 64,
-                                   (w as u64 & 0xFFFF)
-                                   | ((h as u64 & 0xFFFF) << 16));
-        if handle == REFUSED || handle as usize >= MAX_WINDOWS {
-            return None;
-        }
-        let window = handle as usize;
-        (&raw mut WINDOW_PROCS as *mut usize).add(window).write(0);
+        let window = crate::wm::dialog_window(w, h)?;
         (&raw mut WINDOW_DIRTY as *mut bool).add(window).write(true);
 
         (&raw mut DIALOGS as *mut Dialog).add(slot).write(Dialog {
@@ -1005,7 +994,7 @@ fn notify(d: usize, code: u32, id: u16, control: usize) {
     unsafe {
         let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
             core::mem::transmute(dlg.proc_);
-        f((WINDOW_MARK | dlg.window) as Handle, WM_COMMAND,
+        f(crate::wm::handle_of(dlg.window), WM_COMMAND,
           ((code as usize) << 16) | id as usize,
           if control == usize::MAX { 0 } else { control_handle(control) as isize });
     }
@@ -1247,7 +1236,7 @@ fn notify_tree(d: usize, ci: usize, code: u32) {
         }
         let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
             core::mem::transmute(dlg.proc_);
-        f((WINDOW_MARK | dlg.window) as Handle, WM_NOTIFY, id as usize, b as isize);
+        f(crate::wm::handle_of(dlg.window), WM_NOTIFY, id as usize, b as isize);
     }
 }
 
@@ -1617,6 +1606,8 @@ pub fn pump(d: usize) -> bool {
             y: 0,
             private: 0,
         };
+        // Another thread may be waiting on this one.
+        crate::queue::answer_sent();
         if crate::mouse_message(&mut msg) && mouse_event(d, msg.message, msg.x, msg.y) {
             dirty = true;
         }
@@ -1708,7 +1699,7 @@ fn destroy(d: usize) {
             // Gone for good, so the kernel can give its surface to the
             // next window - a hide would keep it.
             muninn_window(RELEASE, window as u64, 0, 0);
-            (&raw mut WINDOW_PROCS as *mut usize).add(window).write(0);
+            crate::wm::dialog_window_gone(window);
             (&raw mut WINDOW_DIRTY as *mut bool).add(window).write(false);
         }
         (&raw mut DIALOGS as *mut Dialog).add(d).write(Dialog::EMPTY);
@@ -1743,7 +1734,7 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
             return -1;
         };
         let window = with_dialog(d, |x| x.window).unwrap_or(0);
-        let handle = (WINDOW_MARK | window) as Handle;
+        let handle = crate::wm::handle_of(window);
         crate::say(&[b"modal dialog ", b" opens in window "], &[d as i64, window as i64]);
         muninn_window(SHOW, window as u64, 1, 0);
         crate::set_active(window);
@@ -1829,7 +1820,7 @@ pub unsafe extern "win64" fn CreateDialogParamA(
             return core::ptr::null_mut();
         };
         let window = with_dialog(d, |x| x.window).unwrap_or(0);
-        let handle = (WINDOW_MARK | window) as Handle;
+        let handle = crate::wm::handle_of(window);
         muninn_window(SHOW, window as u64, 1, 0);
         crate::set_active(window);
         let first = next_focus(d, usize::MAX, true);
@@ -2090,7 +2081,7 @@ pub unsafe extern "win64" fn SendDlgItemMessageW(
 ) -> isize {
     const ERROR_CONTROL_ID_NOT_FOUND: u32 = 1421;
     unsafe {
-        if IsWindow(window) == 0 {
+        if crate::wm::IsWindow(window) == 0 {
             crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         }
@@ -2099,7 +2090,7 @@ pub unsafe extern "win64" fn SendDlgItemMessageW(
             crate::fail(ERROR_CONTROL_ID_NOT_FOUND);
             return 0;
         }
-        crate::SendMessageW(control, message, wparam, lparam)
+        crate::queue::SendMessageW(control, message, wparam, lparam)
     }
 }
 
@@ -2274,40 +2265,6 @@ pub extern "win64" fn SetFocus(control: Handle) -> Handle {
     was
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn EnableWindow(control: Handle, enable: i32) -> i32 {
-    match control_index(control) {
-        Some(i) => {
-            let was = with_control(i, |c| {
-                let w = c.enabled;
-                c.enabled = enable != 0;
-                w
-            })
-            .unwrap_or(false);
-            // Nonzero when it was disabled before, which is the
-            // question Windows answers - not whether it is now.
-            (!was) as i32
-        }
-        None => 0,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetParent(control: Handle) -> Handle {
-    match control_index(control)
-        .and_then(|i| with_control(i, |c| c.dialog))
-        .and_then(|d| with_dialog(d, |x| x.window))
-    {
-        Some(w) => (WINDOW_MARK | w) as Handle,
-        None => core::ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn IsWindow(h: Handle) -> i32 {
-    (control_index(h).is_some() || window_index(h).is_some()) as i32
-}
-
 /// A control's own rectangle, in the dialog's pixels. Windows gives
 /// screen coordinates here and this gives the dialog's, which is the
 /// same thing on a system where a dialog is the only thing a control
@@ -2331,6 +2288,21 @@ pub unsafe extern "win64" fn GetControlRect(
     }
 }
 
+/// Which dialog a control is in, by its window's handle.
+pub(crate) fn control_parent(h: Handle) -> Option<Handle> {
+    let d = with_control(control_index(h)?, |c| c.dialog)?;
+    with_dialog(d, |x| x.window).map(crate::wm::handle_of)
+}
+
+pub(crate) fn control_enabled(h: Handle) -> Option<bool> {
+    with_control(control_index(h)?, |c| c.enabled)
+}
+
+/// Turns a control on or off. Whether it was on.
+pub(crate) fn enable_control(h: Handle, on: bool) -> Option<bool> {
+    with_control(control_index(h)?, |c| core::mem::replace(&mut c.enabled, on))
+}
+
 /// Moving a control, which a program does when it rearranges a page.
 #[unsafe(no_mangle)]
 pub extern "win64" fn MoveWindow(
@@ -2339,13 +2311,9 @@ pub extern "win64" fn MoveWindow(
     let Some(i) = control_index(control) else {
         // Not a control: a window of its own, which takes the size.
         // Where it is on the screen is the desktop's to say.
-        let _ = (x, y);
-        return match crate::window_index(control) {
-            Some(wi) => (unsafe {
-                crate::set_window_pos(wi, x, y, w, h, crate::SWP_NOZORDER | crate::SWP_NOACTIVATE)
-            }) as i32,
-            None => 0,
-        };
+        return (unsafe {
+            crate::set_window_pos(control, x, y, w, h, crate::SWP_NOZORDER | crate::SWP_NOACTIVATE)
+        }) as i32;
     };
     let d = with_control(i, |c| {
         c.x = x;
@@ -2539,65 +2507,35 @@ pub fn message_box(text: &[u8]) -> i32 {
 // title, which this system does not show - but a program that sets one
 // and reads it back should get what it set.
 
-const MAX_TITLES: usize = MAX_WINDOWS;
-static mut TITLES: [[u8; TEXT_MAX]; MAX_TITLES] =
-    [[0; TEXT_MAX]; MAX_TITLES];
-
+/// A window's own text goes through its procedure, which may do what it
+/// likes with it; what `DefWindowProc` does is keep it (wm.rs).
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetWindowTextA(
-    h: Handle, text: *const u8,
-) -> i32 {
+pub unsafe extern "win64" fn SetWindowTextA(h: Handle, text: *const u8) -> i32 {
     unsafe {
         if let Some(i) = control_index(h) {
             return control_message(i, WM_SETTEXT, 0, text as isize) as i32;
         }
-        let Some(w) = window_index(h) else { return 0 };
-        if w >= MAX_TITLES || text.is_null() {
-            return 0;
+        if dialog_of_window(h).is_some() {
+            return crate::wm::set_text(h, crate::wm::widened(text)) as i32;
         }
-        let into = (&raw mut TITLES as *mut [u8; TEXT_MAX]).add(w);
-        let mut n = 0;
-        while n + 1 < TEXT_MAX {
-            let b = text.add(n).read_volatile();
-            if b == 0 {
-                break;
-            }
-            (*into)[n] = b;
-            n += 1;
-        }
-        (*into)[n] = 0;
-        1
+        (crate::queue::send(h, WM_SETTEXT, 0, text as isize, false) > 0) as i32
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetWindowTextA(
-    h: Handle, into: *mut u8, max: i32,
-) -> i32 {
+pub unsafe extern "win64" fn GetWindowTextA(h: Handle, into: *mut u8, max: i32) -> i32 {
     unsafe {
         if into.is_null() || max <= 0 {
             return 0;
         }
         if let Some(i) = control_index(h) {
-            return control_message(i, WM_GETTEXT, max as usize,
-                                   into as isize) as i32;
+            return control_message(i, WM_GETTEXT, max as usize, into as isize) as i32;
         }
-        let Some(w) = window_index(h) else { return 0 };
-        if w >= MAX_TITLES {
-            return 0;
+        if dialog_of_window(h).is_some() {
+            return crate::wm::put_narrow(&crate::wm::text_of(h).unwrap_or_default(), into, max);
         }
-        let from = (&raw const TITLES as *const [u8; TEXT_MAX]).add(w);
-        let mut n = 0;
-        while n + 1 < max as usize && n + 1 < TEXT_MAX {
-            let b = (*from)[n];
-            if b == 0 {
-                break;
-            }
-            into.add(n).write_volatile(b);
-            n += 1;
-        }
-        into.add(n).write_volatile(0);
-        n as i32
+        into.write(0);
+        crate::queue::send(h, WM_GETTEXT, max as usize, into as isize, false) as i32
     }
 }
 
@@ -2607,27 +2545,39 @@ pub unsafe extern "win64" fn GetWindowTextLengthA(h: Handle) -> i32 {
         if let Some(i) = control_index(h) {
             return control_message(i, WM_GETTEXTLENGTH, 0, 0) as i32;
         }
-        let Some(w) = window_index(h) else { return 0 };
-        if w >= MAX_TITLES {
-            return 0;
+        match dialog_of_window(h) {
+            Some(_) => crate::wm::narrowed(&crate::wm::text_of(h).unwrap_or_default()).len() as i32,
+            None => crate::queue::send(h, WM_GETTEXTLENGTH, 0, 0, false) as i32,
         }
-        let from = (&raw const TITLES as *const [u8; TEXT_MAX]).add(w);
-        let mut n = 0;
-        while n < TEXT_MAX && (*from)[n] != 0 {
-            n += 1;
-        }
-        n as i32
     }
 }
 
-/// The wide forms, over the same text. A character outside the first
-/// hundred and twenty-eight becomes a question mark on the way in and
-/// stays one on the way out, which is what this font can draw.
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetWindowTextW(
-    h: Handle, text: *const u16,
-) -> i32 {
+pub unsafe extern "win64" fn GetWindowTextLengthW(h: Handle) -> i32 {
     unsafe {
+        if control_index(h).is_some() {
+            return GetWindowTextLengthA(h);
+        }
+        match dialog_of_window(h) {
+            Some(_) => crate::wm::text_of(h).map_or(0, |t| t.len() as i32),
+            None => crate::queue::send(h, WM_GETTEXTLENGTH, 0, 0, true) as i32,
+        }
+    }
+}
+
+/// The wide forms. A control keeps its text narrow: a character outside
+/// the first hundred and twenty-eight becomes a question mark on the way
+/// in and stays one on the way out, which is what this font can draw. A
+/// window's own text is kept as it was given.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetWindowTextW(h: Handle, text: *const u16) -> i32 {
+    unsafe {
+        if control_index(h).is_none() {
+            if dialog_of_window(h).is_some() {
+                return crate::wm::set_text(h, crate::wm::wide_at(text)) as i32;
+            }
+            return (crate::queue::send(h, WM_SETTEXT, 0, text as isize, true) > 0) as i32;
+        }
         if text.is_null() {
             return 0;
         }
@@ -2647,27 +2597,26 @@ pub unsafe extern "win64" fn SetWindowTextW(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetWindowTextW(
-    h: Handle, into: *mut u16, max: i32,
-) -> i32 {
+pub unsafe extern "win64" fn GetWindowTextW(h: Handle, into: *mut u16, max: i32) -> i32 {
     unsafe {
         if into.is_null() || max <= 0 {
             return 0;
         }
+        if control_index(h).is_none() {
+            if dialog_of_window(h).is_some() {
+                return crate::wm::put_wide(&crate::wm::text_of(h).unwrap_or_default(), into, max);
+            }
+            into.write_unaligned(0);
+            return crate::queue::send(h, WM_GETTEXT, max as usize, into as isize, true) as i32;
+        }
         let mut narrow = [0u8; TEXT_MAX];
-        let n = GetWindowTextA(h, narrow.as_mut_ptr(),
-                               (max as usize).min(TEXT_MAX) as i32);
+        let n = GetWindowTextA(h, narrow.as_mut_ptr(), (max as usize).min(TEXT_MAX) as i32);
         for k in 0..n as usize {
             into.add(k).write_volatile(narrow[k] as u16);
         }
         into.add(n.max(0) as usize).write_volatile(0);
         n
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetWindowTextLengthW(h: Handle) -> i32 {
-    unsafe { GetWindowTextLengthA(h) }
 }
 
 #[unsafe(no_mangle)]
@@ -2693,18 +2642,14 @@ pub extern "win64" fn SetWindowPos(
         // A window of its own: Windows' order of messages, the size,
         // and showing or hiding (lib.rs). A dialog's window is sized as
         // before; a handle that is no window is refused.
-        if let Some(wi) = crate::window_index(h) {
-            if dialog_of_window(h).is_some() {
-                // A dialog's window takes the size, as it always has.
-                if flags & SWP_NOSIZE == 0 {
-                    unsafe { crate::resize_window(wi, w, h_) };
-                }
-                return 1;
+        if dialog_of_window(h).is_some() {
+            // A dialog's window takes the size, as it always has.
+            if flags & SWP_NOSIZE == 0 {
+                unsafe { crate::resize_window(h, w, h_) };
             }
-            return unsafe { crate::set_window_pos(wi, x, y, w, h_, flags) } as i32;
+            return 1;
         }
-        crate::fail(crate::ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
+        return unsafe { crate::set_window_pos(h, x, y, w, h_, flags) } as i32;
     };
     let d = with_control(i, |c| {
         if flags & SWP_NOMOVE == 0 {

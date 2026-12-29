@@ -2562,6 +2562,28 @@ pub extern "win64" fn IsWow64Process(_handle: Handle, into: *mut i32) -> i32 {
     1
 }
 
+/// Which machine a process was built for, when that is not this one - 0
+/// here always, "not under WOW64" - and which this one is.
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsWow64Process2(process: Handle, theirs: *mut u16, ours: *mut u16) -> i32 {
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    if process as isize != -1 && handles::process_of(process).is_none() {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if theirs.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe {
+        theirs.write_unaligned(0);
+        if !ours.is_null() {
+            ours.write_unaligned(IMAGE_FILE_MACHINE_AMD64);
+        }
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetProcessId(handle: Handle) -> u32 {
     // The pseudo-handle for this process is -1; any other process handle

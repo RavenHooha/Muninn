@@ -48,9 +48,10 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::keyboard::{key_for_char, SCAN_LCONTROL, SCAN_LSHIFT, VK_CONTROL, VK_SHIFT};
 use crate::{
-    fail, post, Handle, Msg, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
+    fail,  Handle, Msg, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOT_SUPPORTED,
 };
+use crate::queue::post_input as post;
 
 const WM_INPUT: u32 = 0x00FF;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -157,7 +158,7 @@ pub unsafe extern "win64" fn RegisterRawInputDevices(
                 fail(ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            if !d.target.is_null() && crate::dialog::IsWindow(d.target) == 0 {
+            if !d.target.is_null() && crate::wm::IsWindow(d.target) == 0 {
                 fail(ERROR_INVALID_WINDOW_HANDLE);
                 return 0;
             }
@@ -320,9 +321,6 @@ fn key_record(scan: u16, vk: u8, up: bool) -> [u8; 24] {
 pub(crate) fn keyboard_char(code: u32, legacy: Msg) -> bool {
     let Some(r) = registered(USAGE_KEYBOARD) else { return false };
     let Some((scan, vk, shift, ctrl)) = key_for_char(code) else { return false };
-    if crate::queue_room() < 7 {
-        return false;
-    }
     let window = if r.target.is_null() { legacy.window } else { r.target };
     if ctrl {
         report(RIM_TYPEKEYBOARD, key_record(SCAN_LCONTROL, VK_CONTROL, false), window);
@@ -360,7 +358,7 @@ pub(crate) const HOVER_DEFAULT_MS: u32 = 400;
 
 fn over(pointer: u64, window: usize) -> bool {
     pointer & POINTER_HERE != 0
-        && crate::window_index(window as Handle)
+        && crate::wm::glass(window as Handle)
             .is_some_and(|i| ((pointer >> 48) & 0xFF) as usize == i + 1)
 }
 
@@ -492,7 +490,7 @@ pub unsafe extern "win64" fn GetRawInputBuffer(
         }
         let is_input = |m: &Msg| m.message == WM_INPUT && record_of(m.lparam).is_some();
         if into.is_null() {
-            let first = crate::peek_queued_where(is_input)
+            let first = crate::queue::peek_input_where(is_input)
                 .and_then(|m| record_of(m.lparam))
                 .map_or(0, |r| HEADER_SIZE + body_size(r.kind));
             size.write_unaligned(first);
@@ -501,7 +499,7 @@ pub unsafe extern "win64" fn GetRawInputBuffer(
         let room = size.read_unaligned() as usize;
         let mut used = 0usize;
         let mut count = 0u32;
-        while let Some(m) = crate::peek_queued_where(is_input) {
+        while let Some(m) = crate::queue::peek_input_where(is_input) {
             let Some(r) = record_of(m.lparam) else { break };
             let need = (HEADER_SIZE + body_size(r.kind)) as usize;
             if used + need > room {
@@ -512,7 +510,7 @@ pub unsafe extern "win64" fn GetRawInputBuffer(
                 }
                 break;
             }
-            crate::take_queued_where(is_input);
+            crate::queue::take_input_where(is_input);
             write_record(&r, into.add(used), false);
             used = (used + need + 7) & !7;
             count += 1;
@@ -697,7 +695,7 @@ pub unsafe extern "win64" fn TrackMouseEvent(track: *mut TrackMouse) -> i32 {
             return 1;
         }
         let window = (*track).window;
-        if crate::window_index(window).is_none() {
+        if crate::wm::IsWindow(window) == 0 {
             fail(ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         }

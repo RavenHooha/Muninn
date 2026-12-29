@@ -69,7 +69,7 @@ WANTED = [
     "GetFileAttributesA", "GetFileSizeEx", "GetFileType", "GetNumberOfConsoleInputEvents",
     "GetOEMCP", "GetProcessAffinityMask", "GetProcessId", "GlobalFree",
     "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "IsDBCSLeadByteEx", "IsValidCodePage",
-    "IsWow64Process", "LeaveCriticalSection", "LocalFree", "LockFileEx",
+    "IsWow64Process", "IsWow64Process2", "LeaveCriticalSection", "LocalFree", "LockFileEx",
     "MapViewOfFile", "OpenProcess", "PeekNamedPipe", "ReadProcessMemory",
     "RemoveDirectoryA", "SetConsoleCP", "SetConsoleCtrlHandler", "SetConsoleMode",
     "SetConsoleOutputCP", "TryEnterCriticalSection", "UnmapViewOfFile", "_execute_onexit_table",
