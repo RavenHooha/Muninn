@@ -2,7 +2,8 @@
 //! (`userland/kernel32/src/heap.rs`), the card's address allocator
 //! (`kernel/src/gpuvm.rs`, which places a program's card memory), the
 //! card's page-table builder (`kernel/src/nvmmu.rs`) and the decision
-//! whether its memory may be compressed (`kernel/src/compression.rs`),
+//! whether its memory may be compressed (`kernel/src/compression.rs`), the
+//! display engine's words (`kernel/src/display.rs`),
 //! tested on this computer.
 //!
 //! Both files are built as they are, the way `fatcheck` builds the FAT
@@ -29,6 +30,10 @@ pub mod gpuvm;
 #[path = "../../../kernel/src/nvmmu.rs"]
 #[allow(dead_code)]
 pub mod nvmmu;
+
+#[path = "../../../kernel/src/display.rs"]
+#[allow(dead_code)]
+pub mod display;
 
 #[path = "../../../kernel/src/compression.rs"]
 #[allow(dead_code)]

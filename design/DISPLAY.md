@@ -505,6 +505,10 @@ Then 0x0073 is made, and on it, `u32 0` (the subdevice) first in each:
 
 Then 0x0073 is freed, and the witness is printed before and after.
 
+All ten numbers and layouts were read again in the 535.113.01 headers before
+any was sent. It matters: in 620 the number 0x730120 is another call,
+SYSTEM_EXECUTE_ACPI_METHOD.
+
 Go on when: 0x0073 is made, the IP version is 4.x, and the witness did not
 change. GET_ACTIVE may answer 0: NVKMS says it is only right once the core
 channel is there (`nvkms-rm.c:3374`), so step 4 asks again. Refusals are

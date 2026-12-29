@@ -40,6 +40,8 @@ pub mod check;
 pub mod commands;
 pub mod compression;
 pub mod context;
+pub mod display;
+mod scanout;
 pub mod cooling;
 
 /// The latency sweep's endpoints, so other output can be stated against
