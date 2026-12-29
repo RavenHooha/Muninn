@@ -1351,6 +1351,34 @@ pub fn reap() {
 /// free pool filled. Only when that fill is done is freed VRAM
 /// scrubbed - and only then are programs offered VRAM at all.
 pub fn vram_boot() {
+    vram_boot_steps();
+    // Said however it went: the desktop's first frame waits for it.
+    VRAM_SETTLED.store(true, Ordering::Release);
+}
+
+static VRAM_SETTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Sleeps until the pool's scrub is over, or for `patience_ms`; the
+/// milliseconds it took, and whether it was over.
+///
+/// The scrub blacks out the picture at the bottom of the card's memory,
+/// where the compression tags of everything it zeroes are kept
+/// (design/COMPRESSION.md). Drawn before it, the desktop's first frames
+/// were gone for most of a second (2026-12-28).
+pub fn wait_for_vram(patience_ms: u64) -> (u64, bool) {
+    let began = crate::time::cycles();
+    while !VRAM_SETTLED.load(Ordering::Acquire) {
+        if crate::time::ms_since(began) >= patience_ms {
+            return (crate::time::ms_since(began), false);
+        }
+        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(2)));
+        crate::thread::sleep();
+        crate::thread::disarm();
+    }
+    (crate::time::ms_since(began), true)
+}
+
+fn vram_boot_steps() {
     use crate::check::record;
     use crate::gsp::regs::pramin;
     let Some(card) = crate::commands::desktop_card() else { return };

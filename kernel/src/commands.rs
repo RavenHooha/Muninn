@@ -12581,6 +12581,9 @@ extern "C" fn desktop_thread() -> ! {
     let rig = DESKTOP_RIG.lock().take();
     if let Some(mut rig) = rig {
         crate::screen::windowed(true);
+        let (ms, over) = crate::gpu::wait_for_vram(3000);
+        crate::log_println!("  desktop: its first frame waited {} ms for the card's memory to be scrubbed{}", ms,
+            if over { "" } else { ", which is NOT OVER" });
         the_resident_desktop(&mut rig);
     }
     DESKTOP_STOPPED.store(true, Ordering::Release);

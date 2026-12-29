@@ -251,3 +251,18 @@ sky and all. HDRPTest, five seconds at a time after the first five:
 
 One run of each, the compressed one second. A little faster, and half as many
 frames late.
+
+## The scrub writes tags too (adaa77c, 2026-12-28)
+
+Sean saw a black window over the whole screen for most of a second as the
+desktop came up. Twenty small pictures of the glass over its first seconds
+showed it: with no frame drawn in between, the picture at 0 went black from
+near its top down to about 0x1540000 while the kernel's channel zeroed the
+pool, 0x2f80000 to 0x1675f8000. The fill names no address down there. It
+does have a tag for everything it zeroes, and the tags are kept there: what
+was wiped begins and ends about where a 256th of the pool's range would.
+
+The desktop now draws its first frame after the scrub. On the first picture
+the scrub of memory a program gives back must do the same on a small scale,
+a few kilobytes of the picture for each MiB, until the next frame drawn
+whole; on a screen of our own (`gpu display on`) nothing is in its way.
