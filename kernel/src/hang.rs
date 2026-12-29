@@ -188,6 +188,7 @@ fn wait(p: &Process, w: Wait) -> alloc::string::String {
         Wait::PipeNews(0) => alloc::string::String::from("a named pipe to be free"),
         Wait::PipeNews(_) => alloc::string::String::from("its overlapped pipe calls to have something to do"),
         Wait::Disk(q) => format!("the disk, queue {}", q),
+        Wait::Sound => alloc::string::String::from("the sound chip to finish a period"),
     }
 }
 

@@ -80,6 +80,7 @@ fn wait_kind(w: Wait) -> u8 {
         Wait::Address(_) => 4,
         Wait::Until(_) => 5,
         Wait::Net(_) => 6,
+        Wait::Sound => 7,
     }
 }
 
@@ -91,6 +92,7 @@ fn wait_name(k: u8) -> &'static str {
         3 => "the graphics card",
         4 => "a word to change (a lock, an event, a condition)",
         6 => "the network",
+        7 => "the sound chip",
         _ => "the clock",
     }
 }

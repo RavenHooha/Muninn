@@ -403,6 +403,21 @@ pub fn suspend_call(thread: Handle, more: bool) -> u32 {
     }
 }
 
+/// `Get`- and `SetThreadPriority`'s shared half: what the kernel has for
+/// the thread, or None with the error set.
+pub fn priority_call(thread: Handle, what: u64, value: u64) -> Option<i32> {
+    const SYS_PRIORITY: u64 = 121;
+    let which = if thread as isize == -2 { Some(u64::MAX) } else { crate::thread_of(thread) };
+    // A priority is in the low half; a refusal is all ones.
+    match which.map(|which| unsafe { call(SYS_PRIORITY, which, what, value) }) {
+        Some(p) if p >> 32 == 0 => Some(p as u32 as i32),
+        _ => {
+            set_error(ERROR_INVALID_HANDLE);
+            None
+        }
+    }
+}
+
 // ---- sizing and picking apart a CONTEXT ---------------------------------------
 
 /// How much a CONTEXT with these flags needs, aligned anywhere in the

@@ -49,6 +49,16 @@ struct Thread {
 
 static SLOT: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
 
+/// How many threads have made the multithreaded apartment. While one has,
+/// a thread that never initialised is in it too.
+static FREE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the calling thread is in an apartment, which it has to be to
+/// make an object.
+pub fn initialised() -> bool {
+    FREE.load(Ordering::Acquire) != 0 || unsafe { (*this_thread()).count != 0 }
+}
+
 /// Called for the process and for each of its threads. A thread that
 /// ends takes what is kept of it along; its spies are not released,
 /// since their code may be gone.
@@ -123,6 +133,9 @@ unsafe fn initialise(model: u32) -> i32 {
         let mut result = match (*thread).count {
             0 => {
                 (*thread).model = kind;
+                if kind == 0 {
+                    FREE.fetch_add(1, Ordering::AcqRel);
+                }
                 S_OK
             }
             _ if (*thread).model == kind => S_FALSE,
@@ -147,6 +160,9 @@ unsafe fn uninitialise() {
         tell(thread, |spy| {
             core::mem::transmute::<*const c_void, Told>(slot(spy, 5))(spy, (*thread).count);
         });
+        if (*thread).count == 1 && (*thread).model == 0 {
+            FREE.fetch_sub(1, Ordering::AcqRel);
+        }
         (*thread).count = (*thread).count.saturating_sub(1);
         tell(thread, |spy| {
             core::mem::transmute::<*const c_void, Told>(slot(spy, 6))(spy, (*thread).count);

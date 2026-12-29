@@ -120,6 +120,14 @@ const SD_BDPU: u64 = 0x1C;
 const SRST: u8 = 1 << 0;
 /// `SD_CTL` bit 1: let this engine fetch.
 const SD_RUN: u8 = 1 << 1;
+/// `SD_CTL` bit 2: interrupt when a descriptor that asked to be noticed
+/// is done.
+const SD_IOCE: u8 = 1 << 2;
+
+/// Interrupt control. Bit 31 lets any out at all, and below it each
+/// stream has a bit by its index.
+const INTCTL: u64 = 0x20;
+const INT_GLOBAL: u32 = 1 << 31;
 
 /// `SD_STS` bits, all write-one-to-clear.
 ///
@@ -132,6 +140,8 @@ const SD_RUN: u8 = 1 << 1;
 const BCIS: u8 = 1 << 2;
 const FIFOE: u8 = 1 << 3;
 const DESE: u8 = 1 << 4;
+/// Either of the two that mean something is wrong.
+pub const TROUBLE: u8 = FIFOE | DESE;
 
 /// `CORBCTL`/`RIRBCTL` bit 1: let the engine run.
 const RUN: u8 = 1 << 1;
@@ -412,9 +422,10 @@ impl Controller {
         self.r16(GCAP) & 1 != 0
     }
 
-    /// Where one stream descriptor's registers begin.
-    fn sd(&self, index: u8) -> u64 {
-        STREAM + index as u64 * STRIDE
+    /// One of its DMA engines on its own: what an interrupt handler can
+    /// hold without the rings and the codec behind them.
+    pub fn engine(&self, index: u8) -> Engine {
+        Engine { regs: self.regs.virt, index }
     }
 
     /// The descriptor index of the first output stream.
@@ -425,6 +436,97 @@ impl Controller {
         self.streams().1
     }
 
+    /// Stops the command rings and gives their memory back. The controller
+    /// is left out of reset, with the codec as it is.
+    pub fn close(
+        self,
+        mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
+    ) {
+        self.w8(CORBCTL, 0);
+        self.w8(RIRBCTL, 0);
+        // Seen to have stopped, or the memory stays with the controller.
+        if self.wait(|c| (c.r8(CORBCTL) | c.r8(RIRBCTL)) & RUN == 0) {
+            unsafe {
+                dma::free(self.corb, mapper);
+                dma::free(self.rirb, mapper);
+            }
+        }
+    }
+
+    /// Point a stream engine at a buffer descriptor list.
+    pub fn arm(&mut self, s: &Stream) -> bool {
+        self.engine(s.index).arm(s)
+    }
+
+    pub fn run_stream(&mut self, index: u8, on: bool) {
+        self.engine(index).run(on);
+    }
+
+    /// How far through the cycle the engine has read, in bytes.
+    pub fn position(&self, index: u8) -> u32 {
+        self.engine(index).position()
+    }
+
+    /// Acknowledge everything latched in a stream's status.
+    pub fn clear_status(&mut self, index: u8) {
+        self.engine(index).clear_status();
+    }
+
+    /// Whether the engine has finished a descriptor at least once.
+    pub fn completed(&self, index: u8) -> bool {
+        self.engine(index).status() & BCIS != 0
+    }
+
+    /// Whether it ran dry or could not read its list - either of which
+    /// means the memory it was given is not reaching it.
+    pub fn starved(&self, index: u8) -> (bool, bool) {
+        let s = self.engine(index).status();
+        (s & FIFOE != 0, s & DESE != 0)
+    }
+
+    /// How many bytes the engine buffers ahead of the codec.
+    pub fn fifo(&self, index: u8) -> u16 {
+        self.engine(index).fifo()
+    }
+}
+
+/// One DMA engine's registers.
+///
+/// `Copy` and without a lock because it is only an address. Who may use
+/// it when is for whoever holds it to know (`sound.rs`).
+#[derive(Clone, Copy)]
+pub struct Engine {
+    regs: u64,
+    index: u8,
+}
+
+impl Engine {
+    fn at(&self, o: u64) -> u64 {
+        self.regs + STREAM + self.index as u64 * STRIDE + o
+    }
+    fn r8(&self, o: u64) -> u8 {
+        unsafe { core::ptr::read_volatile(self.at(o) as *const u8) }
+    }
+    fn w8(&self, o: u64, v: u8) {
+        unsafe { core::ptr::write_volatile(self.at(o) as *mut u8, v) }
+    }
+    fn w16(&self, o: u64, v: u16) {
+        unsafe { core::ptr::write_volatile(self.at(o) as *mut u16, v) }
+    }
+    fn w32(&self, o: u64, v: u32) {
+        unsafe { core::ptr::write_volatile(self.at(o) as *mut u32, v) }
+    }
+    fn wait(&self, done: impl Fn() -> bool) -> bool {
+        let until = crate::time::cycles() + crate::time::hz() / 10;
+        while crate::time::cycles() < until {
+            if done() {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
     /// Stop a stream engine and put it back into a known state.
     ///
     /// Reset here is the same handshake as everywhere else in this
@@ -432,19 +534,17 @@ impl Controller {
     /// clear it, wait for that too. Writing it and carrying on leaves
     /// a descriptor that may still hold a previous owner's addresses -
     /// and the firmware does play a chime through one of these.
-    fn quiesce(&mut self, index: u8) -> bool {
-        let base = self.sd(index);
-        let ctl = self.r8(base + SD_CTL);
-        self.w8(base + SD_CTL, ctl & !SD_RUN);
-        if !self.wait(move |c| c.r8(base + SD_CTL) & SD_RUN == 0) {
+    fn quiesce(&self) -> bool {
+        self.w8(SD_CTL, self.r8(SD_CTL) & !SD_RUN);
+        if !self.wait(|| self.r8(SD_CTL) & SD_RUN == 0) {
             return false;
         }
-        self.w8(base + SD_CTL, SRST);
-        if !self.wait(move |c| c.r8(base + SD_CTL) & SRST != 0) {
+        self.w8(SD_CTL, SRST);
+        if !self.wait(|| self.r8(SD_CTL) & SRST != 0) {
             return false;
         }
-        self.w8(base + SD_CTL, 0);
-        self.wait(move |c| c.r8(base + SD_CTL) & SRST == 0)
+        self.w8(SD_CTL, 0);
+        self.wait(|| self.r8(SD_CTL) & SRST == 0)
     }
 
     /// Point a stream engine at a buffer descriptor list.
@@ -452,17 +552,16 @@ impl Controller {
     /// Everything the engine needs to know, and in an order that
     /// matters only in one respect: it must not be running while any
     /// of it is written.
-    pub fn arm(&mut self, s: &Stream) -> bool {
-        if !self.quiesce(s.index) {
+    pub fn arm(&self, s: &Stream) -> bool {
+        if !self.quiesce() {
             return false;
         }
-        let base = self.sd(s.index);
 
-        self.w32(base + SD_CBL, s.cyclic);
-        self.w16(base + SD_LVI, s.last);
-        self.w16(base + SD_FMT, s.format);
-        self.w32(base + SD_BDPL, s.bdl.phys as u32);
-        self.w32(base + SD_BDPU, (s.bdl.phys >> 32) as u32);
+        self.w32(SD_CBL, s.cyclic);
+        self.w16(SD_LVI, s.last);
+        self.w16(SD_FMT, s.format);
+        self.w32(SD_BDPL, s.bdl.phys as u32);
+        self.w32(SD_BDPU, (s.bdl.phys >> 32) as u32);
 
         // The tag lives in bits 23:20 of the control register, which
         // is the top nibble of its third byte. This is the join
@@ -470,60 +569,58 @@ impl Controller {
         // easiest thing in audio to get wrong without any complaint:
         // tag zero means "not assigned", and an engine with no tag
         // runs perfectly and feeds nobody.
-        self.w8(base + SD_CTL + 2, (s.tag & 0xF) << 4);
+        self.w8(SD_CTL + 2, (s.tag & 0xF) << 4);
 
         // Clear whatever was latched before this owned the descriptor.
-        self.w8(base + SD_STS, BCIS | FIFOE | DESE);
+        self.w8(SD_STS, BCIS | FIFOE | DESE);
         true
     }
 
     /// Start or stop fetching.
+    pub fn run(&self, on: bool) {
+        let ctl = self.r8(SD_CTL);
+        self.w8(SD_CTL, if on { ctl | SD_RUN } else { ctl & !SD_RUN });
+    }
+
+    /// Whether to interrupt each time it finishes a descriptor.
     ///
-    /// No interrupt is enabled. Nothing in this kernel is waiting for
-    /// one yet, and the status bit that says a descriptor completed
-    /// is set whether or not the interrupt was asked for, so polling
-    /// sees everything an interrupt would have announced.
-    pub fn run_stream(&mut self, index: u8, on: bool) {
-        let base = self.sd(index);
-        let ctl = self.r8(base + SD_CTL);
-        self.w8(base + SD_CTL, if on { ctl | SD_RUN } else { ctl & !SD_RUN });
+    /// The status bit that says one is done is set either way, so a
+    /// driver that polls sees everything an interrupt would have
+    /// announced.
+    pub fn announce(&self, on: bool) {
+        let ctl = self.r8(SD_CTL);
+        self.w8(SD_CTL, if on { ctl | SD_IOCE } else { ctl & !SD_IOCE });
+        let all = (self.regs + INTCTL) as *mut u32;
+        let mine = 1u32 << self.index;
+        unsafe {
+            let was = all.read_volatile();
+            all.write_volatile(if on { was | INT_GLOBAL | mine } else { was & !mine });
+        }
     }
 
-    /// How far through the cycle the engine has read, in bytes.
-    pub fn position(&self, index: u8) -> u32 {
-        self.r32(self.sd(index) + SD_LPIB)
+    /// Whether it has stopped fetching, waiting for it to have if it was
+    /// only just told to: from then on its memory is not read.
+    pub fn stopped(&self) -> bool {
+        self.wait(|| self.r8(SD_CTL) & SD_RUN == 0)
     }
 
-    /// What the engine is complaining about, if anything.
-    pub fn stream_status(&self, index: u8) -> u8 {
-        self.r8(self.sd(index) + SD_STS)
+    /// How far through the cycle it has read, in bytes.
+    pub fn position(&self) -> u32 {
+        unsafe { core::ptr::read_volatile(self.at(SD_LPIB) as *const u32) }
     }
 
-    /// Acknowledge everything latched in a stream's status.
-    pub fn clear_status(&mut self, index: u8) {
-        self.w8(self.sd(index) + SD_STS, BCIS | FIFOE | DESE);
+    /// What it is complaining about, if anything.
+    pub fn status(&self) -> u8 {
+        self.r8(SD_STS)
     }
 
-    /// Whether the engine has finished a descriptor at least once.
-    pub fn completed(&self, index: u8) -> bool {
-        self.stream_status(index) & BCIS != 0
+    pub fn clear_status(&self) {
+        self.w8(SD_STS, BCIS | FIFOE | DESE);
     }
 
-    /// Whether it ran dry or could not read its list - either of which
-    /// means the memory it was given is not reaching it.
-    pub fn starved(&self, index: u8) -> (bool, bool) {
-        let s = self.stream_status(index);
-        (s & FIFOE != 0, s & DESE != 0)
-    }
-
-    /// How many bytes the engine buffers ahead of the codec.
-    pub fn fifo(&self, index: u8) -> u16 {
-        self.r16(self.sd(index) + SD_FIFOS)
-    }
-
-    /// The tag currently written into a descriptor.
-    pub fn tag_of(&self, index: u8) -> u8 {
-        self.r8(self.sd(index) + SD_CTL + 2) >> 4
+    /// How many bytes it buffers ahead of the codec.
+    pub fn fifo(&self) -> u16 {
+        unsafe { core::ptr::read_volatile(self.at(SD_FIFOS) as *const u16) }
     }
 }
 
@@ -611,8 +708,8 @@ pub fn pointers(c: &Controller) -> (u16, u16, u16, u8, u8, u8) {
 /// arbitrary: with one the engine would have to wrap in the same
 /// moment it signals completion, and there would be no window in
 /// which software could refill anything. Two gives a half to write
-/// into while the other half plays. Nothing here refills yet - the
-/// buffer repeats - but the shape is the one a real player needs.
+/// into while the other half plays, which is enough for a buffer that
+/// repeats. The mixer asks for one a period (`sound.rs`).
 const SLICES: usize = 2;
 /// Bytes in one descriptor entry: a 64-bit address, a length, flags.
 const ENTRY: usize = 16;
@@ -654,6 +751,20 @@ impl Stream {
 
     pub fn phys(&self) -> (u64, u64) {
         (self.bdl.phys, self.samples.phys)
+    }
+
+    /// Gives its memory back.
+    ///
+    /// # Safety
+    /// The engine must have been stopped and seen to stop.
+    pub unsafe fn free(
+        self,
+        mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
+    ) {
+        unsafe {
+            dma::free(self.samples, mapper);
+            dma::free(self.bdl, mapper);
+        }
     }
 }
 
@@ -698,12 +809,7 @@ pub fn format(rate: u32, bits: u8, channels: u8) -> Option<u16> {
 }
 
 /// Take a stream: memory for the samples, a list describing it, and a
-/// descriptor pointed at the list.
-///
-/// `bytes` is the length of one trip round the buffer. It is cut into
-/// `SLICES` equal descriptors, so it has to divide evenly - and each
-/// slice should be a whole number of frames, or the engine will wrap
-/// mid-sample and the two channels swap for the rest of eternity.
+/// descriptor pointed at the list. For a buffer that repeats.
 pub fn stream(
     c: &mut Controller,
     mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
@@ -712,16 +818,38 @@ pub fn stream(
     fmt: u16,
     bytes: usize,
 ) -> Option<Stream> {
-    if tag == 0 || tag > 15 || bytes == 0 || bytes % (SLICES * 128) != 0 {
+    stream_in(c, mapper, index, tag, fmt, bytes, SLICES, dma::Caching::Uncached)
+}
+
+/// Take a stream: memory for the samples, a list describing it, and a
+/// descriptor pointed at the list.
+///
+/// `bytes` is the length of one trip round the buffer. It is cut into
+/// `slices` equal descriptors, so it has to divide evenly - and each
+/// slice should be a whole number of frames, or the engine will wrap
+/// mid-sample and the two channels swap for the rest of eternity.
+pub fn stream_in(
+    c: &mut Controller,
+    mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
+    index: u8,
+    tag: u8,
+    fmt: u16,
+    bytes: usize,
+    slices: usize,
+    caching: dma::Caching,
+) -> Option<Stream> {
+    if tag == 0 || tag > 15 || bytes == 0 || !(2..=256).contains(&slices)
+        || bytes % (slices * 128) != 0
+    {
         return None;
     }
 
-    // Uncached on both. The list is read once by the engine and never
-    // again, and the samples are written once here; neither is worth
-    // a cache line, and a stale one on either would be a silence or a
-    // screech with nothing to point at.
-    let samples = dma::alloc(bytes, 128, dma::Caching::Uncached, mapper)?;
-    let bdl = dma::alloc(SLICES * ENTRY, 128, dma::Caching::Uncached, mapper)?;
+    // The list is uncached: the engine reads it once and never again, so
+    // it is not worth a cache line, and a stale one would be a silence or
+    // a screech with nothing to point at. How the samples are cached is
+    // the caller's to say, since it depends on how they are written.
+    let samples = dma::alloc(bytes, 128, caching, mapper)?;
+    let bdl = dma::alloc(slices * ENTRY, 128, dma::Caching::Uncached, mapper)?;
 
     // Refuse rather than truncate. A controller that cannot address
     // high memory, handed a high buffer, would play a different page
@@ -731,17 +859,16 @@ pub fn stream(
         return None;
     }
 
-    let per = bytes / SLICES;
+    let per = bytes / slices;
     unsafe {
         let e = bdl.at.as_mut_ptr::<u32>();
-        for i in 0..SLICES {
+        for i in 0..slices {
             let a = samples.phys + (i * per) as u64;
             core::ptr::write_volatile(e.add(i * 4), a as u32);
             core::ptr::write_volatile(e.add(i * 4 + 1), (a >> 32) as u32);
             core::ptr::write_volatile(e.add(i * 4 + 2), per as u32);
-            // Bit 0 asks to be noticed at the end of this descriptor.
-            // Nothing is listening for the interrupt, but the status
-            // bit it sets is the proof that the engine got this far.
+            // Bit 0 asks to be noticed at the end of this descriptor: an
+            // interrupt if they are on, and a status bit either way.
             core::ptr::write_volatile(e.add(i * 4 + 3), 1);
         }
     }
@@ -752,7 +879,7 @@ pub fn stream(
         bdl,
         samples,
         cyclic: bytes as u32,
-        last: SLICES as u16 - 1,
+        last: slices as u16 - 1,
         format: fmt,
     };
     if !c.arm(&s) {

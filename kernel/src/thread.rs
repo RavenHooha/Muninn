@@ -276,6 +276,12 @@ pub struct Thread {
     /// The extra slices left in the current turn. The owning core's
     /// business alone.
     pub slice_left: u32,
+    /// Why it goes ahead of the others here when it can run, if it does:
+    /// `TIME_CRITICAL` and `PRO_AUDIO`. See `Threads::urgent_may`.
+    pub urgent: core::sync::atomic::AtomicU32,
+    /// The priority a program gave it, Windows' number. The highest makes
+    /// it urgent; what the others would mean, nothing here does yet.
+    pub priority: core::sync::atomic::AtomicI32,
     /// Cycles this thread has held a core, accrued at every switch
     /// away from it. Read across cores by `ps`, so atomic.
     pub ran_cycles: core::sync::atomic::AtomicU64,
@@ -369,6 +375,8 @@ impl Thread {
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
+            urgent: core::sync::atomic::AtomicU32::new(0),
+            priority: core::sync::atomic::AtomicI32::new(0),
             ran_cycles: core::sync::atomic::AtomicU64::new(0),
             counted_from: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
@@ -414,6 +422,8 @@ impl Thread {
             status: core::sync::atomic::AtomicU64::new(0),
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
+            urgent: core::sync::atomic::AtomicU32::new(0),
+            priority: core::sync::atomic::AtomicI32::new(0),
             ran_cycles: core::sync::atomic::AtomicU64::new(0),
             counted_from: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
@@ -482,6 +492,8 @@ impl Thread {
         self.status.store(0, Ordering::Relaxed);
         self.weight.store(1, Ordering::Relaxed);
         self.slice_left = 0;
+        self.urgent.store(0, Ordering::Relaxed);
+        self.priority.store(0, Ordering::Relaxed);
         self.ran_cycles.store(0, Ordering::Relaxed);
         self.counted_from.store(0, Ordering::Relaxed);
         self.process = core::ptr::null_mut();
@@ -566,7 +578,14 @@ pub struct Threads {
     /// threads that hand the core to each other from inside system calls
     /// would otherwise keep them off for as long as they go on.
     pub let_in: u64,
+    /// How long urgent threads have had this core since `urgent_from`.
+    pub urgent_from: u64,
+    pub urgent_had: u64,
 }
+
+/// Urgent threads may go first for half of every this many milliseconds,
+/// all those of one core together.
+const URGENT_TURN_MS: u64 = 10;
 
 const NO_IDLE: usize = usize::MAX;
 
@@ -646,6 +665,8 @@ pub fn init() {
         retiring: NONE_RETIRING,
         idle: NO_IDLE,
         let_in: crate::time::cycles(),
+        urgent_from: 0,
+        urgent_had: 0,
     }));
     unsafe {
         (*(&raw mut THREADS))[cpu] = held as *mut Threads;
@@ -1656,6 +1677,8 @@ pub enum Wait {
     /// Something to happen to a socket, by its number, or to any socket
     /// a process watches (`socket.rs`).
     Net(u64),
+    /// The sound chip to have finished a period (`sound.rs`).
+    Sound,
     /// A moment, as a reading of the cycle counter. The only wait that
     /// needs no waker - the scheduler compares the clock.
     Until(u64),
@@ -1681,6 +1704,7 @@ impl Wait {
             Wait::Address(at) => (7, at),
             Wait::Net(who) => (9, who),
             Wait::PipeNews(who) => (8, who),
+            Wait::Sound => (10, 0),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
@@ -1702,6 +1726,7 @@ impl Wait {
             7 => Wait::Address(subject),
             9 => Wait::Net(subject),
             8 => Wait::PipeNews(subject),
+            10 => Wait::Sound,
             _ => return None,
         })
     }
@@ -1982,11 +2007,48 @@ impl Threads {
     }
 
     /// The next thread along that can be given the core, other than
-    /// `from` and the one that stops it.
+    /// `from` and the one that stops it: an urgent one if there is one and
+    /// they have not had their share.
     fn another(&self, from: usize, n: usize) -> Option<usize> {
-        (1..n)
-            .map(|step| (from + step) % n)
-            .find(|&i| i != self.idle && self.list[i].as_ref().is_some_and(|th| th.runnable()))
+        let mut next = None;
+        for i in (1..n).map(|step| (from + step) % n) {
+            let Some(th) = self.list[i].as_ref() else { continue };
+            let urgent = th.urgent.load(core::sync::atomic::Ordering::Relaxed) != 0;
+            if i == self.idle || (next.is_some() && !urgent) || !th.runnable() {
+                continue;
+            }
+            if urgent && self.urgent_may(crate::time::cycles()) {
+                return Some(i);
+            }
+            next = next.or(Some(i));
+        }
+        next
+    }
+
+    /// Whether an urgent thread still goes ahead of the others.
+    ///
+    /// Any program can say that a thread of its is urgent, as on Windows,
+    /// so it must not be worth lying about: they get half the core that way
+    /// between them, and past that are threads like the rest until the
+    /// turn is over. A sound thread needs a fraction of that.
+    fn urgent_may(&self, now: u64) -> bool {
+        let turn = crate::time::ms(URGENT_TURN_MS);
+        now.saturating_sub(self.urgent_from) >= turn || self.urgent_had < turn / 2
+    }
+
+    /// Whether `i` is urgent and may still be.
+    fn goes_first(&self, i: usize, now: u64) -> bool {
+        self.list[i].as_ref().is_some_and(|th| th.urgent.load(core::sync::atomic::Ordering::Relaxed) != 0)
+            && self.urgent_may(now)
+    }
+
+    /// Counts what an urgent thread has just had against their share.
+    fn charge_urgent(&mut self, now: u64, had: u64) {
+        if now.saturating_sub(self.urgent_from) >= crate::time::ms(URGENT_TURN_MS) {
+            self.urgent_from = now;
+            self.urgent_had = 0;
+        }
+        self.urgent_had += had;
     }
 
     /// The first moment any thread here waits for.
@@ -2142,6 +2204,9 @@ pub fn yield_now() {
             th.ran_cycles.fetch_add(
                 now.saturating_sub(t.last_switch),
                 core::sync::atomic::Ordering::Relaxed);
+            if th.urgent.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                t.charge_urgent(now, now.saturating_sub(t.last_switch));
+            }
         }
         t.last_switch = now;
         if let Some(th) = t.list[to].as_mut() {
@@ -2277,6 +2342,29 @@ pub fn detach_process() {
             th.process = core::ptr::null_mut();
         }
     }
+}
+
+/// `Thread::urgent`: a program gave it the highest priority there is.
+pub const TIME_CRITICAL: u32 = 1;
+/// `Thread::urgent`: it said it is one of those that play (`avrt.dll`).
+pub const PRO_AUDIO: u32 = 2;
+
+/// Gives a thread one of the reasons to be urgent, or takes it. The caller
+/// has made sure that it may speak for that thread.
+pub fn set_urgent(handle: Handle, why: u32, on: bool) {
+    use core::sync::atomic::Ordering;
+    with_thread(handle, |th| {
+        if on { th.urgent.fetch_or(why, Ordering::Relaxed) } else { th.urgent.fetch_and(!why, Ordering::Relaxed) }
+    });
+}
+
+pub fn set_priority(handle: Handle, priority: i32) {
+    with_thread(handle, |th| th.priority.store(priority, core::sync::atomic::Ordering::Relaxed));
+    set_urgent(handle, TIME_CRITICAL, priority >= 15);
+}
+
+pub fn priority(handle: Handle) -> i32 {
+    with_thread(handle, |th| th.priority.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0)
 }
 
 /// The stack this thread lands on when it leaves ring 3.
@@ -2481,11 +2569,20 @@ pub fn preempt() -> bool {
     }
     // A weighted thread keeps its core for the extra slices its turn
     // came with, as long as it still has work. The timer still comes
-    // round; it just concedes this tick.
+    // round; it just concedes this tick - unless there is somebody
+    // urgent, who does not wait for extra slices to run out. An urgent
+    // one keeps its core for as long as they may.
     unsafe {
         let t = threads();
+        let now = crate::time::cycles();
+        let so_far = now.saturating_sub(t.last_switch);
+        if t.goes_first(t.current, now) && t.urgent_had + so_far < crate::time::ms(URGENT_TURN_MS) / 2 {
+            return false;
+        }
+        let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
+        let urgent = t.another(t.current, n).is_some_and(|i| t.goes_first(i, now));
         if let Some(th) = t.list[t.current].as_mut() {
-            if th.slice_left > 0 && th.runnable() {
+            if th.slice_left > 0 && th.runnable() && !urgent {
                 th.slice_left -= 1;
                 return false;
             }
