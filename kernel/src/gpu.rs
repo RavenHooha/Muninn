@@ -1730,10 +1730,9 @@ fn picture_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
     }
     // Mapped for as long as the kernel runs, and as long as the picture was.
     unsafe { crate::screen::move_to(bar_virt + PICTURE_AT) };
-    crate::screen::console(|s| {
-        let h = s.height();
-        s.touch_all(h);
-    });
+    // Nothing is drawn: with the desktop up the glass is the compositor's.
+    crate::log_println!("  gpu: the console draws there from {} ms after power on; it is {}",
+        crate::time::ms_since(0), if crate::screen::is_windowed() { "in the desktop's window" } else { "ON THE GLASS" });
     Ok(PICTURE_AT)
 }
 

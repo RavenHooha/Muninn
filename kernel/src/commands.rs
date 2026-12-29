@@ -13393,6 +13393,12 @@ fn the_resident_desktop(rig: &mut Rig) {
 /// presented recently. A cycle-counter reading.
 static HURRY_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Whether a program the card draws for presented in the last tenth of a
+/// second.
+pub(crate) fn presenting() -> bool {
+    crate::time::cycles() < HURRY_UNTIL.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A program presented a frame: the compositor checks for damage every
 /// millisecond for the next tenth of a second, instead of every four.
 pub(crate) fn hurry() {

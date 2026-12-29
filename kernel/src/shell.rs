@@ -534,16 +534,24 @@ fn watch(name: &str, thread: crate::thread::Handle, seconds: u64) -> Option<u64>
     }
 
     crate::serial_println!("");
-    crate::serial_println!("  {} is still running after {} s. Where it is:", name, seconds);
-    let reported = crate::process::with_running(thread, |p| {
-        crate::hang::report(p);
-        p.id
-    });
-    if reported.is_none() && crate::thread::finished(thread) {
-        // It ended in the moment between the last look and this one.
-        return Some(crate::thread::status(thread));
+    if crate::commands::presenting() {
+        // Not stuck: its frames are coming. Where its threads are says
+        // nothing then, and saying it and saving it took three seconds of
+        // the core its main thread is on - the picture stood still, then
+        // ran on for a moment before the window closed (2026-12-28).
+        crate::serial_println!("  {} is still drawing after {} s, and its time is up", name, seconds);
+    } else {
+        crate::serial_println!("  {} is still running after {} s. Where it is:", name, seconds);
+        let reported = crate::process::with_running(thread, |p| {
+            crate::hang::report(p);
+            p.id
+        });
+        if reported.is_none() && crate::thread::finished(thread) {
+            // It ended in the moment between the last look and this one.
+            return Some(crate::thread::status(thread));
+        }
+        save_soon("a program stopped answering");
     }
-    save_soon("a program stopped answering");
 
     // Stopped: every thread leaves at its next way back to ring 3, the
     // thread that started it frees what it held, and that thread

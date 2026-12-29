@@ -1302,6 +1302,11 @@ pub fn windowed(on: bool) {
     }
 }
 
+/// Whether the console is in a window of the desktop's.
+pub fn is_windowed() -> bool {
+    WINDOWED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// The panic path's half of `windowed(false)`: clear the flag and
 /// nothing else. The panic handler has just broken the screen lock, so
 /// taking it again here is safe but repainting is not worth the risk -

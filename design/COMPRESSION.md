@@ -237,3 +237,17 @@ db0e034) it answered 0x0, 0x1900000 bytes, in video memory. The picture is
 in the first 0x1680000 of that. Until the picture
 is somewhere else nothing is offered compression, whatever the switch
 says (`compression::in_the_way`). Moving it takes a display driver.
+
+## On our own screen: right (41facb4, 2026-12-28)
+
+With the desktop on memory of ours and the old picture cleared, VKPRESS found
+every texel right with compression on, and HDRPTest's pictures were clean,
+sky and all. HDRPTest, five seconds at a time after the first five:
+
+| compression | frames in 5 s | average | gaps over 9.1 ms |
+|---|---|---|---|
+| off | 579 560 547 544 544 | 555 | 1294 |
+| on | 587 563 558 554 552 | 563 | 695 |
+
+One run of each, the compressed one second. A little faster, and half as many
+frames late.

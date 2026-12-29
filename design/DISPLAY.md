@@ -655,9 +655,15 @@ in that memory: that fits all four, and is not yet seen for itself.
 Since: the picture is mapped through BAR1 at 7 GiB (`picture_build`), the
 console draws there, the clearing is read back before compression is allowed,
 and a held BAR1 fault is said and mended at boot, after the clearing and
-when a program opens a channel (`bar1_mend`). "A FAULT IS HELD (before the
-pool is mapped)" in the next boot log proves the cause: the console drew at
-offset 0 until then.
+when a program opens a channel (`bar1_mend`).
+
+**41facb4 (2026-12-28): right.** The clearing landed, 5760 of 5760 words
+looked at zero, and VKPRESS, D3DTEST and HDRPTest ran after the switch with
+compression off and on; no channel lost but GPUSAFE's own. So the clearing
+through offset 0 was the cause. How it did the harm is not shown: no BAR1
+fault was held at boot, where the console had been drawing at offset 0 just
+the same and one was expected, nor at any time after. Either the register
+does not say it here, or the firmware takes such faults itself.
 
 ### Pure pieces, to be written with their steps
 
