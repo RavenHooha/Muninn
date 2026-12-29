@@ -28,7 +28,8 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{call, failed, inet_addr, SetLastError, REFUSED, SYS_RESOLVE, WSAEINVAL, WSAHOST_NOT_FOUND};
+use crate::kernel::{call, REFUSED, SYS_RESOLVE, WSAEINVAL};
+use crate::{failed, inet_addr, SetLastError, WSAHOST_NOT_FOUND};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {

@@ -28,6 +28,7 @@ unsafe extern "system" {
     fn CreateEventW(security: *mut c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetEvent(h: Handle) -> i32;
+    fn ResetEvent(h: Handle) -> i32;
     fn CreateMutexW(security: *mut c_void, owned: i32, name: *const u16) -> Handle;
     fn ReleaseMutex(h: Handle) -> i32;
     fn CreateSemaphoreW(security: *mut c_void, initial: i32, max: i32, name: *const u16) -> Handle;
@@ -137,7 +138,85 @@ pub fn run() {
     close_source();
     flags();
     refusals();
+    numbers();
     module_names();
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlNtStatusToDosError(status: u32) -> u32;
+}
+
+/// Handles count in fours, because programs use the bits below: the
+/// lowest of an event's in an OVERLAPPED asks for no packet. An event with
+/// an odd number of its own lost its packets, and set another event.
+fn numbers() {
+    const EVENTS: usize = 6;
+    const WAIT_TIMEOUT: u32 = 258;
+    const ERROR_IO_PENDING: u32 = 997;
+    unsafe {
+        let mut events = [core::ptr::null_mut(); EVENTS];
+        for e in &mut events {
+            *e = CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null());
+        }
+        let port = CreateIoCompletionPort(INVALID, core::ptr::null_mut(), 0, 1);
+        let mut thread = core::ptr::null_mut();
+        DuplicateHandle(me(), GetCurrentThread(), me(), &mut thread, 0, 0, DUPLICATE_SAME_ACCESS);
+        check(events.iter().chain([&port, &thread]).all(|&h| !h.is_null() && h as usize & 3 == 0),
+              b"events, ports and threads have numbers in fours");
+        CloseHandle(thread);
+        check(SetEvent((events[0] as usize | 1) as Handle) == 1 && WaitForSingleObject(events[0], 0) == 0
+                  && ResetEvent((events[0] as usize | 2) as Handle) == 1
+                  && WaitForSingleObject(events[0], 0) == WAIT_TIMEOUT,
+              b"  and the low bits are not looked at");
+
+        let mut path = [0u16; 512];
+        GetModuleFileNameW(core::ptr::null_mut(), path.as_mut_ptr(), 511);
+        const OVERLAPPED: u32 = 0x4000_0000;
+        let file = CreateFileW(path.as_ptr(), 0x8000_0000, 1, core::ptr::null_mut(), 3, OVERLAPPED, core::ptr::null_mut());
+        check(!CreateIoCompletionPort(file, port, 9, 0).is_null(), b"  a file read through a port, with each event in turn");
+        let (mut set, mut told, mut quiet) = (true, true, true);
+        for i in 0..EVENTS * 2 {
+            let event = events[i % EVENTS];
+            let no_packet = i >= EVENTS;
+            let mut buffer = [0u8; 8];
+            let mut ov = [0usize, 0, 0, event as usize | no_packet as usize];
+            let ok = ReadFile(file, buffer.as_mut_ptr(), 8, core::ptr::null_mut(), ov.as_mut_ptr());
+            set &= (ok != 0 || last_error() == ERROR_IO_PENDING) && WaitForSingleObject(event, 2000) == 0;
+            set &= events.iter().all(|&e| e == event || WaitForSingleObject(e, 0) == WAIT_TIMEOUT);
+            ResetEvent(event);
+            let (mut n, mut key, mut whose) = (0, 0, core::ptr::null_mut());
+            let packet = GetQueuedCompletionStatus(port, &mut n, &mut key, &mut whose, if no_packet { 20 } else { 2000 });
+            if no_packet {
+                quiet &= packet == 0 && whose.is_null();
+            } else {
+                told &= packet != 0 && n == 8 && key == 9 && whose == ov.as_mut_ptr() as *mut c_void;
+            }
+        }
+        check(set, b"  sets that event and no other");
+        check(told, b"  and gives the port its packet");
+        check(quiet, b"  but for an event with its lowest bit set, none");
+        for h in events.into_iter().chain([file, port]) {
+            CloseHandle(h);
+        }
+    }
+
+    section(b"ntdll: what error a status means");
+    let all = [
+        (0u32, 0u32), (0x103, 997), (0x8000_0005, 234), (0xC000_0008, 6), (0xC000_0011, 38), (0xC000_0120, 995),
+        (0xC000_014B, 109), (0xC000_00B5, 121), (0xC000_0236, 1225), (0xC000_0241, 1236), (0xC000_023C, 1231),
+        (0xC000_020D, 64), (0xD000_0022, 5), (0xC007_00AA, 170), (0xC001_0005, 5), (0xDEAD_BEEF, 317),
+        (0x8000_0003, 0x8000_0003), (0x9000_0005, 317),
+    ];
+    for (status, error) in all {
+        let got = unsafe { RtlNtStatusToDosError(status) };
+        if got != error {
+            check_val(false, b"a status", status as u64);
+            check_val(false, b"  meant", got as u64);
+            return;
+        }
+    }
+    check(true, b"eighteen of them, a port refused and a connection reset among them");
 }
 
 fn sync_objects() {

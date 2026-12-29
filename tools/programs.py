@@ -166,6 +166,9 @@ PROGRAMS = [
     # And one that loads each of those libraries and calls every function
     # in them, checking what comes back.
     ("dlltest", "x86_64-pc-windows-msvc", "dlltest.exe", "DLLTEST.EXE"),
+    # And one that asks Winsock everything a browser relies on of its
+    # sockets, between two of its own over 127.0.0.1.
+    ("socktest", "x86_64-pc-windows-msvc", "socktest.exe", "SOCKTEST.EXE"),
     # And one that uses DirectWrite as Skia does, on a font it makes
     # itself: glyphs, measurements, outlines and pixels, each known.
     ("dwtest", "x86_64-pc-windows-msvc", "dwtest.exe", "DWTEST.EXE"),
@@ -251,6 +254,7 @@ LIBRARIES = [
     ("winhttp", "x86_64-pc-windows-msvc", "winhttp.dll", "WINHTTP.DLL"),
     ("iphlpapi", "x86_64-pc-windows-msvc", "iphlpapi.dll", "IPHLPAPI.DLL"),
     ("dwmapi", "x86_64-pc-windows-msvc", "dwmapi.dll", "DWMAPI.DLL"),
+    ("uxtheme", "x86_64-pc-windows-msvc", "uxtheme.dll", "UXTHEME.DLL"),
     # DirectWrite, for Chromium (2026-12-29): fonts, and glyphs drawn.
     ("dwrite", "x86_64-pc-windows-msvc", "dwrite.dll", "DWRITE.DLL"),
     ("shlwapi", "x86_64-pc-windows-msvc", "shlwapi.dll", "SHLWAPI.DLL"),

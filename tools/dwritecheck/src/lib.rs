@@ -21,6 +21,8 @@ pub mod com;
 pub mod fallback;
 #[path = "../../../userland/dwrite/src/family.rs"]
 pub mod family;
+#[path = "../../../userland/common/fontnames.rs"]
+pub mod fontnames;
 #[path = "../../../userland/dwrite/src/glyf.rs"]
 pub mod glyf;
 #[path = "../../../userland/dwrite/src/names.rs"]

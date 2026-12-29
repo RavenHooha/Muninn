@@ -693,7 +693,7 @@ fn slot_of(handle: Handle) -> Option<usize> {
     if !is_sync_handle(handle) {
         return None;
     }
-    let slot = HANDLES.get((handle as usize) & 0x00FF_FFFF)?.load(Ordering::Acquire);
+    let slot = HANDLES.get(((handle as usize) & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire);
     (slot != 0).then(|| slot as usize - 1)
 }
 
@@ -715,7 +715,7 @@ pub fn is_open(handle: Handle) -> bool {
 fn new_handle(slot: usize) -> Handle {
     for (i, h) in HANDLES.iter().enumerate() {
         if h.compare_exchange(0, slot as u32 + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return (SYNC_MARK | i) as Handle;
+            return (SYNC_MARK | i << 2) as Handle;
         }
     }
     core::ptr::null_mut()
@@ -761,7 +761,7 @@ fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
 /// Windows is equally the program's bug, since closing a handle another
 /// thread is waiting on is undefined there too.
 pub fn close(handle: Handle) -> i32 {
-    let place = HANDLES.get((handle as usize) & 0x00FF_FFFF).filter(|_| is_sync_handle(handle));
+    let place = HANDLES.get(((handle as usize) & 0x00FF_FFFF) >> 2).filter(|_| is_sync_handle(handle));
     let slot = match place.map(|p| p.swap(0, Ordering::AcqRel)) {
         Some(s) if s != 0 => s as usize - 1,
         _ => {

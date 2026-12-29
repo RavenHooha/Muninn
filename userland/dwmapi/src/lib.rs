@@ -26,6 +26,10 @@
 //! for "desktop composition is off" - which on this desktop it is. The
 //! hint is not silently accepted as if a title bar had gone dark.
 //!
+//! `DwmGetCompositionTimingInfo`, which Chromium asks for the time of the
+//! next frame, says the same: there are no composed frames to time.
+//! Chromium then goes by the screen's refresh rate.
+//!
 //! Both check their arguments first, in the order Windows does: a window
 //! user32 does not know is E_HANDLE; an attribute out of range, a NULL
 //! buffer or a size that is not the attribute's is E_INVALIDARG.
@@ -45,6 +49,10 @@ const S_OK: i32 = 0;
 const E_HANDLE: i32 = 0x8007_0006u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const DWM_E_COMPOSITIONDISABLED: i32 = 0x8026_3001u32 as i32;
+/// MILERR_MISMATCHED_SIZE, for a DWM_TIMING_INFO of another size.
+const WRONG_SIZE: i32 = 0x8898_0090u32 as i32;
+/// sizeof(DWM_TIMING_INFO), which is packed.
+const TIMING_INFO: u32 = 292;
 
 const DWMWA_NCRENDERING_ENABLED: u32 = 1;
 const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -102,6 +110,23 @@ pub unsafe extern "system" fn DwmSetWindowAttribute(
         return E_HANDLE;
     }
     if value.is_null() || size == 0 || attribute == 0 || attribute > DWMWA_HIGHEST {
+        return E_INVALIDARG;
+    }
+    DWM_E_COMPOSITIONDISABLED
+}
+
+/// When frames were and will be composed. Its arguments are looked at in
+/// Windows' order: the structure, its size, and then the window, which
+/// must be NULL since Windows 8.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DwmGetCompositionTimingInfo(window: *mut c_void, info: *mut c_void) -> i32 {
+    if info.is_null() {
+        return E_INVALIDARG;
+    }
+    if unsafe { (info as *const u32).read_unaligned() } != TIMING_INFO {
+        return WRONG_SIZE;
+    }
+    if !window.is_null() {
         return E_INVALIDARG;
     }
     DWM_E_COMPOSITIONDISABLED

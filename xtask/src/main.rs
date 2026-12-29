@@ -169,12 +169,25 @@ fn main() {
         let mut servers = Command::new(python())
             .arg(root.join("tools/tlstest/serve.py"))
             .current_dir(&root)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok();
-        if servers.is_none() {
-            println!("note: the HTTPS test servers would not start - those checks will be absent");
+        // They say when they have their ports, which another worktree's
+        // suite may have first. The emulator starts after that, or the
+        // guest would meet the other's certificates.
+        let mut listening = false;
+        if let Some(said) = servers.as_mut().and_then(|s| s.stdout.take()) {
+            for line in BufReader::new(said).lines().map_while(Result::ok) {
+                if line == "listening" {
+                    listening = true;
+                    break;
+                }
+                println!("  {line}");
+            }
+        }
+        if !listening {
+            println!("note: the HTTPS test servers would not start - those checks will fail");
         }
 
         let mut child = Command::new(&qemu)
@@ -327,6 +340,7 @@ fn build_programs(root: &Path) {
         ("winhttp.dll", "userland/winhttp"),
         ("iphlpapi.dll", "userland/iphlpapi"),
         ("dwmapi.dll", "userland/dwmapi"),
+        ("uxtheme.dll", "userland/uxtheme"),
         ("dwrite.dll", "userland/dwrite"),
         ("shlwapi.dll", "userland/shlwapi"),
         ("bcrypt.dll", "userland/bcrypt"),
@@ -394,6 +408,7 @@ fn build_programs(root: &Path) {
         ("imptest.exe", "userland/imptest"),
         ("dlltest.exe", "userland/dlltest"),
         ("dwtest.exe", "userland/dwtest"),
+        ("socktest.exe", "userland/socktest"),
         ("pathtest.exe", "userland/pathtest"),
         ("apitest.exe", "userland/apitest"),
         ("filetest.exe", "userland/filetest"),
@@ -451,6 +466,11 @@ fn build_programs(root: &Path) {
     step(
         "gcctest.exe",
         Command::new("sh").arg(root.join("userland/gcctest/build.sh")).current_dir(root),
+    );
+    // The fonts the stick carries, fetched once and checked like DXVK.
+    step(
+        "fonts",
+        Command::new(python()).arg(root.join("tools/fonts/fetch.py")).current_dir(root),
     );
     // The version resource a program looks for in a system library's file,
     // which the Rust build has no step for.
@@ -537,6 +557,7 @@ fn report_artifacts(root: &Path) {
         ("WINHTTP.DLL", root.join("userland/winhttp/target/x86_64-pc-windows-msvc/release/winhttp.dll")),
         ("IPHLPAPI.DLL", root.join("userland/iphlpapi/target/x86_64-pc-windows-msvc/release/iphlpapi.dll")),
         ("DWMAPI.DLL", root.join("userland/dwmapi/target/x86_64-pc-windows-msvc/release/dwmapi.dll")),
+        ("UXTHEME.DLL", root.join("userland/uxtheme/target/x86_64-pc-windows-msvc/release/uxtheme.dll")),
         ("DWRITE.DLL", root.join("userland/dwrite/target/x86_64-pc-windows-msvc/release/dwrite.dll")),
         ("SHLWAPI.DLL", root.join("userland/shlwapi/target/x86_64-pc-windows-msvc/release/shlwapi.dll")),
         ("BCRYPT.DLL", root.join("userland/bcrypt/target/x86_64-pc-windows-msvc/release/bcrypt.dll")),
@@ -607,6 +628,7 @@ fn report_artifacts(root: &Path) {
         ("IMPTEST.EXE", root.join("userland/imptest/target/x86_64-pc-windows-msvc/release/imptest.exe")),
         ("DLLTEST.EXE", root.join("userland/dlltest/target/x86_64-pc-windows-msvc/release/dlltest.exe")),
         ("DWTEST.EXE", root.join("userland/dwtest/target/x86_64-pc-windows-msvc/release/dwtest.exe")),
+        ("SOCKTEST.EXE", root.join("userland/socktest/target/x86_64-pc-windows-msvc/release/socktest.exe")),
         ("PATHTEST.EXE", root.join("userland/pathtest/target/x86_64-pc-windows-msvc/release/pathtest.exe")),
         ("APITEST.EXE", root.join("userland/apitest/target/x86_64-pc-windows-msvc/release/apitest.exe")),
         ("FILETEST.EXE", root.join("userland/filetest/target/x86_64-pc-windows-msvc/release/filetest.exe")),

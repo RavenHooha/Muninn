@@ -101,7 +101,7 @@ static PORT_HANDLE_TABLE: [AtomicU32; PORT_HANDLES] = [const { AtomicU32::new(0)
 fn new_port_handle(slot: usize) -> Handle {
     for (i, h) in PORT_HANDLE_TABLE.iter().enumerate() {
         if h.compare_exchange(0, slot as u32 + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return (PORT_MARK | i) as Handle;
+            return (PORT_MARK | i << 2) as Handle;
         }
     }
     core::ptr::null_mut()
@@ -154,7 +154,7 @@ fn port_of(handle: Handle) -> Option<(usize, &'static Port)> {
     if h & 0xFF00_0000 != PORT_MARK {
         return None;
     }
-    let i = PORT_HANDLE_TABLE.get(h & 0x00FF_FFFF)?.load(Ordering::Acquire).checked_sub(1)? as usize;
+    let i = PORT_HANDLE_TABLE.get((h & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire).checked_sub(1)? as usize;
     let p = PORT_TABLE.get(i)?;
     (p.state.load(Ordering::Acquire) == 1).then_some((i, p))
 }
@@ -318,7 +318,7 @@ pub fn close(handle: Handle) -> Option<i32> {
     if !is_port(handle) {
         return None;
     }
-    let place = PORT_HANDLE_TABLE.get((handle as usize) & 0x00FF_FFFF);
+    let place = PORT_HANDLE_TABLE.get(((handle as usize) & 0x00FF_FFFF) >> 2);
     let i = match place.map(|p| p.swap(0, Ordering::AcqRel)) {
         Some(s) if s != 0 => s as usize - 1,
         _ => {
@@ -531,7 +531,8 @@ fn deliver(to: Destination, overlapped: u64, status: u32, bytes: u32) -> bool {
 }
 
 /// The same hook for a library that fills in the OVERLAPPED and sets the
-/// event itself (ws2_32): only the packet. 1 if one was posted.
+/// event itself (ws2_32): only the packet. 1 if one was posted. This one
+/// is for what was done before its call returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn muninn_iocp_complete(
     handle: Handle, status: u32, bytes: u32, overlapped: *mut c_void,
@@ -541,6 +542,15 @@ pub unsafe extern "win64" fn muninn_iocp_complete(
         return 0;
     }
     deliver(to, overlapped as u64, status, bytes) as i32
+}
+
+/// And for what was left pending: the port is told of it whatever the
+/// handle says of successes, which is only of those known at once.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_iocp_complete_late(
+    handle: Handle, status: u32, bytes: u32, overlapped: *mut c_void,
+) -> i32 {
+    deliver(destination(handle).0, overlapped as u64, status, bytes) as i32
 }
 
 // ---- the calls --------------------------------------------------------

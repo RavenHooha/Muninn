@@ -2,7 +2,11 @@
 //! handle on the same thing, and the two flags a handle carries.
 //!
 //! A handle here is a number with a mark in its high byte saying what
-//! kind of thing it names, and each kind keeps its own table. What makes
+//! kind of thing it names, and each kind keeps its own table. Those made
+//! here count in fours, as Windows' do: a program keeps something of its
+//! own in the low two bits, and the lowest of an event's in an OVERLAPPED
+//! says that no completion port is to be told. An odd event was told to
+//! its neighbour. What makes
 //! a handle a handle rather than an object's name is that two of them can
 //! name one object and be closed independently: the object lives until
 //! the last one goes. Every kind does that now -
@@ -64,7 +68,7 @@ static THREAD_TABLE: [AtomicU64; THREAD_HANDLES] = [const { AtomicU64::new(0) };
 fn new_thread_entry(entry: u64) -> Handle {
     for (i, e) in THREAD_TABLE.iter().enumerate() {
         if e.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return (THREAD_MARK | i) as Handle;
+            return (THREAD_MARK | i << 2) as Handle;
         }
     }
     set_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -92,7 +96,7 @@ fn thread_entry(handle: Handle) -> Option<u64> {
     if h & 0xFF00_0000 != THREAD_MARK {
         return None;
     }
-    let e = THREAD_TABLE.get(h & 0x00FF_FFFF)?.load(Ordering::Acquire);
+    let e = THREAD_TABLE.get((h & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire);
     (e & IN_USE != 0).then_some(e)
 }
 
@@ -110,7 +114,7 @@ pub fn process_of(handle: Handle) -> Option<u64> {
 
 fn close_thread(handle: Handle) -> bool {
     let h = handle as usize;
-    match THREAD_TABLE.get(h & 0x00FF_FFFF) {
+    match THREAD_TABLE.get((h & 0x00FF_FFFF) >> 2) {
         Some(e) if h & 0xFF00_0000 == THREAD_MARK => e.swap(0, Ordering::AcqRel) & IN_USE != 0,
         _ => false,
     }
@@ -135,7 +139,7 @@ static CONSOLE_TABLE: [AtomicU32; CONSOLE_HANDLES] = [const { AtomicU32::new(0) 
 pub fn console_handle(which: u32) -> Handle {
     for (i, e) in CONSOLE_TABLE.iter().enumerate() {
         if e.compare_exchange(0, which, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return (CONSOLE_MARK | i) as Handle;
+            return (CONSOLE_MARK | i << 2) as Handle;
         }
     }
     set_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -156,7 +160,7 @@ pub fn console_of(handle: Handle) -> Option<u32> {
     if h & 0xFF00_0000 != CONSOLE_MARK {
         return None;
     }
-    match CONSOLE_TABLE.get(h & 0x00FF_FFFF)?.load(Ordering::Acquire) {
+    match CONSOLE_TABLE.get((h & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire) {
         0 => None,
         k => Some(k),
     }
@@ -164,7 +168,7 @@ pub fn console_of(handle: Handle) -> Option<u32> {
 
 fn close_console(handle: Handle) -> bool {
     let h = handle as usize;
-    match CONSOLE_TABLE.get(h & 0x00FF_FFFF) {
+    match CONSOLE_TABLE.get((h & 0x00FF_FFFF) >> 2) {
         Some(e) if h & 0xFF00_0000 == CONSOLE_MARK => e.swap(0, Ordering::AcqRel) != 0,
         _ => false,
     }

@@ -23,11 +23,11 @@ PATH = sys.argv[1] if len(sys.argv) > 1 else "target/muninn-stick.img"
 SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
 PART_START = 2048
 # MUNINN_ADD names a folder on this machine to put on the stick, whole and
-# under its own name: how a downloaded program too large for Muninn's own
+# under its own name, or several with semicolons between: how a downloaded program too large for Muninn's own
 # volume is tried in the emulator. The volume grows by as much.
-ADD = os.environ.get("MUNINN_ADD")
+ADD = [f.rstrip("/\\") for f in os.environ.get("MUNINN_ADD", "").split(";") if f]
 added = sum(os.path.getsize(os.path.join(d, f)) + 4096
-            for d, _, fs in os.walk(ADD) for f in fs) if ADD else 0
+            for top in ADD for d, _, fs in os.walk(top) for f in fs)
 VOLUME_SECTORS = (256 * 1024 * 1024 + added * 9 // 8) // SECTOR
 TOTAL = PART_START + VOLUME_SECTORS
 
@@ -257,8 +257,10 @@ if ADD:
         put(cluster_offset(me), bytes(out))
         return me
 
-    for e in range(0, len(row := entries(os.path.basename(ADD.rstrip("/\\")), 0, folder(ADD, 0), 0, 0x10)), 32):
-        add(row[e:e + 32])
+    for i, top in enumerate(ADD):
+        row = entries(os.path.basename(top), i, folder(top, 0), 0, 0x10)
+        for e in range(0, len(row), 32):
+            add(row[e:e + 32])
 add(bytearray(32))                                       # the terminator
 
 put(cluster_offset(2), root)

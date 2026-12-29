@@ -15,6 +15,10 @@ one line naming itself:
          record the server sends after the client's Finished - which the
          client must refuse to read
 
+The ports are held by one of these at a time. Another worktree's suite
+may be running, with certificates of its own, and this one waits for it
+to end; "listening" on standard output says that they are held.
+
 It stops by itself after an hour, so a run that is killed does not
 leave it listening. What it saw goes to target/tlstest/serve.log.
 """
@@ -36,17 +40,47 @@ def log(text):
 
 def listener(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", port))
-    s.listen(16)
+    # On Windows SO_REUSEADDR lets a second program listen on a port the
+    # first still has, and either may be given the caller. Elsewhere it
+    # only passes over connections that are closing.
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(("127.0.0.1", port))
+        s.listen(16)
+    except OSError:
+        s.close()
+        raise
     return s
 
 
-def serve_tls(port, label):
+def all_listeners(ports, patience):
+    """A listener for each port, or none: held all together or not at all."""
+    end = time.time() + patience
+    told = False
+    while True:
+        held = []
+        try:
+            for port in ports:
+                held.append(listener(port))
+            return held
+        except OSError:
+            for s in held:
+                s.close()
+            if time.time() > end:
+                raise
+            if not told:
+                print("waiting for another suite's HTTPS servers to stop", flush=True)
+                told = True
+            time.sleep(1)
+
+
+def serve_tls(s, label):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(os.path.join(DIR, label + ".chain.pem"), os.path.join(DIR, label + ".key.pem"))
-    s = listener(port)
     body = ("muninn https test: %s\n" % label).encode()
 
     def one(conn, peer):
@@ -82,9 +116,7 @@ def records(buffer):
     return out, buffer
 
 
-def serve_tamper(port, target):
-    s = listener(port)
-
+def serve_tamper(s, target):
     def one(client, peer):
         try:
             server = socket.create_connection(("127.0.0.1", target), timeout=20)
@@ -148,12 +180,15 @@ def serve_tamper(port, target):
 def main():
     log("starting, pid %d" % os.getpid())
     try:
-        for port, label in ((47443, "good"), (47444, "ec"), (47445, "expired"), (47446, "untrusted")):
-            threading.Thread(target=serve_tls, args=(port, label), daemon=True).start()
-        threading.Thread(target=serve_tamper, args=(47447, 47443), daemon=True).start()
+        held = all_listeners((47443, 47444, 47445, 47446, 47447), 600)
     except OSError as e:
         log("could not listen: %s" % e)
+        print("the HTTPS servers could not listen: %s" % e, flush=True)
         sys.exit(1)
+    for s, label in zip(held, ("good", "ec", "expired", "untrusted")):
+        threading.Thread(target=serve_tls, args=(s, label), daemon=True).start()
+    threading.Thread(target=serve_tamper, args=(held[4], 47443), daemon=True).start()
+    print("listening", flush=True)
     time.sleep(int(os.environ.get("MUNINN_SERVE_SECONDS", "3600")))
     log("an hour is up - stopping")
 

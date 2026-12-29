@@ -35,7 +35,7 @@
 
 
 use crate::{
-    muninn_window, Handle, Msg, LOCATE, PRESENT, REFUSED, RELEASE, SHOW, WINDOW_DIRTY,
+    muninn_window, Handle, Msg, RELEASE, SHOW, WINDOW_DIRTY,
 };
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -239,10 +239,17 @@ const SELECTED: u32 = 0x00D7_7800;
 const SELECTED_TEXT: u32 = 0x00FF_FFFF;
 const FOCUS_EDGE: u32 = 0x00C0_6000;
 
-/// The font's cell, which every measurement here is in terms of.
+/// The font's cell, which every measurement here is in terms of. There is
+/// one font, so with no context at hand the screen's will do.
 fn cell(dc: Handle) -> (i32, i32) {
     let mut tm = [0u8; 64];
     unsafe {
+        if dc.is_null() {
+            let screen = crate::draw::GetDC(dc);
+            let r = if screen.is_null() { (8, 16) } else { cell(screen) };
+            crate::draw::ReleaseDC(dc, screen);
+            return r;
+        }
         if GetTextMetricsA(dc, tm.as_mut_ptr()) == 0 {
             return (8, 16);
         }
@@ -601,11 +608,6 @@ fn edge(dc: Handle, x: i32, y: i32, w: i32, h: i32, colour: u32) {
     }
 }
 
-/// The same outline, for anything outside this file that draws one.
-pub fn outline(dc: Handle, x: i32, y: i32, w: i32, h: i32, colour: u32) {
-    edge(dc, x, y, w, h, colour);
-}
-
 /// A filled rectangle given as two corners, which is how the rest of
 /// this file thinks about them.
 fn box_(dc: Handle, l: i32, t: i32, r: i32, b: i32, colour: u32) {
@@ -721,11 +723,11 @@ fn caption(text: &[u8; TEXT_MAX], len: usize) -> ([u8; TEXT_MAX], usize) {
 fn paint(d: usize) {
     unsafe {
         let Some(dlg) = with_dialog(d, |x| *x) else { return };
-        let at = muninn_window(LOCATE, dlg.window as u64, 0, 0);
-        if at == REFUSED {
+        let shown = crate::wm::handle_of(dlg.window);
+        let dc = crate::draw::GetDC(shown);
+        if dc.is_null() {
             return;
         }
-        let dc = at as Handle;
         let (base_x, base_y) = cell(dc);
         let line = base_y;
 
@@ -908,7 +910,7 @@ fn paint(d: usize) {
                 }
             }
         }
-        muninn_window(PRESENT, dlg.window as u64, 0, 0);
+        crate::draw::ReleaseDC(shown, dc);
         // Painted, so no longer owed a paint. Without this the message
         // loop offered WM_PAINT for the dialog's window forever, to a
         // window with no procedure to take it.

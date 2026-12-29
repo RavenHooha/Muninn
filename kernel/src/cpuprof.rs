@@ -79,6 +79,7 @@ fn wait_kind(w: Wait) -> u8 {
         Wait::Gpu => 3,
         Wait::Address(_) => 4,
         Wait::Until(_) => 5,
+        Wait::Net(_) => 6,
     }
 }
 
@@ -89,6 +90,7 @@ fn wait_name(k: u8) -> &'static str {
         2 => "the disk",
         3 => "the graphics card",
         4 => "a word to change (a lock, an event, a condition)",
+        6 => "the network",
         _ => "the clock",
     }
 }

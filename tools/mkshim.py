@@ -108,7 +108,7 @@ WANTED = [
     "VirtualFree",
     "muninn_window", "muninn_gpu",
     "muninn_key", "muninn_mouse", "muninn_log",
-    "muninn_net_watch", "muninn_net_rearm", "muninn_net_event",
+    "muninn_net_event",
     "SwitchToThread",
     "muninn_glyph",
     "muninn_dispatch",
@@ -205,7 +205,7 @@ WANTED = [
     # APCs and alertable waits (apc.rs), completion ports and the IoRing refusal
     # (iocp.rs), the thread pool (threadpool.rs), and what GameAssembly.dll and
     # dstoragecore.dll import or look up (wanted_by_game.rs), 2026-12-23.
-    "QueueUserAPC", "QueueUserAPC2", "SignalObjectAndWait", "muninn_iocp_complete",
+    "QueueUserAPC", "QueueUserAPC2", "SignalObjectAndWait", "muninn_iocp_complete", "muninn_iocp_complete_late",
     "CreateIoCompletionPort", "PostQueuedCompletionStatus", "GetQueuedCompletionStatus",
     "GetQueuedCompletionStatusEx", "SetFileCompletionNotificationModes",
     "QueryIoRingCapabilities", "IsIoRingOpSupported", "CreateIoRing", "GetIoRingInfo",

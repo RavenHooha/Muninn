@@ -1,34 +1,32 @@
-//! `WSAPoll`: which of a set of sockets can be read or written now, or
-//! within a time.
+//! `select` and `WSAPoll`: which of a set of sockets can be read or
+//! written now, or within a time.
 //!
-//! The answer comes from the kernel's readiness word for each socket
-//! (SYS_SOCKREADY: live, connected, the other end finished, bytes
-//! waiting) and the kind of socket this library recorded when it was
-//! made, because the same word means different things for a stream, a
-//! datagram socket and a listener. Asking is also what moves the
-//! network - the kernel pumps the card when readiness is asked for - so
-//! a wait here is a loop of asking with a millisecond's sleep between,
-//! not a sleep the stack could finish behind.
+//! The answer is how each socket stands in the kernel. Looking also
+//! moves the network on, so a wait is a loop of looking with a
+//! millisecond's sleep between.
 //!
-//! What a socket reports, as Microsoft documents the flags:
+//! What a socket reports to `WSAPoll`:
 //!
-//! - A stream socket is readable (POLLRDNORM) when bytes are waiting or
-//!   the other end has finished, since `recv` then returns at once - with
-//!   data or with the zero that means the end. A finished connection is
-//!   also POLLHUP, which the documentation gives for a graceful close as
-//!   well as an abortive one. It is writable (POLLWRNORM) while the
-//!   connection is up.
-//! - A listening socket is readable when a connection has arrived for
-//!   `accept`, and never writable.
-//! - A datagram socket is readable when a datagram is waiting for its
-//!   port, and always writable: there is no connection to wait for.
-//! - A handle that is not a live socket of this process is POLLNVAL.
+//! - A stream is readable (POLLRDNORM) when bytes are waiting or the
+//!   other end has finished, since `recv` then returns at once - with
+//!   data or with the zero that means the end - and writable
+//!   (POLLWRNORM) while there is room. One whose other end has finished
+//!   is POLLHUP as well, and can still be written to.
+//! - A connection that was lost is POLLERR and POLLHUP; so is an attempt
+//!   to connect that failed, which is writable besides, as Windows has
+//!   it. One not connected yet reports nothing.
+//! - A listener is readable when a connection has arrived for `accept`.
+//! - A datagram socket is readable when a datagram is waiting, an empty
+//!   one too, and always writable.
+//! - A handle that is not a socket of this process is POLLNVAL.
 //!
-//! POLLERR is never reported: the kernel's word does not tell a reset
-//! from a close, and both are already POLLHUP. POLLRDBAND (urgent data)
-//! is never reported either, because the kernel's TCP keeps none.
+//! POLLRDBAND (urgent data) is never reported, because the kernel's TCP
+//! keeps none.
 
-use crate::{call, failed, kind, Kind, SYS_SOCKREADY, WSAEINVAL};
+use core::ffi::c_void;
+
+use crate::kernel::*;
+use crate::{failed, GetProcessHeap, HeapAlloc, HeapFree};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -56,7 +54,6 @@ const ASKABLE: i16 = POLLRDNORM | POLLRDBAND | POLLWRNORM | POLLERR | POLLHUP | 
 const ALWAYS: i16 = POLLERR | POLLHUP | POLLNVAL;
 
 const WAIT_IO_COMPLETION: u32 = 0xC0;
-const WSAEINTR: u32 = 10004;
 
 /// WSAPOLLFD: the socket, what is asked, and what is so. Sixteen bytes
 /// on x64, the two shorts after the eight-byte socket and padding after.
@@ -67,52 +64,25 @@ pub struct PollFd {
     revents: i16,
 }
 
-/// The kernel's readiness word for a socket: bit 63 live, 62 connected,
-/// 61 the other end finished, the bytes waiting in the low 32.
-pub fn readiness(s: usize) -> u64 {
-    unsafe { call(SYS_SOCKREADY, s as u64, 0, 0) }
-}
-
-pub fn live(state: u64) -> bool {
-    state >> 63 != 0
-}
-
 /// What is true of one socket right now, before masking by what was
 /// asked.
 fn now(s: usize) -> i16 {
-    let state = readiness(s);
-    if !live(state) {
-        return POLLNVAL;
+    let Ok(state) = state(s) else { return POLLNVAL };
+    if state.is(LOST) {
+        return POLLERR | POLLHUP;
     }
-    let connected = state >> 62 & 1 != 0;
-    let finished = state >> 61 & 1 != 0;
-    let waiting = state & 0xFFFF_FFFF;
+    if state.stream() && !state.is(CONNECTED | LISTENING) {
+        return if state.failed() != 0 && !state.is(CONNECTING) { POLLERR | POLLHUP | POLLWRNORM } else { 0 };
+    }
     let mut so = 0;
-    match kind(s) {
-        // The kernel's listener becomes established when somebody
-        // arrives, which is the moment `accept` stops waiting.
-        Kind::Listening => {
-            if connected {
-                so |= POLLRDNORM;
-            }
-        }
-        Kind::Datagram => {
-            if waiting > 0 {
-                so |= POLLRDNORM;
-            }
-            so |= POLLWRNORM;
-        }
-        Kind::Stream | Kind::Unknown => {
-            if waiting > 0 || finished {
-                so |= POLLRDNORM;
-            }
-            if connected {
-                so |= POLLWRNORM;
-            }
-            if finished {
-                so |= POLLHUP;
-            }
-        }
+    if state.is(READABLE) {
+        so |= POLLRDNORM;
+    }
+    if state.is(WRITABLE) {
+        so |= POLLWRNORM;
+    }
+    if state.is(FINISHED) {
+        so |= POLLHUP;
     }
     so
 }
@@ -148,7 +118,7 @@ pub unsafe extern "win64" fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32)
         if entry.events & !ASKABLE != 0 {
             return failed(WSAEINVAL);
         }
-        if !skipped(entry.fd) && live(readiness(entry.fd)) {
+        if !skipped(entry.fd) && is_socket(entry.fd) {
             valid += 1;
         }
     }
@@ -182,4 +152,114 @@ pub unsafe extern "win64" fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32)
             return failed(WSAEINTR);
         }
     }
+}
+
+// ---- select ---------------------------------------------------------------
+
+/// FD_SET: how many, and then the sockets. Declared with room for 64, and
+/// a program may have declared it with more: the count is what says.
+#[repr(C)]
+pub struct FdSet {
+    count: u32,
+    first: [usize; 0],
+}
+
+unsafe fn listed<'a>(set: *mut FdSet) -> &'a mut [usize] {
+    if set.is_null() {
+        return &mut [];
+    }
+    unsafe { core::slice::from_raw_parts_mut((&raw mut (*set).first) as *mut usize, (*set).count as usize) }
+}
+
+/// Whether a socket belongs in a set that is given back: 0 those to read
+/// from, 1 those to write to, 2 those a connection to somewhere failed
+/// on.
+fn belongs(s: usize, which: usize) -> Result<bool, u32> {
+    let state = state(s)?;
+    Ok(match which {
+        0 => state.is(READABLE),
+        1 => state.is(WRITABLE),
+        _ => state.stream() && state.failed() != 0 && !state.is(CONNECTING | CONNECTED | LISTENING | LOST),
+    })
+}
+
+/// `select`. The sets are cut down to the sockets that are ready, and how
+/// many that is, over all three, is the answer: 0 when the time runs out,
+/// with every set empty. The first argument means nothing on Windows.
+///
+/// It used to say that everything asked about was ready.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn select(
+    _n: i32, read: *mut FdSet, write: *mut FdSet, except: *mut FdSet, timeout: *const i32,
+) -> i32 {
+    unsafe {
+        let sets = [read, write, except];
+        if sets.iter().all(|&s| listed(s).is_empty()) {
+            return failed(WSAEINVAL);
+        }
+        // TIMEVAL: seconds and microseconds. None is for ever.
+        let ms = if timeout.is_null() {
+            u64::MAX
+        } else {
+            let (seconds, micros) = (timeout.read_unaligned(), timeout.add(1).read_unaligned());
+            if seconds < 0 || micros < 0 {
+                return failed(WSAEINVAL);
+            }
+            seconds as u64 * 1000 + (micros as u64).div_ceil(1000)
+        };
+        let began = GetTickCount64();
+        loop {
+            // Each asked once, and the answers written down before any set
+            // is touched: a set may only be cut when the call is over.
+            let total: usize = sets.iter().map(|&s| listed(s).len()).sum();
+            let ready = HeapAlloc(GetProcessHeap(), 0, total) as *mut bool;
+            if ready.is_null() {
+                return failed(WSAENOBUFS);
+            }
+            let (mut at, mut found, mut wrong) = (0, 0, None);
+            for (which, &set) in sets.iter().enumerate() {
+                for &s in listed(set).iter() {
+                    let yes = belongs(s, which).unwrap_or_else(|e| {
+                        wrong = Some(e);
+                        false
+                    });
+                    ready.add(at).write(yes);
+                    found += yes as i32;
+                    at += 1;
+                }
+            }
+            let over = found > 0 || GetTickCount64() - began >= ms;
+            if over && wrong.is_none() {
+                let mut at = 0;
+                for &set in &sets {
+                    let list = listed(set);
+                    let mut n = 0;
+                    for i in 0..list.len() {
+                        if ready.add(at).read() {
+                            list[n] = list[i];
+                            n += 1;
+                        }
+                        at += 1;
+                    }
+                    if !set.is_null() {
+                        (*set).count = n as u32;
+                    }
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, ready as *mut c_void);
+            if let Some(e) = wrong {
+                return failed(e);
+            }
+            if over {
+                return found;
+            }
+            Sleep(1);
+        }
+    }
+}
+
+/// FD_ISSET, which the headers make a call.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn __WSAFDIsSet(s: usize, set: *mut FdSet) -> i32 {
+    unsafe { listed(set) }.contains(&s) as i32
 }

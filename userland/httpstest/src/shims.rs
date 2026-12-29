@@ -33,19 +33,18 @@ unsafe extern "system" {
     fn WSAGetLastError() -> i32;
 }
 
-pub mod net {
+/// The kernel names its connections by numbers of its own; here they are
+/// the socket, whose handles all fit.
+pub mod socket {
     use super::*;
 
-    /// Sockets the far end has finished sending on.
-    static mut FINISHED: Vec<usize> = Vec::new();
-
-    pub fn tcp_connect(address: [u8; 4], port: u16, _ms: u64) -> Option<usize> {
+    pub fn kernel_connect(to: ([u8; 4], u16), _ms: u64) -> Option<u32> {
         unsafe {
-            let s = socket(2, 1, 6);
+            let s = super::socket(2, 1, 6);
             if s == usize::MAX {
                 return None;
             }
-            let to = SockaddrIn { family: 2, port: port.to_be(), address, zero: [0; 8] };
+            let to = SockaddrIn { family: 2, port: to.1.to_be(), address: to.0, zero: [0; 8] };
             if connect(s, &to as *const SockaddrIn as *const c_void, 16) != 0 {
                 closesocket(s);
                 return None;
@@ -54,15 +53,15 @@ pub mod net {
             // calls do.
             let mut on = 1u32;
             ioctlsocket(s, 0x8004_667Eu32 as i32, &mut on);
-            Some(s)
+            Some(s as u32)
         }
     }
 
-    pub fn tcp_send(s: usize, data: &[u8]) -> usize {
+    pub fn kernel_send(s: u32, data: &[u8]) -> usize {
         let mut sent = 0usize;
         let began = super::time::cycles();
         while sent < data.len() {
-            let n = unsafe { send(s, data[sent..].as_ptr(), (data.len() - sent) as i32, 0) };
+            let n = unsafe { send(s as usize, data[sent..].as_ptr(), (data.len() - sent) as i32, 0) };
             if n > 0 {
                 sent += n as usize;
                 continue;
@@ -77,27 +76,17 @@ pub mod net {
         sent
     }
 
-    pub fn tcp_recv(s: usize, into: &mut [u8]) -> usize {
-        let n = unsafe { recv(s, into.as_mut_ptr(), into.len() as i32, 0) };
+    /// What has come, which may be nothing yet; None when no more will.
+    pub fn kernel_recv(s: u32, into: &mut [u8]) -> Option<usize> {
+        let n = unsafe { recv(s as usize, into.as_mut_ptr(), into.len() as i32, 0) };
         if n > 0 {
-            return n as usize;
+            return Some(n as usize);
         }
-        if n == 0 || unsafe { WSAGetLastError() } != 10035 {
-            unsafe { (*(&raw mut FINISHED)).push(s) };
-        }
-        0
+        (n != 0 && unsafe { WSAGetLastError() } == 10035).then_some(0)
     }
 
-    pub fn tcp_finished(s: usize) -> bool {
-        unsafe { (*(&raw const FINISHED)).contains(&s) }
-    }
-
-    pub fn tcp_close(s: usize) {
-        unsafe { closesocket(s) };
-    }
-
-    pub fn tcp_release(s: usize) {
-        unsafe { (*(&raw mut FINISHED)).retain(|&f| f != s) };
+    pub fn kernel_close(s: u32) {
+        unsafe { closesocket(s as usize) };
     }
 }
 
