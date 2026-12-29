@@ -12717,7 +12717,7 @@ fn the_resident_desktop(rig: &mut Rig) {
     let mut glass_watch = crate::glass::Watch::default();
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
-        glass_watch.look(rig.sc_w as usize, rig.sc_h as usize, rig.sc_pitch as usize,
+        glass_watch.look(&rig.card, rig.sc_w as usize, rig.sc_h as usize, rig.sc_pitch as usize,
                          DESKTOP_FRAMES.load(Ordering::Relaxed));
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The

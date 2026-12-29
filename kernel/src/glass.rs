@@ -19,6 +19,15 @@ const POINTS: usize = 12;
 const PICTURES: usize = 4;
 const SCALE: usize = 8;
 
+/// The desktop's first seconds, as a sheet of small pictures: what goes
+/// wrong there is over before BAR1 reaches the glass, and is put right by
+/// the first frame drawn whole, a second in. Through PRAMIN until then.
+const CELLS: usize = 20;
+const ACROSS: usize = 5;
+const EVERY_MS: u64 = 125;
+/// A cell is a twentieth of the screen each way.
+const CELL: usize = 20;
+
 static WAITING: crate::lock::Mutex<Vec<(String, Vec<u8>)>> = crate::lock::Mutex::new(Vec::new());
 
 /// Whether most of what was lit is dark: `before` and `now` have a bit for
@@ -28,7 +37,65 @@ pub fn gone(before: u32, now: u32) -> bool {
 }
 
 #[derive(Default)]
+struct Strip {
+    began: u64,
+    cells: usize,
+    /// The sheet, its header first; empty when it is done with.
+    file: Vec<u8>,
+}
+
+/// Where cell `n`'s pixel (x, y) is in the sheet, in pixels.
+fn cell_at(n: usize, x: usize, y: usize, cw: usize, ch: usize) -> usize {
+    (n / ACROSS * ch + y) * (cw * ACROSS) + n % ACROSS * cw + x
+}
+
+impl Strip {
+    fn look(&mut self, card: &crate::nvidia::Card, w: usize, h: usize, pitch: usize, frames: u64) {
+        let (cw, ch) = (w / CELL, h / CELL);
+        if self.cells >= CELLS {
+            return;
+        }
+        if self.began == 0 {
+            self.began = crate::time::cycles();
+            let pixels = cell_at(CELLS - 1, cw - 1, ch - 1, cw, ch) + 1;
+            if self.file.try_reserve_exact(54 + pixels * 4).is_err() {
+                self.cells = CELLS;
+                return;
+            }
+            self.file.extend_from_slice(&crate::shots::header(cw * ACROSS, CELLS / ACROSS * ch));
+            self.file.resize(54 + pixels * 4, 0);
+        }
+        let ms = crate::time::ms_since(self.began);
+        if ms < self.cells as u64 * EVERY_MS {
+            return;
+        }
+        // The first picture is at the bottom of the card's memory, and the
+        // desktop is on it until it is told to go elsewhere, long after.
+        let mut lit = 0;
+        for y in 0..ch {
+            for x in 0..cw {
+                let at = (y * CELL * pitch + x * CELL * 4) as u64;
+                // Red where it could not be read.
+                let v = crate::gsp::regs::pramin::read(card, at).unwrap_or(0xff_0000) | 0xff00_0000;
+                lit += (v & 0xff_ffff != 0) as usize;
+                let to = 54 + cell_at(self.cells, x, y, cw, ch) * 4;
+                self.file[to..to + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        crate::log_println!("  glass: picture {} at {} ms, {} frame(s) drawn, {}% lit, taken in {} ms", self.cells, ms,
+            frames, lit * 100 / (cw * ch).max(1), crate::time::ms_since(self.began) - ms);
+        self.cells += 1;
+        if self.cells == CELLS {
+            if let Some(mut waiting) = WAITING.try_lock() {
+                waiting.push(("SHOT-GLASS-START.BMP".into(), core::mem::take(&mut self.file)));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Watch {
+    strip: Strip,
     lit: u32,
     /// The desktop's frames at the last look.
     frames: u64,
@@ -38,8 +105,11 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// One look, a dozen words through BAR1.
-    pub fn look(&mut self, w: usize, h: usize, pitch: usize, frames: u64) {
+    /// One look, a dozen words through BAR1; and the first seconds' sheet.
+    pub fn look(&mut self, card: &crate::nvidia::Card, w: usize, h: usize, pitch: usize, frames: u64) {
+        if w >= 64 && h >= 64 {
+            self.strip.look(card, w, h, pitch, frames);
+        }
         if !crate::gpu::picture_ready() {
             return;
         }
@@ -119,4 +189,9 @@ pub fn tells() -> bool {
         && !gone(0, 0) && !gone(0x7, 0)
         // Lighter is not darker.
         && !gone(0x0ff, 0xfff)
+        // The sheet's cells side by side, and the last one its end.
+        && cell_at(0, 0, 0, 128, 72) == 0
+        && cell_at(1, 0, 0, 128, 72) == 128
+        && cell_at(ACROSS, 0, 0, 128, 72) == 72 * 128 * ACROSS
+        && cell_at(CELLS - 1, 127, 71, 128, 72) + 1 == CELLS * 128 * 72
 }
