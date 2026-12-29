@@ -1,9 +1,10 @@
 # Chromium on Muninn: what it asks for (2026-12-29)
 
 Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
-process, no sandbox, no card) loads, reads its command line, and runs ten
-threads before it asks for a function that is not here. What it took to
-get there is under "What running it has found". The survey below came
+process, no sandbox, no card) loads, starts OLE, its network service and
+its sound, and runs 25 threads before one of them asks for a
+library that is not here (WTSAPI32). What it took to get there is under
+"What running it has found". The survey below came
 first: the import tables of a Chrome 159 for Windows (`chrome_elf.dll`,
 and `chrome.dll`, 304 MiB) were read with `tools/importgaps.py`; nothing
 in them was changed.
@@ -100,3 +101,19 @@ In the order it was met, by the headless shell in QEMU (2026-12-29):
    stopped at Z. Testing the clipboard showed both. The page is 1252 now,
    with 22 others by number, and case is Windows' own for every unit
    (`tools/mknls.py` asks it; codepage.rs, convert.rs; 52 answers).
+7. **It starts OLE before anything else on its main thread**, and first
+   loads every function it imports from oleaut32, used or not. ole32 now
+   counts its initialisations for each thread as Windows does.
+8. **It is told when the machine's address changes** (`NotifyAddrChange`),
+   which here is a thread that looks once a second while somebody waits.
+9. **Its shared memory depends on what a handle allows.** It makes a
+   region with an empty access list, gives away a handle that reads, and
+   checks that no handle that writes can be made from it. Handles on
+   sections had no rights of their own. The kernel keeps them now
+   (`SYS_SECTION`), and holds every view to them, so this will still be
+   true between processes. `NtQuerySection` gives it a region's size; it
+   calls that without looking whether it was found.
+
+What it asks for, does without and says so in its log: the MMDevice sound
+enumerator, and a watch on `drivers\etc\hosts` in the system directory,
+which is `C:\` here and has no such folder.

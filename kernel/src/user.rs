@@ -1771,8 +1771,8 @@ pub unsafe fn release(
     // address space goes, because closing the last handle is what frees
     // the frames and the page tables are about to stop referring to
     // them. A process that exits without closing is the normal case.
-    for region in process.mappings.lock().iter().filter(|r| **r != 0) {
-        crate::shm::close(*region);
+    for held in process.mappings.lock().iter().filter(|h| h.region != 0) {
+        crate::shm::close(held.region);
     }
     for region in process.view_holds.lock().iter() {
         crate::shm::close(*region);
@@ -3548,7 +3548,7 @@ unsafe fn spawn_process_on(
     // That is what `bInheritHandles` means, and the shell depends on it:
     // it writes its state into a region, spawns, closes, and expects the
     // child to find it.
-    let inherited: alloc::vec::Vec<u64> = match crate::process::current() {
+    let inherited: alloc::vec::Vec<crate::process::Held> = match crate::process::current() {
         Some(parent) => parent.mappings.lock().clone(),
         None => alloc::vec::Vec::new(),
     };
@@ -3577,8 +3577,8 @@ unsafe fn spawn_process_on(
     if inherit {
         crate::pipe::inherit_marked(parent_id, child_id);
     }
-    for region in inherited.iter().filter(|r| **r != 0) {
-        crate::shm::hold(*region);
+    for held in inherited.iter().filter(|h| h.region != 0) {
+        crate::shm::hold(held.region);
     }
     // And the files among them: a file handle is an entry in its
     // holder's own table, so the child is given entries of its own at
@@ -3777,31 +3777,10 @@ pub unsafe fn read_console(into: u64, len: u64) -> u64 {
     }
 }
 
-/// Maps a shared region into the running process and says where.
-///
-/// Unlike every other mapping the loader does, these frames are not this
-/// process's: another process has them mapped too, and neither owns
-/// them. So the pages are mapped without being zeroed - the contents are
-/// the point - and releasing the process must not release the frames.
-///
-/// # Safety
-/// Called from a system call, with the caller's tables active.
-pub unsafe fn map_view(handle: u64, bytes: u64) -> Option<u64> {
-    let process = crate::process::current()?;
-    let (region, frames) = process.hold_mapping(handle)?;
-    // The view holds the region until the process ends - views here have
-    // no way to be unmapped - and keeps holding it if mapping failed part
-    // way, because some of its frames may be mapped already.
-    process.view_holds.lock().push(region);
-    unsafe { map_frames(&frames, bytes) }
-}
-
 /// Puts frames somebody else owns into the running process.
 ///
-/// Shared by the two things that need it - a region two processes name,
-/// and a window's back buffer - because they are the same act: pages
-/// that are not this process's, mapped where it can reach them, and not
-/// freed when it goes.
+/// A window's back buffer is what needs it: pages that are not this
+/// process's, mapped where it can reach them, and not freed when it goes.
 ///
 /// # Safety
 /// Called from a system call, with the caller's tables active.

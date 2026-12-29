@@ -104,14 +104,6 @@ pub const SYS_APPEND: u64 = 18;
 pub const SYS_ENTRY: u64 = 19;
 /// `status(thread)` - what the program that thread ran exited with.
 pub const SYS_STATUS: u64 = 20;
-/// `share(name, len, bytes, create)` - a handle on memory two processes
-/// can both see. The fourth argument says whether to make one that is
-/// not there: creating when the caller meant to open gives it a region
-/// of zeroes and no sign that the other side's is elsewhere.
-pub const SYS_SHARE: u64 = 21;
-/// `view(handle, bytes)` - maps a shared region into this process and
-/// says where it landed.
-pub const SYS_VIEW: u64 = 22;
 /// `unshare(handle)` - drops a handle. The frames go back with the last
 /// of them, not with the first.
 pub const SYS_UNSHARE: u64 = 23;
@@ -169,18 +161,104 @@ pub const SYS_GLYPH: u64 = 32;
 /// whether a thread was done in a loop, and `Sleep` watched the clock -
 /// so a program that waited held the processor for as long as it waited.
 pub const SYS_REST: u64 = 33;
-/// `clone(handle, what)` - a second handle on the same thing, closed
+/// `clone(handle)` - a second handle on the same thing, closed
 /// independently of the first.
 ///
 /// What `DuplicateHandle` is, and what `dup2` needs: two descriptors
 /// naming one pipe end must hold two handles, or closing either closes
-/// both. `what` 0 is a pipe end, a socket or an open file, told apart by
-/// the number; 1 is a file mapping's handle (`SYS_SHARE`), whose numbers
-/// overlap files'; 2 asks only whether a mapping's handle is open (0) or
-/// not, and makes nothing. REFUSED for a number that names none of the caller's
+/// both. A pipe end, a socket or an open file, told apart by the number;
+/// a file mapping's handle has numbers that overlap files', and is
+/// `SYS_SECTION`'s. REFUSED for a number that names none of the caller's
 /// - anything else used to come back unchanged, which is a "duplicate"
 /// whose close closes the original.
 pub const SYS_CLONE: u64 = 34;
+/// `section(op, a, b)` - handles on memory two processes can both see
+/// (`shm.rs`). A failure is `vm::FAILED` with the Win32 error in it.
+///
+/// `op` 0 makes one, or takes a handle on one there by that name, from a
+/// `SectionAsk` at `a`, which it answers in; 1 only opens one by name, so
+/// that a program which meant to open is not given a new one of zeroes;
+/// 2 duplicates handle `a`, allowing `b` or, with bit 32 of it set, the
+/// same; 3 says what handle `a` is, to a `SectionIs` at `b`; 4 settles one
+/// just filled as protection `b` with, in its high half, what `a` is then
+/// to allow - less than it was made with, never more. A view of one
+/// is `vm::OP_VIEW`, and `SYS_UNSHARE` closes a handle.
+pub const SYS_SECTION: u64 = 110;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SectionAsk {
+    name: u64,
+    /// Zero for one with no name.
+    name_len: u64,
+    bytes: u64,
+    /// The page protection, and the SEC_ flags.
+    how: u32,
+    /// What the handle is to allow.
+    access: u32,
+    /// What its descriptor grants to later comers.
+    grant: u32,
+    /// Answered: whether it was there already.
+    existed: u32,
+    /// Answered: the handle, and how many bytes of memory there are.
+    handle: u64,
+    size: u64,
+}
+
+#[repr(C)]
+struct SectionIs {
+    bytes: u64,
+    size: u64,
+    how: u32,
+    access: u32,
+}
+
+fn section_call(op: u64, a: u64, b: u64) -> Result<u64, u32> {
+    use crate::shm;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_NOACCESS: u32 = 998;
+    let p = crate::process::current().ok_or(shm::ERROR_INVALID_HANDLE)?;
+    match op {
+        0 | 1 => {
+            let room = core::mem::size_of::<SectionAsk>() as u64;
+            if !crate::user::readable(a, room) || !crate::user::writable(a, room) {
+                return Err(ERROR_NOACCESS);
+            }
+            let mut ask = unsafe { (a as *const SectionAsk).read_unaligned() };
+            let name = match ask.name_len {
+                0 => None,
+                n => Some(name_from_user(ask.name, n).ok_or(ERROR_INVALID_PARAMETER)?),
+            };
+            let (region, size, existed) = if op == 0 {
+                let made = shm::Made { bytes: ask.bytes, how: ask.how, grant: ask.grant };
+                shm::create(name.as_deref(), made, ask.access)?
+            } else {
+                let (region, size) = shm::open(&name.ok_or(ERROR_INVALID_PARAMETER)?, ask.access)?;
+                (region, size, true)
+            };
+            // A number in this process's own table: what the program is
+            // given names a region only here.
+            ask.handle = p.add_mapping(crate::process::Held { region, access: ask.access });
+            ask.size = size;
+            ask.existed = existed as u32;
+            unsafe { (a as *mut SectionAsk).write_unaligned(ask) };
+            Ok(0)
+        }
+        2 => p.duplicate_mapping(a, (b >> 32 == 0).then_some(b as u32)),
+        3 => {
+            let held = p.mapping(a).ok_or(shm::ERROR_INVALID_HANDLE)?;
+            let (made, size) = shm::made(held.region).ok_or(shm::ERROR_INVALID_HANDLE)?;
+            if !crate::user::writable(b, core::mem::size_of::<SectionIs>() as u64) {
+                return Err(ERROR_NOACCESS);
+            }
+            let is = SectionIs { bytes: made.bytes, size, how: made.how, access: held.access };
+            unsafe { (b as *mut SectionIs).write_unaligned(is) };
+            Ok(0)
+        }
+        4 => p.settle_mapping(a, b as u32, (b >> 32) as u32).map(|_| 0),
+        _ => Err(ERROR_INVALID_PARAMETER),
+    }
+}
 /// `handler(what, address)` - the program's own exception dispatcher.
 ///
 /// `what` 0 registers it, 1 says a dispatch has finished, 2 says nothing
@@ -647,7 +725,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_LEAVE => "leave", SYS_RUN => "run", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
         SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_STATUS => "status",
-        SYS_SHARE => "share", SYS_VIEW => "view", SYS_UNSHARE => "unshare",
+        SYS_SECTION => "section", SYS_UNSHARE => "unshare",
         SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to", SYS_STD => "std",
         SYS_DESCRIPTOR => "descriptor", SYS_MAP => "map", SYS_WINDOW => "window",
         SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
@@ -1086,31 +1164,7 @@ fn serve(r: &mut Regs) {
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
         SYS_STATUS => crate::thread::status(crate::thread::Handle::from_u64(r.rdi)),
-        SYS_SHARE => match (name_from_user(r.rdi, r.rsi), crate::process::current()) {
-            (Some(name), Some(p)) => {
-                let made = if r.r10 != 0 {
-                    crate::shm::create(&name, r.rdx)
-                } else {
-                    crate::shm::open(&name).map(|(h, size)| (h, size, true))
-                };
-                // The program's handle in the low 31 bits, whether the
-                // region was there already in bit 31, and the size in
-                // the high half: a caller needs all three and there is
-                // one register to put them in. Sizes stop at a gigabyte
-                // (`shm::create`), so the half is enough.
-                match made {
-                    Some((region, size, existed)) => {
-                        // A number in this process's own table: what the
-                        // program is given names a region only here.
-                        let handle = p.add_mapping(region);
-                        handle | (existed as u64) << 31 | size << 32
-                    }
-                    None => REFUSED,
-                }
-            }
-            _ => REFUSED,
-        },
-        SYS_VIEW => unsafe { crate::user::map_view(r.rdi, r.rsi).unwrap_or(REFUSED) },
+        SYS_SECTION => section_call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         // Closes a handle - once. The region is let go only when the
         // handle was really in this process's table: closing the same
         // handle twice used to drop the region's count twice, and a view
@@ -1347,16 +1401,6 @@ fn serve(r: &mut Regs) {
         SYS_REGISTRY => registry_call(r.rdi, r.rsi),
 
         SYS_NETINFO => crate::net::info(r.rdi),
-        // A mapping's handle is a number in the process's own table of
-        // them, a namespace apart from files', so it is asked for by
-        // name (`rsi` = 1) rather than told apart by its value.
-        SYS_CLONE if r.rsi == 1 => crate::process::current()
-            .and_then(|p| p.duplicate_mapping(r.rdi))
-            .unwrap_or(REFUSED),
-        // Whether a mapping's handle is open, making nothing.
-        SYS_CLONE if r.rsi == 2 => crate::process::current()
-            .and_then(|p| p.mapping(r.rdi))
-            .map_or(REFUSED, |_| 0),
         SYS_CLONE => match pipe_slot(r.rdi) {
             Some(h) => match crate::pipe::duplicate(h) {
                 Some(made) => PIPE_MARK | made as u64,

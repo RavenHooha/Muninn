@@ -319,6 +319,24 @@ impl Module {
 /// faults cannot be walked, which is worse than a larger table.
 pub const MAX_MODULES: usize = 64;
 
+/// A handle on a shared region: which, or zero for a free place, and what
+/// it may be used for (`shm::QUERY` and the rest).
+#[derive(Clone, Copy, Default)]
+pub struct Held {
+    pub region: u64,
+    pub access: u32,
+}
+
+/// The first free place in a table of them, plus one.
+fn place(table: &mut alloc::vec::Vec<Held>, held: Held) -> u64 {
+    let i = table.iter().position(|h| h.region == 0).unwrap_or_else(|| {
+        table.push(Held::default());
+        table.len() - 1
+    });
+    table[i] = held;
+    i as u64 + 1
+}
+
 /// Which image an address is in, for the process that is running.
 ///
 /// The program first, then its libraries. Returns the image's base and
@@ -329,64 +347,70 @@ pub fn module_at(at: u64) -> Option<Module> {
 }
 
 impl Process {
-    /// A region's number in `shm`, given a place in this process's table.
-    /// The handle a program gets is the place plus one.
-    pub fn add_mapping(&self, region: u64) -> u64 {
-        let mut table = self.mappings.lock();
-        match table.iter().position(|h| *h == 0) {
-            Some(i) => {
-                table[i] = region;
-                i as u64 + 1
-            }
-            None => {
-                table.push(region);
-                table.len() as u64
-            }
-        }
+    /// A region of `shm`, given a place in this process's table. The
+    /// handle a program gets is the place plus one.
+    pub fn add_mapping(&self, held: Held) -> u64 {
+        place(&mut self.mappings.lock(), held)
     }
 
-    /// The region a program's handle names, if it names one.
-    pub fn mapping(&self, handle: u64) -> Option<u64> {
+    /// What a program's handle names, if it names anything.
+    pub fn mapping(&self, handle: u64) -> Option<Held> {
         let i = handle.checked_sub(1)? as usize;
-        self.mappings.lock().get(i).copied().filter(|r| *r != 0)
+        self.mappings.lock().get(i).copied().filter(|h| h.region != 0)
     }
 
-    /// The region a handle names and its frames, with a hold taken on it
-    /// for a view - all under this table's lock, so a close racing on
-    /// another thread cannot free the region (and its number be given to
-    /// somebody else's) between the lookup and the hold.
+    /// What a handle names, what that was made as and its frames, with a
+    /// hold taken on it for a view - all under this table's lock, so a
+    /// close racing on another thread cannot free the region (and its
+    /// number be given to somebody else's) between the lookup and the hold.
     pub fn hold_mapping(&self, handle: u64)
-        -> Option<(u64, alloc::vec::Vec<x86_64::structures::paging::PhysFrame>)>
+        -> Option<(Held, crate::shm::Made, alloc::vec::Vec<x86_64::structures::paging::PhysFrame>)>
     {
         let i = handle.checked_sub(1)? as usize;
         let table = self.mappings.lock();
-        let region = table.get(i).copied().filter(|r| *r != 0)?;
-        let frames = crate::shm::frames_and_hold(region)?;
-        Some((region, frames))
+        let held = table.get(i).copied().filter(|h| h.region != 0)?;
+        let (made, frames) = crate::shm::frames_and_hold(held.region)?;
+        Some((held, made, frames))
     }
 
     /// A second handle on the region one of this process's handles names,
     /// for `DuplicateHandle`: one more holder on the region, under the
     /// table's lock so a close racing on another thread cannot let the
-    /// region go between the lookup and the hold. The new handle, or None
-    /// for a handle that names nothing here.
-    pub fn duplicate_mapping(&self, handle: u64) -> Option<u64> {
-        let i = handle.checked_sub(1)? as usize;
+    /// region go between the lookup and the hold.
+    ///
+    /// The new one allows `access`, or with None what the old one does.
+    /// Asking for less is always allowed; for more, only as far as the
+    /// region's descriptor grants all that is asked.
+    pub fn duplicate_mapping(&self, handle: u64, access: Option<u32>) -> Result<u64, u32> {
+        use crate::shm::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE};
+        let i = handle.checked_sub(1).ok_or(ERROR_INVALID_HANDLE)? as usize;
         let mut table = self.mappings.lock();
-        let region = table.get(i).copied().filter(|r| *r != 0)?;
-        if !crate::shm::hold(region) {
-            return None;
+        let held = table.get(i).copied().filter(|h| h.region != 0).ok_or(ERROR_INVALID_HANDLE)?;
+        let access = access.unwrap_or(held.access);
+        let (made, _) = crate::shm::made(held.region).ok_or(ERROR_INVALID_HANDLE)?;
+        if access & !held.access != 0 && access & !made.grant != 0 {
+            return Err(ERROR_ACCESS_DENIED);
         }
-        Some(match table.iter().position(|h| *h == 0) {
-            Some(free) => {
-                table[free] = region;
-                free as u64 + 1
-            }
-            None => {
-                table.push(region);
-                table.len() as u64
-            }
-        })
+        if !crate::shm::hold(held.region) {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        Ok(place(&mut table, Held { access, ..held }))
+    }
+
+    /// Settles what a region this process has just filled is to be, and
+    /// what the handle it filled it by still allows. Only whoever can
+    /// write it may, and only downwards.
+    pub fn settle_mapping(&self, handle: u64, how: u32, access: u32) -> Result<(), u32> {
+        use crate::shm::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, MAP_WRITE};
+        let i = handle.checked_sub(1).ok_or(ERROR_INVALID_HANDLE)? as usize;
+        let mut table = self.mappings.lock();
+        let held = table.get_mut(i).filter(|h| h.region != 0).ok_or(ERROR_INVALID_HANDLE)?;
+        if held.access & MAP_WRITE == 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        crate::shm::narrow(held.region, how)?;
+        held.access &= access;
+        Ok(())
     }
 
     /// Takes a handle out of the table, giving back the region it named -
@@ -395,8 +419,8 @@ impl Process {
         let i = handle.checked_sub(1)? as usize;
         let mut table = self.mappings.lock();
         let slot = table.get_mut(i)?;
-        let region = core::mem::replace(slot, 0);
-        (region != 0).then_some(region)
+        let held = core::mem::take(slot);
+        (held.region != 0).then_some(held.region)
     }
 
     /// How deep the running thread is in exceptions delivered to itself.
@@ -823,7 +847,7 @@ pub struct Process {
     /// mapping, read-write. Now a number means something only if this
     /// table says so. A child gets a copy of the table, so the number its
     /// parent hands it on the command line means the same region in it.
-    pub mappings: crate::lock::Mutex<alloc::vec::Vec<u64>>,
+    pub mappings: crate::lock::Mutex<alloc::vec::Vec<Held>>,
     /// The regions this process's views hold open, one entry per view.
     /// A view keeps its region alive after the handle closes, as on
     /// Windows; these go when the views are unmapped or the process ends.

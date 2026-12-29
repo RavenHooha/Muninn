@@ -585,6 +585,10 @@ pub enum Found {
     /// image, which the format says means a leaf: nothing pushed, the
     /// return address on top of the stack. Exact, by the format's rule.
     Leaf,
+    /// The program was somewhere no image is: it called through a pointer
+    /// that was null or wrong. The call pushed its return address and
+    /// nothing has moved since, so that is on top of the stack.
+    Called,
     /// Found by reading up the stack from a frame that had no table at
     /// all - the kernel32 shim's, which is compiled without one - for a
     /// word that returns into an image that has one, just after a call
@@ -651,6 +655,9 @@ pub fn walk_images<'a>(
                     None
                 }
             }
+            None if depth == 0 && !crossing(frame.rip) => {
+                called(&image_of, &frame).or_else(|| scan(&image_of, &crossing, &frame))
+            }
             None => scan(&image_of, &crossing, &frame),
         };
         match next {
@@ -663,6 +670,21 @@ pub fn walk_images<'a>(
         }
     }
     depth
+}
+
+/// Whoever called an address that is in no image, if the word on top of
+/// the stack is a return address into one.
+fn called<'a>(image_of: &impl Fn(u64) -> Option<Image<'a>>, frame: &Frame) -> Option<(Frame, Found)> {
+    let word = read_user(frame.rsp)?;
+    let (image, table, base) = image_of(word)?;
+    let rva = word.wrapping_sub(base) as u32;
+    if function_for(image, table, rva).is_none() || !follows_a_call(image, rva as usize) {
+        return None;
+    }
+    let mut next = *frame;
+    next.rip = word;
+    next.rsp = frame.rsp + 8;
+    Some((next, Found::Called))
 }
 
 /// The first word up the stack from `frame` that returns into an image

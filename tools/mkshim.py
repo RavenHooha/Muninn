@@ -256,7 +256,7 @@ WANTED = [
     "lstrcmpiA", "FoldStringW", "GetNumberFormatEx", "GetCurrencyFormatEx",
     "RegisterWaitForSingleObject", "UnregisterWaitEx", "UnregisterWait", "NtOpenKeyEx",
     "NtCreateKey", "NtDeleteKey", "NtQueryValueKey", "NtSetValueKey",
-    "NtClose", "NtQueryObject", "RtlFormatCurrentUserKeyPath", "RtlGetLastNtStatus",
+    "NtClose", "NtQueryObject", "NtQuerySection", "RtlFormatCurrentUserKeyPath", "RtlGetLastNtStatus",
     # Pipes by name (pipes.rs), 2026-12-29.
     "CreateNamedPipeW", "DisconnectNamedPipe", "WaitNamedPipeW",
     "GetNamedPipeInfo", "GetNamedPipeHandleStateW", "SetNamedPipeHandleState",

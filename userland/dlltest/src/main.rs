@@ -828,7 +828,7 @@ unsafe fn iphlpapi() {
         let r = IcmpCloseHandle(h);
         let (e, got) = error_is(6);
         check(r == 0 && e, b"IcmpCloseHandle: FALSE, ERROR_INVALID_HANDLE", got);
-        check(if_nametoindex(b"ethernet_32768\0".as_ptr()) == 0, b"if_nametoindex: 0, no interface by that name", 0);
+        check(if_nametoindex(b"nothing_1\0".as_ptr()) == 0, b"if_nametoindex: 0, no interface by that name", 0);
     }
 }
 

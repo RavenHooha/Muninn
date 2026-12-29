@@ -320,7 +320,7 @@ mod tests {
         im.code(0x10C0, &[0xFF, 0x25, disp[0], disp[1], disp[2], disp[3]]);
         im.code(0x3008, &(SHIM + 0x5678).to_le_bytes());
 
-        let walk = |words: &[u64]| {
+        let from = |rip: u64, words: &[u64]| {
             // Zeros above, as far as a scan reads, so that it never runs
             // on into whatever this process has next in memory.
             let mut all = words.to_vec();
@@ -331,12 +331,13 @@ mod tests {
                 |at| (BASE..BASE + im.bytes.len() as u64).contains(&at)
                     .then(|| (&im.bytes[..], im.table(), BASE)),
                 |at| (SHIM..SHIM + 0x10_0000).contains(&at),
-                Frame { rip: SHIM + 0x10, rsp: s.at(0), reg: [0; 16] },
+                Frame { rip, rsp: s.at(0), reg: [0; 16] },
                 1,
                 |n, f, how| if n == 1 { seen.push((f.rip, f.rsp - s.at(0), how)) },
             );
             seen
         };
+        let walk = |words: &[u64]| from(SHIM + 0x10, words);
         // Through the import slot, past a nearer stale return.
         let got = walk(&[7, BASE + 0x1055, 9, BASE + 0x1086, 0, 0, 0, 0, 0, RET]);
         assert_eq!(got, vec![(BASE + 0x1086, 4 * 8, Found::Crossed)]);
@@ -345,6 +346,13 @@ mod tests {
         assert_eq!(got, vec![(BASE + 0x10A5, 2 * 8, Found::Crossed)]);
         // Nothing went into the shim: the first plausible word, said so.
         let got = walk(&[7, BASE + 0x1055, 0, 0, 0, 0, 0, RET]);
+        assert_eq!(got, vec![(BASE + 0x1055, 2 * 8, Found::Scanned)]);
+        // A call through a null pointer: whoever is on top of the stack
+        // made it, whatever is found further up.
+        let got = from(0, &[BASE + 0x1055, 9, BASE + 0x1086, 0, 0, 0, 0, RET]);
+        assert_eq!(got, vec![(BASE + 0x1055, 8, Found::Called)]);
+        // And a jump there leaves nobody on top, so it is looked for.
+        let got = from(0, &[7, BASE + 0x1055, 0, 0, 0, 0, 0, RET]);
         assert_eq!(got, vec![(BASE + 0x1055, 2 * 8, Found::Scanned)]);
     }
 }

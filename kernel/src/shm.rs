@@ -12,23 +12,48 @@
 //! opened by the child. Without this the shell runs a single command and
 //! then says it cannot spawn a shell.
 //!
-//! A region is named, and a name is how the two sides find each other:
-//! there is no inheritance to carry a handle across, and asking for the
-//! same string is the only thing a parent and a child reliably agree on.
+//! A region may be named, and a name is how two programs find each other;
+//! one that is not is reached only by a handle that was inherited.
 //!
-//! What this is not: file-backed. Windows calls these file mappings and
-//! can back one with a file on disk; these are backed by nothing but
-//! frames, which is the case every caller here actually uses - a mapping
-//! handle of `INVALID_HANDLE_VALUE` means "page file", and the page file
-//! is where this stops.
+//! A program's handle carries what it may be used for (`Process::Held`),
+//! as a section's does on Windows, and `vm::map_view` holds it to that. It
+//! is how one program lets another read what only it may write.
+//!
+//! What this is not: file-backed. kernel32 fills one from a file and
+//! writes it back; here it is frames.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Size4KiB};
 
-/// One named region, and who still wants it.
+/// What a handle on a region allows, as Windows numbers it.
+pub const QUERY: u32 = 1;
+pub const MAP_WRITE: u32 = 2;
+pub const MAP_READ: u32 = 4;
+pub const MAP_EXECUTE: u32 = 8;
+
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// What a region was made as, which every handle on it shares.
+#[derive(Clone, Copy)]
+pub struct Made {
+    /// The length asked for: a file's is to the byte.
+    pub bytes: u64,
+    /// The page protection it was made with, and what kind it is (the
+    /// SEC_ flags). A view may not go past the protection.
+    pub how: u32,
+    /// What its descriptor grants to whoever asks for more than the
+    /// handle they have allows.
+    pub grant: u32,
+}
+
+/// One region, and who still wants it.
 struct Region {
-    name: String,
+    name: Option<String>,
+    made: Made,
     /// The frames themselves, in order. Held here rather than in either
     /// process, because the region outlives whichever one made it.
     frames: Vec<PhysFrame<Size4KiB>>,
@@ -44,7 +69,8 @@ static REGIONS: crate::lock::Mutex<Vec<Option<Region>>> = crate::lock::Mutex::ne
 /// Makes a region, or takes another handle on one that exists.
 ///
 /// Returns a handle, how many bytes it is, and whether it was there
-/// already - which `CreateFileMapping` reports as ERROR_ALREADY_EXISTS.
+/// already - which `CreateFileMapping` reports as ERROR_ALREADY_EXISTS,
+/// and which its descriptor may refuse to allow.
 /// The size is reported because an existing region keeps the size it was
 /// made with: a second caller asking for more does not get more, and
 /// silently handing back a smaller region than asked for is how a program
@@ -53,18 +79,16 @@ static REGIONS: crate::lock::Mutex<Vec<Option<Region>>> = crate::lock::Mutex::ne
 /// The handle is the whole system's - an index here. A program never sees
 /// it: the system call gives the program a number in its own table
 /// (`Process::mappings`), so one program cannot name another's region.
-pub fn create(name: &str, bytes: u64) -> Option<(u64, u64, bool)> {
-    let pages = bytes.div_ceil(0x1000).max(1);
+pub fn create(name: Option<&str>, made: Made, access: u32) -> Result<(u64, u64, bool), u32> {
+    let pages = made.bytes.div_ceil(0x1000).max(1);
 
     let mut regions = REGIONS.lock();
-    if let Some(i) = regions
-        .iter()
-        .position(|r| r.as_ref().is_some_and(|r| r.name == name))
-    {
-        let region = regions[i].as_mut()?;
+    if let Some((i, region)) = named(&mut regions, name) {
+        if access & !region.made.grant != 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
         region.holders += 1;
-        let size = region.frames.len() as u64 * 0x1000;
-        return Some((i as u64 + 1, size, true));
+        return Ok((i, region.frames.len() as u64 * 0x1000, true));
     }
 
     // A bound, because the size comes from a program and nothing else
@@ -73,7 +97,7 @@ pub fn create(name: &str, bytes: u64) -> Option<(u64, u64, bool)> {
     // frames (`vm::take`), and taking them here would leave a later touch
     // with nothing.
     if pages > 1 << 18 || !crate::vm::take(pages) {
-        return None;
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     let mut frames = Vec::new();
     for _ in 0..pages {
@@ -95,7 +119,7 @@ pub fn create(name: &str, bytes: u64) -> Option<(u64, u64, bool)> {
                 for f in frames {
                     unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
                 }
-                return None;
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
             }
         }
     }
@@ -106,25 +130,52 @@ pub fn create(name: &str, bytes: u64) -> Option<(u64, u64, bool)> {
         regions.len() - 1
     });
     regions[slot] = Some(Region {
-        name: String::from(name),
+        name: name.map(String::from),
+        made,
         frames,
         holders: 1,
     });
-    Some((slot as u64 + 1, size, false))
+    Ok((slot as u64 + 1, size, false))
+}
+
+/// The region of a name, and its handle.
+fn named<'a>(regions: &'a mut [Option<Region>], name: Option<&str>) -> Option<(u64, &'a mut Region)> {
+    let name = name?;
+    regions.iter_mut().enumerate()
+        .filter_map(|(i, r)| Some((i as u64 + 1, r.as_mut()?)))
+        .find(|(_, r)| r.name.as_deref() == Some(name))
 }
 
 /// Takes another handle on a region that already exists, and nothing
 /// else - this is `OpenFileMapping`, which must not create one. A child
 /// that creates the region it meant to open gets a region of zeroes and
 /// no indication that the parent's is somewhere else.
-pub fn open(name: &str) -> Option<(u64, u64)> {
+pub fn open(name: &str, access: u32) -> Result<(u64, u64), u32> {
     let mut regions = REGIONS.lock();
-    let i = regions
-        .iter()
-        .position(|r| r.as_ref().is_some_and(|r| r.name == name))?;
-    let region = regions[i].as_mut()?;
+    let (handle, region) = named(&mut regions, Some(name)).ok_or(ERROR_FILE_NOT_FOUND)?;
+    if access & !region.made.grant != 0 {
+        return Err(ERROR_ACCESS_DENIED);
+    }
     region.holders += 1;
-    Some((i as u64 + 1, region.frames.len() as u64 * 0x1000))
+    Ok((handle, region.frames.len() as u64 * 0x1000))
+}
+
+/// What a region was made as, and how many bytes of frames it has.
+pub fn made(handle: u64) -> Option<(Made, u64)> {
+    let regions = REGIONS.lock();
+    let region = regions.get((handle.checked_sub(1)?) as usize)?.as_ref()?;
+    Some((region.made, region.frames.len() as u64 * 0x1000))
+}
+
+/// Makes a region what it is to be from now on, once it has been filled:
+/// never more than it was.
+pub fn narrow(handle: u64, how: u32) -> Result<(), u32> {
+    let mut regions = REGIONS.lock();
+    let region = handle.checked_sub(1).and_then(|i| regions.get_mut(i as usize)).and_then(|r| r.as_mut())
+        .ok_or(ERROR_INVALID_HANDLE)?;
+    crate::vm::within(how, region.made.how)?;
+    region.made.how = how;
+    Ok(())
 }
 
 /// Takes another handle on a region by its index rather than its name,
@@ -148,11 +199,11 @@ pub fn hold(handle: u64) -> bool {
 /// for a caller about to map them. The view the frames go into is what
 /// holds the region from then on; taking the hold after mapping left a
 /// moment where the last handle closing freed frames already mapped.
-pub fn frames_and_hold(handle: u64) -> Option<Vec<PhysFrame<Size4KiB>>> {
+pub fn frames_and_hold(handle: u64) -> Option<(Made, Vec<PhysFrame<Size4KiB>>)> {
     let mut regions = REGIONS.lock();
     let region = regions.get_mut((handle.checked_sub(1)?) as usize)?.as_mut()?;
     region.holders += 1;
-    Some(region.frames.clone())
+    Some((region.made, region.frames.clone()))
 }
 
 /// Drops a handle, and the region with the last of them.

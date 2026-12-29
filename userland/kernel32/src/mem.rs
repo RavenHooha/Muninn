@@ -8,6 +8,7 @@
 //! conventions - which error, which structure, which field.
 
 use super::*;
+use section::Opened;
 use crate::heap;
 use core::sync::atomic::AtomicU32;
 
@@ -27,12 +28,12 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
-const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_READWRITE: u32 = 0x04;
 const PAGE_WRITECOPY: u32 = 0x08;
 const PAGE_EXECUTE: u32 = 0x10;
-const PAGE_EXECUTE_READ: u32 = 0x20;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_DISK_FULL: u32 = 112;
@@ -498,8 +499,6 @@ pub const MAPPING_MARK: usize = 0x1200_0000;
 
 #[derive(Clone, Copy)]
 struct Mapping {
-    /// The protection it was made with, which bounds what a view may be.
-    protect: u32,
     /// Filled from a file.
     file: bool,
     /// For a file's mapping that can be written: the kernel handle it
@@ -509,7 +508,7 @@ struct Mapping {
     size: u64,
 }
 
-const NO_MAPPING: Mapping = Mapping { protect: 0, file: false, handle: 0, size: 0 };
+const NO_MAPPING: Mapping = Mapping { file: false, handle: 0, size: 0 };
 
 /// By the kernel's number (this process's own; small, and reused).
 const MAX_MAPPINGS: usize = 1024;
@@ -524,53 +523,72 @@ fn with_mappings<T>(f: impl FnOnce(&mut [Mapping; MAX_MAPPINGS]) -> T) -> T {
     r
 }
 
-/// Numbers the names given to mappings a program did not name.
-static ANONYMOUS: AtomicUsize = AtomicUsize::new(1);
-
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
-/// Makes (or with `create` zero, opens) a region by name, and records it.
-/// Returns the kernel's number for it and the region's real size, which
-/// for one that existed is the size it was made with.
-unsafe fn share(name: *const u8, bytes: u64, create: u64, protect: u32, file: bool) -> Option<(usize, u64)> {
-    unsafe {
-        if name.is_null() {
-            return fail(ERROR_INVALID_PARAMETER, None);
+/// Notes one that was made or opened, and sets the thread's error as the
+/// calls that do so leave it.
+fn record(made: Result<Opened, u32>, file: bool) -> Option<Opened> {
+    let opened = match made {
+        Ok(o) => o,
+        Err(e) => return fail(e, None),
+    };
+    if opened.handle >= MAX_MAPPINGS {
+        unsafe { call(SYS_UNSHARE, opened.handle as u64, 0, 0) };
+        return fail(ERROR_NOT_ENOUGH_MEMORY, None);
+    }
+    with_mappings(|t| t[opened.handle] = Mapping { file, handle: 0, size: opened.size });
+    set_error(if opened.existed { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS });
+    Some(opened)
+}
+
+/// A mapping's name, as the UTF-8 the kernel compares. `Local\` is where
+/// a name is anyway; the case of the rest matters, as on Windows.
+struct Name {
+    text: [u8; Name::ROOM],
+    /// None when it was longer than Windows takes.
+    len: Option<usize>,
+}
+
+impl Name {
+    /// MAX_PATH units, of three bytes at the most.
+    const ROOM: usize = 260 * 3;
+
+    fn wide(name: *const u16) -> Name {
+        let mut made = Name { text: [0; Name::ROOM], len: Some(0) };
+        let n = wcslen(name);
+        if n >= 260 {
+            made.len = None;
+        } else if n != 0 {
+            let wrote = WideCharToMultiByte(codepage::UTF8, 0, name, n as i32, made.text.as_mut_ptr(),
+                                            Name::ROOM as i32, core::ptr::null(), core::ptr::null_mut());
+            made.len = Some(wrote as usize);
         }
-        let answer = call_four(SYS_SHARE, name as u64, name_len(name) as u64, bytes, create);
-        if answer == REFUSED {
-            return fail(if create != 0 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_FILE_NOT_FOUND }, None);
+        made
+    }
+
+    unsafe fn ansi(name: *const u8) -> Name {
+        let mut wide = [0u16; 261];
+        if !name.is_null() {
+            for (i, to) in wide[..260].iter_mut().enumerate() {
+                match unsafe { name.add(i).read() } {
+                    0 => break,
+                    b => *to = codepage::wide_from_ansi(b),
+                }
+            }
         }
-        let handle = (answer & 0x7FFF_FFFF) as usize;
-        let existed = answer & 1 << 31 != 0;
-        let size = answer >> 32;
-        if handle == 0 || handle >= MAX_MAPPINGS {
-            call(SYS_UNSHARE, handle as u64, 0, 0);
-            return fail(ERROR_NOT_ENOUGH_MEMORY, None);
-        }
-        with_mappings(|t| t[handle] = Mapping { protect, file, handle: 0, size });
-        set_error(if existed && create != 0 { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS });
-        Some((handle, size))
+        Name::wide(wide.as_ptr())
+    }
+
+    fn get(&self) -> Option<&[u8]> {
+        let text = &self.text[..self.len?];
+        Some(text.strip_prefix(b"Local\\").unwrap_or(text))
     }
 }
 
-/// A name for a mapping the program did not name: a handle is a number in
-/// this process's own table, so a child that inherits it finds the region
-/// by the number, and the name only has to be one nobody else asks for.
-fn anonymous() -> [u8; 16] {
-    let serial = ANONYMOUS.fetch_add(1, Ordering::Relaxed);
-    let mut made = *b"anon:0000000000\0";
-    let mut v = serial;
-    let mut at = 14;
-    while at >= 5 {
-        made[at] = b'0' + (v % 10) as u8;
-        v /= 10;
-        at -= 1;
-    }
-    made
-}
-
+const SEC_FILE: u32 = 0x80_0000;
 const SEC_IMAGE: u32 = 0x100_0000;
+const SEC_RESERVE: u32 = 0x400_0000;
+const SEC_COMMIT: u32 = 0x800_0000;
 const SEC_LARGE_PAGES: u32 = 0x8000_0000;
 
 fn mapping_protect_ok(p: u32) -> bool {
@@ -584,8 +602,12 @@ fn file_length(file: Handle) -> Option<u64> {
     if n == REFUSED { None } else { Some(n) }
 }
 
-unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: Option<&[u8]>) -> Handle {
+unsafe fn create_mapping(
+    file: Handle, security: *mut c_void, protect: u32, high: u32, low: u32, name: Name,
+) -> Handle {
     unsafe {
+        let Some(name) = name.get() else { return fail(ERROR_INVALID_NAME, core::ptr::null_mut()) };
+        let grant = section::granted(security);
         if !mapping_protect_ok(protect) {
             return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
         }
@@ -594,28 +616,14 @@ unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: 
         }
         let base_protect = protect & 0xFF;
         let size = (high as u64) << 32 | low as u64;
-        let mut z = [0u8; 256];
-        let name_at = match name {
-            Some(n) => {
-                let k = n.len().min(255);
-                z[..k].copy_from_slice(&n[..k]);
-                z.as_ptr()
-            }
-            None => {
-                let a = anonymous();
-                z[..16].copy_from_slice(&a);
-                z.as_ptr()
-            }
-        };
         let paging = file.is_null() || file as isize == -1;
         if paging {
             if size == 0 {
                 return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
             }
-            return match share(name_at, size, 1, base_protect, false) {
-                Some((h, _)) => (MAPPING_MARK | h) as Handle,
-                None => core::ptr::null_mut(),
-            };
+            let kind = if protect & SEC_RESERVE != 0 { SEC_RESERVE } else { SEC_COMMIT };
+            let made = section::create(name, size.next_multiple_of(0x1000), base_protect | kind, grant);
+            return record(made, false).map_or(core::ptr::null_mut(), |o| (MAPPING_MARK | o.handle) as Handle);
         }
 
         // A file: its length, unless a length was given.
@@ -647,11 +655,15 @@ unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: 
             call(SYS_CLOSE, own, 0, 0);
             return fail(ERROR_DISK_FULL, core::ptr::null_mut());
         }
-        let Some((h, real)) = share(name_at, size, 1, base_protect, true) else {
+        // Made so that it can be filled, and then what was asked for.
+        let runs = matches!(base_protect, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+        let filling = if runs { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE } | SEC_FILE;
+        let Some(Opened { handle: h, size: real, existed }) =
+            record(section::create(name, size, filling, grant), true) else {
             call(SYS_CLOSE, own, 0, 0);
             return core::ptr::null_mut();
         };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if existed {
             // Somebody made it already, from this file or another: it is
             // theirs as it is, as on Windows.
             call(SYS_CLOSE, own, 0, 0);
@@ -663,7 +675,7 @@ unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: 
             Ok(base) => {
                 let ok = read_into(own, 0, base as *mut u8, length.min(size));
                 let _ = vm(OP_UNVIEW, base, 0, 0, 0);
-                ok
+                ok && section::settle(h, base_protect | SEC_FILE).is_ok()
             }
             Err(_) => false,
         };
@@ -685,66 +697,44 @@ unsafe fn create_mapping(file: Handle, protect: u32, high: u32, low: u32, name: 
     }
 }
 
-/// A wide name as the kernel's narrow one. Region names are matched as
-/// bytes; a character past ASCII keeps its low byte, which is enough for
-/// two processes asking for the same string to find each other.
-fn narrow_name(name: *const u16, into: &mut [u8; 256]) -> Option<usize> {
-    if name.is_null() {
-        return None;
-    }
-    let mut n = 0;
-    while n < into.len() - 1 {
-        let c = unsafe { *name.add(n) };
-        if c == 0 {
-            break;
-        }
-        into[n] = c as u8;
-        n += 1;
-    }
-    Some(n)
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateFileMappingW(
-    file: Handle, _security: *mut c_void, protect: u32, high: u32, low: u32, name: *const u16,
+    file: Handle, security: *mut c_void, protect: u32, high: u32, low: u32, name: *const u16,
 ) -> Handle {
-    let mut buf = [0u8; 256];
-    let n = narrow_name(name, &mut buf);
-    unsafe { create_mapping(file, protect, high, low, n.map(|n| &buf[..n])) }
+    unsafe { create_mapping(file, security, protect, high, low, Name::wide(name)) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CreateFileMappingA(
-    file: Handle, _security: *mut c_void, protect: u32, high: u32, low: u32, name: *const u8,
+    file: Handle, security: *mut c_void, protect: u32, high: u32, low: u32, name: *const u8,
 ) -> Handle {
-    unsafe {
-        let n = if name.is_null() { None } else { Some(core::slice::from_raw_parts(name, name_len(name))) };
-        create_mapping(file, protect, high, low, n)
-    }
+    unsafe { create_mapping(file, security, protect, high, low, Name::ansi(name)) }
 }
 
-unsafe fn open_mapping(name: *const u8) -> Handle {
-    // What it was made with is not known here; the views it allows are
-    // the ones any mapping allows.
-    match unsafe { share(name, 0, 0, PAGE_EXECUTE_READWRITE, false) } {
-        Some((h, _)) => (MAPPING_MARK | h) as Handle,
+fn open_mapping(access: u32, name: Name) -> Handle {
+    let name = match name.get() {
+        Some(n) if !n.is_empty() => n,
+        Some(_) => return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut()),
+        None => return fail(ERROR_INVALID_NAME, core::ptr::null_mut()),
+    };
+    match record(section::open(name, section::specific(access)), false) {
+        Some(o) => {
+            set_error(ERROR_SUCCESS);
+            (MAPPING_MARK | o.handle) as Handle
+        }
         None => core::ptr::null_mut(),
     }
 }
 
 /// Opens one that exists, and never makes one.
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn OpenFileMappingA(_access: u32, _inherit: i32, name: *const u8) -> Handle {
-    unsafe { open_mapping(name) }
+pub unsafe extern "win64" fn OpenFileMappingA(access: u32, _inherit: i32, name: *const u8) -> Handle {
+    open_mapping(access, unsafe { Name::ansi(name) })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
-    let mut buf = [0u8; 256];
-    match narrow_name(name, &mut buf) {
-        Some(_) => unsafe { open_mapping(buf.as_ptr()) },
-        None => fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut()),
-    }
+pub unsafe extern "win64" fn OpenFileMappingW(access: u32, _inherit: i32, name: *const u16) -> Handle {
+    open_mapping(access, Name::wide(name))
 }
 
 /// `CloseHandle` on a mapping. Views stay: a view holds what it shows. A
@@ -767,26 +757,21 @@ pub fn close_mapping(handle: Handle) -> Option<i32> {
     Some(1)
 }
 
-const SYS_CLONE: u64 = 34;
-
 /// Whether a mapping's handle is open in this process - made here, or
 /// inherited from the parent, which only the kernel's table knows.
 pub fn mapping_open(handle: Handle) -> bool {
     let h = handle as usize;
-    h & 0xFF00_0000 == MAPPING_MARK && unsafe { call(SYS_CLONE, (h & 0x00FF_FFFF) as u64, 2, 0) } == 0
+    h & 0xFF00_0000 == MAPPING_MARK && section::is(h & 0x00FF_FFFF).is_some()
 }
 
 /// `DuplicateHandle` for a mapping: a second handle in the kernel's table
 /// on the same region, with what this library knows of the first - and
 /// a writable file mapping's way back to its file of its own, so closing
-/// either handle leaves the other able to write back.
-pub fn duplicate_mapping(handle: Handle) -> Result<Handle, u32> {
+/// either handle leaves the other able to write back. It allows what is
+/// asked, or with None the same as the first.
+pub fn duplicate_mapping(handle: Handle, access: Option<u32>) -> Result<Handle, u32> {
     let index = (handle as usize) & 0x00FF_FFFF;
-    let made = unsafe { call(SYS_CLONE, index as u64, 1, 0) };
-    if made == REFUSED {
-        return Err(ERROR_INVALID_HANDLE);
-    }
-    let made = made as usize;
+    let made = section::duplicate(index, access.map(section::specific))?;
     if made == 0 || made >= MAX_MAPPINGS {
         unsafe { call(SYS_UNSHARE, made as u64, 0, 0) };
         return Err(ERROR_NOT_ENOUGH_MEMORY);
@@ -809,27 +794,22 @@ const FILE_MAP_WRITE: u32 = 0x02;
 const FILE_MAP_READ: u32 = 0x04;
 const FILE_MAP_EXECUTE: u32 = 0x20;
 
-/// What a view's pages are, from what was asked for and what the mapping
-/// allows. None where the mapping does not allow it.
-fn view_protect(access: u32, mapping: u32) -> Option<u32> {
-    let writable = matches!(mapping, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
-    let executable = matches!(mapping, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+/// What a view's pages are to be, from what was asked for. Whether they
+/// may be is for the kernel, which knows what the handle allows.
+fn view_protect(access: u32) -> Option<u32> {
     let exec = access & FILE_MAP_EXECUTE != 0;
-    if exec && !executable {
-        return None;
-    }
     // FILE_MAP_COPY is the value 1 alone (with execute, at most): it is
     // also SECTION_QUERY, so FILE_MAP_ALL_ACCESS has that bit set too and
     // means read-write, not copy.
     let p = if access & !FILE_MAP_EXECUTE == FILE_MAP_COPY {
         if exec { PAGE_EXECUTE_WRITECOPY } else { PAGE_WRITECOPY }
     } else if access & FILE_MAP_WRITE != 0 {
-        if !writable {
-            return None;
-        }
         if exec { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE }
-    } else if access & FILE_MAP_READ != 0 || exec {
+    } else if access & FILE_MAP_READ != 0 {
         if exec { PAGE_EXECUTE_READ } else { PAGE_READONLY }
+    } else if exec {
+        // To run and nothing more is to read, on any mapping.
+        PAGE_READONLY
     } else {
         return None;
     };
@@ -952,23 +932,17 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
             return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
         }
         let index = h & 0x00FF_FFFF;
-        let Some(mut m) = (index < MAX_MAPPINGS).then(|| with_mappings(|t| t[index])) else {
-            return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
-        };
-        if m.protect == 0 {
-            // Not made in this process: inherited from the parent, whose
-            // handle means the same region here. What it was made with is
-            // the parent's to know; the kernel refuses a handle that names
-            // nothing.
-            m = Mapping { protect: PAGE_EXECUTE_READWRITE, ..NO_MAPPING };
-        }
-        let Some(protect) = view_protect(access, m.protect) else {
+        // One inherited from the parent has nothing noted here, and is the
+        // same region. What a view may be is the kernel's to say.
+        let m = if index < MAX_MAPPINGS { with_mappings(|t| t[index]) } else { NO_MAPPING };
+        let Some(protect) = view_protect(access) else {
             return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
         };
         let writes_file = m.file && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
-        if writes_file && m.handle == 0 {
-            // A file's mapping with nothing to write back through: its
-            // changes could never reach the file.
+        // A file's mapping with nothing to write back through: its changes
+        // could never reach the file. One that may not be written at all
+        // is left for the kernel to refuse, which it does with the reason.
+        if writes_file && m.handle == 0 && section::writable(index) {
             return fail(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
         }
         // Zero is the rest of the region from the offset, which the

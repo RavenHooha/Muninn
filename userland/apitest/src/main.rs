@@ -38,6 +38,7 @@ mod libs;
 mod net;
 mod nls;
 mod screen;
+mod sections;
 mod security;
 mod shell;
 mod traps;
@@ -210,6 +211,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("wwise", wwise::run),
     ("handles", handles::run),
     ("libs", libs::run),
+    ("sections", sections::run),
     ("security", security::run),
     ("shell", shell::run),
     ("com", com::run),

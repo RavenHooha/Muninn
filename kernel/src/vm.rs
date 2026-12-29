@@ -811,9 +811,13 @@ pub fn map_view(p: &Process, v: ViewArgs) -> Result<u64, u32> {
     // does not name cannot be reached. The hold is taken with the lookup,
     // and every way out below either keeps it (a view of the region) or
     // gives it back.
-    let (region, frames) = p.hold_mapping(v.section).ok_or(ERROR_INVALID_HANDLE)?;
+    let (held, how, frames) = p.hold_mapping(v.section).ok_or(ERROR_INVALID_HANDLE)?;
+    let region = held.region;
     let private = matches!(v.protect & 0xFF, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
-    let made = map_section(p, &v, at, region, &frames, private);
+    let made = match view_allowed(v.protect, held.access, how.how) {
+        Ok(()) => map_section(p, &v, at, region, &frames, private),
+        Err(e) => Err(e),
+    };
     if made.is_ok() && !private {
         // The view holds the region open, as a view holds a section on
         // Windows: closing the mapping handle while a view is mapped is
@@ -823,6 +827,36 @@ pub fn map_view(p: &Process, v: ViewArgs) -> Result<u64, u32> {
         crate::shm::close(region);
     }
     made
+}
+
+/// Whether pages of a protection can be written by all who share them.
+fn writes(protect: u32) -> bool {
+    matches!(protect & 0xFF, vad::PAGE_READWRITE | vad::PAGE_EXECUTE_READWRITE)
+}
+
+fn runs(protect: u32) -> bool {
+    use vad::*;
+    matches!(protect & 0xFF, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+}
+
+/// Whether a protection asks nothing that a region made with `made` has
+/// not got.
+pub fn within(protect: u32, made: u32) -> Result<(), u32> {
+    if (writes(protect) && !writes(made)) || (runs(protect) && !runs(made)) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
+/// Whether a view may have the protection asked for: first what the handle
+/// allows, then what the region was made with.
+fn view_allowed(protect: u32, access: u32, made: u32) -> Result<(), u32> {
+    use crate::shm::{MAP_EXECUTE, MAP_READ, MAP_WRITE};
+    let needs = if writes(protect) { MAP_WRITE } else { MAP_READ } | if runs(protect) { MAP_EXECUTE } else { 0 };
+    if access & needs != needs {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    within(protect, made)
 }
 
 /// The pages of a view of a shared region: its frames, or for a

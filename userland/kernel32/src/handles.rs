@@ -26,9 +26,10 @@
 //!   `AUDIO_MARK`): ERROR_NOT_SUPPORTED.
 //! - A directory search, a heap, a module or a window, which are not
 //!   kernel objects on Windows either: ERROR_INVALID_HANDLE.
-//! - A narrower access for the duplicate. No handle here carries access
-//!   of its own apart from a file's, which is its open's; a duplicate has
-//!   its source's access whatever is asked, as DUPLICATE_SAME_ACCESS asks.
+//! - A narrower access for the duplicate, but for a file mapping's. No
+//!   other handle here carries access of its own apart from a file's,
+//!   which is its open's; a duplicate has its source's access whatever is
+//!   asked, as DUPLICATE_SAME_ACCESS asks.
 
 use super::*;
 use core::sync::atomic::AtomicU64;
@@ -37,6 +38,7 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 
 const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
 
 pub const HANDLE_FLAG_INHERIT: u32 = 0x1;
 pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
@@ -328,7 +330,7 @@ fn this_process(process: Handle) -> Result<(), u32> {
 }
 
 /// A second handle on what `source` names, of the same kind.
-fn duplicate(kind: Kind, source: Handle) -> Result<Handle, u32> {
+fn duplicate(kind: Kind, source: Handle, access: Option<u32>) -> Result<Handle, u32> {
     let h = source as usize;
     let made = match kind {
         Kind::File => {
@@ -348,7 +350,7 @@ fn duplicate(kind: Kind, source: Handle) -> Result<Handle, u32> {
             made as usize as Handle
         }
         Kind::Audio => return Err(ERROR_NOT_SUPPORTED),
-        Kind::Mapping => crate::mem::duplicate_mapping(source)?,
+        Kind::Mapping => crate::mem::duplicate_mapping(source, access)?,
         Kind::Sync => crate::sync::duplicate(source)?,
         Kind::Port => crate::iocp::duplicate(source)?,
         Kind::Thread => {
@@ -389,7 +391,7 @@ fn duplicate(kind: Kind, source: Handle) -> Result<Handle, u32> {
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn DuplicateHandle(
     source_process: Handle, source: Handle, target_process: Handle,
-    target: *mut Handle, _access: u32, inherit: i32, options: u32,
+    target: *mut Handle, access: u32, inherit: i32, options: u32,
 ) -> i32 {
     let close_source = options & DUPLICATE_CLOSE_SOURCE != 0;
     let refuse = |code: u32| -> i32 {
@@ -466,7 +468,7 @@ pub unsafe extern "win64" fn DuplicateHandle(
             let h = process_handle(GetCurrentProcessId() as u64 - 1);
             if h.is_null() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(h) }
         }
-        (None, Some(k)) => duplicate(k, source),
+        (None, Some(k)) => duplicate(k, source, (options & DUPLICATE_SAME_ACCESS == 0).then_some(access)),
         (None, None) => Err(ERROR_INVALID_HANDLE),
     };
     let made = match made {

@@ -17,10 +17,9 @@
 //! - `IcmpSendEcho` and `IcmpCloseHandle` are then only ever given a
 //!   handle this library did not make: 0 replies / FALSE, with
 //!   ERROR_INVALID_HANDLE.
-//! - `if_nametoindex` returns 0, its documented answer for a name that
-//!   is no interface's. Windows names interfaces by NDIS name
-//!   ("ethernet_32768"); Muninn gives its interfaces none, so no name a
-//!   program could pass names one.
+//! - `if_nametoindex` and `if_indextoname` know the one card by the name
+//!   Windows gives a first one, "ethernet_32768".
+//! - `NotifyAddrChange` and `CancelIPChangeNotify` are in notice.rs.
 //! - The four that describe the network answer from the kernel's own
 //!   stack, through SYS_NETINFO: whether there is a card and its link is
 //!   up, its hardware address and MTU, and the address, mask, gateway
@@ -35,6 +34,8 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
+
+mod notice;
 
 type Handle = *mut c_void;
 
@@ -80,8 +81,22 @@ pub extern "system" fn IcmpSendEcho(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn if_nametoindex(_name: *const u8) -> u32 {
-    0
+pub unsafe extern "system" fn if_nametoindex(name: *const u8) -> u32 {
+    let is = !name.is_null()
+        && NDIS_NAME.iter().enumerate().all(|(i, &b)| unsafe { name.add(i).read() } == b)
+        && network().is_some();
+    if is { INDEX } else { 0 }
+}
+
+/// The name goes into the caller's IF_NAMESIZE (257) bytes, and is the
+/// answer; no interface of that number is a null one.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn if_indextoname(index: u32, into: *mut u8) -> *mut u8 {
+    if index != INDEX || into.is_null() || network().is_none() {
+        return core::ptr::null_mut();
+    }
+    unsafe { put_bytes(into, NDIS_NAME) };
+    into
 }
 
 // ---- what the kernel knows ------------------------------------------------
@@ -149,6 +164,9 @@ const ETHERNET: u32 = 6;
 /// the DNS host name, the one `gethostname` gives, and GetComputerName's
 /// NetBIOS name is the same name in capitals.
 const HOST_NAME: &[u8] = b"muninn";
+
+/// What `if_indextoname` calls the card, with its terminator.
+const NDIS_NAME: &[u8] = b"ethernet_32768\0";
 
 const DESCRIPTION: &[u8] = b"Ethernet adapter";
 const FRIENDLY_NAME: &[u8] = b"Ethernet";

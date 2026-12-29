@@ -1148,6 +1148,7 @@ pub fn print_stack(process: &crate::process::Process, start: crate::unwind::Fram
             // stack pointer the step found.
             let note = match how {
                 Found::Leaf => "  (a leaf)",
+                Found::Called => "  (called it)",
                 Found::Crossed => "  (the shim's caller: found up the stack, after a call into the shim)",
                 Found::Scanned => "  (found by scanning past the shim; no call into it seen there)",
                 _ if scanned => "  (unwound, past the shim)",

@@ -14,7 +14,7 @@
 //! completion is checked when the card's link is up and whose refusal is
 //! checked when there is none.
 
-use crate::{check, check_val, last_error, section, set_last_error, Handle};
+use crate::{check, check_val, last_error, say, section, set_last_error, Handle};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -73,6 +73,10 @@ unsafe extern "system" {
     fn GetIfEntry(row: *mut u8) -> u32;
     fn GetNetworkParams(info: *mut u8, size: *mut u32) -> u32;
     fn GetIpAddrTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+    fn NotifyAddrChange(handle: *mut Handle, overlapped: *mut Overlapped) -> u32;
+    fn CancelIPChangeNotify(overlapped: *mut Overlapped) -> i32;
+    fn if_nametoindex(name: *const u8) -> u32;
+    fn if_indextoname(index: u32, into: *mut u8) -> *mut u8;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -80,6 +84,8 @@ unsafe extern "system" {
     fn GetComputerNameW(into: *mut u16, size: *mut u32) -> i32;
     fn GetTickCount64() -> u64;
     fn SleepEx(ms: u32, alertable: i32) -> u32;
+    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GetOverlappedResult(h: Handle, o: *mut Overlapped, n: *mut u32, wait: i32) -> i32;
 }
 
 const AF_INET: i32 = 2;
@@ -181,6 +187,7 @@ pub fn run() {
         poll();
         scatter();
         adapters();
+        changes();
     }
 }
 
@@ -416,6 +423,39 @@ unsafe fn wide_eq_ignoring_case(p: *const u16, s: &[u8]) -> bool {
             }
         }
         p.add(s.len()).read_unaligned() == 0
+    }
+}
+
+/// The address does not change while this runs, so what is tested is the
+/// asking and the taking back.
+unsafe fn changes() {
+    section(b"iphlpapi: NotifyAddrChange, CancelIPChangeNotify, interface names");
+    unsafe {
+        let event = WSACreateEvent();
+        let mut o: Overlapped = core::mem::zeroed();
+        o.event = event;
+        let (mut handle, mut n) = (core::ptr::null_mut(), 0);
+        let r = NotifyAddrChange(&mut handle, &mut o);
+        check_val(r == WSA_IO_PENDING && !handle.is_null() && o.internal == 0x103,
+                  b"NotifyAddrChange is pending, with a handle", r as u64);
+        let r = GetOverlappedResult(handle, &mut o, &mut n, 0);
+        check_val(r == 0 && last_error() == WSA_IO_INCOMPLETE && WaitForSingleObject(event, 0) == 258,
+                  b"  and stays so while the address does", last_error() as u64);
+        check(CancelIPChangeNotify(&mut o) == 1, b"CancelIPChangeNotify takes it back");
+        let r = GetOverlappedResult(handle, &mut o, &mut n, 0);
+        check_val(r == 0 && last_error() == 995 && WaitForSingleObject(event, 500) == 0,
+                  b"  which sets the event, with ERROR_OPERATION_ABORTED", last_error() as u64);
+        check(CancelIPChangeNotify(&mut o) == 0, b"  and there is nothing to take back twice");
+        WSACloseEvent(event);
+
+        let mut name = [b'z'; 260];
+        check(if_indextoname(999, name.as_mut_ptr()).is_null() && name[0] == b'z', b"if_indextoname: no interface 999");
+        let first = if_indextoname(1, name.as_mut_ptr());
+        if first.is_null() {
+            say(b"  no interface 1 here, so no name to look up\n");
+        } else {
+            check(if_nametoindex(name.as_ptr()) == 1, b"  1 has a name, and the name is 1's");
+        }
     }
 }
 

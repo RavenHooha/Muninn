@@ -44,6 +44,7 @@ mod winpath;
 mod codepage;
 mod nlsdata;
 mod convert;
+mod section;
 mod files;
 mod wanted_by_unity;
 mod nls;
@@ -2637,8 +2638,6 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(
 
 const SYS_ENTRY: u64 = 19;
 const SYS_STATUS: u64 = 20;
-const SYS_SHARE: u64 = 21;
-const SYS_VIEW: u64 = 22;
 const SYS_UNSHARE: u64 = 23;
 const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
