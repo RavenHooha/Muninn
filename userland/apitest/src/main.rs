@@ -35,8 +35,10 @@ mod dbghelp;
 mod drawing;
 mod desk;
 mod text;
+mod times;
 mod devices;
 mod explorer;
+mod family;
 mod setup;
 mod version;
 mod handles;
@@ -242,6 +244,8 @@ const GROUPS: &[(&str, fn())] = &[
     ("drawing", drawing::run),
     ("dbghelp", dbghelp::run),
     ("net", net::run),
+    ("family", family::run),
+        ("times", times::run),
 ];
 
 /// Whether to run a group: all of them, or after `only` those named.
@@ -265,6 +269,7 @@ pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     traps::child();
     start::child();
+    family::child();
     explorer::child();
     for &(name, run) in GROUPS {
         if asked_for(name) {

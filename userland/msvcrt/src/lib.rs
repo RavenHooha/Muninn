@@ -33,7 +33,11 @@
 use core::ffi::c_void;
 
 // The Universal CRT's additions, in a file of their own - see its top.
+mod descriptors;
+mod environment;
 mod ucrt;
+use descriptors::*;
+use environment::*;
 
 /// A symbol the Microsoft linker demands as soon as a translation unit
 /// mentions a float, and whose value nothing ever reads. It exists so
@@ -1750,15 +1754,20 @@ pub unsafe extern "C" fn __std_init_once_link_alternate_names_and_abort() -> ! {
 // ---- the library's own entry point -----------------------------------
 
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *mut c_void) -> i32 {
+pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+    const PROCESS_ATTACH: u32 = 1;
+    if reason == PROCESS_ATTACH {
+        unsafe { environment::begin() };
+    }
     1
 }
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    // An illegal instruction, which the kernel reports with the name of
+    // this library and the address, and which ends the program. Spinning
+    // here left it running with nothing said.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
 // ---- formatting ------------------------------------------------------
@@ -2452,23 +2461,12 @@ unsafe fn ensure_streams() {
         if (*table).flag != 0 {
             return;
         }
-        for (i, which) in [STD_INPUT, STD_OUTPUT, STD_ERROR].into_iter().enumerate() {
-            // The handle goes in the descriptor table, not in the
-            // stream: a `FILE` has no room for one. The real runtime
-            // does the same, which is why `_fileno` and
-            // `_get_osfhandle` exist as a pair.
-            //
-            // Only if the process has nothing there already: a child
-            // whose parent redirected its output inherited a handle,
-            // and overwriting it with the console is exactly the
-            // redirection failing.
-            if muninn_descriptor(0, i as u64, 0) == 0 {
-                muninn_descriptor(1, i as u64, GetStdHandle(which) as u64);
-            }
+        for i in 0..3 {
             let f = table.add(i);
             (*f).file = i as i32;
             (*f).charbuf = -1;
-            (*f).flag = FLAG_CONSOLE | if i == 0 { FLAG_READ } else { FLAG_WRITE };
+            (*f).flag = if i == 0 { FLAG_READ } else { FLAG_WRITE }
+                | if is_console(i as i32) { FLAG_CONSOLE } else { 0 };
         }
     }
 }
@@ -2672,15 +2670,15 @@ unsafe fn open_stream(wide: *const u16, mode: *const u8) -> *mut FileHandle {
         } else {
             OPEN_EXISTING
         };
-        // Shared for reading and writing, which is what the Microsoft
-        // runtime's `fopen` asks for (_SH_DENYNO).
-        let handle = CreateFileW(wide, access, 3, core::ptr::null_mut(), disposition, 0, core::ptr::null_mut());
+        // For a child too, unless `N` says otherwise.
+        let own = !strchr(mode, b'N' as i32).is_null();
+        let handle = open_for_children(wide, access, disposition, !own);
         if handle as isize == -1 || handle.is_null() {
             let why = GetLastError();
             say_failed(b"fopen", mode, why);
             return failed(errno_for(why), core::ptr::null_mut());
         }
-        let d = descriptor_for(handle);
+        let d = descriptor_for(handle, stream_flags(own, appending, !strchr(mode, b'b' as i32).is_null()));
         if d < 0 {
             CloseHandle(handle);
             return failed(ENOMEM, core::ptr::null_mut());
@@ -2704,13 +2702,7 @@ pub unsafe extern "C" fn fclose(f: *mut FileHandle) -> i32 {
             return -1;
         }
         if (*f).flag & FLAG_CONSOLE == 0 {
-            CloseHandle(stream_handle(f));
-            // The descriptor is released too, or the table fills up
-            // after sixteen opens and nothing can be opened again.
-            let d = (*f).file;
-            if d >= 3 {
-                set_descriptor(d, core::ptr::null_mut());
-            }
+            _close((*f).file);
         }
         (*f).flag = 0;
         (*f).file = -1;
@@ -2896,13 +2888,6 @@ pub unsafe extern "C" fn setvbuf(_f: *mut FileHandle, _buf: *mut u8, _mode: i32,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fileno(f: *mut FileHandle) -> i32 {
     unsafe { if f.is_null() { -1 } else { (*f).file } }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _isatty(descriptor: i32) -> i32 {
-    // The three standard streams are a console and nothing else is,
-    // which is true here and is what a program uses this to decide.
-    if (0..=2).contains(&descriptor) { 1 } else { 0 }
 }
 
 // ---- the printing entry points ---------------------------------------
@@ -3099,8 +3084,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// The process's descriptor table, which has to be the kernel's so that
-/// a child inherits it - see `descriptor_for`.
+/// Muninn's own, and what is imported with it.
 ///
 /// In a block of its own, as a raw import, because it is not a Windows
 /// function: the real `kernel32.lib` has never heard of it, so the
@@ -3110,7 +3094,6 @@ unsafe extern "system" {
 /// imports by name against the shim's own table, so the entry finds it.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64;
     fn DuplicateHandle(
         source_process: *mut c_void, source: *mut c_void,
         target_process: *mut c_void, target: *mut *mut c_void,
@@ -3191,265 +3174,6 @@ pub unsafe extern "C" fn _strdup(s: *const u8) -> *mut u8 {
     }
 }
 
-// ---- descriptors -----------------------------------------------------
-//
-// The POSIX-shaped half of this library: small integers rather than
-// handles. They are a table here, not a cast of the handle, because a
-// program does arithmetic on them - comparing against zero, passing them
-// to `dup2`, printing them - and a handle value is not a small number.
-
-const MAX_DESCRIPTORS: usize = 32;
-
-/// The descriptor table is the kernel's, not this library's.
-///
-/// It was a static array here, and every process maps its own copy of
-/// this library - so a child handed a pipe end by descriptor number
-/// looked it up in a table that had never heard of it. A pipeline's
-/// second half left its output on the console and read nothing.
-///
-/// On Windows the runtime does keep this table and passes it to a child
-/// through a reserved field of the startup record, which works because
-/// the runtime is what calls `CreateProcess`. A program that calls it
-/// directly gets none of that, and `busybox`'s shell calls it directly.
-/// Putting the table on the process is the fix that does not depend on
-/// who did the spawning.
-unsafe fn descriptor_for(handle: *mut c_void) -> i32 {
-    unsafe {
-        let got = muninn_descriptor(2, 0, handle as u64);
-        if got == u64::MAX { -1 } else { got as i32 }
-    }
-}
-
-unsafe fn handle_for(descriptor: i32) -> *mut c_void {
-    unsafe {
-        // The standard three live in the same table as the rest, so
-        // there is one lookup and no special case - and no call back
-        // into `standard_streams`, which used to call this and would
-        // now recurse.
-        ensure_streams();
-        if descriptor < 0 || descriptor as usize >= MAX_DESCRIPTORS {
-            return core::ptr::null_mut();
-        }
-        muninn_descriptor(0, descriptor as u64, 0) as *mut c_void
-    }
-}
-
-/// Points a descriptor at a handle, or at nothing.
-unsafe fn set_descriptor(descriptor: i32, handle: *mut c_void) {
-    unsafe {
-        if descriptor >= 0 && (descriptor as usize) < MAX_DESCRIPTORS {
-            muninn_descriptor(1, descriptor as u64, handle as u64);
-        }
-    }
-}
-
-const O_RDONLY: i32 = 0;
-const O_WRONLY: i32 = 1;
-const O_RDWR: i32 = 2;
-const O_CREAT: i32 = 0x0100;
-const O_TRUNC: i32 = 0x0200;
-const O_APPEND: i32 = 0x0008;
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
-    unsafe {
-        let _ = &rest;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const CREATE_ALWAYS: u32 = 2;
-        const OPEN_EXISTING: u32 = 3;
-        const OPEN_ALWAYS: u32 = 4;
-
-        // With O_APPEND every write goes to the end: a handle that may
-        // only append, which the kernel keeps at the end on each write.
-        const FILE_APPEND_DATA: u32 = 0x4;
-        let write_access = if flags & O_APPEND != 0 { FILE_APPEND_DATA } else { GENERIC_WRITE };
-        let access = match flags & 3 {
-            O_WRONLY => write_access,
-            O_RDWR => GENERIC_READ | write_access,
-            _ => GENERIC_READ,
-        };
-        let disposition = if flags & O_CREAT != 0 {
-            if flags & O_TRUNC != 0 { CREATE_ALWAYS } else { OPEN_ALWAYS }
-        } else {
-            OPEN_EXISTING
-        };
-        let mut wide = [0u16; 260];
-        if !widen_name(name, &mut wide) {
-            return failed(ENAMETOOLONG, -1);
-        }
-        let handle = CreateFileW(
-            wide.as_ptr(), access, 3, core::ptr::null_mut(),
-            disposition, 0, core::ptr::null_mut(),
-        );
-        if handle.is_null() || handle as isize == -1 {
-            let why = GetLastError();
-            say_failed(b"_open", b"\0".as_ptr(), why);
-            return failed(errno_for(why), -1);
-        }
-        let d = descriptor_for(handle);
-        if d >= 0 && flags & O_APPEND != 0 {
-            // Positioned at the end too, which is what the flag means on
-            // open.
-            const FILE_END: u32 = 2;
-            SetFilePointerEx(handle, 0, core::ptr::null_mut(), FILE_END);
-        }
-        d
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _creat(name: *const u8, _mode: i32) -> i32 {
-    unsafe { _open(name, O_WRONLY | O_CREAT | O_TRUNC) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _close(descriptor: i32) -> i32 {
-    unsafe {
-        let h = handle_for(descriptor);
-        if h.is_null() {
-            return -1;
-        }
-        if descriptor > 2 {
-            CloseHandle(h);
-            set_descriptor(descriptor, core::ptr::null_mut());
-        }
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _read(descriptor: i32, into: *mut u8, count: u32) -> i32 {
-    unsafe {
-        let h = handle_for(descriptor);
-        if h.is_null() {
-            return -1;
-        }
-        let mut got = 0u32;
-        if ReadFile(h, into, count, &mut got, core::ptr::null_mut()) == 0
-            && GetLastError() != ERROR_BROKEN_PIPE
-        {
-            return -1;
-        }
-        got as i32
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _write(descriptor: i32, from: *const u8, count: u32) -> i32 {
-    unsafe {
-        // The two output streams go to the console, which takes a
-        // different call from a file. A program writing to descriptor
-        // one expects its output on screen, not in a file named after a
-        // handle it never opened.
-        if descriptor == 1 || descriptor == 2 {
-            let f = standard_streams().add(descriptor as usize);
-            for i in 0..count as usize {
-                file_write_byte(f, *from.add(i));
-            }
-            return count as i32;
-        }
-        let h = handle_for(descriptor);
-        if h.is_null() {
-            return -1;
-        }
-        let mut put = 0u32;
-        if WriteFile(h, from, count, &mut put, core::ptr::null_mut()) == 0 {
-            return -1;
-        }
-        put as i32
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _lseeki64(descriptor: i32, offset: i64, from: i32) -> i64 {
-    unsafe {
-        let h = handle_for(descriptor);
-        if h.is_null() {
-            return -1;
-        }
-        let mut now = 0i64;
-        if SetFilePointerEx(h, offset, &mut now, from as u32) == 0 {
-            return -1;
-        }
-        now
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _telli64(descriptor: i32) -> i64 {
-    unsafe { _lseeki64(descriptor, 0, 1) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _get_osfhandle(descriptor: i32) -> isize {
-    unsafe {
-        let h = handle_for(descriptor);
-        if h.is_null() { -1 } else { h as isize }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _open_osfhandle(handle: isize, _flags: i32) -> i32 {
-    unsafe {
-        descriptor_for(handle as *mut c_void)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _dup(descriptor: i32) -> i32 {
-    unsafe {
-        let h = handle_for(descriptor);
-        if h.is_null() {
-            return -1;
-        }
-        // A duplicate, so the two descriptors are independent - which is
-        // what `dup` means and what this could not do before a handle
-        // was a thing that could be duplicated.
-        let mut copy = h;
-        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
-                        &mut copy, 0, 0, 0);
-        descriptor_for(copy)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _dup2(from: i32, to: i32) -> i32 {
-    unsafe {
-        let h = handle_for(from);
-        if h.is_null() || to < 0 || to as usize >= MAX_DESCRIPTORS {
-            return -1;
-        }
-        // Including the standard three, which this used to refuse - and
-        // redirecting one of those is the only thing anybody calls this
-        // for. `cmd > file` and `a | b` are both this call.
-        //
-        // A *duplicate*, not the same handle under a second number. A
-        // program redirects a pipe onto its standard output and then
-        // closes the descriptor it redirected from, expecting the
-        // redirection to survive - which it only does if the two
-        // descriptors hold different handles. Aliasing them made every
-        // way of counting who still holds a pipe wrong, in one direction
-        // or the other, twice.
-        let mut copy = h;
-        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
-                        &mut copy, 0, 0, 0);
-        set_descriptor(to, copy);
-
-        // And the stream that reads through that descriptor stops being
-        // a console. Otherwise its bytes go to the screen: the write
-        // path picks `WriteConsole` or `WriteFile` by that flag, and a
-        // redirected stream wants the second.
-        if (0..=2).contains(&to) {
-            let f = standard_streams().add(to as usize);
-            (*f).flag &= !FLAG_CONSOLE;
-            (*f).charbuf = -1;
-            (*f).cnt = 0;
-        }
-        to
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _access(name: *const u8, _mode: i32) -> i32 {
     unsafe {
@@ -3525,12 +3249,6 @@ pub unsafe extern "C" fn _chmod(_name: *const u8, _mode: i32) -> i32 { 0 }
 #[unsafe(no_mangle)]
 pub extern "C" fn _umask(_mask: i32) -> i32 { 0 }
 
-/// Text and binary modes are the same thing here - nothing translates a
-/// line ending on the way through - so a program setting either gets what
-/// it asked for.
-#[unsafe(no_mangle)]
-pub extern "C" fn _setmode(_descriptor: i32, _mode: i32) -> i32 { 0x8000 }
-
 // ---- time ------------------------------------------------------------
 
 /// Seconds since 1970, from the system clock.
@@ -3566,57 +3284,6 @@ pub static _timezone: i64 = 0;
 #[unsafe(no_mangle)]
 pub extern "C" fn _tzset() {}
 
-// ---- environment -----------------------------------------------------
-
-/// `environ`: an array of pointers to `NAME=VALUE` strings, ending in a
-/// null pointer. Not a run of NUL-terminated strings - that is the
-/// *Windows* environment block, which `GetEnvironmentStrings` returns
-/// and which is a different shape entirely.
-///
-/// This was declared as a pointer to bytes, pointing at an empty string,
-/// which is the Windows shape under the C name. A program walking it
-/// read the first slot as a pointer, got the address of a byte that
-/// happened to be zero, and then read whatever followed in memory as
-/// the next entry. `busybox ash` faulted storing through the result.
-///
-/// There are no variables, so the array is one null. A program that
-/// iterates finds that out on the first step.
-static mut NO_ENVIRONMENT: [*mut u8; 1] = [core::ptr::null_mut()];
-
-#[unsafe(no_mangle)]
-pub static mut _environ: *mut *mut u8 = unsafe { (&raw const NO_ENVIRONMENT) as *mut *mut u8 };
-
-/// The same array under its POSIX name, which is what a program ported
-/// from Unix declares `extern`.
-#[unsafe(no_mangle)]
-pub static mut environ: *mut *mut u8 = unsafe { (&raw const NO_ENVIRONMENT) as *mut *mut u8 };
-
-/// And the wide one, which a program built for Unicode asks for. Empty
-/// in the same way.
-static mut NO_WIDE_ENVIRONMENT: [*mut u16; 1] = [core::ptr::null_mut()];
-#[unsafe(no_mangle)]
-pub static mut _wenviron: *mut *mut u16 =
-    unsafe { (&raw const NO_WIDE_ENVIRONMENT) as *mut *mut u16 };
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(name: *const u8) -> *mut u8 {
-    unsafe {
-        static mut VALUE: [u8; 256] = [0; 256];
-        let got = GetEnvironmentVariableA(name, (&raw mut VALUE) as *mut u8, 255);
-        if got == 0 {
-            core::ptr::null_mut()
-        } else {
-            (&raw mut VALUE) as *mut u8
-        }
-    }
-}
-
-/// Refused rather than accepted and dropped. A program setting a
-/// variable and then reading it back would otherwise get a surprise at
-/// the second step instead of the first.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _putenv(_entry: *const u8) -> i32 { -1 }
-
 // ---- what runs before main -------------------------------------------
 //
 // A Microsoft C runtime does a good deal before a program's own code
@@ -3636,6 +3303,9 @@ pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
 pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
+pub const ENOEXEC: i32 = 8;
+pub const EMFILE: i32 = 24;
+pub const EPIPE: i32 = 32;
 
 /// Records why something failed, and hands back what the caller should
 /// return.
@@ -4033,134 +3703,6 @@ pub unsafe extern "C" fn localeconv() -> *mut Lconv {
 
 // ---- things that need something this system has not got --------------
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _pipe(fds: *mut i32, _size: u32, _mode: i32) -> i32 {
-    unsafe {
-        if fds.is_null() {
-            return -1;
-        }
-        let mut read_end = core::ptr::null_mut();
-        let mut write_end = core::ptr::null_mut();
-        if CreatePipe(&mut read_end, &mut write_end, core::ptr::null_mut(), 0) == 0 {
-            return -1;
-        }
-        // Each end gets a descriptor, because this interface deals in
-        // descriptors and the rest of this library looks a handle up by
-        // one. The requested size is ignored: the pipe's capacity is
-        // the kernel's and a program cannot choose it.
-        let r = descriptor_for(read_end);
-        let w = descriptor_for(write_end);
-        if r < 0 || w < 0 {
-            CloseHandle(read_end);
-            CloseHandle(write_end);
-            return -1;
-        }
-        *fds = r;
-        *fds.add(1) = w;
-        0
-    }
-}
-
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _spawnve(
-    mode: i32, path: *const u8, argv: *const *const u8, _env: *const *const u8,
-) -> isize {
-    unsafe {
-        if path.is_null() || argv.is_null() {
-            return -1;
-        }
-        // Windows takes one command line, not an argument array, so the
-        // array has to be joined back into one. A word containing a
-        // space is quoted; nothing here escapes an embedded quote,
-        // which is a gap and is a gap in the other direction too - the
-        // program on the far side splits the line with its own rules.
-        let mut line = [0u8; 512];
-        let mut at = 0usize;
-        let mut i = 0usize;
-        while !(*argv.add(i)).is_null() {
-            let word = *argv.add(i);
-            let n = len(word);
-            let spaced = {
-                let mut k = 0;
-                let mut found = false;
-                while k < n {
-                    if *word.add(k) == b' ' {
-                        found = true;
-                        break;
-                    }
-                    k += 1;
-                }
-                found
-            };
-            let needed = n + if spaced { 2 } else { 0 } + if i > 0 { 1 } else { 0 };
-            if at + needed + 1 >= line.len() {
-                break;
-            }
-            if i > 0 {
-                line[at] = b' ';
-                at += 1;
-            }
-            if spaced {
-                line[at] = b'"';
-                at += 1;
-            }
-            let mut k = 0;
-            while k < n {
-                line[at] = *word.add(k);
-                at += 1;
-                k += 1;
-            }
-            if spaced {
-                line[at] = b'"';
-                at += 1;
-            }
-            i += 1;
-        }
-        line[at] = 0;
-
-        let mut info = ProcessInformation {
-            process: core::ptr::null_mut(),
-            thread: core::ptr::null_mut(),
-            process_id: 0,
-            thread_id: 0,
-        };
-        // A STARTUPINFO with nothing chosen but its size.
-        let mut startup = [104u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        if CreateProcessA(
-            path, line.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut(),
-            0, 0, core::ptr::null_mut(), core::ptr::null(),
-            startup.as_mut_ptr() as *mut c_void, &mut info,
-        ) == 0
-        {
-            return -1;
-        }
-
-        // The thread's handle is nobody's to keep; kernel32's handles are
-        // places in a table now, and one left open is held for good.
-        CloseHandle(info.thread);
-        // P_WAIT is zero and means "wait and give me the exit code".
-        // Everything else means "do not wait and give me a handle" - the
-        // process's, which the caller closes (or `_cwait`s on).
-        const P_WAIT: i32 = 0;
-        if mode != P_WAIT {
-            return info.process as isize;
-        }
-        WaitForSingleObject(info.process, 0xFFFF_FFFF);
-        let mut code = 0u32;
-        GetExitCodeProcess(info.process, &mut code);
-        CloseHandle(info.process);
-        code as isize
-    }
-}
-
-/// The same with the environment left to be inherited, which is what it
-/// would be either way - nothing here passes one.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _spawnv(mode: i32, path: *const u8, argv: *const *const u8) -> isize {
-    unsafe { _spawnve(mode, path, argv, core::ptr::null()) }
-}
-
 /// A single character, unbuffered, which the console does not offer -
 /// reading is by the line. Returning end of file is what a program
 /// should see for input it cannot have.
@@ -4412,7 +3954,7 @@ pub unsafe extern "C" fn _stat64(name: *const u8, into: *mut Stat64) -> i32 {
         }
         // The size needs the file open, because the only call that
         // reports it takes a handle.
-        let descriptor = _open(name, O_RDONLY);
+        let descriptor = _open(name, 0);
         if descriptor < 0 {
             fill_stat(into, S_IFREG, 0);
             return 0;

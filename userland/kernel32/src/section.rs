@@ -80,13 +80,6 @@ pub fn open(name: &[u8], access: u32) -> Result<Opened, u32> {
     ask(1, name, 0, 0, access, 0)
 }
 
-/// A second handle by the kernel's number for the first, allowing what is
-/// asked, or with None the same.
-pub fn duplicate(index: usize, access: Option<u32>) -> Result<usize, u32> {
-    let access = access.map_or(1 << 32, |a| a as u64);
-    unsafe { section(2, index as u64, access).map(|h| h as usize) }
-}
-
 /// Settles one that was made writable to be filled as what it is to be,
 /// with what its handle then allows.
 pub fn settle(index: usize, how: u32) -> Result<(), u32> {

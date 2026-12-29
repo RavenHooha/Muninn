@@ -41,6 +41,12 @@ impl<T: Copy> Run<T> {
         unsafe { core::slice::from_raw_parts(self.at, self.len) }
     }
 
+    /// Only the first `len` of them.
+    pub fn cut(mut self, len: usize) -> Run<T> {
+        self.len = self.len.min(len);
+        self
+    }
+
     /// The memory, which is the caller's to free from now on.
     pub fn give(self) -> *mut T {
         let at = self.at;

@@ -786,9 +786,14 @@ impl Table {
         Ok(handle)
     }
 
+    /// A process's own part of the table, there from its first socket on.
+    fn owner(&mut self, who: u64) -> &mut Owner {
+        self.owners.entry(who)
+            .or_insert_with(|| Owner { handles: BTreeMap::new(), next: 0x100, sockets: 0, list: VecDeque::new() })
+    }
+
     fn may_open(&mut self, owner: u64) -> Result<(), Fault> {
-        let o = self.owners.entry(owner)
-            .or_insert_with(|| Owner { handles: BTreeMap::new(), next: 0x100, sockets: 0, list: VecDeque::new() });
+        let o = self.owner(owner);
         if o.sockets >= EACH {
             return Err(Fault::TooMany);
         }
@@ -802,6 +807,35 @@ impl Table {
     /// nor on a socket that never does.
     fn waits(&self, id: u32, nowait: bool) -> bool {
         !nowait && self.sockets.get(&id).is_some_and(|s| !s.nonblocking)
+    }
+
+    /// One handle fewer on a socket, `who`'s. Whether it closed with it.
+    ///
+    /// What happens to a socket is told to one process, the one that made
+    /// it. If that one has no handle on it any more and another has, it
+    /// is that one's from now on.
+    fn let_go(&mut self, id: u32, who: u64) -> Option<bool> {
+        let s = self.sockets.get_mut(&id)?;
+        s.handles = s.handles.saturating_sub(1);
+        if s.handles == 0 {
+            self.close(id);
+            return Some(true);
+        }
+        let holds = |o: &Owner| o.handles.values().any(|&i| i == id);
+        if s.owner == who && !self.owners.get(&who).is_some_and(holds) {
+            if let Some(next) = self.owners.iter().find(|(_, o)| holds(o)).map(|(&w, _)| w) {
+                s.owner = next;
+                s.watched = false;
+                s.listed = false;
+                for (whose, more) in [(who, false), (next, true)] {
+                    if let Some(o) = self.owners.get_mut(&whose) {
+                        o.sockets = if more { o.sockets + 1 } else { o.sockets.saturating_sub(1) };
+                        o.list.retain(|&i| i != id);
+                    }
+                }
+            }
+        }
+        Some(false)
     }
 
     /// The end of a socket nobody holds any more.
@@ -1164,13 +1198,31 @@ pub fn open(stream: bool) -> Result<u64, Fault> {
     })
 }
 
-/// Another handle on the socket a handle names, closed independently of
-/// it.
-pub fn duplicate(handle: u64) -> Result<u64, Fault> {
-    let owner = whose();
+/// Another handle on the socket a handle of `from`'s names, for `to`, and
+/// closed independently of it.
+pub fn duplicate(handle: u64, from: u64, to: u64) -> Result<u64, Fault> {
     with(|t| {
-        let id = t.named(owner, handle).ok_or(Fault::NotSocket)?;
-        t.name(owner, id)
+        let id = t.named(from, handle).ok_or(Fault::NotSocket)?;
+        t.owner(to);
+        t.name(to, id)
+    })
+}
+
+/// Whether `who` has a handle of that number.
+pub fn is_open(handle: u64, who: u64) -> bool {
+    enter(|t| t.named(who, handle)).0.is_some()
+}
+
+/// A child's handle on a socket of its parent's, of the same number.
+pub fn inherit(handle: u64, parent: u64, child: u64) -> bool {
+    with(|t| {
+        let Some(id) = t.named(parent, handle).filter(|_| handle >> 32 == 0) else { return false };
+        if t.owner(child).handles.insert(handle as u16, id).is_none() {
+            if let Some(s) = t.sockets.get_mut(&id) {
+                s.handles += 1;
+            }
+        }
+        true
     })
 }
 
@@ -1182,8 +1234,12 @@ pub fn duplicate(handle: u64) -> Result<u64, Fault> {
 /// after. A program that set a time to linger waits here for that long
 /// for it to, and throws the rest away.
 pub fn close_handle(handle: u64) -> Option<bool> {
-    let owner = whose();
-    let id = named(handle)?;
+    close_in(handle, whose())
+}
+
+/// The same for a handle of `owner`'s.
+pub fn close_in(handle: u64, owner: u64) -> Option<bool> {
+    let id = enter(|t| t.named(owner, handle)).0?;
     let (last, linger) = with(|t| {
         let s = t.sockets.get(&id)?;
         let made = matches!(&s.body, Body::Stream(c) if c.made());
@@ -1204,25 +1260,16 @@ pub fn close_handle(handle: u64) -> Option<bool> {
             return None;
         }
         t.owners.get_mut(&owner)?.handles.remove(&(handle as u16))?;
-        let s = t.sockets.get_mut(&id)?;
-        s.handles -= 1;
-        if s.handles > 0 {
-            return Some(false);
-        }
-        t.close(id);
-        Some(true)
+        t.let_go(id, owner)
     })
 }
 
-/// Closes every socket a process held, when it goes.
+/// Closes every handle a process held on a socket, when it goes.
 pub fn close_all(owner: u64) {
     with(|t| {
         let Some(o) = t.owners.remove(&owner) else { return };
-        let mut mine: Vec<u32> = o.handles.into_values().collect();
-        mine.sort();
-        mine.dedup();
-        for id in mine {
-            t.close(id);
+        for id in o.handles.into_values() {
+            t.let_go(id, owner);
         }
     });
 }

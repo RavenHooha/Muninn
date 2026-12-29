@@ -1342,10 +1342,17 @@ pub unsafe extern "win64" fn InitializeProcThreadAttributeList(
     1
 }
 
-/// Records an attribute. `CreateProcessW` reads none of them yet - it
-/// honours what `CreateProcessA` honours, which says so - so a parent
-/// handle or a handle list given here does not change what the child
-/// gets.
+/// What a list holds: each attribute, where its value is and its size.
+pub unsafe fn attributes(list: *const u8) -> impl Iterator<Item = (usize, *const u8, usize)> {
+    let used = if list.is_null() { 0 } else { unsafe { (list.add(4) as *const u32).read_unaligned() } };
+    (0..used as usize).map(move |i| unsafe {
+        let slot = list.add(8 + ATTRIBUTE_SLOT * i);
+        ((slot as *const usize).read_unaligned(), (slot.add(8) as *const *const u8).read_unaligned(),
+         (slot.add(16) as *const usize).read_unaligned())
+    })
+}
+
+/// Records an attribute. What each does is `CreateProcessW`'s to say.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn UpdateProcThreadAttribute(
     list: *mut u8, flags: u32, attribute: usize, value: *mut c_void, size: usize,

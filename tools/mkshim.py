@@ -104,7 +104,6 @@ WANTED = [
     "UnlockFile", "SetSystemTime", "SetEnvironmentVariableA", "ReadDirectoryChangesW",
     "Process32First", "Process32Next", "CreateNamedPipeA",
     "OpenFileMappingA", "OpenFileMappingW",
-    "muninn_descriptor",
     "VirtualFree",
     "muninn_window", "muninn_gpu",
     "muninn_key", "muninn_mouse", "muninn_log",

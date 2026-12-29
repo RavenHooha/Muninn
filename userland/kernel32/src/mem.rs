@@ -533,7 +533,7 @@ fn record(made: Result<Opened, u32>, file: bool) -> Option<Opened> {
         Err(e) => return fail(e, None),
     };
     if opened.handle >= MAX_MAPPINGS {
-        unsafe { call(SYS_UNSHARE, opened.handle as u64, 0, 0) };
+        crate::handles::close_kernels((MAPPING_MARK | opened.handle) as Handle);
         return fail(ERROR_NOT_ENOUGH_MEMORY, None);
     }
     with_mappings(|t| t[opened.handle] = Mapping { file, handle: 0, size: opened.size });
@@ -608,6 +608,11 @@ unsafe fn create_mapping(
     unsafe {
         let Some(name) = name.get() else { return fail(ERROR_INVALID_NAME, core::ptr::null_mut()) };
         let grant = section::granted(security);
+        let given = |index: usize| {
+            let h = (MAPPING_MARK | index) as Handle;
+            crate::handles::apply_security(h, security);
+            h
+        };
         if !mapping_protect_ok(protect) {
             return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
         }
@@ -623,7 +628,7 @@ unsafe fn create_mapping(
             }
             let kind = if protect & SEC_RESERVE != 0 { SEC_RESERVE } else { SEC_COMMIT };
             let made = section::create(name, size.next_multiple_of(0x1000), base_protect | kind, grant);
-            return record(made, false).map_or(core::ptr::null_mut(), |o| (MAPPING_MARK | o.handle) as Handle);
+            return record(made, false).map_or(core::ptr::null_mut(), |o| given(o.handle));
         }
 
         // A file: its length, unless a length was given.
@@ -667,7 +672,7 @@ unsafe fn create_mapping(
             // Somebody made it already, from this file or another: it is
             // theirs as it is, as on Windows.
             call(SYS_CLOSE, own, 0, 0);
-            return (MAPPING_MARK | h) as Handle;
+            return given(h);
         }
         // Filled now, through a view of its own that goes when it is done.
         let args = ViewArgs { at: 0, size: real, protect: PAGE_READWRITE, pad: 0, section: h as u64, offset: 0 };
@@ -693,7 +698,7 @@ unsafe fn create_mapping(
             call(SYS_CLOSE, own, 0, 0);
         }
         set_error(ERROR_SUCCESS);
-        (MAPPING_MARK | h) as Handle
+        given(h)
     }
 }
 
@@ -711,7 +716,7 @@ pub unsafe extern "win64" fn CreateFileMappingA(
     unsafe { create_mapping(file, security, protect, high, low, Name::ansi(name)) }
 }
 
-fn open_mapping(access: u32, name: Name) -> Handle {
+fn open_mapping(access: u32, inherit: i32, name: Name) -> Handle {
     let name = match name.get() {
         Some(n) if !n.is_empty() => n,
         Some(_) => return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut()),
@@ -719,8 +724,12 @@ fn open_mapping(access: u32, name: Name) -> Handle {
     };
     match record(section::open(name, section::specific(access)), false) {
         Some(o) => {
+            let h = (MAPPING_MARK | o.handle) as Handle;
+            if inherit != 0 {
+                crate::handles::set_flags(h, crate::handles::HANDLE_FLAG_INHERIT);
+            }
             set_error(ERROR_SUCCESS);
-            (MAPPING_MARK | o.handle) as Handle
+            h
         }
         None => core::ptr::null_mut(),
     }
@@ -728,13 +737,13 @@ fn open_mapping(access: u32, name: Name) -> Handle {
 
 /// Opens one that exists, and never makes one.
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn OpenFileMappingA(access: u32, _inherit: i32, name: *const u8) -> Handle {
-    open_mapping(access, unsafe { Name::ansi(name) })
+pub unsafe extern "win64" fn OpenFileMappingA(access: u32, inherit: i32, name: *const u8) -> Handle {
+    open_mapping(access, inherit, unsafe { Name::ansi(name) })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "win64" fn OpenFileMappingW(access: u32, _inherit: i32, name: *const u16) -> Handle {
-    open_mapping(access, Name::wide(name))
+pub unsafe extern "win64" fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> Handle {
+    open_mapping(access, inherit, Name::wide(name))
 }
 
 /// `CloseHandle` on a mapping. Views stay: a view holds what it shows. A
@@ -745,8 +754,8 @@ pub fn close_mapping(handle: Handle) -> Option<i32> {
         return None;
     }
     let index = h & 0x00FF_FFFF;
-    if unsafe { call(SYS_UNSHARE, index as u64, 0, 0) } == REFUSED {
-        return Some(fail(ERROR_INVALID_HANDLE, 0));
+    if !crate::handles::close_kernels(handle) {
+        return Some(0);
     }
     if index < MAX_MAPPINGS {
         let own = with_mappings(|t| core::mem::replace(&mut t[index], NO_MAPPING)).handle;
@@ -757,36 +766,21 @@ pub fn close_mapping(handle: Handle) -> Option<i32> {
     Some(1)
 }
 
-/// Whether a mapping's handle is open in this process - made here, or
-/// inherited from the parent, which only the kernel's table knows.
-pub fn mapping_open(handle: Handle) -> bool {
-    let h = handle as usize;
-    h & 0xFF00_0000 == MAPPING_MARK && section::is(h & 0x00FF_FFFF).is_some()
-}
-
-/// `DuplicateHandle` for a mapping: a second handle in the kernel's table
-/// on the same region, with what this library knows of the first - and
-/// a writable file mapping's way back to its file of its own, so closing
-/// either handle leaves the other able to write back. It allows what is
-/// asked, or with None the same as the first.
-pub fn duplicate_mapping(handle: Handle, access: Option<u32>) -> Result<Handle, u32> {
-    let index = (handle as usize) & 0x00FF_FFFF;
-    let made = section::duplicate(index, access.map(section::specific))?;
-    if made == 0 || made >= MAX_MAPPINGS {
-        unsafe { call(SYS_UNSHARE, made as u64, 0, 0) };
+/// A second handle on a mapping has been made: it is given what this
+/// library knows of the first - and a writable file mapping's way back to
+/// its file of its own, so closing either handle leaves the other able to
+/// write back.
+pub fn duplicated(from: Handle, made: Handle) -> Result<(), u32> {
+    let (index, made) = ((from as usize) & 0x00FF_FFFF, (made as usize) & 0x00FF_FFFF);
+    if made >= MAX_MAPPINGS {
         return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     let mut m = if index < MAX_MAPPINGS { with_mappings(|t| t[index]) } else { NO_MAPPING };
     if m.handle != 0 {
-        let own = unsafe { call(crate::files::SYS_FCTL, m.handle, 3, 0) };
-        if crate::files::refusal(own).is_some() {
-            unsafe { call(SYS_UNSHARE, made as u64, 0, 0) };
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
-        }
-        m.handle = own;
+        m.handle = crate::handles::second(m.handle).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
     }
     with_mappings(|t| t[made] = m);
-    Ok((MAPPING_MARK | made) as Handle)
+    Ok(())
 }
 
 const FILE_MAP_COPY: u32 = 0x01;
@@ -954,8 +948,8 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
         };
         if writes_file {
             let size = if bytes == 0 { m.size.saturating_sub(offset) } else { bytes as u64 };
-            let own = call(crate::files::SYS_FCTL, m.handle, 3, 0);
-            let placed = crate::files::refusal(own).is_none() && with_views(|t| {
+            let own = crate::handles::second(m.handle);
+            let placed = own.is_some_and(|own| with_views(|t| {
                 match t.iter_mut().find(|v| v.base == 0) {
                     Some(v) => {
                         *v = View { base, size, handle: own, offset, limit: m.size };
@@ -963,9 +957,9 @@ pub unsafe extern "win64" fn MapViewOfFileEx(
                     }
                     None => false,
                 }
-            });
+            }));
             if !placed {
-                if crate::files::refusal(own).is_none() {
+                if let Some(own) = own {
                     call(SYS_CLOSE, own, 0, 0);
                 }
                 let _ = vm(OP_UNVIEW, base, 0, 0, 0);

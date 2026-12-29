@@ -569,7 +569,7 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 /// data and executing count as reading, writing data as writing, and
 /// appending alone - FILE_APPEND_DATA without FILE_WRITE_DATA - is the
 /// kernel's own kind of handle, whose every write lands at the end.
-fn kernel_access(access: u32, read_only: bool) -> u32 {
+pub fn kernel_access(access: u32, read_only: bool) -> u32 {
     let mut k = 0;
     if access & (GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED | FILE_READ_DATA | FILE_EXECUTE) != 0 {
         k |= K_READ;
@@ -647,11 +647,15 @@ pub extern "win64" fn CreateFileW(
     name: *const u16,
     access: u32,
     share: u32,
-    _security: *mut c_void,
+    security: *mut c_void,
     disposition: u32,
     flags: u32,
     _template: Handle,
 ) -> Handle {
+    let given = |h: Handle| {
+        unsafe { crate::handles::apply_security(h, security) };
+        h
+    };
     let refused = |code: u32| -> Handle {
         report(false, |l| {
             use core::fmt::Write;
@@ -678,7 +682,7 @@ pub extern "win64" fn CreateFileW(
                 return refused(ERROR_NOT_ENOUGH_MEMORY);
             }
             set_error(ERROR_SUCCESS);
-            return h;
+            return given(h);
         }
         Some(Err(code)) => return refused(code),
         None => {}
@@ -688,7 +692,7 @@ pub extern "win64" fn CreateFileW(
     match unsafe { crate::pipes::open(name, k & K_READ != 0, k & (K_WRITE | K_APPEND) != 0) } {
         Some(Ok(h)) => {
             set_error(ERROR_SUCCESS);
-            return h;
+            return given(h);
         }
         Some(Err(code)) => return refused(code),
         None => {}
@@ -705,7 +709,7 @@ pub extern "win64" fn CreateFileW(
     }
     match from_wide(name, winpath::OPEN) {
         Ok(path) => match open(&path, access, share, disposition, flags) {
-            Ok(h) => h,
+            Ok(h) => given(h),
             Err(code) => refused(code),
         },
         Err(e) => refused(e),

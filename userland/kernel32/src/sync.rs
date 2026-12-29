@@ -853,8 +853,7 @@ fn release_mutex(o: &Object) {
 /// for this thread and this process never have - the caller is running -
 /// so a wait on one is a wait for its timeout, as on Windows; it returned
 /// at once. Anything else a wait was allowed (`waitable`) - a file, a
-/// pipe, the console, null as this library's standard input - counts as
-/// signalled, as it always did here.
+/// pipe, the console - counts as signalled, as it always did here.
 fn thread_finished(handle: Handle) -> bool {
     match crate::thread_of(handle) {
         Some(which) => (unsafe { call(SYS_JOINED, which, 0, 0) }) != 0,
@@ -863,13 +862,12 @@ fn thread_finished(handle: Handle) -> bool {
 }
 
 /// Whether a wait may be given a handle: one that is open, of any kind,
-/// or a pseudo-handle, or null (this library's number for standard
-/// input). A closed handle, or a number that was never one, is
+/// or a pseudo-handle. A closed handle, or a number that was never one, is
 /// WAIT_FAILED with ERROR_INVALID_HANDLE - a closed thread handle used to
 /// count as a finished thread, and a closed event as nothing at all.
 fn waitable(handle: Handle) -> bool {
     match handle as isize {
-        -1 | -2 | 0 => true,
+        -1 | -2 => true,
         _ if is_sync_handle(handle) => object(handle).is_some(),
         _ => crate::handles::kind_of(handle).is_some(),
     }

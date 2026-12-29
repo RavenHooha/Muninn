@@ -193,9 +193,6 @@ unsafe fn call_four(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
 
 type Handle = *mut c_void;
 
-const HANDLE_STDIN: u64 = 0;
-const HANDLE_STDOUT: u64 = 1;
-const HANDLE_STDERR: u64 = 2;
 const HANDLE_INVALID: u64 = u64::MAX;
 
 const ERROR_SUCCESS: u32 = 0;
@@ -224,6 +221,7 @@ pub extern "win64" fn WriteConsoleA(
     written: *mut u32,
     _reserved: *mut c_void,
 ) -> i32 {
+    let handle = handles::meant(handle);
     // The handle used to be ignored, because everything went to the
     // console. It cannot be once standard output might be a pipe: a
     // program writing through this is writing to whatever its output
@@ -512,15 +510,9 @@ pub extern "win64" fn ReadFile(
     // and its event set on the way out, and `GetOverlappedResult` finds
     // it done. A pipe or the console has no offsets and ignores them, as
     // on Windows.
-    // The console's input, by any of its handles, is read as the
-    // standard input is; its output cannot be read.
-    let handle = match handles::console_of(handle) {
-        Some(handles::CONSOLE_INPUT) => HANDLE_STDIN as Handle,
-        Some(_) if handle as isize != 1 && handle as isize != 2 => {
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        _ => handle,
+    let Some(handle) = handles::to_read(handle) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
     };
     let ov = overlapped as *mut usize;
     if is_pipe(handle) {
@@ -646,6 +638,7 @@ pub use handles::{process_handle, process_of, thread_handle, thread_of};
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CloseHandle(handle: Handle) -> i32 {
+    let handle = handles::meant(handle);
     let done = close_handle(handle);
     if done != 0 {
         // Its flags go with it, so a later handle with the same number
@@ -666,19 +659,7 @@ fn close_handle(handle: Handle) -> i32 {
     if h == u64::MAX || h == u64::MAX - 1 {
         return 1;
     }
-    // SetHandleInformation's HANDLE_FLAG_PROTECT_FROM_CLOSE: Windows'
-    // close answers STATUS_HANDLE_NOT_CLOSABLE, which is this.
-    if handles::protected(handle) {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    // Standard output and error stand for the console, which is not
-    // closed by closing them.
-    if h == HANDLE_STDOUT || h == HANDLE_STDERR {
-        return 1;
-    }
-    // Threads, processes and the console's own handles: a place in a
-    // table of this library's. A thread holds nothing the handle could
+    // Threads and processes: a place in a table of this library's. A thread holds nothing the handle could
     // release - the kernel recycles a finished thread's slot itself - but
     // the handle is closed, and using it afterwards is refused.
     if let Some(open) = handles::close_own(handle) {
@@ -704,6 +685,11 @@ fn close_handle(handle: Handle) -> i32 {
     if let Some(done) = iocp::close(handle) {
         return done;
     }
+    // One that is not to be closed keeps what it has.
+    if handles::protected(handle) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     iocp::forget(handle);
     // A handle here is a small number with a mark in its high byte
     // saying what kind of thing it refers to. A mapping closed as though
@@ -726,9 +712,13 @@ fn close_handle(handle: Handle) -> i32 {
         }
         return 1;
     }
-    if unsafe { call(SYS_CLOSE, h, 0, 0) } == REFUSED {
-        // Not a handle this process holds: Windows says so by name.
-        set_error(ERROR_INVALID_HANDLE);
+    if is_audio(handle) {
+        unsafe { call(SYS_CLOSE, h, 0, 0) };
+        return 1;
+    }
+    // A file or the console. One that this process does not hold is said
+    // to be no handle, as Windows says.
+    if !handles::close_kernels(handle) {
         return 0;
     }
     if is_file(handle) {
@@ -755,6 +745,9 @@ pub extern "win64" fn NtReadFile(
     offset: *mut i64,
     _key: *mut u32,
 ) -> i32 {
+    let Some(file) = handles::to_read(file) else {
+        return 0xC000_0008u32 as i32; // STATUS_INVALID_HANDLE
+    };
     unsafe {
         if !offset.is_null() {
             let want = *offset;
@@ -1947,26 +1940,25 @@ pub extern "win64" fn FlushFileBuffers(handle: Handle) -> i32 {
     }
 }
 
+const FILE_TYPE_UNKNOWN: u32 = 0;
 const FILE_TYPE_CHAR: u32 = 2;
 const FILE_TYPE_DISK: u32 = 1;
 const FILE_TYPE_PIPE: u32 = 3;
 
-/// The three standard streams are a character device and everything else
-/// is a disk file. A program uses this to decide whether seeking is
-/// possible, and both answers here are true.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetFileType(handle: Handle) -> u32 {
-    // Every console handle is a character device: the standard three as
-    // this library numbers them (0, 1, 2), the STD_*_HANDLE values, and
-    // CONIN$ and CONOUT$. Standard output said "disk" until CONOUT$ had
-    // to agree with it.
-    // A socket is a pipe to this, on Windows as here.
-    if handles::console_of(handle).is_some() {
-        FILE_TYPE_CHAR
-    } else if is_pipe(handle) || handles::is_socket(handle) {
-        FILE_TYPE_PIPE
-    } else {
-        FILE_TYPE_DISK
+    // Every console handle is a character device, and a socket is a pipe
+    // to this, on Windows as here. A runtime asks this of its standard
+    // handles to find out whether it has them.
+    use handles::Kind;
+    match handles::kind_of(handles::meant(handle)) {
+        Some(Kind::Console) => FILE_TYPE_CHAR,
+        Some(Kind::Pipe | Kind::Socket) => FILE_TYPE_PIPE,
+        Some(Kind::File | Kind::Audio) => FILE_TYPE_DISK,
+        _ => {
+            set_error(ERROR_INVALID_HANDLE);
+            FILE_TYPE_UNKNOWN
+        }
     }
 }
 
@@ -2253,6 +2245,7 @@ pub unsafe extern "win64" fn WriteFile(
 ) -> i32 {
     unsafe {
         let ov = overlapped as *mut usize;
+        let handle = handles::meant(handle);
         if is_pipe(handle) {
             return pipes::write(handle, buffer, to_write, written, ov);
         }
@@ -2278,14 +2271,13 @@ unsafe fn write_file(
         // The console, by handle. A program writing to standard output
         // through WriteFile rather than WriteConsoleA is doing a normal
         // thing and must not end up creating a file.
-        let h = handle as isize;
         let console = handles::console_of(handle);
-        if console == Some(handles::CONSOLE_INPUT) && h != 0 {
+        if console == Some(handles::CONSOLE_INPUT) {
             // The console's input cannot be written to.
             set_error(ERROR_INVALID_HANDLE);
             return 0;
         }
-        if (-12..=-10).contains(&h) || is_pipe(handle) || console == Some(handles::CONSOLE_OUTPUT) {
+        if is_pipe(handle) || console == Some(handles::CONSOLE_OUTPUT) {
             let mut put = 0u32;
             let ok = WriteConsoleA(handle, buffer, to_write, &mut put, core::ptr::null_mut());
             if !written.is_null() {
@@ -2384,10 +2376,8 @@ const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 
 const SYS_ENTRY: u64 = 19;
 const SYS_STATUS: u64 = 20;
-const SYS_UNSHARE: u64 = 23;
 const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
-const SYS_DESCRIPTOR: u64 = 27;
 const SYS_WINDOW: u64 = 29;
 const SYS_GPU: u64 = 54;
 const SYS_KEY: u64 = 30;
@@ -2396,7 +2386,6 @@ const SYS_LIBRARY: u64 = 51;
 const SYS_LOG: u64 = 52;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
-const SYS_CLONE: u64 = 34;
 const SYS_SHUT: u64 = 43;
 const SYS_HANDLER: u64 = 35;
 const SYS_UNWIND: u64 = 36;
@@ -2915,29 +2904,9 @@ pub extern "win64" fn ReadDirectoryChangesW(
 pub extern "win64" fn Process32First(_snapshot: Handle, _entry: *mut c_void) -> i32 { 0 }
 #[unsafe(no_mangle)]
 pub extern "win64" fn Process32Next(_snapshot: Handle, _entry: *mut c_void) -> i32 { 0 }
-/// The process's own descriptor table, for the C runtime.
-///
-/// Not a Windows function - there is no Windows function for this,
-/// because on Windows the C runtime keeps the table itself and passes it
-/// to a child through a reserved field of the startup record. That
-/// mechanism needs the runtime to be the one calling `CreateProcess`,
-/// and a program that calls it directly - as `busybox`'s shell does -
-/// gets nothing.
-///
-/// So the table lives on the process, where the kernel can hand it to a
-/// child whoever did the spawning. This is how the runtime reaches it.
-/// Named like the other two functions here that Windows does not have,
-/// so it is clear at a glance which calls a real program could expect.
-///
-/// `what`: 0 reads a descriptor, 1 sets one, 2 takes the first free one.
-#[unsafe(no_mangle)]
-pub extern "win64" fn muninn_descriptor(what: u64, which: u64, handle: u64) -> u64 {
-    unsafe { call(SYS_DESCRIPTOR, what, which, handle) }
-}
-
 /// A window, for `user32.dll`.
 ///
-/// Not a Windows function, like `muninn_descriptor` and for the same
+/// Not a Windows function, and named so for the
 /// reason: `user32` is a library of this system's and needs to reach the
 /// kernel, and every path to the kernel goes through here. The
 /// operations are the kernel's - make, locate, show, present - and

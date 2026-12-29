@@ -85,6 +85,7 @@ unsafe extern "system" {
     fn GetLongPathNameW(short: *const u16, long: *mut u16, room: u32) -> u32;
     fn DeleteVolumeMountPointW(point: *const u16) -> i32;
     fn OutputDebugStringA(text: *const u8);
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
     fn Sleep(ms: u32);
     fn CreateProcessA(name: *const u8, line: *mut u8, process_security: *mut c_void, thread_security: *mut c_void,
                       inherit: i32, flags: u32, environment: *mut c_void, directory: *const u8,
@@ -637,6 +638,8 @@ fn start_again(tail: &[u8], out: Handle) -> Handle {
     startup[0..4].copy_from_slice(&104u32.to_le_bytes());
     if !out.is_null() {
         startup[60..64].copy_from_slice(&0x100u32.to_le_bytes()); // STARTF_USESTDHANDLES
+        // A handle goes over because it is marked for it.
+        unsafe { SetHandleInformation(out, 1, 1) };
         startup[88..96].copy_from_slice(&(out as u64).to_le_bytes());
         startup[96..104].copy_from_slice(&(out as u64).to_le_bytes());
     }

@@ -270,10 +270,6 @@ pub enum Abi {
     Linux,
 }
 
-/// How many descriptors a program may have. Thirty-two is what the C
-/// runtime's own table held and more than anything here opens.
-pub const MAX_DESCRIPTORS: usize = 32;
-
 /// One mapped image: where it is and where its function table is.
 #[derive(Clone, Copy)]
 pub struct Module {
@@ -375,18 +371,18 @@ impl Process {
         Some((held, made, frames))
     }
 
-    /// A second handle on the region one of this process's handles names,
-    /// for `DuplicateHandle`: one more holder on the region, under the
-    /// table's lock so a close racing on another thread cannot let the
-    /// region go between the lookup and the hold.
+    /// What one of this process's handles names, with a hold taken on the
+    /// region for a second handle - under the table's lock, so a close
+    /// racing on another thread cannot let the region go between the
+    /// lookup and the hold.
     ///
-    /// The new one allows `access`, or with None what the old one does.
-    /// Asking for less is always allowed; for more, only as far as the
-    /// region's descriptor grants all that is asked.
-    pub fn duplicate_mapping(&self, handle: u64, access: Option<u32>) -> Result<u64, u32> {
+    /// The second one is to allow `access`, or with None what the first
+    /// does. Asking for less is always allowed; for more, only as far as
+    /// the region's descriptor grants all that is asked.
+    pub fn hold_section(&self, handle: u64, access: Option<u32>) -> Result<Held, u32> {
         use crate::shm::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE};
         let i = handle.checked_sub(1).ok_or(ERROR_INVALID_HANDLE)? as usize;
-        let mut table = self.mappings.lock();
+        let table = self.mappings.lock();
         let held = table.get(i).copied().filter(|h| h.region != 0).ok_or(ERROR_INVALID_HANDLE)?;
         let access = access.unwrap_or(held.access);
         let (made, _) = crate::shm::made(held.region).ok_or(ERROR_INVALID_HANDLE)?;
@@ -396,7 +392,26 @@ impl Process {
         if !crate::shm::hold(held.region) {
             return Err(ERROR_INVALID_HANDLE);
         }
-        Ok(place(&mut table, Held { access, ..held }))
+        Ok(Held { access, ..held })
+    }
+
+    /// Puts a region, already held for it, at a number of its parent's in
+    /// a child that has not run. False, and the hold let go, if the number
+    /// is taken.
+    pub fn put_mapping(&self, handle: u64, held: Held) -> bool {
+        let Some(i) = handle.checked_sub(1).map(|i| i as usize) else { return false };
+        {
+            let mut table = self.mappings.lock();
+            if table.len() <= i {
+                table.resize(i + 1, Held::default());
+            }
+            if table[i].region == 0 {
+                table[i] = held;
+                return true;
+            }
+        }
+        crate::shm::close(held.region);
+        false
     }
 
     /// Settles what a region this process has just filled is to be, and
@@ -813,25 +828,9 @@ pub struct Process {
     /// later take what follows, so every library is in the one region
     /// and nothing a library needs comes out of the program's heap.
     pub dll_used: AtomicU64,
-    /// What each of this program's descriptors refers to.
-    ///
-    /// A descriptor is a small number and a handle is what it stands
-    /// for, and the mapping has to belong to the process rather than to
-    /// the C runtime - because a child inherits it. `cmd1 | cmd2` is a
-    /// parent that makes a pipe, gets descriptors 3 and 4 for its two
-    /// ends, and starts two children that each redirect one of those
-    /// numbers onto their own standard input or output. Those numbers
-    /// mean nothing in the child unless the table came with it.
-    ///
-    /// It used to live in a static array inside `msvcrt.dll`, and every
-    /// process maps its own copy of that - so the child looked up
-    /// descriptor 4 in a table that had never heard of it, found
-    /// nothing, and left its output on the console.
-    ///
-    /// Zero means "nothing", which is also what the console is: a
-    /// program that has not been redirected reads and writes there, and
-    /// zero is the value it finds.
-    pub descriptors: crate::lock::Mutex<[u64; MAX_DESCRIPTORS]>,
+    /// Its handles' flags, and the handles no other table has
+    /// (handles.rs).
+    pub handles: crate::lock::Mutex<crate::handles::Table>,
     /// Where this program's own exception dispatcher is, if it has
     /// registered one.
     ///
@@ -891,25 +890,12 @@ pub struct Process {
     pub unresolved: crate::lock::Mutex<alloc::vec::Vec<alloc::string::String>>,
     /// Which shared regions this process holds a handle on.
     ///
-    /// Needed because a handle has to be inherited. On Windows a child
-    /// created with `bInheritHandles` gets copies of its parent's, and
-    /// each copy is a holder - so the parent can close its own and the
-    /// region survives for the child. `busybox`'s shell relies on
-    /// exactly that: it makes a region, writes its state into it,
-    /// spawns a copy of itself, closes its handle, and expects the
-    /// child to find the region still there.
-    ///
-    /// Without this the region went the moment the parent closed, and
-    /// the child - which had been told the handle on its command line -
-    /// found nothing.
-    ///
     /// It is this process's own table: the handle a program is given is
     /// an index into it (plus one), and the entry is the region's number
     /// in `shm`, or zero for a closed slot. A program could once pass any
     /// number and reach whichever region had it - another process's
     /// mapping, read-write. Now a number means something only if this
-    /// table says so. A child gets a copy of the table, so the number its
-    /// parent hands it on the command line means the same region in it.
+    /// table says so.
     pub mappings: crate::lock::Mutex<alloc::vec::Vec<Held>>,
     /// The regions this process's views hold open, one entry per view.
     /// A view keeps its region alive after the handle closes, as on
@@ -922,12 +908,9 @@ pub struct Process {
     pub dispatching_threads: crate::lock::Mutex<alloc::vec::Vec<(u64, u64)>>,
     /// Where this program's standard input, output and error go.
     ///
-    /// Zero means the console, which is what every program had until a
-    /// shell needed one program's output to be another's input. A
-    /// non-zero value is a handle the parent chose - a pipe end, or a
-    /// file - and the program is not told which: it asks for its
-    /// standard output and writes to whatever it gets, which is the
-    /// whole point of redirection.
+    /// Its handles' numbers, or zero for none. A number says nothing of
+    /// whether the handle is there: a parent can name one it did not pass
+    /// on, and the program finds out when it writes.
     pub std_in: u64,
     pub std_out: u64,
     pub std_err: u64,
@@ -1074,7 +1057,7 @@ impl Process {
             mappings: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             view_holds: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             dispatching_threads: crate::lock::Mutex::new(alloc::vec::Vec::new()),
-            descriptors: crate::lock::Mutex::new([0; MAX_DESCRIPTORS]),
+            handles: crate::lock::Mutex::new(crate::handles::Table::default()),
             modules: crate::lock::Mutex::new([Module::NONE; MAX_MODULES]),
             images_checked: crate::lock::Mutex::new([(0, 0); MAX_MODULES]),
             images_changed: AtomicU64::new(0),
@@ -1303,21 +1286,4 @@ pub fn set_fs_base(at: u64) {
 /// What the running program last asked for, or zero.
 pub fn fs_base() -> u64 {
     current().map_or(0, |p| p.fs_base.load(core::sync::atomic::Ordering::Relaxed))
-}
-
-/// Every pipe handle a process holds, each once: its descriptor table's
-/// and its standard handles'. A pipe handed to a child as standard input
-/// or output is held exactly as one in its descriptor table is - counted
-/// in when the child starts and out when it ends. Only the table's were,
-/// and when CreateProcessA began passing a caller's STARTUPINFO handles
-/// (2026-12-23), a parent closing its copy of a pipe it had given a child
-/// as standard output closed the pipe under the child.
-pub fn pipes_held(table: &[u64; MAX_DESCRIPTORS], standard: &[u64; 3]) -> alloc::vec::Vec<u64> {
-    let mut out: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    for handle in table.iter().chain(standard.iter()) {
-        if *handle != 0 && crate::syscall::is_pipe(*handle) && !out.contains(handle) {
-            out.push(*handle);
-        }
-    }
-    out
 }

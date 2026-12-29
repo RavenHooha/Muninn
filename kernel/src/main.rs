@@ -86,6 +86,7 @@ pub mod gpuvm;
 pub mod shots;
 pub mod gsp;
 pub mod hda;
+pub mod handles;
 mod hang;
 pub mod heap;
 pub mod hpet;

@@ -11,12 +11,12 @@
 //! name one object and be closed independently: the object lives until
 //! the last one goes. Every kind does that now -
 //!
-//! - open files, pipe ends, sockets and file mappings, in the kernel's
-//!   tables (`SYS_FCTL` 3, `SYS_CLONE`);
+//! - open files, pipe ends, sockets, file mappings and the console, in the
+//!   kernel's tables (`SYS_HANDLE`, kernel/src/handles.rs), which hold their
+//!   flags too and give a child what is marked for it;
 //! - events, mutexes, semaphores and waitable timers (sync.rs), completion
-//!   ports (iocp.rs), threads and processes (here) and console handles
-//!   (here), each a table of handles naming a table of objects, with a
-//!   count of handles on each object.
+//!   ports (iocp.rs), threads and processes (here), each a table of handles
+//!   naming a table of objects, with a count of handles on each object.
 //!
 //! `DuplicateHandle` handed most of these back as the same number, so
 //! closing the "duplicate" closed the original (MISTAKES.md, 2026-12-24).
@@ -30,9 +30,8 @@
 //!   `AUDIO_MARK`): ERROR_NOT_SUPPORTED.
 //! - A directory search, a heap, a module or a window, which are not
 //!   kernel objects on Windows either: ERROR_INVALID_HANDLE.
-//! - A narrower access for the duplicate, but for a file mapping's. No
-//!   other handle here carries access of its own apart from a file's,
-//!   which is its open's; a duplicate has its source's access whatever is
+//! - A narrower access for the duplicate of one of the second lot. They
+//!   carry no access of their own; a duplicate has its source's whatever is
 //!   asked, as DUPLICATE_SAME_ACCESS asks.
 
 use super::*;
@@ -46,6 +45,60 @@ const DUPLICATE_SAME_ACCESS: u32 = 2;
 
 pub const HANDLE_FLAG_INHERIT: u32 = 0x1;
 pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
+
+// ---- the kernel's ----------------------------------------------------
+
+const SYS_HANDLE: u64 = 112;
+/// In the high half of an answer that is an error (`kernel/src/vm.rs`).
+const FAILED: u64 = 0xFFFF_FFFF_0000_0000;
+const OP_CLOSE: u64 = 0;
+const OP_FLAGS: u64 = 1;
+const OP_SET_FLAGS: u64 = 2;
+const OP_DUPLICATE: u64 = 3;
+const OP_ABOUT: u64 = 4;
+const OP_CONSOLE: u64 = 5;
+
+fn kernel(op: u64, a: u64, b: u64) -> Result<u64, u32> {
+    let answer = unsafe { call(SYS_HANDLE, op, a, b) };
+    if answer & FAILED == FAILED { Err(answer as u32) } else { Ok(answer) }
+}
+
+/// Whether a number is one the kernel's tables would have, open or not.
+fn is_kernels(handle: Handle) -> bool {
+    let h = handle as usize;
+    is_file(handle)
+        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK)
+        || h & 0xFFFF_0000 == SOCKET_MARK
+}
+
+/// What it is asked for another handle with.
+#[repr(C)]
+struct Duplicate {
+    from: u64,
+    source: u64,
+    to: u64,
+    access: u32,
+    options: u32,
+}
+
+/// Closes one of the kernel's. The error it says no with is the thread's.
+pub fn close_kernels(handle: Handle) -> bool {
+    kernel(OP_CLOSE, handle as u64, 0).map_err(set_error).is_ok()
+}
+
+/// A second one on a file of this library's own, which it closes itself.
+pub fn second(file: u64) -> Option<u64> {
+    let ask = Duplicate { from: u64::MAX, source: file, to: u64::MAX, access: 0, options: DUPLICATE_SAME_ACCESS };
+    kernel(OP_DUPLICATE, &raw const ask as u64, 0).ok()
+}
+
+/// Marks a new handle for a child, where a SECURITY_ATTRIBUTES says so:
+/// the last of its three fields.
+pub unsafe fn apply_security(handle: Handle, security: *const c_void) {
+    if !security.is_null() && unsafe { (security as *const i32).add(4).read_unaligned() } != 0 {
+        set_flags(handle, HANDLE_FLAG_INHERIT);
+    }
+}
 
 // ---- threads and processes -------------------------------------------
 //
@@ -122,55 +175,54 @@ fn close_thread(handle: Handle) -> bool {
 
 // ---- the console -----------------------------------------------------
 //
-// Standard output and error are 1 and 2 and input is 0, as they always
-// were here; those three stand for the console and are never really
-// closed. `CreateFile("CONOUT$")`, `("CONIN$")` and `("CON")`, and a
-// duplicate of any console handle, are handles of their own in this
-// table, which close.
+// Its handles are the kernel's, and say in the two bits above the lowest
+// two which side they are on: 1 is input, and 2 or 3 output. Every program
+// that is given the console starts with one for each standard handle, and
+// `CreateFile("CONOUT$")`, `("CONIN$")` and `("CON")` make more.
 
 pub const CONSOLE_MARK: usize = 0x4400_0000;
-const CONSOLE_HANDLES: usize = 256;
 pub const CONSOLE_INPUT: u32 = 1;
 pub const CONSOLE_OUTPUT: u32 = 2;
 
-static CONSOLE_TABLE: [AtomicU32; CONSOLE_HANDLES] = [const { AtomicU32::new(0) }; CONSOLE_HANDLES];
-
 /// A new handle on the console's input or its output.
 pub fn console_handle(which: u32) -> Handle {
-    for (i, e) in CONSOLE_TABLE.iter().enumerate() {
-        if e.compare_exchange(0, which, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return (CONSOLE_MARK | i << 2) as Handle;
+    match kernel(OP_CONSOLE, which as u64, 0) {
+        Ok(h) => h as usize as Handle,
+        Err(code) => {
+            set_error(code);
+            core::ptr::null_mut()
         }
     }
-    set_error(ERROR_NOT_ENOUGH_MEMORY);
-    core::ptr::null_mut()
 }
 
-/// Which side of the console a handle is on: CONSOLE_INPUT for input,
-/// CONSOLE_OUTPUT for output, None for anything else. The standard
-/// handles' own numbers count - 0 (input here), 1 and 2, and the
-/// STD_*_HANDLE values some programs pass where a handle goes.
+/// Which side of the console an open handle is on: CONSOLE_INPUT for
+/// input, CONSOLE_OUTPUT for output, None for anything else.
 pub fn console_of(handle: Handle) -> Option<u32> {
     let h = handle as usize;
-    match handle as isize {
-        0 | -10 => return Some(CONSOLE_INPUT),
-        1 | 2 | -11 | -12 => return Some(CONSOLE_OUTPUT),
-        _ => {}
-    }
-    if h & 0xFF00_0000 != CONSOLE_MARK {
+    if h & !0x00FF_FFFF != CONSOLE_MARK || kernel(OP_ABOUT, h as u64, 0).is_err() {
         return None;
     }
-    match CONSOLE_TABLE.get((h & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire) {
-        0 => None,
-        k => Some(k),
-    }
+    Some(if h >> 2 & 3 == CONSOLE_INPUT as usize { CONSOLE_INPUT } else { CONSOLE_OUTPUT })
 }
 
-fn close_console(handle: Handle) -> bool {
-    let h = handle as usize;
-    match CONSOLE_TABLE.get((h & 0x00FF_FFFF) >> 2) {
-        Some(e) if h & 0xFF00_0000 == CONSOLE_MARK => e.swap(0, Ordering::AcqRel) != 0,
-        _ => false,
+/// What to read for a handle, in the kernel's words: the console's input is
+/// read as number 0. None for the console's output, which cannot be read,
+/// and for no handle at all.
+pub fn to_read(handle: Handle) -> Option<Handle> {
+    let handle = meant(handle);
+    if (handle as usize) & !0x00FF_FFFF != CONSOLE_MARK {
+        return (!handle.is_null()).then_some(handle);
+    }
+    (console_of(handle)? == CONSOLE_INPUT).then_some(core::ptr::null_mut())
+}
+
+/// The handle a call to read or write means. STD_OUTPUT_HANDLE and the
+/// other two will do for one, as on Windows: some programs pass them where
+/// a handle goes.
+pub fn meant(handle: Handle) -> Handle {
+    match handle as isize {
+        -12..=-10 => crate::process::GetStdHandle(handle as usize as u32),
+        _ => handle,
     }
 }
 
@@ -180,7 +232,6 @@ fn close_console(handle: Handle) -> bool {
 const PIPE_MARK: usize = 0x5000_0000;
 const SOCKET_MARK: usize = 0x6000_0000;
 pub const AUDIO_MARK: usize = 0x6800_0000;
-const SYS_SOCKREADY: u64 = 53;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -199,21 +250,19 @@ pub enum Kind {
 /// this process's open handles. Pseudo-handles are not handles here.
 pub fn kind_of(handle: Handle) -> Option<Kind> {
     let h = handle as usize;
-    if handle as isize == 1 || handle as isize == 2 {
-        return Some(Kind::Console);
-    }
-    if is_file(handle) {
-        return crate::files::file_access(handle).map(|_| Kind::File);
+    if is_kernels(handle) {
+        // The kinds by the kernel's numbers for them.
+        return Some(match kernel(OP_ABOUT, h as u64, 0).ok()? as u32 {
+            1 => Kind::File,
+            2 => Kind::Mapping,
+            3 => Kind::Pipe,
+            4 => Kind::Socket,
+            _ => Kind::Console,
+        });
     }
     match h & 0xFF00_0000 {
         THREAD_MARK => thread_entry(handle).map(|_| Kind::Thread),
-        CONSOLE_MARK => console_of(handle).map(|_| Kind::Console),
-        PIPE_MARK => crate::pipes::is_open(handle).then_some(Kind::Pipe),
         AUDIO_MARK => (h == AUDIO_MARK).then_some(Kind::Audio),
-        crate::mem::MAPPING_MARK => crate::mem::mapping_open(handle).then_some(Kind::Mapping),
-        _ if h & 0xFFFF_0000 == SOCKET_MARK => {
-            (unsafe { call(SYS_SOCKREADY, h as u64, 0, 0) } >> 63 == 1).then_some(Kind::Socket)
-        }
         _ if crate::sync::is_open(handle) => Some(Kind::Sync),
         _ if crate::iocp::is_open(handle) => Some(Kind::Port),
         _ => None,
@@ -222,10 +271,11 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
 
 // ---- the flags -------------------------------------------------------
 //
-// HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE, by handle
-// number, for every kind - most handles have neither, so only those with
-// one are written down. A handle closed takes its flags with it, so a
-// later handle given the same number starts clean.
+// HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE. The kernel keeps
+// those of its own handles. For the others they are here by number - most
+// have neither, so only those with one are written down. A handle closed
+// takes its flags with it, so a later handle given the same number starts
+// clean.
 
 const FLAGGED: usize = 256;
 static FLAG_HANDLES: [AtomicU64; FLAGGED] = [const { AtomicU64::new(0) }; FLAGGED];
@@ -243,6 +293,9 @@ fn with_flags<T>(f: impl FnOnce() -> T) -> T {
 }
 
 pub fn flags_of(handle: Handle) -> u32 {
+    if is_kernels(handle) {
+        return kernel(OP_FLAGS, handle as u64, 0).unwrap_or(0) as u32;
+    }
     if FLAG_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
@@ -256,9 +309,9 @@ pub fn flags_of(handle: Handle) -> u32 {
 
 /// Sets a handle's flags. False if there is no room to write them down.
 pub fn set_flags(handle: Handle, bits: u32) -> bool {
-    // What a child is given, the kernel decides, for the kind it gives.
-    if is_pipe(handle) {
-        crate::pipes::set_inherit(handle, bits & HANDLE_FLAG_INHERIT != 0);
+    if is_kernels(handle) {
+        let both = ((HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE) as u64) << 32;
+        return kernel(OP_SET_FLAGS, handle as u64, both | bits as u64).is_ok();
     }
     with_flags(|| {
         let at = FLAG_HANDLES.iter().position(|e| e.load(Ordering::Relaxed) == handle as u64);
@@ -287,27 +340,67 @@ pub fn set_flags(handle: Handle, bits: u32) -> bool {
     })
 }
 
-/// Forgets a closed handle's flags.
+/// Whether a handle in a child's list is one the child cannot have yet: an
+/// event, say, which is this process's alone. It is said in the log, and
+/// the rest of the list goes over. Error 87 for one not marked for it, as
+/// the kernel gives for its own.
+pub fn stays(handle: Handle) -> Result<bool, u32> {
+    if is_kernels(handle) {
+        return Ok(false);
+    }
+    let kind = kind_of(handle).ok_or(crate::ERROR_INVALID_PARAMETER)?;
+    if flags_of(handle) & HANDLE_FLAG_INHERIT == 0 {
+        return Err(crate::ERROR_INVALID_PARAMETER);
+    }
+    say_it_stays(handle, kind);
+    Ok(true)
+}
+
+fn say_it_stays(handle: Handle, kind: Kind) {
+    crate::files::report(false, |l| {
+        use core::fmt::Write;
+        let _ = l.write_str("CreateProcess: handle ");
+        l.handle(handle);
+        let _ = write!(l, " is marked for the child, which is not given it: {:?}s are not shared yet", kind);
+    });
+}
+
+/// Says the same of every one that is marked.
+pub fn say_what_stays() {
+    if FLAG_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for i in 0..FLAGGED {
+        let handle = FLAG_HANDLES[i].load(Ordering::Relaxed) as usize as Handle;
+        if FLAG_BITS[i].load(Ordering::Relaxed) & HANDLE_FLAG_INHERIT != 0 {
+            if let Some(kind) = kind_of(handle) {
+                say_it_stays(handle, kind);
+            }
+        }
+    }
+}
+
+/// Forgets a closed handle's flags. The kernel does for its own.
 pub fn forget_flags(handle: Handle) {
-    if !handle.is_null() && FLAG_COUNT.load(Ordering::Acquire) != 0 {
+    if !handle.is_null() && !is_kernels(handle) && FLAG_COUNT.load(Ordering::Acquire) != 0 {
         set_flags(handle, 0);
     }
 }
 
-/// Whether `CloseHandle` must refuse a handle.
+/// Whether `CloseHandle` must refuse a handle that is not the kernel's,
+/// which refuses to close one itself.
 pub fn protected(handle: Handle) -> bool {
-    flags_of(handle) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0
+    !is_kernels(handle) && flags_of(handle) & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0
 }
 
 // ---- closing, for CloseHandle ------------------------------------------
 
-/// Closes a thread, process or console handle. None for a handle of
+/// Closes a thread or process handle. None for a handle of
 /// another kind; otherwise whether it was open.
 pub fn close_own(handle: Handle) -> Option<bool> {
     let h = handle as usize;
     match h & 0xFF00_0000 {
         THREAD_MARK => Some(close_thread(handle)),
-        CONSOLE_MARK => Some(close_console(handle)),
         _ => None,
     }
 }
@@ -337,37 +430,40 @@ fn this_process(process: Handle) -> Result<(), u32> {
 fn duplicate(kind: Kind, source: Handle, access: Option<u32>) -> Result<Handle, u32> {
     let h = source as usize;
     let made = match kind {
-        Kind::File => {
-            let made = unsafe { call(crate::files::SYS_FCTL, h as u64, 3, 0) };
-            if crate::files::refusal(made).is_some() {
-                return Err(ERROR_INVALID_HANDLE);
+        Kind::File | Kind::Pipe | Kind::Socket | Kind::Mapping | Kind::Console => {
+            // What was asked for in the words the kernel has for that kind.
+            // All there is to be had is what the first has.
+            const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+            let access = access.filter(|a| a & MAXIMUM_ALLOWED == 0).map(|a| match kind {
+                Kind::File => crate::files::kernel_access(a, false),
+                Kind::Pipe => crate::pipes::kernel_access(a),
+                Kind::Mapping => crate::section::specific(a),
+                _ => a,
+            });
+            let ask = Duplicate {
+                from: u64::MAX, source: h as u64, to: u64::MAX,
+                access: access.unwrap_or(0),
+                options: if access.is_none() { DUPLICATE_SAME_ACCESS } else { 0 },
+            };
+            let made = kernel(OP_DUPLICATE, &raw const ask as u64, 0)? as usize as Handle;
+            match kind {
+                Kind::File => crate::files::copy_handle_name(source, made),
+                Kind::Mapping => {
+                    if let Err(code) = crate::mem::duplicated(source, made) {
+                        close_kernels(made);
+                        return Err(code);
+                    }
+                }
+                _ => {}
             }
-            let made = made as usize as Handle;
-            crate::files::copy_handle_name(source, made);
             made
         }
-        Kind::Pipe | Kind::Socket => {
-            let made = unsafe { call(SYS_CLONE, h as u64, 0, 0) };
-            if made == REFUSED {
-                return Err(ERROR_INVALID_HANDLE);
-            }
-            made as usize as Handle
-        }
         Kind::Audio => return Err(ERROR_NOT_SUPPORTED),
-        Kind::Mapping => crate::mem::duplicate_mapping(source, access)?,
         Kind::Sync => crate::sync::duplicate(source)?,
         Kind::Port => crate::iocp::duplicate(source)?,
         Kind::Thread => {
             let e = thread_entry(source).ok_or(ERROR_INVALID_HANDLE)?;
             let made = new_thread_entry(e);
-            if made.is_null() {
-                return Err(ERROR_NOT_ENOUGH_MEMORY);
-            }
-            made
-        }
-        Kind::Console => {
-            let which = console_of(source).ok_or(ERROR_INVALID_HANDLE)?;
-            let made = console_handle(which);
             if made.is_null() {
                 return Err(ERROR_NOT_ENOUGH_MEMORY);
             }
@@ -496,9 +592,9 @@ pub unsafe extern "win64" fn DuplicateHandle(
 /// HANDLE_FLAG_PROTECT_FROM_CLOSE. ERROR_INVALID_HANDLE for anything that
 /// is not an open handle - null, a pseudo-handle, a closed one.
 ///
-/// A child is given the pipes marked for it, and its standard handles
-/// (CreateProcessA). For any other kind the mark is kept and reported and
-/// nothing more.
+/// A child started with handles inherited is given what is marked, of the
+/// kernel's kinds. For any other the mark is kept and reported, and the log
+/// says that it was not passed on (`CreateProcessW`).
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32 {
     if kind_of(handle).is_none() {

@@ -22,6 +22,8 @@ pub const SYS_SOCKSET: u64 = 103;
 pub const SYS_SOCKEND: u64 = 104;
 pub const SYS_ACCEPTINTO: u64 = 105;
 
+pub const SYS_HANDLE: u64 = 112;
+
 pub const REFUSED: u64 = u64::MAX;
 
 /// `how` of the calls that can wait.

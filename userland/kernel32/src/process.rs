@@ -296,12 +296,7 @@ pub extern "win64" fn GetStdHandle(which: u32) -> Handle {
         set_error(ERROR_INVALID_HANDLE);
         return HANDLE_INVALID as Handle;
     };
-    match (unsafe { at.read_volatile() }, which) {
-        (0, 0xFFFF_FFF6) => HANDLE_STDIN as Handle,
-        (0, 0xFFFF_FFF5) => HANDLE_STDOUT as Handle,
-        (0, _) => HANDLE_STDERR as Handle,
-        (given, _) => given as Handle,
-    }
+    unsafe { at.read_volatile() as usize as Handle }
 }
 
 /// The one that was there is not closed.
@@ -610,7 +605,72 @@ const FAILED: u64 = 0xFFFF_FFFF_0000_0000;
 const DEBUG_PROCESS: u32 = 0x1;
 const DEBUG_ONLY_THIS_PROCESS: u32 = 0x2;
 const CREATE_SUSPENDED: u32 = 0x4;
+const DETACHED_PROCESS: u32 = 0x8;
+const CREATE_NEW_CONSOLE: u32 = 0x10;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// What kernel/src/start.rs is told of the handles.
+const GIVE_INHERIT: u64 = 1;
+const GIVE_CHOSEN: u64 = 2;
+const GIVE_OWN_CONSOLE: u64 = 4;
+const GIVE_NO_CONSOLE: u64 = 8;
+
+/// The attribute list a STARTUPINFOEX has, as `UpdateProcThreadAttribute`
+/// filled it.
+#[derive(Default)]
+struct Attributes<'a> {
+    /// The handles to inherit, and no others.
+    list: Option<&'a [u64]>,
+}
+
+impl Attributes<'_> {
+    unsafe fn of<'a>(startup: *const u8, flags: u32) -> Result<Attributes<'a>, u32> {
+        const HANDLE_LIST: usize = 0x2_0002;
+        const PARENT_PROCESS: usize = 0x2_0000;
+        const JOB_LIST: usize = 0x2_000D;
+        let mut out = Attributes::default();
+        if flags & EXTENDED_STARTUPINFO_PRESENT == 0 {
+            return Ok(out);
+        }
+        unsafe {
+            if (startup as *const u32).read_unaligned() < 112 {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            for (attribute, value, size) in wanted_by_unity::attributes((startup.add(104) as *const *const u8).read_unaligned()) {
+                match attribute {
+                    HANDLE_LIST => out.list = Some(core::slice::from_raw_parts(value as *const u64, size / 8)),
+                    // A program that asks for one of these goes on to
+                    // something that needs it.
+                    PARENT_PROCESS | JOB_LIST => return Err(ERROR_NOT_SUPPORTED),
+                    // Mostly how much less than usual the child may do.
+                    _ => crate::files::report(false, |l| {
+                        use core::fmt::Write;
+                        let _ = write!(l, "CreateProcess: attribute {:#x} is not here, and the child is made without it",
+                                       attribute);
+                    }),
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A list of handles as the kernel takes it, four bytes each, without those
+/// it does not have.
+fn attributes_handles(given: &[u64]) -> Result<Run<u32>, u32> {
+    let list = Run::<u32>::new(given.len()).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    let mut n = 0;
+    for &h in given {
+        if handles::stays(h as usize as Handle)? {
+            continue;
+        }
+        unsafe { list.at.add(n).write(u32::try_from(h).map_err(|_| ERROR_INVALID_PARAMETER)?) };
+        n += 1;
+    }
+    Ok(list.cut(n))
+}
 
 /// How many units an environment is, with every string's zero and without
 /// the last. One with nothing in it is a zero, and another by custom.
@@ -688,31 +748,38 @@ unsafe fn create(
     const STARTF_USESTDHANDLES: u64 = 0x100 << 32;
     let word = |at: usize| unsafe { (startup.add(at) as *const u64).read_unaligned() };
     let half = |at: usize| unsafe { (startup.add(at) as *const u16).read_unaligned() } as u64;
-    let mut standard = [0u64; 3];
-    if word(56) & STARTF_USESTDHANDLES != 0 {
-        for (i, to) in standard.iter_mut().enumerate() {
-            let h = word(80 + 8 * i);
-            // A pipe travels. So does an open file when handles are
-            // inherited: the kernel gives the child an entry of its own
-            // at the same number, for the same open, so the number means
-            // the same file there.
-            if is_pipe(h as Handle) || (inherit && is_file(h as Handle)) {
-                *to = h;
-            }
-        }
+    let chosen = word(56) & STARTF_USESTDHANDLES != 0;
+    // Where the caller chose none, its own go with the call: which of them
+    // the child is given is the kernel's to work out.
+    let standard = [0usize, 1, 2].map(|i| unsafe {
+        if chosen { word(80 + 8 * i) } else { (block().add(STANDARD + 8 * i) as *const u64).read_volatile() }
+    });
+    let attributes = unsafe { Attributes::of(startup, flags) }?;
+    let mut giving = (inherit as u64) * GIVE_INHERIT | (chosen as u64) * GIVE_CHOSEN;
+    if flags & DETACHED_PROCESS != 0 {
+        giving |= GIVE_NO_CONSOLE;
+    } else if flags & (CREATE_NO_WINDOW | CREATE_NEW_CONSOLE) != 0 {
+        giving |= GIVE_OWN_CONSOLE;
+    }
+    // Before the kernel is asked, for the log to say it of a child that is
+    // then made.
+    let list = attributes.list.map(|given| attributes_handles(given)).transpose()?;
+    if inherit && list.is_none() {
+        handles::say_what_stays();
     }
     let runtime = if word(72) == 0 { 0 } else { half(66) };
     // kernel/src/start.rs names each word.
     let wide = |s: &[u16]| [s.as_ptr() as u64, s.len() as u64];
     let [line, environment, directory, title, desktop] =
         [line, environment.all(), directory, asked.title, asked.desktop].map(wide);
-    let record: [u64; 23] = [
+    let record: [u64; 25] = [
         image.bytes().as_ptr() as u64, image.bytes().len() as u64,
         line[0], line[1], environment[0], environment[1], directory[0], directory[1],
         title[0], title[1], desktop[0], desktop[1], word(72), runtime,
         word(32), word(40), word(48), word(56), half(64),
         standard[0], standard[1], standard[2],
-        inherit as u64,
+        giving,
+        list.as_ref().map_or(0, |l| l.at as u64), list.as_ref().map_or(0, |l| l.all().len() as u64),
     ];
     let which = unsafe { call(SYS_CREATE, record.as_ptr() as u64, core::mem::size_of_val(&record) as u64, 0) };
     if which >= FAILED {

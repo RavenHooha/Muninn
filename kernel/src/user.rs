@@ -3506,7 +3506,7 @@ extern "C" fn process_runner() -> ! {
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<crate::thread::Handle> {
     let start = crate::start::Start::with_line(command_line);
-    unsafe { spawn_process_on(name, start, [0, 0, 0], false, crate::thread::another_core()) }.ok()
+    unsafe { spawn_process_on(name, start, Default::default(), crate::thread::another_core()) }.ok()
 }
 
 /// Starts a program on this core rather than another - for the shell's
@@ -3520,7 +3520,7 @@ pub unsafe fn spawn_process_here(name: &str, command_line: &str)
     -> Option<crate::thread::Handle>
 {
     let start = crate::start::Start::with_line(command_line);
-    unsafe { spawn_process_on(name, start, [0, 0, 0], false, None) }.ok()
+    unsafe { spawn_process_on(name, start, Default::default(), None) }.ok()
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -3530,22 +3530,14 @@ const ERROR_BAD_EXE_FORMAT: u32 = 193;
 /// The two above, and `start::create`: on `core`, or on this one if none
 /// is named. What was wrong, as Windows numbers it, when it cannot.
 ///
-/// `standard` is where the child's input, output and error go. Three
-/// handles rather than none, because a shell pipeline is exactly this:
-/// the first program's output is a pipe the second reads. Zero means the
-/// console, which is what every child got before there was anything else
-/// for it to get.
-///
-/// `inherit` is CreateProcess's bInheritHandles: whether the pipes marked
-/// for a child are given to this one.
+/// `given` is what it is to have of its parent's handles.
 ///
 /// # Safety
 /// As `spawn_process`.
 pub unsafe fn spawn_process_on(
     name: &str,
     start: crate::start::Start,
-    standard: [u64; 3],
-    inherit: bool,
+    given: crate::start::Given,
     core: Option<usize>,
 ) -> Result<crate::thread::Handle, u32> {
     // Opened, not read: a Windows program is read where it lies, like
@@ -3555,6 +3547,8 @@ pub unsafe fn spawn_process_on(
         // A directory is there, and is not a program.
         if crate::vfs::stat(name) == Some(true) { ERROR_ACCESS_DENIED } else { ERROR_FILE_NOT_FOUND }
     })?;
+    let parent = crate::process::current();
+    given.check(parent)?;
     // Its libraries are looked for beside it first.
     let _search = crate::dllpath::laying_out(name);
 
@@ -3604,60 +3598,10 @@ pub unsafe fn spawn_process_on(
         }
     }
 
-    // Whatever the parent holds, the child holds too - one more holder
-    // each, so the parent closing its own leaves the region standing.
-    // That is what `bInheritHandles` means, and the shell depends on it:
-    // it writes its state into a region, spawns, closes, and expects the
-    // child to find it.
-    let inherited: alloc::vec::Vec<crate::process::Held> = match crate::process::current() {
-        Some(parent) => parent.mappings.lock().clone(),
-        None => alloc::vec::Vec::new(),
-    };
-    // And the descriptor table, which is the point of having one on the
-    // process: a child that is handed a pipe end by number has to find
-    // the same thing behind that number.
-    let descriptors = match crate::process::current() {
-        Some(parent) => *parent.descriptors.lock(),
-        None => [0u64; crate::process::MAX_DESCRIPTORS],
-    };
-    let parent_id = crate::process::current().map_or(0, |p| p.id);
-    let child_id = unsafe { (*(process as *mut crate::process::Process)).id };
-    // Each inherited pipe handle is one more holder of that handle, so
-    // the child closing the end it does not need leaves the pipe
-    // standing for whoever does. Handle values are the whole system's
-    // here - unlike Windows, where the same number in a child is a
-    // different entry in that process's own table - so inheriting is
-    // counting, not copying.
-    for handle in crate::process::pipes_held(&descriptors, &standard) {
-        if let Some(h) = crate::syscall::pipe_slot(handle) {
-            crate::pipe::inherit(h, parent_id, child_id);
-        }
-    }
-    // And, when its parent asks for handles to be inherited, every other
-    // one marked for it.
-    if inherit {
-        crate::pipe::inherit_marked(parent_id, child_id);
-    }
-    for held in inherited.iter().filter(|h| h.region != 0) {
-        crate::shm::hold(held.region);
-    }
-    // And the files among them: a file handle is an entry in its
-    // holder's own table, so the child is given entries of its own at
-    // the same numbers, which hold the files open for it after the
-    // parent has gone.
-    if let Some(parent) = crate::process::current() {
-        let named: alloc::vec::Vec<u64> = descriptors.iter().chain(standard.iter()).copied().collect();
-        crate::vfs::inherit(parent.id, unsafe { (*(process as *mut crate::process::Process)).id }, &named);
-    }
-
     unsafe {
         let p = process as *mut crate::process::Process;
         crate::dllpath::adopt((*p).id, name);
-        (*p).std_in = standard[0];
-        (*p).std_out = standard[1];
-        (*p).std_err = standard[2];
-        *(*p).mappings.lock() = inherited;
-        *(*p).descriptors.lock() = descriptors;
+        [(*p).std_in, (*p).std_out, (*p).std_err] = given.hand_over(parent, &*p);
     }
     // A child goes on another core when there is one.
     //

@@ -184,6 +184,21 @@ struct Object {
     internal: bool,
 }
 
+/// What a handle names, and what it allows: what the open does, or less
+/// where it is a duplicate that was asked for with less.
+#[derive(Clone)]
+struct Held {
+    object: Arc<Object>,
+    access: u32,
+}
+
+impl core::ops::Deref for Held {
+    type Target = Object;
+    fn deref(&self) -> &Object {
+        &self.object
+    }
+}
+
 /// Every holder's table of handles, by process id - zero for the
 /// kernel's own. A handle is an index into its holder's table (plus
 /// `FIRST_HANDLE`), and the object behind it is reached only through
@@ -194,20 +209,20 @@ struct Object {
 /// every file call took the bare number - so any program could read,
 /// overwrite, cut or mark for deletion another program's open file, or
 /// the loader's open of an image, by counting (MISTAKES.md, 2026-12-23).
-struct Tables(BTreeMap<u64, Vec<Option<Arc<Object>>>>);
+struct Tables(BTreeMap<u64, Vec<Option<Held>>>);
 
 impl Tables {
     /// Every open in every table: for the questions about a file rather
     /// than a handle - is it open already, does every open share delete.
     fn objects(&self) -> impl Iterator<Item = &Arc<Object>> {
-        self.0.values().flat_map(|t| t.iter().flatten())
+        self.0.values().flat_map(|t| t.iter().flatten()).map(|h| &h.object)
     }
 
-    fn get(&self, who: u64, h: u64) -> Option<Arc<Object>> {
+    fn get(&self, who: u64, h: u64) -> Option<Held> {
         self.0.get(&who)?.get(slot_of(h)?)?.clone()
     }
 
-    fn claim(&mut self, who: u64, obj: Arc<Object>) -> u64 {
+    fn claim(&mut self, who: u64, obj: Held) -> u64 {
         let table = self.0.entry(who).or_default();
         let slot = table.iter().position(|s| s.is_none()).unwrap_or_else(|| {
             table.push(None);
@@ -220,7 +235,7 @@ impl Tables {
     /// The same object at the same number in another table - for a child
     /// inheriting the handles it was handed. False if the number is taken
     /// there.
-    fn claim_at(&mut self, who: u64, h: u64, obj: Arc<Object>) -> bool {
+    fn claim_at(&mut self, who: u64, h: u64, obj: Held) -> bool {
         let Some(slot) = slot_of(h) else { return false };
         let table = self.0.entry(who).or_default();
         if table.len() <= slot {
@@ -233,7 +248,7 @@ impl Tables {
         true
     }
 
-    fn take(&mut self, who: u64, h: u64) -> Option<Arc<Object>> {
+    fn take(&mut self, who: u64, h: u64) -> Option<Held> {
         let table = self.0.get_mut(&who)?;
         let gone = table.get_mut(slot_of(h)?)?.take();
         if table.iter().all(|s| s.is_none()) {
@@ -966,14 +981,15 @@ fn slot_of(h: u64) -> Option<usize> {
     h.checked_sub(FIRST_HANDLE).map(|i| i as usize)
 }
 
-fn new_handle(obj: Arc<Object>, who: u64) -> u64 {
-    OPEN.lock().claim(who, obj)
+fn new_handle(object: Arc<Object>, who: u64) -> u64 {
+    let access = object.access;
+    OPEN.lock().claim(who, Held { object, access })
 }
 
 /// The object behind one of `who`'s handles - taken out under the
 /// table's lock, so a close racing on another thread cannot free it in
 /// between; the reference keeps it whole for as long as the call uses it.
-fn object(who: u64, h: u64) -> Option<Arc<Object>> {
+fn object(who: u64, h: u64) -> Option<Held> {
     OPEN.lock().get(who, h)
 }
 
@@ -1123,7 +1139,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
                                         flags: AtomicU32::new(flags), internal });
             // Claimed while the table is held, so the next open's check
             // sees this one.
-            (open.claim(owner, obj.clone()), obj)
+            (open.claim(owner, Held { object: obj.clone(), access }), obj)
         };
         let (h, obj) = obj;
         if empties {
@@ -1201,12 +1217,19 @@ fn open_windows(name: &str) -> Option<File> {
     .flatten()
 }
 
-/// Another number for the same open: same position, same access, as
-/// `DuplicateHandle` gives on Windows. Held by the caller's process.
-pub fn duplicate(h: u64) -> Option<u64> {
-    let me = owner();
-    let obj = object(me, h)?;
-    Some(new_handle(obj, me))
+/// Another number for the open one of `from`'s names, for `to`: the same
+/// position, and what it allows or, asked for with less, that. None if
+/// there is no such handle, or it was asked for with more.
+pub fn duplicate(h: u64, from: u64, to: u64, access: Option<u32>) -> Result<u64, Error> {
+    let mut open = OPEN.lock();
+    let mut held = open.get(from, h).ok_or(Error::BadHandle)?;
+    if let Some(access) = access {
+        if access & !held.access & !held.object.access != 0 {
+            return Err(Error::Denied);
+        }
+        held.access = access;
+    }
+    Ok(open.claim(to, held))
 }
 
 /// A second, private open of the file behind a handle, with the same
@@ -1594,7 +1617,11 @@ fn size_in(who: u64, h: u64) -> Option<u64> {
 /// What a handle is: its access bits, its flags, and whether it is on a
 /// volume that cannot be written.
 pub fn handle_info(h: u64) -> Option<(u32, u32, bool)> {
-    let obj = object(owner(), h)?;
+    info_in(h, owner())
+}
+
+pub fn info_in(h: u64, who: u64) -> Option<(u32, u32, bool)> {
+    let obj = object(who, h)?;
     Some((obj.access, obj.flags.load(Ordering::Relaxed), obj.file.volume == WINDOWS_VOLUME))
 }
 
@@ -1611,11 +1638,11 @@ pub fn close_by(handle: u64) -> bool {
 /// Gives a handle number back. When it was the last number for its open,
 /// in any table, the open ends - and a file deleted while open, or opened
 /// to be deleted on close, goes when the last open of it does.
-fn close_in(who: u64, handle: u64) -> bool {
+pub fn close_in(who: u64, handle: u64) -> bool {
     let doomed = {
         let mut open = OPEN.lock();
         let Some(obj) = open.take(who, handle) else { return false };
-        if open.objects().any(|o| Arc::ptr_eq(o, &obj)) {
+        if open.objects().any(|o| Arc::ptr_eq(o, &obj.object)) {
             None
         } else {
             if obj.flags.load(Ordering::Acquire) & DELETE_ON_CLOSE != 0 {
@@ -1653,21 +1680,12 @@ pub fn close_all(owner: u64) {
     }
 }
 
-/// A child given handles by its parent - as its standard three, or in
-/// its descriptor table - holds them itself, at the same numbers, so
-/// what it was told still names the same files, and they stay open for
-/// it after the parent ends. Only the handles named: a child is not
-/// given every file its parent has open. Numbers that are not file
-/// handles of the parent's are passed over.
-pub fn inherit(parent: u64, child: u64, handles: &[u64]) {
+/// A child holds an open its parent does, at the same number.
+pub fn inherit(h: u64, parent: u64, child: u64) -> bool {
     let mut open = OPEN.lock();
-    for &h in handles {
-        if h == 0 {
-            continue;
-        }
-        if let Some(obj) = open.get(parent, h) {
-            open.claim_at(child, h, obj);
-        }
+    match open.get(parent, h) {
+        Some(held) => open.claim_at(child, h, held),
+        None => false,
     }
 }
 

@@ -940,8 +940,9 @@ pub extern "system" fn MuninnCrypt32SelfTest() -> u32 {
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    sys::log("crypt32: a panic - stopping this thread");
-    loop {
-        core::hint::spin_loop();
-    }
+    sys::log("crypt32: a panic");
+    // An illegal instruction, which the kernel reports with the name of
+    // this library and the address, and which ends the program. Spinning
+    // here left it running with nothing said.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }

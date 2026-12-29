@@ -185,7 +185,8 @@ pub extern "system" fn InitSecurityInterfaceW() -> *const FunctionTable {
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    // An illegal instruction, which the kernel reports with the name of
+    // this library and the address, and which ends the program. Spinning
+    // here left it running with nothing said.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }

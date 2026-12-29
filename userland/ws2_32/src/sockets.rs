@@ -72,11 +72,23 @@ pub fn send_for(s: usize) -> u64 {
     records::read(s, |r| r.send_for).unwrap_or(0) as u64
 }
 
+const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
 const AF_UNSPEC: i32 = 0;
 const AF_INET: i32 = 2;
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn socket(family: i32, kind: i32, protocol: i32) -> usize {
+    made(family, kind, protocol, true)
+}
+
+/// The kernel's `SYS_HANDLE` 2: a mask above the flags, and `INHERIT`.
+fn mark(handle: u64) {
+    unsafe { call(SYS_HANDLE, 2, handle, 1 << 32 | 1) };
+}
+
+/// One that a child started with handles inherited has as well, or does
+/// not.
+fn made(family: i32, kind: i32, protocol: i32, inherit: bool) -> usize {
     const WSAESOCKTNOSUPPORT: u32 = 10044;
     const WSAEPROTONOSUPPORT: u32 = 10043;
     let refuse = |code| {
@@ -95,7 +107,12 @@ pub extern "win64" fn socket(family: i32, kind: i32, protocol: i32) -> usize {
         return refuse(WSAEPROTONOSUPPORT);
     }
     match try_call(SYS_SOCKET, [stream, 0, 0, 0, 0, 0]) {
-        Ok(handle) => handle as usize,
+        Ok(handle) => {
+            if inherit {
+                mark(handle);
+            }
+            handle as usize
+        }
         // A program kept off the network is told there is none.
         Err(WSAEFAULT) => refuse(WSAENETDOWN),
         Err(e) => refuse(e),
@@ -104,18 +121,18 @@ pub extern "win64" fn socket(family: i32, kind: i32, protocol: i32) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn WSASocketA(
-    family: i32, kind: i32, protocol: i32, _info: *mut c_void, _group: u32, _flags: u32,
+    family: i32, kind: i32, protocol: i32, _info: *mut c_void, _group: u32, flags: u32,
 ) -> usize {
-    socket(family, kind, protocol)
+    made(family, kind, protocol, flags & WSA_FLAG_NO_HANDLE_INHERIT == 0)
 }
 
 /// Every socket can be used overlapped, asked for or not, as one made by
 /// `socket` can on Windows.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WSASocketW(
-    family: i32, kind: i32, protocol: i32, _info: *mut c_void, _group: u32, _flags: u32,
+    family: i32, kind: i32, protocol: i32, _info: *mut c_void, _group: u32, flags: u32,
 ) -> usize {
-    socket(family, kind, protocol)
+    made(family, kind, protocol, flags & WSA_FLAG_NO_HANDLE_INHERIT == 0)
 }
 
 /// Waits for the connection, or on a non-blocking socket starts it and
@@ -161,6 +178,11 @@ pub unsafe extern "win64" fn accept(s: usize, address: *mut c_void, length: *mut
         Ok(handle) => {
             let handle = handle as usize;
             events::inherit(s, handle);
+            // And whether a child has it. Windows goes by what the
+            // listener was made with, and this by what it is marked now.
+            if unsafe { call(SYS_HANDLE, 1, s as u64, 0) } == 1 {
+                mark(handle as u64);
+            }
             if let (false, Ok(state)) = (address.is_null(), state(handle)) {
                 unsafe { pack(address, length, state.peer()) };
             }

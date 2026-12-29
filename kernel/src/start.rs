@@ -35,12 +35,28 @@ const RUNTIME: usize = 12;
 /// wShowWindow alone.
 const NUMBERS: usize = 14;
 const STANDARD: usize = 19;
-/// `INHERIT`, and nothing else yet.
+/// `INHERIT` and the rest.
 const FLAGS: usize = 22;
+/// The handles to pass on, four bytes each, and how many. An address of
+/// zero is no list, which is not the same as an empty one.
+const LIST: usize = 23;
 /// How many words there are.
-pub const WORDS: usize = 23;
+pub const WORDS: usize = 25;
 
+/// bInheritHandles.
 const INHERIT: u64 = 1;
+/// The standard handles are ones the caller chose, by
+/// STARTF_USESTDHANDLES. Without it they are the caller's own.
+const CHOSEN: u64 = 2;
+/// CREATE_NO_WINDOW or CREATE_NEW_CONSOLE: a console, and not the
+/// caller's. There is one screen, so what is written comes out in the
+/// same place; but nothing of the caller's is in the way of it.
+const OWN_CONSOLE: u64 = 4;
+/// DETACHED_PROCESS.
+const NO_CONSOLE: u64 = 8;
+
+/// The most handles a list may name.
+const LONGEST_LIST: u64 = 4096;
 
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -155,6 +171,77 @@ impl Start {
     }
 }
 
+/// Which console a program is started with.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Console {
+    /// Its parent's.
+    #[default]
+    Shared,
+    Own,
+    None,
+}
+
+/// What a program is given of its parent's handles.
+#[derive(Default)]
+pub struct Given {
+    /// Whether any: bInheritHandles.
+    pub inherit: bool,
+    /// Which, or all that are marked for it.
+    pub list: Option<Vec<u32>>,
+    pub standard: [u64; 3],
+    /// Whether the parent chose those, or they are its own.
+    pub chosen: bool,
+    pub console: Console,
+}
+
+impl Given {
+    /// Whether the parent has what it says it gives. Asked before the
+    /// program is laid out.
+    pub fn check(&self, parent: Option<&crate::process::Process>) -> Result<(), u32> {
+        match (parent, &self.list) {
+            (Some(p), Some(list)) if self.inherit => crate::handles::check_list(p, list),
+            (_, Some(_)) => Err(ERROR_INVALID_PARAMETER),
+            _ => Ok(()),
+        }
+    }
+
+    /// Gives them to `child`, which has not run, and says which are to be
+    /// its input, output and error. As Windows does it, by asking it:
+    ///
+    /// - chosen ones go by number, whether or not that handle was passed
+    ///   on - but only where handles are inherited. Where they are not,
+    ///   the child has the console, whatever was chosen, and a console of
+    ///   its own stands in for one that is null;
+    /// - where none were chosen, a child on its parent's console has its
+    ///   parent's: the same numbers, or without inheriting a duplicate of
+    ///   each, marked for a child or not;
+    /// - and on a console of its own it has that.
+    pub fn hand_over(&self, parent: Option<&crate::process::Process>, child: &crate::process::Process) -> [u64; 3] {
+        let console = || {
+            if self.console == Console::None {
+                return [0; 3];
+            }
+            crate::handles::give_consoles(child);
+            crate::handles::CONSOLES
+        };
+        let Some(parent) = parent else { return console() };
+        if self.inherit {
+            crate::handles::pass_on(parent, child, self.list.as_deref());
+        }
+        match (self.chosen, self.inherit, self.console) {
+            (true, true, Console::Own) => {
+                let own = console();
+                core::array::from_fn(|i| if self.standard[i] == 0 { own[i] } else { self.standard[i] })
+            }
+            (true, true, _) | (false, true, Console::Shared) => self.standard,
+            (false, false, Console::Shared) => {
+                self.standard.map(|h| crate::handles::copy_to(parent, h, child).unwrap_or(0))
+            }
+            _ => console(),
+        }
+    }
+}
+
 /// The room Windows leaves for the current directory: MAX_PATH units.
 const DIRECTORY_ROOM: usize = 520;
 
@@ -194,10 +281,22 @@ pub unsafe fn create(record: u64, size: u64) -> Result<crate::thread::Handle, u3
         runtime: text(r[RUNTIME], r[RUNTIME + 1], 0xFFFF)?,
         numbers,
     };
-    let standard = [r[STANDARD], r[STANDARD + 1], r[STANDARD + 2]];
-    unsafe {
-        crate::user::spawn_process_on(&image, start, standard, r[FLAGS] & INHERIT != 0, crate::thread::another_core())
-    }
+    let flag = |bit: u64| r[FLAGS] & bit != 0;
+    let given = Given {
+        inherit: flag(INHERIT),
+        list: match r[LIST] {
+            0 => None,
+            at => Some(text(at, r[LIST + 1], LONGEST_LIST)?),
+        },
+        standard: [r[STANDARD], r[STANDARD + 1], r[STANDARD + 2]],
+        chosen: flag(CHOSEN),
+        console: match (flag(NO_CONSOLE), flag(OWN_CONSOLE)) {
+            (true, _) => Console::None,
+            (_, true) => Console::Own,
+            _ => Console::Shared,
+        },
+    };
+    unsafe { crate::user::spawn_process_on(&image, start, given, crate::thread::another_core()) }
 }
 
 /// Error 8, for the places that start programs.

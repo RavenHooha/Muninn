@@ -4170,3 +4170,15 @@ with the entry linked to itself, whenever the caller's rbx ended in a zero
 byte. Its test had passed for months on what rbx happened to hold. Assembly
 that borrows a register names every other one it uses, and its test sets
 the borrowed one to the worst value.
+
+## 2026-12-29: a library that stopped by turning
+
+msvcrt's `_spawnve` looked for the last open descriptor from the longest
+record there may be, 7281, in a table of 2048, and panicked. Every library
+but two had a panic handler that spun for ever, so nothing was said: a
+pipeline gave no answer, and a check three further on seemed to hang the
+kernel. An hour went on looking for a deadlock. They stop on an illegal
+instruction now, and the kernel's report names the library and the place.
+APITEST and DLLTEST had passed: neither starts a program through a C
+runtime. What a change touches decides which programs are to be run, not
+which are quickest.

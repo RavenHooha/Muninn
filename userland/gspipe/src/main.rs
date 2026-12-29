@@ -58,6 +58,7 @@ unsafe extern "system" {
         read: *mut u32, overlapped: *mut c_void,
     ) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
     fn CreateProcessA(
         application: *const u8, command_line: *const u8,
         process_attributes: *mut c_void, thread_attributes: *mut c_void,
@@ -244,6 +245,9 @@ pub extern "win64" fn start() -> ! {
     if unsafe { CreatePipe(&mut read_end, &mut write_end, core::ptr::null_mut(), 0) } == 0 {
         fail(out, who, b"no pipe", 11);
     }
+    // The child has the end it writes to, and not the other.
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    unsafe { SetHandleInformation(write_end, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
 
     // STARTUPINFOA on x64: cb at 0, dwFlags at 60, the three standard
     // handles at 80, 88 and 96, 104 bytes in all.

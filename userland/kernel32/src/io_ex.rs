@@ -103,15 +103,9 @@ unsafe fn on_pipe(
 pub unsafe extern "win64" fn ReadFileEx(
     handle: Handle, buffer: *mut u8, to_read: u32, overlapped: *mut usize, routine: usize,
 ) -> i32 {
-    // The console's input, by any of its handles, is read as the
-    // standard input is; its output cannot be read.
-    let handle = match handles::console_of(handle) {
-        Some(handles::CONSOLE_INPUT) => HANDLE_STDIN as Handle,
-        Some(_) if handle as isize != 1 && handle as isize != 2 => {
-            set_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        _ => handle,
+    let Some(handle) = handles::to_read(handle) else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
     };
     let Some(kind) = target(handle, routine, overlapped) else { return 0 };
     let queued = !matches!(kind, Target::File { overlapped: false });

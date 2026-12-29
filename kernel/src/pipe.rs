@@ -131,10 +131,8 @@ struct Open {
     write: bool,
     /// Handles that are duplicates of one another share this.
     object: u64,
-    /// The processes that hold it, once for each time they do.
+    /// The processes that hold it.
     holders: Vec<u64>,
-    /// Whether a child is given it.
-    inherit: bool,
     /// Whether its holders asked to be told when something changes.
     watched: bool,
 }
@@ -192,7 +190,10 @@ impl All {
     }
 
     fn open(&self, handle: usize) -> Result<&Open, u32> {
-        let who = me();
+        self.open_in(handle, me())
+    }
+
+    fn open_in(&self, handle: usize, who: u64) -> Result<&Open, u32> {
         match self.opens.get(handle) {
             Some(Some(o)) if who == 0 || o.holders.contains(&who) => Ok(o),
             _ => Err(INVALID_HANDLE),
@@ -328,7 +329,7 @@ pub fn make(room: usize) -> Option<(usize, usize)> {
         let object = all.number();
         all.add_open(Open {
             pipe: slot, side, turn, read: side == SERVER, write: side == CLIENT, object,
-            holders: alloc::vec![who], inherit: false, watched: false,
+            holders: alloc::vec![who], watched: false,
         })
     };
     match (end(SERVER), end(CLIENT)) {
@@ -401,7 +402,7 @@ pub fn create(want: Named) -> Result<(usize, bool), u32> {
     let object = all.number();
     let made = all.add_open(Open {
         pipe: slot, side: SERVER, turn, read: want.inbound, write: want.outbound, object,
-        holders: alloc::vec![who], inherit: false, watched: false,
+        holders: alloc::vec![who], watched: false,
     });
     let Some(handle) = made else {
         all.pipes[slot] = None;
@@ -435,7 +436,7 @@ pub fn join(name: &str, read: bool, write: bool) -> Result<usize, u32> {
     let handle = all
         .add_open(Open {
             pipe: slot, side: CLIENT, turn, read, write, object,
-            holders: alloc::vec![who], inherit: false, watched: false,
+            holders: alloc::vec![who], watched: false,
         })
         .ok_or(NOT_ENOUGH_MEMORY)?;
     if let Some(p) = all.pipes[slot].as_mut() {
@@ -795,30 +796,42 @@ pub fn whole(handle: usize) -> Result<bool, u32> {
     Ok(p.message || p.modes[side] & NO_WAIT != 0)
 }
 
-/// Whether this process holds such a handle.
-pub fn is_open(handle: usize) -> bool {
-    ALL.lock().open(handle).is_ok()
+/// Whether a process holds such a handle, and what it allows.
+pub fn is_open(handle: usize, who: u64) -> Option<u32> {
+    ALL.lock().open_in(handle, who).ok().map(|o| {
+        (if o.read { MAY_READ } else { 0 }) | (if o.write { MAY_WRITE } else { 0 })
+    })
 }
 
 // ---- handles -------------------------------------------------------------------
 
-/// A second handle on the same end, for `DuplicateHandle` and `dup2`.
-pub fn duplicate(handle: usize) -> Option<usize> {
-    let who = me();
+/// What a handle allows.
+pub const MAY_READ: u32 = 1;
+pub const MAY_WRITE: u32 = 2;
+
+/// A second handle on the end one of `from`'s names, for `to`. It allows
+/// `access`, which may be less than the first does and not more; the same
+/// for None.
+pub fn duplicate(handle: usize, from: u64, to: u64, access: Option<u32>) -> Result<usize, u32> {
     let mut all = ALL.lock();
-    let o = all.open(handle).ok()?;
+    let o = all.open_in(handle, from)?;
+    let access = access.unwrap_or(u32::MAX);
+    if access != u32::MAX && ((access & MAY_READ != 0 && !o.read) || (access & MAY_WRITE != 0 && !o.write)) {
+        return Err(ACCESS_DENIED);
+    }
     let copy = Open {
-        pipe: o.pipe, side: o.side, turn: o.turn, read: o.read, write: o.write, object: o.object,
-        holders: alloc::vec![who], inherit: false, watched: false,
+        pipe: o.pipe, side: o.side, turn: o.turn, object: o.object,
+        read: o.read && access & MAY_READ != 0, write: o.write && access & MAY_WRITE != 0,
+        holders: alloc::vec![to], watched: false,
     };
     let (slot, side, turn) = (copy.pipe, copy.side, copy.turn);
-    let made = all.add_open(copy)?;
+    let made = all.add_open(copy).ok_or(NOT_ENOUGH_MEMORY)?;
     if let Some(Some(p)) = all.pipes.get_mut(slot) {
         if side == SERVER || p.turn == turn {
             p.opens[side] += 1;
         }
     }
-    Some(made)
+    Ok(made)
 }
 
 /// Another handle this process holds that is a duplicate of one.
@@ -831,41 +844,28 @@ pub fn sibling(handle: usize) -> Option<usize> {
     })
 }
 
-/// Whether a child started with handles inherited is given this one.
-pub fn set_inherit(handle: usize, on: bool) -> Result<(), u32> {
-    let mut all = ALL.lock();
-    all.open(handle)?;
-    if let Some(Some(o)) = all.opens.get_mut(handle) {
-        o.inherit = on;
-    }
-    Ok(())
-}
-
 /// A child holds a handle its parent does. The number is the same in
-/// both: it is the whole system's, unlike on Windows, where each process
-/// has a table of its own.
-pub fn inherit(handle: usize, parent: u64, child: u64) {
-    if let Some(Some(o)) = ALL.lock().opens.get_mut(handle) {
-        if parent == 0 || o.holders.contains(&parent) {
-            o.holders.push(child);
+/// both: it is the whole system's.
+pub fn inherit(handle: usize, parent: u64, child: u64) -> bool {
+    match ALL.lock().opens.get_mut(handle) {
+        Some(Some(o)) if o.holders.contains(&parent) => {
+            if !o.holders.contains(&child) {
+                o.holders.push(child);
+            }
+            true
         }
-    }
-}
-
-/// Every handle of its parent's that is marked for it, and that it was not
-/// already handed by name.
-pub fn inherit_marked(parent: u64, child: u64) {
-    for o in ALL.lock().opens.iter_mut().flatten() {
-        if o.inherit && o.holders.contains(&parent) && !o.holders.contains(&child) {
-            o.holders.push(child);
-        }
+        _ => false,
     }
 }
 
 /// Closes this process's hold on a handle. False if it has none.
 pub fn close_handle(handle: usize) -> bool {
+    close_in(handle, me())
+}
+
+pub fn close_in(handle: usize, who: u64) -> bool {
     let mut wakes = Wakes::default();
-    let done = ALL.lock().let_go(handle, me(), &mut wakes);
+    let done = ALL.lock().let_go(handle, who, &mut wakes);
     wakes.send();
     done
 }

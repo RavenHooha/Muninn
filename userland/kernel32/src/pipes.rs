@@ -71,13 +71,12 @@ fn own(handle: Handle) -> Result<u64, u32> {
     if is_pipe(handle) { Ok(handle as u64) } else { Err(ERROR_INVALID_HANDLE) }
 }
 
-pub fn is_open(handle: Handle) -> bool {
-    pipes(OP_IS_OPEN, handle as u64, 0, 0, 0).is_ok()
-}
-
-/// Whether a child started with handles inherited is given this one.
-pub fn set_inherit(handle: Handle, on: bool) {
-    let _ = pipes(OP_INHERIT, handle as u64, on as u64, 0, 0);
+/// What an access mask asks of a pipe, in the kernel's words: 1 to read, 2
+/// to write.
+pub fn kernel_access(access: u32) -> u32 {
+    const READS: u32 = 0x8000_0000 | 0x1000_0000 | 1;
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
+    (access & READS != 0) as u32 | ((access & WRITES != 0) as u32) << 1
 }
 
 /// The error a status an operation here ends with means, and the status
@@ -160,13 +159,6 @@ pub unsafe fn open(name: *const u16, read: bool, write: bool) -> Option<Result<H
     Some(made.map(|h| h as usize as Handle))
 }
 
-/// SECURITY_ATTRIBUTES' one field that means anything here.
-unsafe fn apply_security(handle: Handle, security: *const c_void) {
-    if !security.is_null() && unsafe { (security as *const i32).add(4).read_unaligned() } != 0 {
-        handles::set_flags(handle, handles::HANDLE_FLAG_INHERIT);
-    }
-}
-
 // ---- making and joining --------------------------------------------------------
 
 /// A pipe: two handles, one to read and one to write.
@@ -185,8 +177,8 @@ pub unsafe extern "win64" fn CreatePipe(
             return 0;
         }
         let (r, w) = ((both & 0xFFFF_FFFF) as usize as Handle, (both >> 32) as usize as Handle);
-        apply_security(r, security);
-        apply_security(w, security);
+        handles::apply_security(r, security);
+        handles::apply_security(w, security);
         read_end.write_unaligned(r);
         write_end.write_unaligned(w);
     }
@@ -223,7 +215,7 @@ pub unsafe extern "win64" fn CreateNamedPipeW(
     match pipes(OP_CREATE, name.at(), name.n as u64, asked.as_ptr() as u64, 0) {
         Ok(made) => {
             let handle = (made & (FLAG - 1)) as usize as Handle;
-            unsafe { apply_security(handle, security) };
+            unsafe { handles::apply_security(handle, security) };
             set_error(if made & FLAG != 0 { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS });
             handle
         }
@@ -664,7 +656,7 @@ pub fn cancel(handle: Handle, overlapped: Option<*mut usize>, thread: Option<u32
 /// Closes a pipe's handle. What was waiting on it goes on through a
 /// duplicate if there is one, and otherwise ends with the pipe.
 pub fn close(handle: Handle) -> bool {
-    let shut = || unsafe { call(SYS_CLOSE, handle as u64, 0, 0) } != REFUSED;
+    let shut = || handles::close_kernels(handle);
     if WAITING.load(Ordering::Acquire) == 0 {
         return shut();
     }

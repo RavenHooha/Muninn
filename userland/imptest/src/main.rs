@@ -151,8 +151,8 @@ pub extern "win64" fn start() -> ! {
         // 3. What DXVK looks up.
         let mut flags = 0xFFFF_FFFFu32;
         let out = GetStdHandle(STD_OUTPUT_HANDLE);
-        require(GetHandleInformation(out, &mut flags) == 1 && flags == 0, 107,
-                b"GetHandleInformation: no inherit, no protect");
+        require(GetHandleInformation(out, &mut flags) == 1 && flags == 1, 107,
+                b"GetHandleInformation: the console's is for children too, as on Windows");
         SetLastError(0);
         require(GetHandleInformation(core::ptr::null_mut(), &mut flags) == 0
                     && GetLastError() == ERROR_INVALID_HANDLE, 108,

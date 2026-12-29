@@ -102,9 +102,6 @@ pub const SYS_APPEND: u64 = 18;
 pub const SYS_ENTRY: u64 = 19;
 /// `status(thread)` - what the program that thread ran exited with.
 pub const SYS_STATUS: u64 = 20;
-/// `unshare(handle)` - drops a handle. The frames go back with the last
-/// of them, not with the first.
-pub const SYS_UNSHARE: u64 = 23;
 /// `pipe()` - a pipe's two ends, the read end in the low 32 bits and the
 /// write end in the high ones.
 pub const SYS_PIPE: u64 = 24;
@@ -114,17 +111,6 @@ pub const SYS_PIPE: u64 = 24;
 /// place anything could write. This one takes a handle so a program's
 /// output can be a pipe, which is what a shell pipeline is.
 pub const SYS_WRITE_TO: u64 = 25;
-/// `std(which)` - what this program's standard input, output or error
-/// is, as its parent chose. Zero means the console.
-pub const SYS_STD: u64 = 26;
-/// `descriptor(what, which, handle)` - the process's own table of
-/// descriptors, which a child inherits.
-///
-/// `what` is 0 to read one, 1 to set one, 2 to take the first free one.
-/// Three operations in one call rather than three calls, because they
-/// are one table and splitting them would make three numbers to keep in
-/// step with the runtime that uses them.
-pub const SYS_DESCRIPTOR: u64 = 27;
 /// `map(at, bytes, commit)` - address space, and pages in it.
 ///
 /// What `VirtualAlloc` is. Separate from the heap because the two mean
@@ -159,28 +145,17 @@ pub const SYS_GLYPH: u64 = 32;
 /// whether a thread was done in a loop, and `Sleep` watched the clock -
 /// so a program that waited held the processor for as long as it waited.
 pub const SYS_REST: u64 = 33;
-/// `clone(handle)` - a second handle on the same thing, closed
-/// independently of the first.
-///
-/// What `DuplicateHandle` is, and what `dup2` needs: two descriptors
-/// naming one pipe end must hold two handles, or closing either closes
-/// both. A pipe end, a socket or an open file, told apart by the number;
-/// a file mapping's handle has numbers that overlap files', and is
-/// `SYS_SECTION`'s. REFUSED for a number that names none of the caller's
-/// - anything else used to come back unchanged, which is a "duplicate"
-/// whose close closes the original.
-pub const SYS_CLONE: u64 = 34;
 /// `section(op, a, b)` - handles on memory two processes can both see
 /// (`shm.rs`). A failure is `vm::FAILED` with the Win32 error in it.
 ///
 /// `op` 0 makes one, or takes a handle on one there by that name, from a
 /// `SectionAsk` at `a`, which it answers in; 1 only opens one by name, so
 /// that a program which meant to open is not given a new one of zeroes;
-/// 2 duplicates handle `a`, allowing `b` or, with bit 32 of it set, the
-/// same; 3 says what handle `a` is, to a `SectionIs` at `b`; 4 settles one
+/// 3 says what handle `a` is, to a `SectionIs` at `b`; 4 settles one
 /// just filled as protection `b` with, in its high half, what `a` is then
 /// to allow - less than it was made with, never more. A view of one
-/// is `vm::OP_VIEW`, and `SYS_UNSHARE` closes a handle.
+/// is `vm::OP_VIEW`; closing and duplicating are `SYS_HANDLE`'s, where
+/// its number has a mark. Here it has none.
 pub const SYS_SECTION: u64 = 110;
 
 #[repr(C)]
@@ -242,7 +217,6 @@ fn section_call(op: u64, a: u64, b: u64) -> Result<u64, u32> {
             unsafe { (a as *mut SectionAsk).write_unaligned(ask) };
             Ok(0)
         }
-        2 => p.duplicate_mapping(a, (b >> 32 == 0).then_some(b as u32)),
         3 => {
             let held = p.mapping(a).ok_or(shm::ERROR_INVALID_HANDLE)?;
             let (made, size) = shm::made(held.region).ok_or(shm::ERROR_INVALID_HANDLE)?;
@@ -489,7 +463,7 @@ pub const SYS_FLUSH: u64 = 84;
 /// when it closes (arg 1) or unmarks it (arg 0); 1 opens the same file
 /// again privately for a mapping and returns that handle; 2 returns the
 /// handle's access bits, its flags shifted left 8, and bit 16 if its
-/// volume cannot be written; 3 duplicates the handle.
+/// volume cannot be written.
 pub const SYS_FCTL: u64 = 85;
 /// `ran(which, of)` - cycles a program's thread has held a core since it
 /// joined the program: `which` a thread, or u64::MAX for this one. With
@@ -748,11 +722,11 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_LEAVE => "leave", crate::start::SYS_CREATE => "create process", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
         SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_STATUS => "status",
-        SYS_SECTION => "section", SYS_UNSHARE => "unshare",
-        SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to", SYS_STD => "std",
-        SYS_DESCRIPTOR => "descriptor", SYS_MAP => "map", SYS_WINDOW => "window",
+        SYS_SECTION => "section", crate::handles::SYS_HANDLE => "handle",
+        SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to",
+        SYS_MAP => "map", SYS_WINDOW => "window",
         SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
-        SYS_REST => "rest", SYS_CLONE => "clone", SYS_HANDLER => "handler",
+        SYS_REST => "rest", SYS_HANDLER => "handler",
         SYS_UNWIND => "unwind", SYS_SELF => "self", SYS_MODULE => "module",
         SYS_SOCKET => "socket", SYS_CONNECT => "connect", SYS_SEND => "send",
         SYS_RECV => "recv", SYS_SHUT => "shut", SYS_RESOLVE => "resolve",
@@ -978,19 +952,15 @@ fn serve(r: &mut Regs) {
                 crate::sound::drain();
                 crate::sound::release();
                 return_zero()
-            } else if let Some(h) = pipe_slot(r.rdi) {
-                // A real close again, now that a handle is its own
-                // object: two descriptors naming one end hold two
-                // handles, so dropping one says nothing about the other.
-                // This was a no-op for a while because counting per
-                // process made every honest version of it wrong.
-                if crate::pipe::close_handle(h) { return_zero() } else { REFUSED }
-            } else if crate::vfs::close_by(r.rdi) {
-                0
             } else {
-                REFUSED
+                match crate::process::current() {
+                    Some(p) if u32::try_from(r.rdi).is_ok_and(|h| crate::handles::close(p, h).is_ok()) => 0,
+                    _ => REFUSED,
+                }
             }
         }
+        crate::handles::SYS_HANDLE => crate::handles::call(r.rdi, r.rsi, r.rdx)
+            .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         SYS_SIZE => crate::vfs::size_ex(r.rdi).map_or(REFUSED, |n| n as u64),
         // A refusal is the reason, under u64::MAX (see SYS_FOPEN): a C
         // runtime opening a file seeks to one byte before the end and
@@ -1011,7 +981,6 @@ fn serve(r: &mut Regs) {
                 }
                 None => file_error(crate::vfs::Error::BadHandle),
             },
-            3 => crate::vfs::duplicate(r.rdi).unwrap_or_else(|| file_error(crate::vfs::Error::BadHandle)),
             _ => file_error(crate::vfs::Error::Invalid),
         },
         // One program starts another (start.rs).
@@ -1170,17 +1139,6 @@ fn serve(r: &mut Regs) {
         // are separate calls rather than one that tries to mean both.
         SYS_STATUS => crate::thread::status(crate::thread::Handle::from_u64(r.rdi)),
         SYS_SECTION => section_call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
-        // Closes a handle - once. The region is let go only when the
-        // handle was really in this process's table: closing the same
-        // handle twice used to drop the region's count twice, and a view
-        // still mapping its frames found them handed to somebody else.
-        SYS_UNSHARE => match crate::process::current().and_then(|p| p.take_mapping(r.rdi)) {
-            Some(region) => {
-                crate::shm::close(region);
-                0
-            }
-            None => REFUSED,
-        },
         SYS_PIPE => match crate::pipe::make(r.rdi as usize) {
             Some((read_end, write_end)) => {
                 return_pair(PIPE_MARK | read_end as u64, PIPE_MARK | write_end as u64)
@@ -1351,11 +1309,17 @@ fn serve(r: &mut Regs) {
         SYS_ACCEPTINTO => socket_answer(crate::socket::accept_into(r.rdi, r.rsi).map(|_| 0)),
         // One handle on the socket: 0 when the socket itself closed with
         // it, 1 when another handle (a duplicate) still holds it open.
-        SYS_SHUT => match crate::socket::close_handle(r.rdi) {
-            Some(true) => 0,
-            Some(false) => 1,
-            None => REFUSED,
-        },
+        SYS_SHUT => {
+            let closed = crate::socket::close_handle(r.rdi);
+            if let (Some(_), Some(p)) = (closed, crate::process::current()) {
+                crate::handles::closed(p, r.rdi);
+            }
+            match closed {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => REFUSED,
+            }
+        }
         // Nor does it look up a name - that is a packet too.
         SYS_RESOLVE if crate::process::refuse_network("resolve") => REFUSED,
         SYS_RESOLVE => {
@@ -1386,21 +1350,6 @@ fn serve(r: &mut Regs) {
         SYS_REGISTRY => registry_call(r.rdi, r.rsi),
 
         SYS_NETINFO => crate::net::info(r.rdi),
-        SYS_CLONE => match pipe_slot(r.rdi) {
-            Some(h) => match crate::pipe::duplicate(h) {
-                Some(made) => PIPE_MARK | made as u64,
-                None => REFUSED,
-            },
-            None if crate::socket::named(r.rdi).is_some() => {
-                crate::socket::duplicate(r.rdi).unwrap_or(REFUSED)
-            }
-            // An open file gets a second number for the same open, as
-            // `DuplicateHandle` gives on Windows - a C runtime's `_dup2`
-            // pointing standard output at a log file is this. Anything
-            // else is refused: it used to come back unchanged, a
-            // "duplicate" that closed the original with it.
-            None => crate::vfs::duplicate(r.rdi).unwrap_or(REFUSED),
-        },
         SYS_REST => match r.rdi {
             0 => {
                 // Armed first for the same reason a pipe read is: the
@@ -1470,54 +1419,6 @@ fn serve(r: &mut Regs) {
             None => REFUSED,
         },
         crate::vm::SYS_VM => crate::vm::call(r.rdi, r.rsi, r.rdx, r.r10, r.r8),
-        SYS_DESCRIPTOR => match crate::process::current() {
-            Some(p) => {
-                let mut table = p.descriptors.lock();
-                match r.rdi {
-                    // Read.
-                    0 => match table.get(r.rsi as usize) {
-                        Some(h) => *h,
-                        None => 0,
-                    },
-                    // Set, including to nothing, which is how a
-                    // descriptor is released.
-                    1 => {
-                        if (r.rsi as usize) >= table.len() {
-                            REFUSED
-                        } else {
-                            table[r.rsi as usize] = r.rdx;
-                            r.rsi
-                        }
-                    }
-                    // Take the first free one. From three, because zero,
-                    // one and two are the standard three and handing
-                    // one of those out would redirect the program that
-                    // asked.
-                    2 => {
-                        let mut found = REFUSED;
-                        for i in 3..table.len() {
-                            if table[i] == 0 {
-                                table[i] = r.rdx;
-                                found = i as u64;
-                                break;
-                            }
-                        }
-                        found
-                    }
-                    _ => REFUSED,
-                }
-            }
-            None => REFUSED,
-        },
-        SYS_STD => match crate::process::current() {
-            Some(p) => match r.rdi {
-                0 => p.std_in,
-                1 => p.std_out,
-                2 => p.std_err,
-                _ => 0,
-            },
-            None => 0,
-        },
         // This thread leaves ring 3; the process carries on without it.
         //
         // The difference from `exit` is the whole reason it exists: exit
@@ -2105,9 +2006,7 @@ fn pipe_call(op: u64, handle: u64, a: u64, b: u64, c: u64) -> Result<u64, u32> {
             })
             .unwrap_or(Err(BROKEN_PIPE))
         }
-        12 => pipe::set_inherit(slot()?, a != 0).map(|_| 0),
         13 => pipe::sibling(slot()?).map(|h| PIPE_MARK | h as u64).ok_or(FILE_NOT_FOUND),
-        14 => if pipe::is_open(slot()?) { Ok(0) } else { Err(INVALID_HANDLE) },
         _ => Err(INVALID_PARAMETER),
     }
 }

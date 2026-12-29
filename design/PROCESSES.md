@@ -9,11 +9,23 @@ beside itself. This is the plan for doing that as Windows does.
 Lines are of main at 3e2b4ad. What Windows itself does was asked first and
 is at the end.
 
-Done so far (2026-12-29): stage 0, and of stage 1 (a) but for a program
-made suspended, and (c). A program finds what it was started with where
-Windows puts it (`kernel/src/start.rs`), and kernel32's env.rs and
-process.rs read and change it there. apitest's `start` group holds them to
-Windows.
+Done so far (2026-12-29): stages 0 and 1, but for a program made
+suspended.
+
+- A program finds what it was started with where Windows puts it
+  (`kernel/src/start.rs`), and kernel32's env.rs and process.rs read and
+  change it there. apitest's `start` group holds them to Windows.
+- A child has the handles its parent marked for it, or those in the list,
+  and no others; `Given` in start.rs says which three are its standard
+  ones. The flags of files, sections, pipes, sockets and the console are
+  kept in the kernel, by process and number (`kernel/src/handles.rs`), and
+  so is closing and duplicating them. apitest's `family` group starts a
+  child and asks it what it has, on both systems.
+- msvcrt keeps descriptors in a table of its own and tells a child of them
+  in lpReserved2, as Microsoft's runtimes do (msvcrt/src/descriptors.rs).
+  The kernel's table of descriptors is gone.
+- An event, a thread or a port that is marked for a child is not given to
+  it yet. kernel32 says so in the log when a program is started.
 
 ## What there is, and what is wrong with it
 
@@ -36,10 +48,16 @@ Windows.
 
 ## The model
 
-**One table of handles in the kernel for each process**, by number:
-object, access, and the two flags (inherit, protect). An object is a
-file, a section, an end of a pipe, a socket, a process, a thread, a job,
-or an event, mutex or semaphore that more than one process can reach.
+**Each process's handles are its own, and the kernel's to keep**: object,
+access, and the two flags (inherit, protect). An object is a file, a
+section, an end of a pipe, a socket, a process, a thread, a job, or an
+event, mutex or semaphore that more than one process can reach.
+
+This was to be one table. Files, sections, pipes and sockets had one each
+by then, with their own locks and with calls that find their object
+straight from the number, so those stay, and `handles.rs` is what they have
+in common: closing, the flags, duplicating, and what a child is given.
+Everything newer goes in one table there. No two are locked at once.
 
 **Numbers** keep the mark in the high byte that says what kind they are,
 which kernel32 dispatches on, and count in fours below it. The low two
@@ -107,9 +125,9 @@ Errors are `vm::FAILED | code`, as `SYS_SECTION`'s are.
 | 115 | wait | a list of words and handles, one sleep |
 | 116 | job | create, assign, limits, about, is in, terminate |
 
-112 takes over `SYS_UNSHARE`, `SYS_CLONE`, op 3 of `SYS_FCTL`, op 2 of
-`SYS_SECTION` and op 12 of `SYS_PIPES`; 111 took over `SYS_RUN`, and
-`SYS_DESCRIPTOR` goes when msvcrt uses lpReserved2.
+112 took over `SYS_UNSHARE`, `SYS_CLONE`, op 3 of `SYS_FCTL`, op 2 of
+`SYS_SECTION` and op 12 of `SYS_PIPES`; 111 took over `SYS_RUN`.
+`SYS_DESCRIPTOR` and `SYS_STD` went when msvcrt used lpReserved2.
 
 ## The order
 
@@ -140,11 +158,7 @@ Limits that will be met: 64 threads in a process, and 64 on a core.
 
 | What | On | Where |
 |---|---|---|
-| busybox pipelines | descriptors copied whatever the flag | user.rs:3558; msvcrt:4044, 4130 |
-| busybox's shell state (`--fs`) | sections copied whatever the flag | user.rs:3551; mem.rs `create_mapping` |
 | busybox `waitpid` | `OpenProcess` of a child that has ended | kernel32 main.rs:2251 |
-| GSPIPE | a pipe not marked reaches the child as its output | gspipe:244 |
-| FILETEST | a file not marked given as a standard handle | filetest:636 |
 | PIPETEST | the write end is the read end plus one | pipetest:184 |
 | apitest | `OpenProcess(0x7777)` works | apitest handles.rs:425 |
 
@@ -163,6 +177,9 @@ was given.
   still says the number, and writing to it fails with error 6. With
   bInheritHandles FALSE a child with a console gets the console instead,
   whatever was given and marked.
+- A standard handle given as null is null in the child, but the console's
+  where the child has a console of its own.
+- The console's own three handles are marked for inheriting from the start.
 - With nothing given and bInheritHandles FALSE, a parent's own output that
   is a pipe is not passed on by `CreateProcessW` to a child with a new
   console of its own (CREATE_NO_WINDOW). One that shares the parent's
@@ -170,7 +187,8 @@ was given.
 
 **Standard handles, where STARTUPINFO gives none.**
 - A child on the same console, bInheritHandles FALSE: the parent's three
-  are duplicated into it, marked or not, under new numbers. TRUE: the
+  are duplicated into it, marked or not, under new numbers, and keep
+  their flags. TRUE: the
   parent's numbers, good only where they are marked.
 - CREATE_NO_WINDOW or a new console: that console's. DETACHED_PROCESS:
   NULL.
@@ -211,6 +229,12 @@ was given.
 - DUPLICATE_CLOSE_SOURCE with no target process closes the source, in
   another process as well. A protected source is duplicated and stays.
 - The copy has neither flag, but inherit where that was asked for.
+
+**Sockets and kinds.**
+- A socket is marked for inheriting from the start, unless it was made with
+  WSA_FLAG_NO_HANDLE_INHERIT. One from `accept` is as its listener was made,
+  whatever the listener is marked since.
+- `GetFileType` of an event, of a closed handle and of 0 is 0, with error 6.
 
 **Ending.**
 - A process made suspended ends when told to, with the code given.
