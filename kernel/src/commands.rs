@@ -12714,8 +12714,11 @@ fn the_resident_desktop(rig: &mut Rig) {
     let (mut st_polls, mut st_unreached) = (0u64, 0u64);
     let mut beat_phase = false;
     let mut beats = 0i32;
+    let mut glass_watch = crate::glass::Watch::default();
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
+        glass_watch.look(rig.sc_w as usize, rig.sc_h as usize, rig.sc_pitch as usize,
+                         DESKTOP_FRAMES.load(Ordering::Relaxed));
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The
         // console shell stopped reading the hardware the moment
