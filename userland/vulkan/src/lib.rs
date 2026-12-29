@@ -114,6 +114,8 @@ pub(crate) mod op {
     /// length keep to (31:0) and whether colour may have post-L2
     /// compression (bit 32).
     pub const COMPRESSION: u64 = 24;
+    /// Whether there is a card for programs: 1 or 0.
+    pub const CARD: u64 = 25;
 }
 
 /// Tell the kernel the code at card address `va` is `bytes` long with

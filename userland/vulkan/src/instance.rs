@@ -72,6 +72,11 @@ pub unsafe extern "system" fn vkEnumerateInstanceLayerProperties(
 pub unsafe extern "system" fn vkEnumeratePhysicalDevices(
     _instance: vk::Instance, count: *mut u32, out: *mut vk::PhysicalDevice,
 ) -> vk::Result {
+    // None where there is no card to drive: in QEMU, or with the card
+    // given to something else.
+    if unsafe { crate::muninn_gpu(crate::op::CARD, 0, 0) } != 1 {
+        return unsafe { enumerate(&[], count, out) };
+    }
     unsafe { enumerate(&[physical()], count, out) }
 }
 

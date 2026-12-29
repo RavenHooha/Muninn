@@ -2399,6 +2399,11 @@ fn gpu_call(op: u64, a: u64, b: u64) -> u64 {
         // 33). Asked once, when a program makes
         // its device.
         24 => Ok(crate::compression::answer()),
+        // Whether there is a card for programs at all: 1, or 0 in QEMU or
+        // with no desktop on one this boot. A driver asks before it says
+        // it has a device.
+        25 => Ok((crate::commands::channel_facts().is_some()
+            && crate::commands::desktop_card().is_some()) as u64),
         23 => if gpu::bar1_ready() { Ok(1) } else { Err(Refusal::NoMemory) },
         21 => match gpu::vram_info(me) {
             Some((heap, mine, free)) => {

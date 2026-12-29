@@ -298,17 +298,20 @@ impl Env {
     /// `COMPUTERNAME`, and `USERDOMAIN` on a machine in no domain, are the
     /// NetBIOS name, made from the one host name the registry keeps
     /// (machine.rs). USERNAME is the name advapi32's GetUserName gives: the
-    /// one user there is.
+    /// one user there is. DXVK_CONFIG_FILE is Muninn's own: DXVK looks for
+    /// its settings in the current directory, which is each program's, and
+    /// the machine has one file of them.
     fn defaults(&mut self) {
         let windir = wanted_by_putty::windows_dir();
         self.put(b"SystemRoot", windir);
         self.put(b"windir", windir);
-        const FIXED: [(&[u8], &[u8]); 13] = [
+        const FIXED: [(&[u8], &[u8]); 14] = [
             (b"SystemDrive", b"C:"), (b"TEMP", b"C:\\"), (b"TMP", b"C:\\"),
             (b"USERPROFILE", b"C:\\"), (b"HOMEDRIVE", b"C:"), (b"HOMEPATH", b"\\"), (b"PATH", b"C:\\"),
             (b"LOCALAPPDATA", b"C:\\AppData\\Local"), (b"APPDATA", b"C:\\AppData\\Roaming"),
             (b"ProgramData", b"C:\\ProgramData"), (b"ALLUSERSPROFILE", b"C:\\ProgramData"),
             (b"ProgramFiles", b"C:\\Program Files"), (b"USERNAME", b"muninn"),
+            (b"DXVK_CONFIG_FILE", b"C:\\dxvk.conf"),
         ];
         for (name, value) in FIXED {
             self.put(name, value);

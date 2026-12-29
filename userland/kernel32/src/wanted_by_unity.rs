@@ -711,16 +711,19 @@ unsafe fn cas16(at: *mut u64, old: (u64, u64), new: (u64, u64)) -> (u64, u64, bo
     let ok: u8;
     unsafe {
         core::arch::asm!(
-            // rbx is the compiler's, so the new low word goes in through
-            // another register and is swapped in and back around the
-            // instruction.
-            "xchg {new_lo}, rbx",
-            "lock cmpxchg16b [{at}]",
-            "sete {ok}",
-            "mov rbx, {new_lo}",
-            at = in(reg) at,
-            new_lo = inout(reg) new.0 => _,
-            ok = out(reg_byte) ok,
+            // rbx cannot be named as an operand, so the new low word goes
+            // in through another register and is swapped in and back
+            // around the instruction. The others are named: left to
+            // choose, the compiler gave `ok` to bl, which the last line
+            // then wrote over, and a push that had worked was done again
+            // for ever.
+            "xchg rsi, rbx",
+            "lock cmpxchg16b [rdi]",
+            "sete r8b",
+            "mov rbx, rsi",
+            in("rdi") at,
+            inout("rsi") new.0 => _,
+            out("r8b") ok,
             in("rcx") new.1,
             inout("rax") old.0 => lo,
             inout("rdx") old.1 => hi,

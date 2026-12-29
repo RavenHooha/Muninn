@@ -4160,3 +4160,13 @@ servers hold their ports alone now, and the second suite waits.
   checks passed". A pass of nothing is not a pass.
 - gditest gave a bitmap's handle where a context belongs, for months. Every
   handle was an address then, and any would do.
+
+## 2026-12-29: a push that never ended
+
+The 16-byte exchange under the lock-free lists keeps rbx for itself, and
+the compiler, told nothing about it, put the "did it work" byte in bl. The
+next line wrote over it. A push that had worked was done again, forever,
+with the entry linked to itself, whenever the caller's rbx ended in a zero
+byte. Its test had passed for months on what rbx happened to hold. Assembly
+that borrows a register names every other one it uses, and its test sets
+the borrowed one to the worst value.

@@ -3,8 +3,9 @@
 Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
 process, no sandbox, no card) runs in QEMU from start to end:
 `--dump-dom about:blank` prints `<html><head></head><body></body></html>`
-and it exits with 0, as it does on Windows. What it took to get there is
-under "What running it has found".
+and it exits with 0, as it does on Windows. `--screenshot` of a page with
+text, script, gradients, shadows and SVG gives the picture Windows gives,
+but for the fonts, which are Muninn's. What it took to get there is under "What running it has found".
 
 The survey below came first: the import tables of a Chrome 159 for
 Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB) were read with
@@ -69,7 +70,8 @@ only when used: Bluetooth, printing, USB, smart cards. The 185 **[seen]**:
 1. The headless shell (Chromium's engine with no window), one process, no
    sandbox, no card: `--dump-dom` of a local file.
 2. The same with `--screenshot`: text and pictures drawn, which needs
-   DirectWrite.
+   DirectWrite. Done, drawn by the processor
+   (`--disable-software-rasterizer --disable-gpu-compositing`).
 3. A page over https.
 4. Several processes.
 5. The window, the keyboard and mouse, the card.
@@ -131,6 +133,17 @@ In the order it was met, by the headless shell in QEMU (2026-12-29):
    which DXVK looks for first for this very reason, and Muninn's
    `vulkan-1.dll` forwards to it. The loader read forwarded exports and
    never followed one; it does now, at load and in `GetProcAddress`.
+14. **Vulkan offered a card where there was none**, and every start of it
+   failed. The driver asks the kernel first and lists no device.
+15. **A push onto a lock-free list never ended**: MISTAKES.md has it.
+
+Its copies of a read-only section's handle are refused with access denied,
+and should be: it asks for writing to learn that it cannot have it.
+
+Still to come for drawing with the card: ANGLE, its OpenGL over Direct3D,
+compiles shaders with `D3DCompiler_47.dll`. Chrome ships that file and the
+headless shell does not. It is Microsoft's, so it goes on the stick beside
+the program and not in this repository.
 
 What it asks for, does without and says so in its log: the MMDevice sound
 enumerator, and a watch on `drivers\etc\hosts` in the system directory,

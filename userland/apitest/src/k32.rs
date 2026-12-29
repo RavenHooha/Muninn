@@ -341,6 +341,28 @@ struct Aligned([u64; 2]);
 static mut HEAD: Aligned = Aligned([7, 7]);
 static mut ENTRIES: [Aligned; 3] = [Aligned([0, 0]), Aligned([0, 0]), Aligned([0, 0])];
 
+// Calls `f(a, b)` with rbx zero. A 16-byte exchange needs rbx for itself,
+// and a library that puts something else there too gets away with it or
+// not by what its caller had left in it.
+core::arch::global_asm!(
+    ".globl with_rbx_zero",
+    "with_rbx_zero:",
+    "push rbx",
+    "sub rsp, 32",
+    "xor ebx, ebx",
+    "mov rax, rcx",
+    "mov rcx, rdx",
+    "mov rdx, r8",
+    "call rax",
+    "add rsp, 32",
+    "pop rbx",
+    "ret",
+);
+
+unsafe extern "system" {
+    fn with_rbx_zero(f: *const c_void, a: *mut u64, b: *mut u64) -> *mut u64;
+}
+
 fn lists() {
     section(b"kernel32: lock-free lists");
     unsafe {
@@ -361,6 +383,15 @@ fn lists() {
               b"flush hands back the rest, still linked, and leaves it empty");
         check(InterlockedPopEntrySList(head).is_null() && InterlockedFlushSList(head).is_null(),
               b"  and an empty list pops and flushes nothing");
+
+        let push = InterlockedPushEntrySList as *const c_void;
+        let pop = InterlockedPopEntrySList as *const c_void;
+        check(with_rbx_zero(push, head, a).is_null() && with_rbx_zero(push, head, b) == a
+                  && *b == a as u64 && QueryDepthSList(head) == 2,
+              b"a push is done once, whatever the caller has in rbx");
+        check(with_rbx_zero(pop, head, core::ptr::null_mut()) == b
+                  && with_rbx_zero(pop, head, core::ptr::null_mut()) == a && QueryDepthSList(head) == 0,
+              b"  and so is a pop");
     }
 }
 
