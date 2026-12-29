@@ -33,6 +33,7 @@ mod dbghelp;
 mod desk;
 mod text;
 mod devices;
+mod explorer;
 mod setup;
 mod version;
 mod handles;
@@ -220,6 +221,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("com", com::run),
     ("devices", devices::run),
     ("setup", setup::run),
+    ("explorer", explorer::run),
     ("version", version::run),
     ("user32", user32::run),
     ("windows", windows::run),
@@ -254,6 +256,7 @@ fn asked_for(name: &str) -> bool {
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     traps::child();
+    explorer::child();
     for &(name, run) in GROUPS {
         if asked_for(name) {
             run();

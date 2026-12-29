@@ -27,6 +27,21 @@ unsafe extern "system" {
     /// What COM hands over is freed with this.
     #[link_name = "CoTaskMemFree"]
     pub fn free(at: Pointer);
+    fn CoInitializeEx(reserved: Pointer, how: u32) -> i32;
+    fn CoUninitialize();
+}
+
+/// Runs a group's checks in an apartment, which some of the libraries
+/// need on Windows.
+pub fn in_apartment(checks: impl FnOnce()) {
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+    unsafe {
+        let r = CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        checks();
+        if r >= 0 {
+            CoUninitialize();
+        }
+    }
 }
 
 /// One of `QISearch`'s interfaces, and where in the object it is.

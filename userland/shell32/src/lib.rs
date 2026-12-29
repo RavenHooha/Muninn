@@ -1,71 +1,39 @@
 //! `shell32.dll`: the shell, which on this machine is the prompt.
 //!
-//! PuTTY names one function here and it is the one every Windows
-//! program names: `ShellExecute`, to open a help file or a web page
-//! in whatever the user has chosen for it. Nothing here has chosen
-//! anything, so the call reports that no application is associated -
-//! a documented return a program already handles, usually by showing
-//! a message.
+//! What is real is what a program asks the shell because it is the one
+//! that knows: how a command line splits into arguments (`arguments`),
+//! where the user's folders are (`folders`), what files a dropped or
+//! copied list names (`drop`), which places there are below the desktop
+//! and what they are called (`places`, `items`), and starting a program
+//! by name (`run`).
 //!
-//! Drag-and-drop is the other half of this library's usual job, and a
-//! window that never accepts a drop never asks.
-//!
-//! Two jobs here are real, because a program cannot start without them:
-//! splitting a command line into arguments (`CommandLineToArgvW`, which
-//! a Unity player calls before anything else), and saying where the
-//! user's folders are (`SHGetKnownFolderPath`, `SHGetFolderPathW`) -
-//! which is where a game writes its log and its settings. See `folders`
-//! for where those are on this machine and why.
+//! What is refused is what the shell would do with the user's choices,
+//! because nobody has made any: opening a document or an address in the
+//! program chosen for it, and the pictures of a theme. Each says so with
+//! the error Windows documents for it, and none of them puts up a
+//! window.
 
 #![no_std]
 #![allow(non_snake_case)]
 
+extern crate alloc;
+
 use core::ffi::c_void;
 
 mod arguments;
+#[path = "../../common/bare.rs"]
+mod bare;
+#[path = "../../common/com.rs"]
+mod com;
+mod drop;
 mod folders;
+#[path = "../../common/heap.rs"]
+mod heap;
+mod items;
+mod places;
+mod run;
 
 type Handle = *mut c_void;
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
-
-/// SE_ERR_NOASSOC (31): there is no application associated with the
-/// file. Returns above 32 mean success, so this is unambiguous.
-#[unsafe(no_mangle)]
-pub extern "win64" fn ShellExecuteA(
-    _window: Handle, _verb: *const u8, _file: *const u8,
-    _params: *const u8, _dir: *const u8, _show: i32,
-) -> Handle {
-    31 as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn ShellExecuteW(
-    _window: Handle, _verb: *const u16, _file: *const u16,
-    _params: *const u16, _dir: *const u16, _show: i32,
-) -> Handle {
-    31 as Handle
-}
-
-/// How many files were dropped on a window: none, since nothing here
-/// drags.
-#[unsafe(no_mangle)]
-pub extern "win64" fn DragQueryFileA(
-    _drop: Handle, _index: u32, _buf: *mut u8, _len: u32,
-) -> u32 {
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn DragFinish(_drop: Handle) {}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn DragAcceptFiles(_window: Handle, _accept: i32) {}
 
 /// Copying, moving, renaming and deleting whole sets of files, with the
 /// shell's progress window and its recycle bin. Refused: ERROR_NOT_SUPPORTED,
@@ -83,4 +51,24 @@ pub unsafe extern "win64" fn SHFileOperationW(operation: *mut u8) -> i32 {
     }
     unsafe { folders::SetLastError(ERROR_NOT_SUPPORTED) };
     ERROR_NOT_SUPPORTED as i32
+}
+
+/// One of the pictures the shell has for ordinary things: a folder, a
+/// printer, a warning. They are the theme's, and there is no theme here:
+/// a picture that exists on Windows is ERROR_FILE_NOT_FOUND, and a
+/// program draws its own or none. A number that is no picture, or a
+/// structure of another size, is E_INVALIDARG.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SHGetStockIconInfo(which: i32, _wanted: u32, info: *mut u8) -> i32 {
+    /// SHSTOCKICONINFO: its size, an icon, two numbers and a path.
+    const SIZE: u32 = 544;
+    /// SIID_MAX_ICONS.
+    const PICTURES: i32 = 181;
+    if info.is_null()
+        || unsafe { (info as *const u32).read_unaligned() } != SIZE
+        || !(0..PICTURES).contains(&which)
+    {
+        return com::E_INVALIDARG;
+    }
+    places::NOT_FOUND
 }

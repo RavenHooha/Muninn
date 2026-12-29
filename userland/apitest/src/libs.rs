@@ -157,7 +157,7 @@ const NO_HINTS: AddrInfoEx = AddrInfoEx {
 };
 
 /// Whether the program was told not to write files.
-fn no_writing() -> bool {
+pub fn no_writing() -> bool {
     let line = unsafe { GetCommandLineA() };
     if line.is_null() {
         return false;

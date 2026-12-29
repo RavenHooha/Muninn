@@ -1,8 +1,12 @@
-# Built for Windows like every other library on the image. Without this
-# file the crate built for the host, and the image kept staging a copy
-# left over from an older build: nothing failed, the library just never
-# changed. The default MSVC linking is kept (DllMainCRTStartup, the
-# runtime imports Muninn maps to msvcrt.dll) - it is what has been
-# running.
 [build]
 target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # No C runtime: what one would bring is in common/bare.rs.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+    # Identical functions are not merged, so that a crash report names
+    # the function that was called.
+    "-C", "link-arg=/OPT:NOICF",
+]
