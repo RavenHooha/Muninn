@@ -418,6 +418,25 @@ pub const SYS_FUNCTIONS: u64 = 87;
 /// anonymous one: see `pipe_call`. A refusal is the Win32 error under
 /// `u64::MAX`.
 pub const SYS_PIPES: u64 = 88;
+/// `sendto(handle, bytes, length, address, port)` - one datagram to an
+/// address written as `connect` takes one, or with port 0 to where the
+/// socket was connected. How many bytes went, REFUSED, or NO_NAME when
+/// there is nowhere to send it.
+///
+/// `send` after a `connect` does the same for one correspondent. It
+/// cannot answer several: the connect and the send are two calls, and
+/// another thread's connect can fall between them.
+pub const SYS_SENDTO: u64 = 98;
+/// `recvfrom(handle, into, length, how, who)` - one datagram, and in the
+/// eight bytes at `who` its sender: four of address, two of port (low
+/// byte first), two of nothing. `how` bit 0 does not wait, bit 1 leaves
+/// the datagram where it is. The datagram's whole length, which is more
+/// than `length` when it did not fit; WOULD_BLOCK when nothing came, at
+/// once or in half a minute; NO_NAME for a socket with no port yet.
+pub const SYS_RECVFROM: u64 = 99;
+/// A datagram socket lacks the address a call needs: its own to receive
+/// on, or its correspondent's to send to.
+pub const NO_NAME: u64 = u64::MAX - 2;
 /// `write_at`'s and `read_at`'s offsets that are not offsets.
 pub const AT_END: u64 = u64::MAX;
 pub const AT_POSITION: u64 = u64::MAX - 1;
@@ -643,7 +662,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_SUSPEND => "suspend", SYS_TERMINATE => "terminate", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl", SYS_RAN => "ran", SYS_FUNCTIONS => "functions",
-        SYS_PIPES => "pipes",
+        SYS_PIPES => "pipes", SYS_SENDTO => "sendto", SYS_RECVFROM => "recvfrom",
         _ => "an unknown call",
     }
 }
@@ -1244,6 +1263,44 @@ fn serve(r: &mut Regs) {
             }
             _ => REFUSED,
         },
+        SYS_SENDTO => match crate::socket::slot(r.rdi) {
+            Some(which) if r.rdx <= 1472 && crate::user::readable(r.rsi, r.rdx) => {
+                let mut data = alloc::vec![0u8; r.rdx as usize];
+                let to = (r.r8 as u16 != 0).then(|| ((r.r10 as u32).to_be_bytes(), r.r8 as u16));
+                if !crate::vm::copy_from_user(&mut data, r.rsi) {
+                    REFUSED
+                } else {
+                    match crate::socket::send_to(which, to, &data) {
+                        Ok(n) => n as u64,
+                        Err(crate::socket::Refused::Unnamed) => NO_NAME,
+                        Err(_) => REFUSED,
+                    }
+                }
+            }
+            _ => REFUSED,
+        },
+        SYS_RECVFROM => match crate::socket::slot(r.rdi) {
+            Some(which) if crate::user::writable(r.rsi, r.rdx) && crate::user::writable(r.r8, 8) => {
+                let mut into = alloc::vec![0u8; r.rdx.min(1472) as usize];
+                let wait = if r.r10 & 1 != 0 { 0 } else { 30_000 };
+                match crate::socket::recv_from(which, &mut into, r.r10 & 2 != 0, wait) {
+                    Ok((whole, from, port)) => {
+                        let port = port.to_le_bytes();
+                        let who = [from[0], from[1], from[2], from[3], port[0], port[1], 0, 0];
+                        let n = whole.min(into.len());
+                        if crate::vm::copy_to_user(r.rsi, &into[..n]) && crate::vm::copy_to_user(r.r8, &who) {
+                            whole as u64
+                        } else {
+                            REFUSED
+                        }
+                    }
+                    Err(crate::socket::Refused::Empty) => WOULD_BLOCK,
+                    Err(crate::socket::Refused::Unnamed) => NO_NAME,
+                    Err(crate::socket::Refused::No) => REFUSED,
+                }
+            }
+            _ => REFUSED,
+        },
         // One handle on the socket: 0 when the socket itself closed with
         // it, 1 when another handle (a duplicate) still holds it open.
         SYS_SHUT => match crate::socket::close_handle(r.rdi) {
@@ -1462,7 +1519,7 @@ fn serve(r: &mut Regs) {
     let took = crate::time::ms_since(began);
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
-                         | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES);
+                         | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }

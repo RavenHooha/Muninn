@@ -32,6 +32,13 @@
 //! - a wave handle is MMSYSERR_INVALHANDLE, since no open ever succeeded
 //!   and so no handle is one of ours.
 //!
+//! MIDI is the same story, asked for by Chromium (Web MIDI lists the
+//! devices when a page wants them): there is no MIDI driver at all, so
+//! both counts are 0, a numbered device is MMSYSERR_BADDEVICEID and a
+//! handle MMSYSERR_INVALHANDLE. MIDI_MAPPER exists for output only.
+//! Opening it with nothing behind it is MIDIERR_NODEVICE, which the
+//! documentation keeps for exactly that; its caps are MMSYSERR_NODRIVER.
+//!
 //! Out-pointers for a handle are cleared on failure, so a caller that
 //! does not check the result still holds NULL rather than its garbage.
 
@@ -49,6 +56,7 @@ unsafe extern "system" {
 const MMSYSERR_BADDEVICEID: u32 = 2;
 const MMSYSERR_INVALHANDLE: u32 = 5;
 const MMSYSERR_NODRIVER: u32 = 6;
+const MIDIERR_NODEVICE: u32 = 68;
 const TIMERR_NOERROR: u32 = 0;
 const TIMERR_NOCANDO: u32 = 97;
 
@@ -254,6 +262,117 @@ pub extern "system" fn waveInStart(_wave: *mut c_void) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInReset(_wave: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn waveOutPause(_wave: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn waveOutRestart(_wave: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+// ---- MIDI, of which there is none ---------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutGetNumDevs() -> u32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInGetNumDevs() -> u32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutGetDevCapsW(device: usize, _caps: *mut c_void, _size: u32) -> u32 {
+    no_device(device)
+}
+
+/// There is no mapper for input, so every number is only out of range.
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInGetDevCapsW(_device: usize, _caps: *mut c_void, _size: u32) -> u32 {
+    MMSYSERR_BADDEVICEID
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutOpen(
+    handle: *mut *mut c_void, device: u32, _callback: usize, _instance: usize, _flags: u32,
+) -> u32 {
+    clear(handle);
+    if is_mapper(device as usize) { MIDIERR_NODEVICE } else { MMSYSERR_BADDEVICEID }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInOpen(
+    handle: *mut *mut c_void, _device: u32, _callback: usize, _instance: usize, _flags: u32,
+) -> u32 {
+    clear(handle);
+    MMSYSERR_BADDEVICEID
+}
+
+// And everything that takes an open MIDI handle, which nothing is.
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutClose(_midi: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutReset(_midi: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutShortMsg(_midi: *mut c_void, _message: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutPrepareHeader(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutUnprepareHeader(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiOutLongMsg(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInClose(_midi: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInStart(_midi: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInReset(_midi: *mut c_void) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInPrepareHeader(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInUnprepareHeader(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn midiInAddBuffer(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
     MMSYSERR_INVALHANDLE
 }
 

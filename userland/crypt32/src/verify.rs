@@ -64,8 +64,10 @@ pub fn weak_algorithm(oid: &[u8]) -> bool {
 }
 
 fn scheme(cert: &Cert) -> Result<Scheme, Signed> {
-    let oid = cert.bytes(cert.signature_algorithm);
-    let parameters = cert.signature_parameters.map(|p| cert.bytes(p));
+    scheme_of(cert.bytes(cert.signature_algorithm), cert.signature_parameters.map(|p| cert.bytes(p)))
+}
+
+fn scheme_of(oid: &[u8], parameters: Option<&[u8]>) -> Result<Scheme, Signed> {
     if weak_algorithm(oid) {
         return Err(Signed::Forgeable);
     }
@@ -173,7 +175,11 @@ pub fn rsa_bits(cert: &Cert) -> Option<usize> {
     if cert.key != Key::Rsa {
         return None;
     }
-    let (modulus, _) = rsa_parts(cert)?;
+    modulus_bits(cert.bytes(cert.key_bits))
+}
+
+fn modulus_bits(key: &[u8]) -> Option<usize> {
+    let (modulus, _) = rsa_parts(key)?;
     let mut bits = modulus.len() * 8;
     if let Some(&first) = modulus.first() {
         bits -= first.leading_zeros() as usize;
@@ -181,8 +187,8 @@ pub fn rsa_bits(cert: &Cert) -> Option<usize> {
     Some(bits)
 }
 
-fn rsa_parts(cert: &Cert) -> Option<(&[u8], &[u8])> {
-    let mut inner = Reader::new(cert.bytes(cert.key_bits));
+fn rsa_parts(key: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut inner = Reader::new(key);
     let mut pair = inner.sequence()?;
     let modulus = asn1::unsigned(pair.expect(asn1::INTEGER)?)?;
     let exponent = asn1::unsigned(pair.expect(asn1::INTEGER)?)?;
@@ -194,36 +200,83 @@ pub fn weak_key(cert: &Cert) -> bool {
     matches!(rsa_bits(cert), Some(bits) if bits < 2048)
 }
 
+/// A public key to check a signature with: what kind, and the bit
+/// string's bytes.
+#[derive(Clone, Copy)]
+pub struct PublicKey<'a> {
+    pub kind: Key,
+    pub bits: &'a [u8],
+}
+
+impl PublicKey<'_> {
+    pub fn of(cert: &Cert) -> PublicKey<'_> {
+        PublicKey { kind: cert.key, bits: cert.bytes(cert.key_bits) }
+    }
+}
+
 /// Whether `child`'s signature was made by `issuer`'s key.
 pub fn signed_by(child: &Cert, issuer: &Cert) -> Signed {
+    signed_with(child, PublicKey::of(issuer))
+}
+
+/// The same, with the key alone.
+pub fn signed_with(child: &Cert, key: PublicKey) -> Signed {
     if !child.algorithms_agree {
         return Signed::Bad;
     }
-    let scheme = match scheme(child) {
+    check(child.bytes(child.signature_algorithm), child.signature_parameters.map(|p| child.bytes(p)),
+          child.bytes(child.tbs), child.bytes(child.signature), key)
+}
+
+/// Whether anything signed the way certificates are - a revocation list,
+/// a request for a certificate - was signed with a key. The three parts
+/// are the same in each: what was signed, the algorithm, the signature.
+/// None if it is not such a thing.
+pub fn signed_content(whole: &[u8], key: PublicKey) -> Option<Signed> {
+    let mut outer = Reader::new(whole);
+    let mut parts = outer.sequence()?;
+    if !outer.done() {
+        return None;
+    }
+    let signed = parts.element()?;
+    let mut algorithm = parts.sequence()?;
+    let signature = parts.expect(asn1::BIT_STRING)?;
+    if !parts.done() || signature.first() != Some(&0) {
+        return None;
+    }
+    let oid = algorithm.expect(asn1::OID)?;
+    let parameters = if algorithm.done() { None } else { Some(algorithm.element()?.whole) };
+    if !algorithm.done() {
+        return None;
+    }
+    Some(check(oid, parameters, signed.whole, &signature[1..], key))
+}
+
+fn check(oid: &[u8], parameters: Option<&[u8]>, signed: &[u8], signature: &[u8], key: PublicKey) -> Signed {
+    let scheme = match scheme_of(oid, parameters) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let tbs = child.bytes(child.tbs);
-    let signature = child.bytes(child.signature);
-    match (issuer.key, scheme) {
-        // An RSA key under 2048 bits: the arithmetic is still done, and
-        // a signature that verifies is reported weak, one that does not,
-        // bad. (Under 1024 bits the key does not load: unsupported.)
+    // An RSA key under 2048 bits: the arithmetic is still done, and a
+    // signature that verifies is reported weak, one that does not, bad.
+    // (Under 1024 bits the key does not load: unsupported.)
+    let weak = matches!(modulus_bits(key.bits), Some(bits) if bits < 2048);
+    match (key.kind, scheme) {
         (Key::Rsa, Scheme::Pkcs1(hash)) => {
-            let Some(key) = rsa_key(issuer) else { return Signed::Unsupported };
-            let good = crate::rsa::verify_pkcs1(&key, hash, &[tbs], signature);
-            if !good { Signed::Bad } else if weak_key(issuer) { Signed::Weak } else { Signed::Good }
+            let Some(key) = rsa_key(key.bits) else { return Signed::Unsupported };
+            let good = crate::rsa::verify_pkcs1(&key, hash, &[signed], signature);
+            if !good { Signed::Bad } else if weak { Signed::Weak } else { Signed::Good }
         }
         (Key::Rsa, Scheme::Pss(hash, salt)) => {
-            let Some(key) = rsa_key(issuer) else { return Signed::Unsupported };
-            let good = crate::rsa::verify_pss(&key, hash, &[tbs], signature, salt);
-            if !good { Signed::Bad } else if weak_key(issuer) { Signed::Weak } else { Signed::Good }
+            let Some(key) = rsa_key(key.bits) else { return Signed::Unsupported };
+            let good = crate::rsa::verify_pss(&key, hash, &[signed], signature, salt);
+            if !good { Signed::Bad } else if weak { Signed::Weak } else { Signed::Good }
         }
         (Key::P256, Scheme::Ecdsa(hash)) | (Key::P384, Scheme::Ecdsa(hash)) => {
-            let curve = if issuer.key == Key::P256 { crate::ecdsa::Curve::P256 } else { crate::ecdsa::Curve::P384 };
+            let curve = if key.kind == Key::P256 { crate::ecdsa::Curve::P256 } else { crate::ecdsa::Curve::P384 };
             let mut digest = [0u8; 64];
-            let length = hash.digest(&[tbs], &mut digest);
-            if crate::ecdsa::verify(curve, issuer.bytes(issuer.key_bits), &digest[..length], signature) {
+            let length = hash.digest(&[signed], &mut digest);
+            if crate::ecdsa::verify(curve, key.bits, &digest[..length], signature) {
                 Signed::Good
             } else {
                 Signed::Bad
@@ -235,8 +288,8 @@ pub fn signed_by(child: &Cert, issuer: &Cert) -> Signed {
     }
 }
 
-fn rsa_key(cert: &Cert) -> Option<alloc::boxed::Box<crate::rsa::PublicKey>> {
-    let (modulus, exponent) = rsa_parts(cert)?;
+fn rsa_key(bits: &[u8]) -> Option<alloc::boxed::Box<crate::rsa::PublicKey>> {
+    let (modulus, exponent) = rsa_parts(bits)?;
     Some(alloc::boxed::Box::new(crate::rsa::PublicKey::new(modulus, exponent)?))
 }
 

@@ -348,6 +348,67 @@ pub fn recv(which: usize, into: &mut [u8], ms: u64) -> Option<usize> {
     }
 }
 
+/// Why a datagram call could not be done.
+pub enum Refused {
+    /// Not a datagram socket, or the network would not take it.
+    No,
+    /// Nothing has arrived.
+    Empty,
+    /// A receive on a socket with no port of its own, or a send with no
+    /// destination on a socket that was never pointed at one.
+    Unnamed,
+}
+
+/// Sends one datagram to an address, or with none to where `connect`
+/// pointed the socket. Where the socket is pointed does not change: the
+/// next `send` still goes there, and two threads sending to two places
+/// through one socket do not send to each other's.
+pub fn send_to(which: usize, to: Option<([u8; 4], u16)>, data: &[u8]) -> Result<usize, Refused> {
+    let to = {
+        let table = TABLE.lock();
+        let s = table.get(which).filter(|s| s.used && !s.stream).ok_or(Refused::No)?;
+        match to {
+            Some(to) => to,
+            None if s.connected => (s.peer, s.peer_port),
+            None => return Err(Refused::Unnamed),
+        }
+    };
+    // The first send gives a socket its port, so the answer has
+    // somewhere to come to.
+    if !ensure_port(which) {
+        return Err(Refused::No);
+    }
+    let port = TABLE.lock().get(which).map_or(0, |s| s.port);
+    if crate::net::send_udp(to.0, to.1, port, data) { Ok(data.len()) } else { Err(Refused::No) }
+}
+
+/// Receives one datagram and says who sent it: the two are taken
+/// together, so the address is this datagram's and not a later one's.
+/// The length is the datagram's own, which is more than was copied when
+/// it did not fit. `leave` looks without taking.
+pub fn recv_from(which: usize, into: &mut [u8], leave: bool, ms: u64) -> Result<(usize, [u8; 4], u16), Refused> {
+    let began = crate::time::cycles();
+    loop {
+        // Looked up each time round: the socket may be closed by another
+        // thread while this one waits.
+        let port = {
+            let table = TABLE.lock();
+            table.get(which).filter(|s| s.used && !s.stream).ok_or(Refused::No)?.port
+        };
+        if port == 0 {
+            return Err(Refused::Unnamed);
+        }
+        crate::net::pump();
+        if let Some((from, from_port, whole)) = crate::net::next_udp(port, into, leave) {
+            return Ok((whole, from, from_port));
+        }
+        if crate::time::ms_since(began) >= ms {
+            return Err(Refused::Empty);
+        }
+        crate::net::wait_a_moment();
+    }
+}
+
 /// What a socket has for its owner right now: bytes waiting, whether it
 /// is connected, whether the other end has finished. None for a handle
 /// that is not a live socket of this process.

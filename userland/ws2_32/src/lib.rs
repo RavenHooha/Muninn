@@ -16,10 +16,12 @@
 
 use core::ffi::c_void;
 
-mod textaddr;
+mod catalog;
 mod database;
+mod pending;
 mod poll;
 mod scatter;
+mod textaddr;
 
 // The shim names nothing in an import library, so its own calls are
 // bound by name.
@@ -94,7 +96,30 @@ unsafe fn call_four(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     }
     out
 }
+
+/// And with a fifth, in r8.
+unsafe fn call_five(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let out: u64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => out,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    out
+}
 const WOULD_BLOCK: u64 = u64::MAX - 1;
+/// What the datagram calls answer when an address is missing: the
+/// socket's own to receive on, or its correspondent's to send to.
+const NO_NAME: u64 = u64::MAX - 2;
 const WSAEWOULDBLOCK: u32 = 10035;
 
 /// Sockets a program has made non-blocking - by FIONBIO, or by asking
@@ -144,6 +169,8 @@ const SYS_BIND: u64 = 45;
 const SYS_LISTEN: u64 = 46;
 const SYS_ACCEPT: u64 = 47;
 const SYS_NETINFO: u64 = 48;
+const SYS_SENDTO: u64 = 98;
+const SYS_RECVFROM: u64 = 99;
 
 const REFUSED: u64 = u64::MAX;
 
@@ -417,6 +444,9 @@ pub extern "win64" fn recvfrom(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn closesocket(s: usize) -> i32 {
+    // What was still to be received on it never will be, and whoever
+    // waits for it is told so first (pending.rs).
+    pending::abort(s);
     // One handle on the socket. A duplicate (kernel32's DuplicateHandle)
     // is another handle on the same socket and keeps it open; what is
     // kept here by slot is the socket's, and goes only with the socket.

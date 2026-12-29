@@ -43,6 +43,8 @@ macro_rules! w {
     }};
 }
 
+mod chromium;
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetStdHandle(which: u32) -> Handle;
@@ -1103,6 +1105,7 @@ pub extern "win64" fn start() -> ! {
         shcore();
         secur32();
         combase();
+        chromium::run();
         let checks = CHECKS;
         if FIRST_FAILED == 0 {
             say(b"dlltest: all ");

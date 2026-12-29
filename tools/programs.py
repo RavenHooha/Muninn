@@ -250,6 +250,7 @@ LIBRARIES = [
     ("dwmapi", "x86_64-pc-windows-msvc", "dwmapi.dll", "DWMAPI.DLL"),
     ("shlwapi", "x86_64-pc-windows-msvc", "shlwapi.dll", "SHLWAPI.DLL"),
     ("bcrypt", "x86_64-pc-windows-msvc", "bcrypt.dll", "BCRYPT.DLL"),
+    ("bcryptprimitives", "x86_64-pc-windows-msvc", "bcryptprimitives.dll", "BCRYPTPRIMITIVES.DLL"),
     ("shcore", "x86_64-pc-windows-msvc", "shcore.dll", "SHCORE.DLL"),
     ("secur32", "x86_64-pc-windows-msvc", "secur32.dll", "SECUR32.DLL"),
     ("combase", "x86_64-pc-windows-msvc", "combase.dll", "COMBASE.DLL"),

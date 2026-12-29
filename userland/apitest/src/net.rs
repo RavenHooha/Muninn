@@ -5,10 +5,9 @@
 //!
 //! None of it may depend on there being a network, because the boot that
 //! runs this is in QEMU sometimes and on a laptop with whatever card it
-//! has other times. The kernel's stack has no loopback interface, so a
-//! socket cannot talk to another socket on this machine, and nothing
-//! answers on the far side that every machine can count on. So the
-//! checks are of what is true without a network - readiness of sockets
+//! has other times, and nothing answers on the far side that every
+//! machine can count on. (Datagrams between two sockets on this machine
+//! are DLLTEST's.) So the checks are of what is true without a network - readiness of sockets
 //! nobody has written to, the refusals, the would-blocks, the sizes and
 //! shapes of the IP helper's answers - plus one send that only needs a
 //! card: a datagram broadcast to the discard port, whose overlapped
@@ -108,6 +107,7 @@ const WSAEMSGSIZE: u32 = 10040;
 const WSAEOPNOTSUPP: u32 = 10045;
 const WSAENOTCONN: u32 = 10057;
 const WSA_IO_INCOMPLETE: u32 = 996;
+const WSA_IO_PENDING: u32 = 997;
 const WSA_WAIT_EVENT_0: u32 = 0;
 const WAIT_IO_COMPLETION: u32 = 0xC0;
 
@@ -279,13 +279,25 @@ unsafe fn scatter() {
         let mut ov = overlapped(event);
         set_last_error(0);
         let r = WSARecv(u, bufs.as_ptr(), 2, core::ptr::null_mut(), &mut flags, &mut ov, None);
-        check(fails_with(r, WSAEWOULDBLOCK) && ov.internal == 0x5EED && !signalled(event),
-              b"  overlapped: the same, and no completion - Internal untouched, the event unset");
+        check(fails_with(r, WSA_IO_PENDING) && ov.internal == 0x103 && !signalled(event),
+              b"  overlapped: WSA_IO_PENDING, STATUS_PENDING in Internal, the event unset");
+        // The broadcast below uses the event, so this one is ended first,
+        // by closing its socket, and the rest is done with another.
+        closesocket(u);
+        check(ov.internal == 0xC000_0120 && signalled(event),
+              b"  and closesocket completes it: STATUS_CANCELLED, the event set");
+        let u = socket(AF_INET, SOCK_DGRAM, 17);
+        check(bind(u, here.as_ptr(), 16) == 0, b"  the port is free again");
+        ioctlsocket(u, FIONBIO, &mut on);
 
         let mut peek = MSG_PEEK;
         set_last_error(0);
-        check(fails_with(WSARecv(u, bufs.as_ptr(), 2, &mut got, &mut peek, core::ptr::null_mut(), None), WSAEOPNOTSUPP),
-              b"  MSG_PEEK on a datagram socket: WSAEOPNOTSUPP");
+        check(fails_with(WSARecv(u, bufs.as_ptr(), 2, &mut got, &mut peek, core::ptr::null_mut(), None), WSAEWOULDBLOCK),
+              b"  MSG_PEEK with nothing there: WSAEWOULDBLOCK");
+        let mut unused = overlapped(core::ptr::null_mut());
+        set_last_error(0);
+        check(fails_with(WSARecv(u, bufs.as_ptr(), 2, &mut got, &mut peek, &mut unused, None), WSAEOPNOTSUPP),
+              b"  MSG_PEEK, overlapped: WSAEOPNOTSUPP");
         let mut all = MSG_WAITALL;
         set_last_error(0);
         check(fails_with(WSARecv(u, bufs.as_ptr(), 2, &mut got, &mut all, core::ptr::null_mut(), None), WSAEOPNOTSUPP),

@@ -32,6 +32,11 @@
 //! Exports beyond Unity's eight - creating, duplicating and enumerating
 //! contexts, the system stores by name, duplicating a chain - are the
 //! ones a program uses with these and cost nothing more to make true.
+//!
+//! Chromium asks for more, and other things: it judges servers itself,
+//! and wants the machine's stores to read - which certificates are in
+//! them, what each is for (lookup.rs) - a signature checked now and then
+//! (signature.rs), and its own secrets sealed (protect.rs).
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -70,10 +75,15 @@ mod clock;
 mod ctl;
 mod digest;
 mod hive;
+mod lookup;
 mod mem;
 mod names;
+mod namestr;
 mod policy;
+mod protect;
 mod rootstore;
+mod seal;
+mod signature;
 mod store;
 mod sys;
 mod verify;
@@ -81,7 +91,8 @@ mod verify;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use store::Ctx;
+use rootstore::View;
+use store::{Closed, Ctx, Kind};
 use sys::fail;
 
 #[global_allocator]
@@ -94,6 +105,7 @@ const E_ACCESSDENIED: u32 = 0x8007_0005;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const CRYPT_E_EXISTS: u32 = 0x8009_2005;
 const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
+const CRYPT_E_PENDING_CLOSE: u32 = 0x8009_200F;
 const CRYPT_E_ASN1_ERROR: u32 = 0x8009_3100;
 const CRYPT_E_ASN1_EOD: u32 = 0x8009_3102;
 const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B;
@@ -108,14 +120,21 @@ pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *m
 const CERT_STORE_PROV_MEMORY: usize = 2;
 const CERT_STORE_PROV_SYSTEM_A: usize = 9;
 const CERT_STORE_PROV_SYSTEM_W: usize = 10;
+const CERT_STORE_PROV_COLLECTION: usize = 11;
 const CERT_STORE_PROV_SYSTEM_REGISTRY_A: usize = 12;
 const CERT_STORE_PROV_SYSTEM_REGISTRY_W: usize = 13;
 const CERT_STORE_PROV_PHYSICAL_W: usize = 14;
+const CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG: u32 = 0x4;
+const CERT_STORE_DELETE_FLAG: u32 = 0x10;
 const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x4000;
+const CERT_SYSTEM_STORE_RELOCATE_FLAG: u32 = 0x8000_0000;
+const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
 
 enum Provider {
     Memory,
-    System { wide: bool },
+    Collection,
+    System { wide: bool, view: View },
+    Physical,
     Other,
 }
 
@@ -137,85 +156,136 @@ unsafe fn provider(p: *const u8) -> Provider {
         let word = unsafe { ascii_lower(p, 32) };
         return match &word[..] {
             b"memory" => Provider::Memory,
-            b"system" | b"systemregistry" => Provider::System { wide: true },
+            b"collection" => Provider::Collection,
+            b"system" => Provider::System { wide: true, view: View::Logical },
+            b"systemregistry" => Provider::System { wide: true, view: View::Registry },
+            b"physical" => Provider::Physical,
             _ => Provider::Other,
         };
     }
     match n {
         CERT_STORE_PROV_MEMORY => Provider::Memory,
-        CERT_STORE_PROV_SYSTEM_A | CERT_STORE_PROV_SYSTEM_REGISTRY_A => Provider::System { wide: false },
-        CERT_STORE_PROV_SYSTEM_W | CERT_STORE_PROV_SYSTEM_REGISTRY_W | CERT_STORE_PROV_PHYSICAL_W => {
-            Provider::System { wide: true }
-        }
+        CERT_STORE_PROV_COLLECTION => Provider::Collection,
+        CERT_STORE_PROV_SYSTEM_A => Provider::System { wide: false, view: View::Logical },
+        CERT_STORE_PROV_SYSTEM_W => Provider::System { wide: true, view: View::Logical },
+        CERT_STORE_PROV_SYSTEM_REGISTRY_A => Provider::System { wide: false, view: View::Registry },
+        CERT_STORE_PROV_SYSTEM_REGISTRY_W => Provider::System { wide: true, view: View::Registry },
+        CERT_STORE_PROV_PHYSICAL_W => Provider::Physical,
         _ => Provider::Other,
     }
 }
 
-/// Opens a store. A memory store is real and writable. The system
-/// stores are this machine's, as read from its Windows (rootstore.rs),
-/// and read-only: "ROOT" (with "AuthRoot" folded in, as Windows' ROOT
-/// view does), "AuthRoot", "CA" and "Disallowed". "MY" and the other
-/// well-known names are empty - there are no personal certificates or
-/// keys here - which is what a Windows with none would show. Every
-/// other provider (files, the registry by handle, PKCS#7, collections)
-/// is refused with ERROR_NOT_SUPPORTED.
+/// A store's name in lower case. None for one that is not ASCII, which
+/// no store here is called.
+unsafe fn store_name(name: *const c_void, wide: bool) -> Option<alloc::string::String> {
+    let mut out = alloc::string::String::new();
+    for n in 0..260 {
+        let c = unsafe {
+            if wide { (name as *const u16).add(n).read_unaligned() } else { (name as *const u8).add(n).read() as u16 }
+        };
+        if c == 0 {
+            return Some(out);
+        }
+        out.push(char::from_u32(c as u32).filter(|c| c.is_ascii())?.to_ascii_lowercase());
+    }
+    None
+}
+
+/// Opens a store.
+///
+/// A memory store is real and writable. A collection is real: other
+/// stores, read as one (CertAddStoreToCollection). The system stores are
+/// this machine's, as read from its Windows, and read-only; which
+/// certificates each name and location shows is rootstore.rs's to say
+/// (`view`). There are no private keys behind any of them.
+///
+/// A name that is no store of Windows' is ERROR_FILE_NOT_FOUND when the
+/// caller says it must exist, and otherwise an empty one - which cannot
+/// be written to either, as Windows' new one could. Every other provider
+/// (files, the registry by handle, PKCS#7) is ERROR_NOT_SUPPORTED.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CertOpenStore(
     provider_id: *const u8, _encoding: u32, _crypt_provider: usize, flags: u32, parameter: *const c_void,
 ) -> *mut c_void {
     let null = core::ptr::null_mut();
-    match unsafe { provider(provider_id) } {
-        Provider::Memory => store::new_store(false) as *mut c_void,
-        Provider::System { wide } => {
-            if parameter.is_null() {
-                return fail(E_INVALIDARG, null);
-            }
-            let name: Vec<u8> = if wide {
-                let mut out = Vec::new();
-                for n in 0..64 {
-                    let c = unsafe { (parameter as *const u16).add(n).read_unaligned() };
-                    if c == 0 {
-                        break;
-                    }
-                    out.push(if c < 0x80 { (c as u8).to_ascii_lowercase() } else { b'?' });
-                }
-                out
-            } else {
-                unsafe { ascii_lower(parameter as *const u8, 64) }
-            };
-            let roots = rootstore::get();
-            let contents: Vec<*mut Ctx> = match &name[..] {
-                b"root" => roots.stores.root.iter().chain(roots.stores.auth_root.iter()).copied().collect(),
-                b"authroot" => roots.stores.auth_root.clone(),
-                b"ca" => roots.stores.ca.clone(),
-                b"disallowed" => roots.stores.disallowed.clone(),
-                b"my" | b"trust" | b"trustedpeople" | b"trustedpublisher" | b"smartcardroot" | b"addressbook"
-                | b"request" => Vec::new(),
-                _ if flags & CERT_STORE_OPEN_EXISTING_FLAG != 0 => return fail(ERROR_FILE_NOT_FOUND, null),
-                _ => Vec::new(),
-            };
-            let s = store::new_store(true);
-            for ctx in contents {
-                // A context of the store's own, so its lifetime is the
-                // store's and not the root store's.
-                let Some(copy) = cert::parse(unsafe { &(*ctx).cert.der }) else { continue };
-                let copy = store::new_context(copy);
-                store::insert(unsafe { &*s }, copy);
-                store::release(copy);
-            }
-            s as *mut c_void
+    let deferred = flags & CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG != 0;
+    let location = flags >> 16 & 0xFF;
+    let roots = rootstore::get;
+    let contents = match unsafe { provider(provider_id) } {
+        Provider::Memory => return store::new_store(Kind::Memory, 0, deferred) as *mut c_void,
+        Provider::Collection => return store::new_store(Kind::Collection, 0, deferred) as *mut c_void,
+        Provider::Other => return fail(ERROR_NOT_SUPPORTED, null),
+        _ if parameter.is_null() => return fail(E_INVALIDARG, null),
+        // Another registry to look in, by handle; and to delete a store
+        // is to write to it.
+        _ if flags & CERT_SYSTEM_STORE_RELOCATE_FLAG != 0 => return fail(ERROR_NOT_SUPPORTED, null),
+        _ if flags & CERT_STORE_DELETE_FLAG != 0 => return fail(E_ACCESSDENIED, null),
+        Provider::System { wide, view } => {
+            unsafe { store_name(parameter, wide) }.and_then(|name| rootstore::view(roots(), &name, location, view))
         }
-        Provider::Other => fail(ERROR_NOT_SUPPORTED, null),
+        Provider::Physical => unsafe { store_name(parameter, true) }.and_then(|name| {
+            let (name, part) = name.split_once('\\')?;
+            rootstore::physical(roots(), name, part, location)
+        }),
+    };
+    if contents.is_none() && flags & CERT_STORE_OPEN_EXISTING_FLAG != 0 {
+        return fail(ERROR_FILE_NOT_FOUND, null);
     }
+    // CERT_ACCESS_STATE_*: a system store, and whose.
+    let access = 0x2 | if matches!(location, 2 | 8 | 9) { 0x4 } else { 0 } | if matches!(location, 7 | 8) { 0x8 } else { 0 };
+    let s = store::new_store(Kind::System, access, deferred);
+    for ctx in contents.unwrap_or_default() {
+        // A context of the store's own, so its lifetime is the store's
+        // and not the root store's.
+        let Some(copy) = store::copy(unsafe { &*ctx }) else { continue };
+        store::insert(unsafe { &*s }, copy);
+        store::release(copy);
+    }
+    s as *mut c_void
 }
 
+/// `CertOpenSystemStoreW`: the current user's view of a system store.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn CertCloseStore(handle: *mut c_void, _flags: u32) -> i32 {
+pub unsafe extern "system" fn CertOpenSystemStoreW(crypt_provider: usize, name: *const u16) -> *mut c_void {
+    let system = CERT_STORE_PROV_SYSTEM_W as *const u8;
+    unsafe { CertOpenStore(system, 0, crypt_provider, CERT_SYSTEM_STORE_CURRENT_USER, name as *const c_void) }
+}
+
+const CERT_CLOSE_STORE_CHECK_FLAG: u32 = 0x2;
+
+/// Closes a store. With the check flag it is FALSE and
+/// CRYPT_E_PENDING_CLOSE if the program still holds a certificate from
+/// it - closed all the same, as documented. The force flag, which on
+/// Windows frees those certificates under the program's hands, changes
+/// nothing here: they last until they are freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CertCloseStore(handle: *mut c_void, flags: u32) -> i32 {
     if handle.is_null() {
         return 1;
     }
-    match unsafe { store::store(handle) } {
-        Some(s) if store::close(s) => 1,
+    match unsafe { store::store(handle) }.map(store::close) {
+        Some(Closed::Pending) if flags & CERT_CLOSE_STORE_CHECK_FLAG != 0 => fail(CRYPT_E_PENDING_CLOSE, 0),
+        Some(Closed::Done | Closed::Pending) => 1,
+        _ => fail(E_INVALIDARG, 0),
+    }
+}
+
+const CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG: u32 = 0x1;
+
+/// Puts a store into a collection, which keeps it open: the caller may
+/// close its own handle on it straight away.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CertAddStoreToCollection(
+    collection: *mut c_void, sibling: *mut c_void, flags: u32, priority: u32,
+) -> i32 {
+    match unsafe { (store::store(collection), store::store(sibling)) } {
+        (Some(c), Some(s)) if c.kind == Kind::Collection => {
+            if store::join(c, s, flags & CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG != 0, priority) {
+                1
+            } else {
+                fail(E_INVALIDARG, 0)
+            }
+        }
         _ => fail(E_INVALIDARG, 0),
     }
 }
@@ -223,6 +293,7 @@ pub unsafe extern "system" fn CertCloseStore(handle: *mut c_void, _flags: u32) -
 const CERT_STORE_ADD_NEW: u32 = 1;
 const CERT_STORE_ADD_USE_EXISTING: u32 = 2;
 const CERT_STORE_ADD_ALWAYS: u32 = 4;
+const CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES: u32 = 5;
 const CERT_STORE_ADD_NEWER: u32 = 6;
 const CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES: u32 = 7;
 
@@ -237,12 +308,68 @@ unsafe fn decode(encoding: u32, encoded: *const u8, length: u32) -> Result<cert:
     cert::parse(bytes).ok_or(CRYPT_E_ASN1_BADTAG)
 }
 
-/// Adds a certificate to a store, by the dispositions Windows documents:
-/// NEW fails with CRYPT_E_EXISTS when the same certificate is there;
-/// USE_EXISTING hands back the one there; REPLACE_EXISTING (and its
-/// INHERIT_PROPERTIES form - there are no properties to inherit here)
-/// replaces it; ALWAYS adds a second copy; NEWER replaces it only when
-/// the new one's NotBefore is later.
+/// Adds a certificate to a store with its properties, by the
+/// dispositions Windows documents: NEW fails with CRYPT_E_EXISTS when the
+/// same certificate is there; USE_EXISTING keeps the one there, and gives
+/// it the properties it lacks; REPLACE_EXISTING replaces it, and in its
+/// INHERIT_PROPERTIES form passes on the old one's; ALWAYS adds a second
+/// copy; NEWER, and its INHERIT_PROPERTIES form, replace it only when the
+/// new one's NotBefore is later.
+///
+/// The context in the store, with a reference for the caller.
+unsafe fn add(
+    handle: *mut c_void, parsed: cert::Cert, properties: store::Properties, disposition: u32,
+) -> Result<*mut Ctx, u32> {
+    let asked = unsafe { store::store(handle) }.ok_or(E_INVALIDARG)?;
+    let s = store::writable(asked).ok_or(E_ACCESSDENIED)?;
+    let mut inherited = Vec::new();
+    // In a collection, the one there may be in another member; it is
+    // only replaced in the member that is written to.
+    let existing = store::next(asked, None, &|c| c.cert.thumbprint == parsed.thumbprint);
+    if let Some(old) = existing {
+        let old_ctx = unsafe { &*old };
+        let refuse = match disposition {
+            CERT_STORE_ADD_NEW => true,
+            CERT_STORE_ADD_NEWER | CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES => {
+                old_ctx.cert.not_before >= parsed.not_before
+            }
+            _ => false,
+        };
+        if refuse {
+            store::release(old);
+            return Err(CRYPT_E_EXISTS);
+        }
+        if disposition == CERT_STORE_ADD_USE_EXISTING {
+            store::add_properties(old_ctx, properties);
+            return Ok(old);
+        }
+        if matches!(disposition,
+                    CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES | CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES)
+        {
+            inherited = old_ctx.properties.lock().clone();
+        }
+        if disposition != CERT_STORE_ADD_ALWAYS {
+            store::remove(s, old);
+        }
+        store::release(old);
+    }
+    let ctx = store::new_context(parsed);
+    store::add_properties(unsafe { &*ctx }, properties);
+    store::add_properties(unsafe { &*ctx }, inherited);
+    store::insert(s, ctx);
+    Ok(ctx)
+}
+
+/// Hands a context to a caller that asked for it, or lets it go.
+unsafe fn give(ctx: *mut Ctx, out: *mut *const c_void) -> i32 {
+    if out.is_null() {
+        store::release(ctx);
+    } else {
+        unsafe { out.write_unaligned(ctx as *const c_void) };
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CertAddEncodedCertificateToStore(
     handle: *mut c_void, encoding: u32, encoded: *const u8, length: u32, disposition: u32,
@@ -251,46 +378,44 @@ pub unsafe extern "system" fn CertAddEncodedCertificateToStore(
     if !out.is_null() {
         unsafe { out.write_unaligned(core::ptr::null()) };
     }
-    let Some(s) = (unsafe { store::store(handle) }) else { return fail(E_INVALIDARG, 0) };
-    if s.read_only {
-        return fail(E_ACCESSDENIED, 0);
+    if unsafe { store::store(handle) }.is_none()
+        || !(CERT_STORE_ADD_NEW..=CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES).contains(&disposition)
+    {
+        return fail(E_INVALIDARG, 0);
     }
+    let added = unsafe { decode(encoding, encoded, length).and_then(|c| add(handle, c, Vec::new(), disposition)) };
+    match added {
+        Ok(ctx) => unsafe { give(ctx, out) },
+        Err(code) => fail(code, 0),
+    }
+}
+
+/// The same for a certificate that has a context already: a copy of it,
+/// properties and all. Into no store, it is a copy that is in none.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CertAddCertificateContextToStore(
+    handle: *mut c_void, context: *const c_void, disposition: u32, out: *mut *const c_void,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { out.write_unaligned(core::ptr::null()) };
+    }
+    let Some(from) = (unsafe { store::context(context) }) else { return fail(E_INVALIDARG, 0) };
     if !(CERT_STORE_ADD_NEW..=CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES).contains(&disposition) {
         return fail(E_INVALIDARG, 0);
     }
-    let parsed = match unsafe { decode(encoding, encoded, length) } {
-        Ok(c) => c,
-        Err(code) => return fail(code, 0),
-    };
-    let existing = {
-        let list = s.certs.lock();
-        list.iter().copied().find(|&c| unsafe { (*c).cert.thumbprint } == parsed.thumbprint)
-    };
-    if let Some(old) = existing {
-        let old_start = unsafe { (*old).cert.not_before };
-        match disposition {
-            CERT_STORE_ADD_NEW => return fail(CRYPT_E_EXISTS, 0),
-            CERT_STORE_ADD_USE_EXISTING => {
-                if !out.is_null() {
-                    unsafe { out.write_unaligned(store::add_ref(old) as *const c_void) };
-                }
-                return 1;
-            }
-            CERT_STORE_ADD_NEWER | CERT_STORE_ADD_NEWER_INHERIT_PROPERTIES if old_start >= parsed.not_before => {
-                return fail(CRYPT_E_EXISTS, 0);
-            }
-            CERT_STORE_ADD_ALWAYS => {}
-            _ => store::remove(s, old),
-        }
-    }
-    let ctx = store::new_context(parsed);
-    store::insert(s, ctx);
-    if out.is_null() {
-        store::release(ctx);
+    let added = if handle.is_null() {
+        store::copy(from).ok_or(CRYPT_E_ASN1_ERROR)
     } else {
-        unsafe { out.write_unaligned(ctx as *const c_void) };
+        let properties = from.properties.lock().clone();
+        match cert::parse(&from.cert.der) {
+            Some(c) => unsafe { add(handle, c, properties, disposition) },
+            None => Err(CRYPT_E_ASN1_ERROR),
+        }
+    };
+    match added {
+        Ok(ctx) => unsafe { give(ctx, out) },
+        Err(code) => fail(code, 0),
     }
-    1
 }
 
 #[unsafe(no_mangle)]
@@ -325,17 +450,7 @@ pub unsafe extern "system" fn CertFreeCertificateContext(context: *const c_void)
 pub unsafe extern "system" fn CertEnumCertificatesInStore(handle: *mut c_void, previous: *const c_void) -> *const c_void {
     let Some(s) = (unsafe { store::store(handle) }) else { return fail(E_INVALIDARG, core::ptr::null()) };
     let previous = unsafe { store::context(previous) };
-    let next = {
-        let list = s.certs.lock();
-        let at = match previous {
-            None => 0,
-            Some(p) => match list.iter().position(|&c| c as *const Ctx == p as *const Ctx) {
-                Some(i) => i + 1,
-                None => list.len(),
-            },
-        };
-        list.get(at).map(|&c| store::add_ref(c))
-    };
+    let next = store::next(s, previous, &|_| true);
     if let Some(p) = previous {
         store::release(p);
     }
