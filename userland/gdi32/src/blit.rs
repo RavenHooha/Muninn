@@ -7,7 +7,7 @@
 //! what comes of them. A source that is not simply moved - stretched,
 //! turned, blended - is first made into a picture that is.
 
-use crate::bitmap::{info_for, swapped, Canvas, Colours, Format, Info};
+use crate::bitmap::{info_for, swapped, Canvas, Colours, Format};
 use crate::dc::{drawing, Map, State, Target};
 use crate::heap::{floor, whole_part};
 use crate::object::{fail, with, Handle, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};

@@ -8,9 +8,8 @@
 //! The picture is drawn into a bitmap of the program's own with
 //! `CreateDIBSection` and copied to the window with `SetDIBitsToDevice`,
 //! which is how a program that renders its own frames does it - a game,
-//! an emulator, a video player. Writing to the device context directly
-//! works on this system and is not what Windows promises, so the test
-//! does it the way a real program would.
+//! an emulator, a video player. The device context itself is a handle and
+//! not an address, so there is no other way to the window's pixels.
 //!
 //! The pattern is not decorative. It is a gradient in two channels with
 //! a known value at every pixel, plus a border and a solid block, so a
@@ -265,9 +264,8 @@ extern "win64" fn window_proc(
 
                     // Drawn into a bitmap of this program's own and then
                     // copied to the window, which is how a program that
-                    // renders its own frames does it on Windows - rather
-                    // than writing to the device context directly, which
-                    // works here and is not what Windows promises.
+                    // renders its own frames does it on Windows: the
+                    // device context is a handle, not an address.
                     //
                     // The height is positive, which means the rows run
                     // bottom to top: row zero of the data is the *last*

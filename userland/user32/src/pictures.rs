@@ -43,17 +43,19 @@ unsafe extern "system" {
     fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> Handle;
     fn EnumResourceNamesW(module: Handle, kind: *const u16,
                           each: extern "win64" fn(Handle, *const u16, *const u16, isize) -> i32, param: isize) -> i32;
-    fn LoadResource(module: Handle, resource: Handle) -> *const u8;
+    fn LoadResource(module: Handle, resource: Handle) -> Handle;
     fn SizeofResource(module: Handle, resource: Handle) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, how: u32, flags: u32, like: Handle) -> Handle;
     fn ReadFile(file: Handle, into: *mut u8, n: u32, got: *mut u32, overlapped: *mut c_void) -> i32;
     fn GetFileSize(file: Handle, high: *mut u32) -> u32;
     fn CloseHandle(h: Handle) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> Handle;
 }
 
 pub(crate) const SRCAND: u32 = 0x0088_00C6;
 pub(crate) const SRCINVERT: u32 = 0x0066_0046;
 pub(crate) const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 
@@ -435,8 +437,20 @@ extern "win64" fn one_is_enough(_: Handle, _: *const u16, _: *const u16, seen: i
     0
 }
 
-/// A resource's bytes. The error says whether it is the name or the whole
-/// kind that a module does not have.
+/// Whether a module has any resources: its header says where they are.
+unsafe fn has_resources(module: Handle) -> bool {
+    unsafe {
+        let module = if module.is_null() { GetModuleHandleW(core::ptr::null()) } else { module };
+        // One loaded as data has its lowest bits set.
+        let at = (module as usize & !3) as *const u8;
+        let header = (at.add(0x3C) as *const u32).read_unaligned() as usize;
+        // The third directory of a 64-bit image's optional header.
+        (at.add(header + 0x88 + 2 * 8) as *const u32).read_unaligned() != 0
+    }
+}
+
+/// A resource's bytes. The error says whether it is the name, the whole
+/// kind or any resource at all that a module does not have.
 fn resource(module: Handle, name: &Name, kind: u16) -> Option<&'static [u8]> {
     let kind = kind as usize as *const u16;
     let mut text;
@@ -453,10 +467,14 @@ fn resource(module: Handle, name: &Name, kind: u16) -> Option<&'static [u8]> {
         if found.is_null() {
             let mut any = false;
             EnumResourceNamesW(module, kind, one_is_enough, &raw mut any as isize);
-            fail(if any { ERROR_RESOURCE_NAME_NOT_FOUND } else { ERROR_RESOURCE_TYPE_NOT_FOUND });
+            fail(match any {
+                true => ERROR_RESOURCE_NAME_NOT_FOUND,
+                false if has_resources(module) => ERROR_RESOURCE_TYPE_NOT_FOUND,
+                false => ERROR_RESOURCE_DATA_NOT_FOUND,
+            });
             return None;
         }
-        let at = LoadResource(module, found);
+        let at = LoadResource(module, found) as *const u8;
         (!at.is_null()).then(|| core::slice::from_raw_parts(at, SizeofResource(module, found) as usize))
     }
 }

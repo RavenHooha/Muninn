@@ -35,6 +35,8 @@ unsafe extern "system" {
 
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
     fn DeleteObject(object: Handle) -> i32;
+    fn DeleteMetaFile(h: Handle) -> i32;
+    fn DeleteEnhMetaFile(h: Handle) -> i32;
     fn GetObjectType(object: Handle) -> u32;
     fn GetCurrentObject(dc: Handle, kind: u32) -> Handle;
     fn GetStockObject(which: i32) -> Handle;
@@ -321,6 +323,9 @@ unsafe fn objects() {
 
         let mut v = [0u32; 26];
         let brush = CreateSolidBrush(0x0A0B0C);
+        for h in [NONE, 0x1234_5678 as Handle, brush, one] {
+            check(with_error(|| DeleteMetaFile(h)) == (0, 6) && with_error(|| DeleteEnhMetaFile(h)) == (0, 6), b"DeleteMetaFile and DeleteEnhMetaFile of what is neither: ERROR_INVALID_HANDLE");
+        }
         check(GetObjectW(brush, 16, v.as_mut_ptr() as _) == 16 && v[0] == 0 && v[1] == 0x0A0B0C, b"GetObjectW of a brush: its style and colour");
         let pen = CreatePen(1, 3, 0x0A0B0C);
         check(GetObjectW(pen, 16, v.as_mut_ptr() as _) == 16 && v[..4] == [1, 3, 0, 0x0A0B0C], b"  of a pen: style, width and colour");

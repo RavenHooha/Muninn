@@ -840,6 +840,7 @@ fn pick(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<M
 /// sent, bring in input, and take or show the next message asked for.
 fn next(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<Msg> {
     own();
+    crate::draw::drawn_so_far();
     loop {
         if kinds & QS_SENDMESSAGE != 0 {
             answer_sent();
@@ -1024,6 +1025,7 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(count: u32, handles: *c
     let alertable = flags & ALERTABLE != 0;
     let until = if ms == u32::MAX { u64::MAX } else { now() + ms as u64 };
     own();
+    crate::draw::drawn_so_far();
     let me = this_thread();
     loop {
         if count > 0 && !all {

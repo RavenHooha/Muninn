@@ -257,6 +257,12 @@ pub extern "win64" fn GetWindowDC(window: Handle) -> Handle {
     context(window)
 }
 
+/// What was drawn on contexts not given back is seen too, once the
+/// program asks for its next message: some keep one and never let go.
+pub(crate) fn drawn_so_far() {
+    unsafe { GdiFlush() };
+}
+
 /// Gives a context back, and what was drawn on it is seen. Which window
 /// is named does not matter, to Windows either.
 #[unsafe(no_mangle)]
@@ -325,7 +331,6 @@ const WINDOW: usize = 5;
 const FRAME: usize = 6;
 const FACE: usize = 15;
 const SHADOW: usize = 16;
-const GREY_TEXT: usize = 17;
 const TEXT: usize = 18;
 const HILIGHT: usize = 20;
 const DARK: usize = 21;

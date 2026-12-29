@@ -254,6 +254,7 @@ LIBRARIES = [
     ("winhttp", "x86_64-pc-windows-msvc", "winhttp.dll", "WINHTTP.DLL"),
     ("iphlpapi", "x86_64-pc-windows-msvc", "iphlpapi.dll", "IPHLPAPI.DLL"),
     ("dwmapi", "x86_64-pc-windows-msvc", "dwmapi.dll", "DWMAPI.DLL"),
+    ("uxtheme", "x86_64-pc-windows-msvc", "uxtheme.dll", "UXTHEME.DLL"),
     # DirectWrite, for Chromium (2026-12-29): fonts, and glyphs drawn.
     ("dwrite", "x86_64-pc-windows-msvc", "dwrite.dll", "DWRITE.DLL"),
     ("shlwapi", "x86_64-pc-windows-msvc", "shlwapi.dll", "SHLWAPI.DLL"),

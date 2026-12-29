@@ -31,6 +31,7 @@ mod gdi;
 #[path = "../../common/com.rs"]
 mod common;
 mod dbghelp;
+mod drawing;
 mod desk;
 mod text;
 mod devices;
@@ -230,6 +231,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("winsock_db", winsock_db::run),
     ("game", game::run),
     ("gdi", gdi::run),
+    ("drawing", drawing::run),
     ("dbghelp", dbghelp::run),
     ("net", net::run),
 ];

@@ -367,6 +367,20 @@ pub extern "win64" fn DeleteDC(h: Handle) -> i32 {
     }) as i32
 }
 
+/// Recordings of drawing. None can be made here, so no handle is one, and
+/// Windows says that of any handle that is not.
+#[unsafe(no_mangle)]
+pub extern "win64" fn DeleteMetaFile(_: Handle) -> i32 {
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn DeleteEnhMetaFile(_: Handle) -> i32 {
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetStockObject(which: i32) -> Handle {
     with(|g| handle(g.stock(which as usize)))
