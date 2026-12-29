@@ -1,0 +1,15 @@
+[package]
+name = "oleacclib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "oleacc"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

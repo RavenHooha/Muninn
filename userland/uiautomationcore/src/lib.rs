@@ -16,6 +16,12 @@
 //!   E_INVALIDARG.
 //! - `UiaDisconnectAllProviders` returns S_OK: no provider was ever
 //!   connected, so all of them are disconnected.
+//! - `UiaDisconnectProvider` returns S_OK for one provider for the same
+//!   reason, and E_INVALIDARG for none.
+//! - `UiaGetReservedNotSupportedValue` and
+//!   `UiaGetReservedMixedAttributeValue` are real: each gives an object
+//!   that says nothing but which it is, always the same one, for a
+//!   provider to answer with.
 //! - `UiaHostProviderFromHwnd` would build the provider Windows itself
 //!   supplies for a window's frame. Nothing here can build one, so it
 //!   clears the out-pointer and returns E_NOTIMPL - a clean refusal.
@@ -28,6 +34,10 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
+
+#[path = "../../common/com.rs"]
+mod com;
+use com::{E_NOINTERFACE, Guid, IID_IAGILEOBJECT, IID_IUNKNOWN};
 
 const S_OK: i32 = 0;
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -78,6 +88,63 @@ pub extern "system" fn UiaRaiseNotificationEvent(
 #[unsafe(no_mangle)]
 pub extern "system" fn UiaDisconnectAllProviders() -> i32 {
     S_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn UiaDisconnectProvider(provider: *mut c_void) -> i32 {
+    raised(provider)
+}
+
+/// An object that is known by its address and is never freed.
+#[repr(C)]
+struct Reserved {
+    table: &'static ReservedTable,
+}
+
+#[repr(C)]
+struct ReservedTable {
+    query: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: extern "system" fn(*mut c_void) -> u32,
+    release: extern "system" fn(*mut c_void) -> u32,
+}
+
+unsafe extern "system" fn reserved_query(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+    if iid.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        let iid = iid.read_unaligned();
+        let known = iid == IID_IUNKNOWN || iid == IID_IAGILEOBJECT;
+        out.write_unaligned(if known { this } else { core::ptr::null_mut() });
+        if known { S_OK } else { E_NOINTERFACE }
+    }
+}
+
+extern "system" fn reserved_count(_this: *mut c_void) -> u32 {
+    1
+}
+
+static RESERVED: ReservedTable =
+    ReservedTable { query: reserved_query, add_ref: reserved_count, release: reserved_count };
+static NOT_SUPPORTED: Reserved = Reserved { table: &RESERVED };
+static MIXED: Reserved = Reserved { table: &RESERVED };
+
+unsafe fn reserved(which: &'static Reserved, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(which as *const Reserved as *mut c_void) };
+    S_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UiaGetReservedNotSupportedValue(out: *mut *mut c_void) -> i32 {
+    unsafe { reserved(&NOT_SUPPORTED, out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UiaGetReservedMixedAttributeValue(out: *mut *mut c_void) -> i32 {
+    unsafe { reserved(&MIXED, out) }
 }
 
 #[unsafe(no_mangle)]

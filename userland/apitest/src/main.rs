@@ -22,6 +22,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+mod access;
 mod appmodel;
 mod chromium;
 mod com;
@@ -222,6 +223,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("devices", devices::run),
     ("setup", setup::run),
     ("explorer", explorer::run),
+    ("access", access::run),
     ("version", version::run),
     ("user32", user32::run),
     ("windows", windows::run),
