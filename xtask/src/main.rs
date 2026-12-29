@@ -451,6 +451,11 @@ fn build_programs(root: &Path) {
         "gcctest.exe",
         Command::new("sh").arg(root.join("userland/gcctest/build.sh")).current_dir(root),
     );
+    // The fonts the stick carries, fetched once and checked like DXVK.
+    step(
+        "fonts",
+        Command::new(python()).arg(root.join("tools/fonts/fetch.py")).current_dir(root),
+    );
     // The version resource a program looks for in a system library's file,
     // which the Rust build has no step for.
     step(

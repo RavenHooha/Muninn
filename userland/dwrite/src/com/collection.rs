@@ -7,6 +7,7 @@ use super::face::{self, font_metrics, font_metrics1, give_strings, informational
 use super::file::{self, make_key, same_file, Bytes, FontFile};
 use super::strings::{List, Strings};
 use super::{list, refuse, same, set, text, E_FAIL, E_INVALIDARG, E_NOTIMPL, NOT_IN_COLLECTION};
+use crate::fontnames::STAND_INS;
 use crate::family::{self, complete, describe, distance, BOLD};
 use crate::names::Names;
 use crate::one::Core;
@@ -176,7 +177,28 @@ pub struct Collection {
 
 impl Collection {
     pub fn new(fonts: Vec<Arc<Entry>>, system: bool) -> ComObject<Collection> {
-        ComObject::new(Collection { families: group(&fonts), fonts, system })
+        let mut c = Collection { families: group(&fonts), fonts, system };
+        if system {
+            c.stand_in();
+        }
+        ComObject::new(c)
+    }
+
+    /// Gives a family the names of those it stands in for, where they are
+    /// not installed. Each is a family of its own under that name, with
+    /// the same fonts in it: a program that asks for Arial looks whether
+    /// what it was given is called Arial, and Chromium takes a font that
+    /// is not for no font.
+    fn stand_in(&mut self) {
+        for (name, from) in STAND_INS {
+            if self.find(name).is_none()
+                && let Some(i) = self.find(from)
+            {
+                let names = [("en-us".to_string(), name.to_string())].into_iter().collect();
+                let fonts = self.families[i].fonts.clone();
+                self.families.push(FamilyData { names, fonts });
+            }
+        }
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
