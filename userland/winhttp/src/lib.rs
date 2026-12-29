@@ -121,6 +121,24 @@ pub extern "system" fn WinHttpCloseHandle(handle: *mut c_void) -> i32 {
     }
 }
 
+/// How long to wait for a name, a connection, a send and an answer, each
+/// in milliseconds, or 0 or -1 for ever. They are checked and not kept:
+/// nothing here waits for any of the four.
+#[unsafe(no_mangle)]
+pub extern "system" fn WinHttpSetTimeouts(handle: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 {
+    const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018;
+    if handle.is_null() {
+        return fail(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, 0);
+    }
+    if slot_of(handle).is_none() {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    if [resolve, connect, send, receive].iter().any(|&wait| wait < -1) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    1
+}
+
 // ---- proxies: none -----------------------------------------------------
 
 /// WINHTTP_CURRENT_USER_IE_PROXY_CONFIG: a BOOL, padding, three strings.

@@ -992,7 +992,7 @@ unsafe fn secur32() {
         check(r == 0x8009_0305u32 as i32 && info.is_null(), b"QuerySecurityPackageInfoW(\"NTLM\"): SEC_E_SECPKG_NOT_FOUND", r as u64);
         let acquire: extern "system" fn() -> i32 = core::mem::transmute(entry(2));
         let r = acquire();
-        check(r == 0x8009_0302u32 as i32, b"AcquireCredentialsHandleW: SEC_E_UNSUPPORTED_FUNCTION", r as u64);
+        check(r == 0x8009_0305u32 as i32, b"AcquireCredentialsHandleW: SEC_E_SECPKG_NOT_FOUND", r as u64);
         let free: extern "system" fn(*mut c_void) -> i32 = core::mem::transmute(entry(15));
         check(free(core::ptr::null_mut()) == 0 && entry(4) == 0, b"FreeContextBuffer: SEC_E_OK; reserved slots NULL", 0);
     }

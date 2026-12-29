@@ -26,6 +26,8 @@
 //!   never searched, since there is nothing to search it for.
 //! - `UnDecorateSymbolName`, for the common shapes of Microsoft's
 //!   decorated names (see `undname.rs`).
+//! - `SymSrvGetFileIndexInfo`, which asks nothing of a symbol server: it
+//!   reads a file's own header (see `index.rs`).
 //!
 //! What is refused: line numbers (`SymGetLineFromAddr64`), which only a
 //! PDB holds. It fails the way Windows' does for a module without line
@@ -40,6 +42,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
 
+mod index;
 mod mem;
 mod pe;
 mod undname;
