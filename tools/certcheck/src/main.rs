@@ -28,11 +28,14 @@ extern crate alloc;
 #[path = "../../../userland/crypt32/src/digest.rs"] mod digest;
 #[path = "../../../userland/crypt32/src/hive.rs"] mod hive;
 #[path = "../../../userland/crypt32/src/names.rs"] mod names;
+#[path = "../../../userland/crypt32/src/namestr.rs"] mod namestr;
 #[path = "../../../userland/crypt32/src/policy.rs"] mod policy;
 #[path = "../../../userland/crypt32/src/rootstore.rs"] mod rootstore;
+#[path = "../../../userland/crypt32/src/seal.rs"] mod seal;
 #[path = "../../../userland/crypt32/src/store.rs"] mod store;
 #[path = "../../../userland/crypt32/src/verify.rs"] mod verify;
 #[path = "../../../userland/httpstest/src/cases.rs"] mod cases;
+mod extra;
 mod sys;
 
 use std::path::PathBuf;
@@ -86,5 +89,14 @@ fn main() {
         }
     }
     println!("{} of {} cases as expected", cases::CASES.len() - wrong, cases::CASES.len());
+    let read = |name: &str| std::fs::read(root.join(format!("{name}.der"))).unwrap();
+    let mut tests = Vec::new();
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "der") {
+            tests.push(std::fs::read(path).unwrap());
+        }
+    }
+    wrong += extra::run(&read, tests) as usize;
     std::process::exit(if wrong == 0 { 0 } else { 1 });
 }

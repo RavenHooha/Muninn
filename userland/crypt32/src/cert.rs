@@ -303,7 +303,8 @@ fn algorithm(body: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     Some((oid, parameters))
 }
 
-fn key_kind(oid: &[u8], parameters: Option<&[u8]>, bits: &[u8], unused: u8) -> Key {
+/// What can be done with a key, from its algorithm and its bits.
+pub fn key_kind(oid: &[u8], parameters: Option<&[u8]>, bits: &[u8], unused: u8) -> Key {
     if unused != 0 {
         return Key::Other;
     }

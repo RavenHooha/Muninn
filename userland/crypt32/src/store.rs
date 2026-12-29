@@ -5,18 +5,27 @@
 //! at, the parsed certificate and everything the CERT_INFO's pointers
 //! point into. It counts its references; the last free releases it.
 //!
+//! Beside the certificate a context carries its properties: what Windows
+//! filed with it - a friendly name, the purposes a root is trusted for -
+//! by property number, as the bytes Windows keeps.
+//!
 //! A store is a list of contexts. It holds a reference on each, and
 //! each context holds one on its store (CERT_CONTEXT names its store),
 //! so a store outlives its close for as long as a context from it is
 //! still held - which is what Windows documents for CertCloseStore
 //! without CERT_CLOSE_STORE_FORCE_FLAG.
+//!
+//! A collection is a store with no contexts of its own: a list of other
+//! stores, read as one, the highest priority first. It keeps its members
+//! open, so a program may close a store it has just added - Chromium
+//! does - and still find the certificates through the collection.
 
 use crate::cert::{self, Cert};
 use crate::sys::Lock;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[repr(C)]
 pub struct Blob {
@@ -91,7 +100,11 @@ pub struct Ctx {
     serial_le: Vec<u8>,
     texts: Vec<Vec<u8>>,
     extensions: Vec<Extension>,
+    pub properties: Lock<Properties>,
 }
+
+/// Properties by number.
+pub type Properties = Vec<(u32, Vec<u8>)>;
 
 unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
@@ -116,6 +129,7 @@ pub fn new_context(cert: Cert) -> *mut Ctx {
         serial_le: Vec::new(),
         texts: Vec::new(),
         extensions: Vec::new(),
+        properties: Lock::new(Vec::new()),
     });
     // CryptoAPI keeps integers least significant byte first.
     let serial = ctx.cert.bytes(ctx.cert.serial).to_vec();
@@ -180,6 +194,25 @@ pub fn new_context(cert: Cert) -> *mut Ctx {
     raw
 }
 
+/// A second context for the same certificate, with the same properties,
+/// in no store.
+pub fn copy(ctx: &Ctx) -> Option<*mut Ctx> {
+    let made = new_context(cert::parse(&ctx.cert.der)?);
+    let properties = ctx.properties.lock().clone();
+    unsafe { *(*made).properties.lock() = properties };
+    Some(made)
+}
+
+/// Gives a context the properties of a list that it does not have.
+pub fn add_properties(ctx: &Ctx, more: Properties) {
+    let mut own = ctx.properties.lock();
+    for (id, value) in more {
+        if !own.iter().any(|(i, _)| *i == id) {
+            own.push((id, value));
+        }
+    }
+}
+
 /// Whether a handle could be one of ours at all: past the first 64 KiB,
 /// which nothing is allocated in, and aligned as every allocation here
 /// is. A number like 0x1234 handed in as a handle is refused here rather
@@ -216,8 +249,13 @@ pub fn add_ref(ctx: *const Ctx) -> *mut Ctx {
 
 pub fn release(ctx: *const Ctx) {
     let ctx = ctx as *mut Ctx;
+    // The store is held across this: when the context's last user lets
+    // go of it, another thread may be emptying the store it is in.
+    let store = unsafe { (*ctx).public.store };
+    if !store.is_null() {
+        unsafe { (*store).refs.fetch_add(1, Ordering::AcqRel) };
+    }
     if unsafe { (*ctx).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
-        let store = unsafe { (*ctx).public.store };
         unsafe {
             (*ctx).magic = 0;
             drop(Box::from_raw(ctx));
@@ -226,31 +264,67 @@ pub fn release(ctx: *const Ctx) {
             release_store(store);
         }
     }
+    if !store.is_null() {
+        settle(unsafe { &*store });
+        release_store(store);
+    }
 }
 
 // ---- stores ---------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The program's own, written by it and gone with it.
+    Memory,
+    /// A view of the machine's certificates, read-only.
+    System,
+    /// Other stores, read as one.
+    Collection,
+}
+
+struct Member {
+    store: *mut Store,
+    /// Whether what is added to the collection may go here.
+    takes_additions: bool,
+    priority: u32,
+}
+
 pub struct Store {
     magic: u64,
-    /// One for the open handle, one for each context that names it.
+    /// One for the contents, one for each context that names it.
     refs: AtomicUsize,
+    /// One for the open handle, one for each collection it is in. The
+    /// contents go when this reaches zero.
+    opens: AtomicUsize,
     /// Its handle has been closed; a second close is refused rather than
     /// taking a reference the handle no longer holds.
-    closed: core::sync::atomic::AtomicBool,
-    pub read_only: bool,
-    pub certs: Lock<Vec<*mut Ctx>>,
+    closed: AtomicBool,
+    /// CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG: after the close the
+    /// contents stay for as long as anyone holds a context from here, so
+    /// that a program handed one certificate can still find the others
+    /// that came with it.
+    deferred: bool,
+    pub kind: Kind,
+    /// CERT_ACCESS_STATE_PROP_ID for a context from here.
+    pub access: u32,
+    certs: Lock<Vec<*mut Ctx>>,
+    members: Lock<Vec<Member>>,
 }
 
 unsafe impl Send for Store {}
 unsafe impl Sync for Store {}
 
-pub fn new_store(read_only: bool) -> *mut Store {
+pub fn new_store(kind: Kind, access: u32, deferred: bool) -> *mut Store {
     Box::into_raw(Box::new(Store {
         magic: STORE_MAGIC,
         refs: AtomicUsize::new(1),
-        closed: core::sync::atomic::AtomicBool::new(false),
-        read_only,
+        opens: AtomicUsize::new(1),
+        closed: AtomicBool::new(false),
+        deferred,
+        kind,
+        access,
         certs: Lock::new(Vec::new()),
+        members: Lock::new(Vec::new()),
     }))
 }
 
@@ -296,23 +370,151 @@ pub fn remove(store: &Store, ctx: *mut Ctx) {
     }
 }
 
-/// Closes the handle: the store drops its references on its contexts
-/// and the handle's reference on itself.
-pub fn close(store: &Store) -> bool {
+/// How a close went.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Closed {
+    Done,
+    /// Closed, with contexts from it still held by the program.
+    Pending,
+    /// It was closed before.
+    Already,
+}
+
+/// Closes the handle. The contents go with it, unless a collection still
+/// has the store.
+pub fn close(store: &Store) -> Closed {
     if store.closed.swap(true, Ordering::AcqRel) {
-        return false;
+        return Closed::Already;
     }
-    let s = store as *const Store as *mut Store;
+    let held = store.certs.lock().iter().any(|&c| unsafe { (*c).refs.load(Ordering::Acquire) } > 1);
+    let_go(store);
+    if held { Closed::Pending } else { Closed::Done }
+}
+
+/// Drops one hold on the contents.
+fn let_go(store: &Store) {
+    if store.opens.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return;
+    }
+    if store.deferred {
+        settle(store);
+    } else {
+        empty(store);
+    }
+}
+
+/// Empties a store with nobody left to read it.
+fn empty(store: &Store) {
     let contexts: Vec<*mut Ctx> = core::mem::take(&mut *store.certs.lock());
+    let members: Vec<Member> = core::mem::take(&mut *store.members.lock());
     for ctx in contexts {
         release(ctx);
     }
-    release_store(s);
+    for m in members {
+        let_go(unsafe { &*m.store });
+        release_store(m.store);
+    }
+    release_store(store as *const Store as *mut Store);
+}
+
+/// Empties a store closed with its contents deferred, once no context
+/// from it is held by anyone but itself.
+fn settle(store: &Store) {
+    if !store.deferred || store.opens.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    {
+        let list = store.certs.lock();
+        if list.iter().any(|&c| unsafe { (*c).refs.load(Ordering::Acquire) } > 1) {
+            return;
+        }
+        // Only one of several threads arriving here at once may empty it.
+        if store.opens.compare_exchange(0, usize::MAX / 2, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return;
+        }
+    }
+    empty(store);
+}
+
+/// Whether `from` is `wanted` or a collection that leads to it.
+fn reaches(from: *const Store, wanted: *const Store) -> bool {
+    from == wanted || unsafe { &*from }.members.lock().iter().any(|m| reaches(m.store, wanted))
+}
+
+/// Puts a store in a collection, after those of the same or a higher
+/// priority. False if that would put the collection inside itself.
+pub fn join(collection: &Store, store: &Store, takes_additions: bool, priority: u32) -> bool {
+    if reaches(store, collection) {
+        return false;
+    }
+    let s = store as *const Store as *mut Store;
+    store.opens.fetch_add(1, Ordering::AcqRel);
+    store.refs.fetch_add(1, Ordering::AcqRel);
+    let mut members = collection.members.lock();
+    let at = members.iter().position(|m| m.priority < priority).unwrap_or(members.len());
+    members.insert(at, Member { store: s, takes_additions, priority });
     true
+}
+
+/// The store something added to this one goes into: itself, or a
+/// collection's first member that takes additions. None when nothing
+/// here can be written to.
+pub fn writable(store: &Store) -> Option<&Store> {
+    match store.kind {
+        Kind::Memory => Some(store),
+        Kind::System => None,
+        Kind::Collection => store
+            .members
+            .lock()
+            .iter()
+            .filter(|m| m.takes_additions)
+            .find_map(|m| writable(unsafe { &*m.store })),
+    }
+}
+
+/// Gives every context in a store to `f`, a collection's members in
+/// their order and each store once, until it says to stop.
+pub fn walk(store: &Store, f: &mut dyn FnMut(*mut Ctx) -> bool) {
+    let mut seen = Vec::new();
+    visit(store, &mut seen, f);
+}
+
+fn visit(store: &Store, seen: &mut Vec<*const Store>, f: &mut dyn FnMut(*mut Ctx) -> bool) -> bool {
+    if seen.contains(&(store as *const Store)) {
+        return true;
+    }
+    seen.push(store);
+    for &c in store.certs.lock().iter() {
+        if !f(c) {
+            return false;
+        }
+    }
+    store.members.lock().iter().all(|m| visit(unsafe { &*m.store }, seen, f))
 }
 
 /// The contexts in a store, each with a reference taken for the caller.
 pub fn snapshot(store: &Store) -> Vec<*mut Ctx> {
-    let list = store.certs.lock();
-    list.iter().map(|&c| add_ref(c)).collect()
+    let mut out = Vec::new();
+    walk(store, &mut |c| {
+        out.push(add_ref(c));
+        true
+    });
+    out
+}
+
+/// The first context after `previous` (or the first of all) that `wanted`
+/// takes, with a reference for the caller. None when there is no more, or
+/// `previous` is not in the store.
+pub fn next(store: &Store, previous: Option<&Ctx>, wanted: &dyn Fn(&Ctx) -> bool) -> Option<*mut Ctx> {
+    let mut passed = previous.is_none();
+    let mut found = None;
+    walk(store, &mut |c| {
+        if passed && wanted(unsafe { &*c }) {
+            found = Some(add_ref(c));
+            return false;
+        }
+        passed |= previous.is_some_and(|p| p as *const Ctx == c as *const Ctx);
+        true
+    });
+    found
 }

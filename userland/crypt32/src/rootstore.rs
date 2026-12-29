@@ -28,6 +28,17 @@
 //!   `AuthRoot\AutoUpdate\DisallowedCertEncodedCtl`, name certificates
 //!   Windows refuses to trust whatever signed them.
 //!
+//! - The same paths with the other names programs open - `MY`, `Trust`,
+//!   `TrustedPeople`, `TrustedPublisher`, `SmartCardRoot` - are read for
+//!   those who ask, and decide nothing here. A certificate in `MY` may
+//!   name a private key; the key is in another file, under Windows' own
+//!   protection, and is not usable here.
+//!
+//! What each user added for themselves is in that user's own hive
+//! (`NTUSER.DAT`), which is not read: a root only they trust is not
+//! trusted here, and - the way round that matters - a certificate only
+//! they distrust is not refused either.
+//!
 //! Each certificate is a key named for its SHA-1 thumbprint with one
 //! value, `Blob`: a list of (property id, 1, length, bytes) records, the
 //! certificate itself being property 32. Several properties restrict
@@ -84,17 +95,42 @@ pub struct RootStore {
     /// Identifiers from Windows' list of refused certificates (see
     /// `refused` for how they are matched).
     pub refused_signature_hashes: Vec<Vec<u8>>,
-    pub stores: StoreViews,
+    pub filed: Vec<Filed>,
     pub summary: alloc::string::String,
 }
 
-/// The read-only system stores a program can open by name.
-pub struct StoreViews {
-    pub root: Vec<*mut Ctx>,
-    pub auth_root: Vec<*mut Ctx>,
-    pub ca: Vec<*mut Ctx>,
-    pub disallowed: Vec<*mut Ctx>,
+/// Which of the machine's three places a certificate was filed in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// `Microsoft\\SystemCertificates`.
+    Machine,
+    /// `Policies\\Microsoft\\SystemCertificates`.
+    Policy,
+    /// `Microsoft\\EnterpriseCertificates`.
+    Enterprise,
 }
+
+/// A certificate as filed, for the stores a program opens by name.
+pub struct Filed {
+    /// The store's name in lower case.
+    pub name: &'static str,
+    pub place: Place,
+    pub ctx: *mut Ctx,
+}
+
+/// The names there are stores by, with their registry keys. "authroot"
+/// is a part of ROOT and a store of its own.
+const NAMES: [(&str, &str); 9] = [
+    ("root", "ROOT"),
+    ("authroot", "AuthRoot"),
+    ("ca", "CA"),
+    ("disallowed", "Disallowed"),
+    ("my", "MY"),
+    ("trust", "Trust"),
+    ("trustedpeople", "TrustedPeople"),
+    ("trustedpublisher", "TrustedPublisher"),
+    ("smartcardroot", "SmartCardRoot"),
+];
 
 unsafe impl Send for RootStore {}
 unsafe impl Sync for RootStore {}
@@ -190,7 +226,7 @@ fn load() -> RootStore {
         refused_thumbprints: Vec::new(),
         refused_keys: Vec::new(),
         refused_signature_hashes: Vec::new(),
-        stores: StoreViews { root: Vec::new(), auth_root: Vec::new(), ca: Vec::new(), disallowed: Vec::new() },
+        filed: Vec::new(),
         summary: alloc::string::String::new(),
     };
     let path = hive_path();
@@ -210,57 +246,40 @@ fn load() -> RootStore {
     let mut counts = [0u64; 8];
     let mut unreadable = 0u64;
 
-    let anchor_paths = [
-        ("Microsoft\\SystemCertificates\\ROOT\\Certificates", 0usize),
-        ("Microsoft\\SystemCertificates\\AuthRoot\\Certificates", 1),
-        ("Policies\\Microsoft\\SystemCertificates\\Root\\Certificates", 2),
-        ("Microsoft\\EnterpriseCertificates\\Root\\Certificates", 2),
-    ];
-    for (key_path, which) in anchor_paths {
-        for (cert, properties) in read_certificates(&mut hive, key_path, &mut unreadable) {
-            let ctx = store::new_context(cert);
-            store::pin(ctx);
-            match which {
-                0 => out.stores.root.push(store::add_ref(ctx)),
-                1 => out.stores.auth_root.push(store::add_ref(ctx)),
-                _ => {}
+    for (name, key) in NAMES {
+        for (place, base) in [
+            (Place::Machine, "Microsoft\\SystemCertificates"),
+            (Place::Policy, "Policies\\Microsoft\\SystemCertificates"),
+            (Place::Enterprise, "Microsoft\\EnterpriseCertificates"),
+        ] {
+            let key_path = [base, "\\", key, "\\Certificates"].concat();
+            for (cert, properties) in read_certificates(&mut hive, &key_path, &mut unreadable) {
+                if name == "disallowed" {
+                    out.refused_thumbprints.push(cert.thumbprint);
+                    out.refused_keys.push((cert.subject_bytes().to_vec(), cert.spki_bytes().to_vec()));
+                }
+                let ctx = store::new_context(cert);
+                store::pin(ctx);
+                match (name, place) {
+                    ("root", _) | ("authroot", Place::Machine) => {
+                        out.anchors.push(Anchor {
+                            ctx,
+                            allowed: properties.purposes(9),
+                            not_before: properties.date(126).map(|d| (d, properties.denied(127))),
+                            disallowed: properties.date(104).map(|d| (d, properties.denied(122))),
+                        });
+                        counts[if name == "authroot" { 1 } else if place == Place::Machine { 0 } else { 2 }] += 1;
+                    }
+                    ("ca", _) => {
+                        out.intermediates.push(ctx);
+                        counts[3] += 1;
+                    }
+                    ("disallowed", _) => counts[4] += 1,
+                    _ => {}
+                }
+                unsafe { *(*ctx).properties.lock() = properties.kept() };
+                out.filed.push(Filed { name, place, ctx });
             }
-            out.anchors.push(Anchor {
-                ctx,
-                allowed: properties.purposes(9),
-                not_before: properties.date(126).map(|d| (d, properties.denied(127))),
-                disallowed: properties.date(104).map(|d| (d, properties.denied(122))),
-            });
-            counts[which] += 1;
-        }
-    }
-    let ca_paths = [
-        "Microsoft\\SystemCertificates\\CA\\Certificates",
-        "Policies\\Microsoft\\SystemCertificates\\CA\\Certificates",
-        "Microsoft\\EnterpriseCertificates\\CA\\Certificates",
-    ];
-    for key_path in ca_paths {
-        for (cert, _) in read_certificates(&mut hive, key_path, &mut unreadable) {
-            let ctx = store::new_context(cert);
-            store::pin(ctx);
-            out.stores.ca.push(store::add_ref(ctx));
-            out.intermediates.push(ctx);
-            counts[3] += 1;
-        }
-    }
-    let refused_paths = [
-        "Microsoft\\SystemCertificates\\Disallowed\\Certificates",
-        "Policies\\Microsoft\\SystemCertificates\\Disallowed\\Certificates",
-        "Microsoft\\EnterpriseCertificates\\Disallowed\\Certificates",
-    ];
-    for key_path in refused_paths {
-        for (cert, _) in read_certificates(&mut hive, key_path, &mut unreadable) {
-            out.refused_thumbprints.push(cert.thumbprint);
-            out.refused_keys.push((cert.subject_bytes().to_vec(), cert.spki_bytes().to_vec()));
-            let ctx = store::new_context(cert);
-            store::pin(ctx);
-            out.stores.disallowed.push(ctx);
-            counts[4] += 1;
         }
     }
     // Windows' own list of refused certificates.
@@ -319,7 +338,20 @@ pub struct Properties {
     list: Vec<(u32, Vec<u8>)>,
 }
 
+/// Properties about a private key: where it is, a handle on it, what it
+/// is for. None is usable here, and a program shown one would go looking
+/// for a key it cannot have.
+const ABOUT_KEYS: [u32; 9] = [1, 2, 5, 6, 78, 79, 99, 100, 117];
+
+/// The certificate itself, which is not one of its properties.
+const CERTIFICATE: u32 = 32;
+
 impl Properties {
+    /// What a context made from this keeps.
+    fn kept(self) -> store::Properties {
+        self.list.into_iter().filter(|(id, _)| *id != CERTIFICATE && !ABOUT_KEYS.contains(id)).collect()
+    }
+
     fn get(&self, id: u32) -> Option<&[u8]> {
         self.list.iter().find(|(i, _)| *i == id).map(|(_, v)| &v[..])
     }
@@ -401,7 +433,7 @@ fn read_certificates<S: Source>(hive: &mut Hive<S>, key_path: &str, unreadable: 
             *unreadable += 1;
             continue;
         };
-        let Some(der) = properties.get(32) else {
+        let Some(der) = properties.get(CERTIFICATE) else {
             *unreadable += 1;
             continue;
         };
@@ -411,6 +443,66 @@ fn read_certificates<S: Source>(hive: &mut Hive<S>, key_path: &str, unreadable: 
         }
     }
     out
+}
+
+/// CERT_SYSTEM_STORE_*, the location in bits 16 to 23 of the flags.
+const CURRENT_USER: u32 = 1;
+const LOCAL_MACHINE: u32 = 2;
+const CURRENT_SERVICE: u32 = 4;
+const CURRENT_USER_POLICY: u32 = 7;
+const LOCAL_MACHINE_POLICY: u32 = 8;
+const LOCAL_MACHINE_ENTERPRISE: u32 = 9;
+
+/// How a program asks for a store by name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// CERT_STORE_PROV_SYSTEM: the store as Windows presents it, made of
+    /// every place that has a part in it.
+    Logical,
+    /// CERT_STORE_PROV_SYSTEM_REGISTRY: the one registry key.
+    Registry,
+}
+
+/// What is in a store opened by name (in lower case) from a location, or
+/// None if there is no such store.
+///
+/// The user's own registry stores are empty, for the reason given at the
+/// top; their logical ones show the machine's certificates through, as
+/// on Windows - except "my", which Windows does not inherit. So Chromium,
+/// which opens each registry key by itself to find what the user or an
+/// administrator added to Windows' own roots, is given the ROOT key
+/// without AuthRoot, exactly as that key is.
+pub fn view(store: &RootStore, name: &str, location: u32, view: View) -> Option<Vec<*mut Ctx>> {
+    // Two that Windows has and no certificate is ever filed in here.
+    let known = NAMES.iter().any(|n| n.0 == name) || name == "addressbook" || name == "request";
+    if !known {
+        return None;
+    }
+    let inherits = matches!(location, 0 | CURRENT_USER | CURRENT_SERVICE) && name != "my";
+    let shown = |f: &Filed| match (location, view) {
+        (LOCAL_MACHINE_POLICY, _) => f.name == name && f.place == Place::Policy,
+        (LOCAL_MACHINE_ENTERPRISE, _) => f.name == name && f.place == Place::Enterprise,
+        (LOCAL_MACHINE, View::Registry) => f.name == name && f.place == Place::Machine,
+        (CURRENT_USER_POLICY, _) | (_, View::Registry) => false,
+        _ if location == LOCAL_MACHINE || inherits => {
+            f.name == name || (name == "root" && f.name == "authroot" && f.place == Place::Machine)
+        }
+        _ => false,
+    };
+    Some(store.filed.iter().filter(|f| shown(f)).map(|f| f.ctx).collect())
+}
+
+/// One physical part of a logical store, as `name\\.part`.
+pub fn physical(store: &RootStore, name: &str, part: &str, location: u32) -> Option<Vec<*mut Ctx>> {
+    match (part, location) {
+        (".default", _) => view(store, name, location, View::Registry),
+        (".authroot", LOCAL_MACHINE) if name == "root" => view(store, "authroot", LOCAL_MACHINE, View::Registry),
+        (".grouppolicy", LOCAL_MACHINE) => view(store, name, LOCAL_MACHINE_POLICY, View::Registry),
+        (".enterprise", LOCAL_MACHINE) => view(store, name, LOCAL_MACHINE_ENTERPRISE, View::Registry),
+        (".grouppolicy", 0 | CURRENT_USER) => view(store, name, CURRENT_USER_POLICY, View::Registry),
+        (".localmachine", 0 | CURRENT_USER) if name != "my" => view(store, name, LOCAL_MACHINE, View::Logical),
+        _ => None,
+    }
 }
 
 /// Whether a certificate is one Windows refuses: in a Disallowed store
