@@ -8230,6 +8230,14 @@ fn imports_by_number_and_imports_nobody_has() {
     serial_println!("");
     serial_println!("  ---- imports by number, and imports nobody has ----");
 
+    let long = pe::long_import_list(354, true);
+    let endless = pe::long_import_list(300, false).is_none();
+    serial_println!("  a list of 354 imports: {:?}; one that never ends is {}",
+                    long, if endless { "refused" } else { "taken" });
+    check::record("a long list of imports is read to its end",
+                  long == Some((354, true)) && endless,
+                  "354 from one library, all read; a list without an end refused");
+
     const PROGRAM: &str = "IMPTEST.EXE";
     const NAME: &str = "imports bind by ordinal, and a missing one traps";
     if crate::vfs::read(PROGRAM).is_none() {

@@ -417,7 +417,7 @@ fn read_imports<B: Bytes + ?Sized>(b: &B, sections: &[Section], rva: u32) -> Opt
     // Each descriptor is twenty bytes and the list ends with a zeroed
     // one. Bounded, because a file without the terminator should be
     // refused rather than read until something faults.
-    for _ in 0..64 {
+    for _ in 0..4096 {
         let lookup = u32_at(b, at)?;
         let name_rva = u32_at(b, at + 12)?;
         let first_thunk = u32_at(b, at + 16)?;
@@ -434,11 +434,21 @@ fn read_imports<B: Bytes + ?Sized>(b: &B, sections: &[Section], rva: u32) -> Opt
         let mut names = file_offset(sections, names_rva)?;
         let mut slot = first_thunk;
 
-        for _ in 0..256 {
+        // The list ends with a zero. A longer one than any library can
+        // export is a file without that zero, and is refused: this used
+        // to stop reading at 256 and say nothing, and Chromium asks
+        // kernel32 for 354, so ninety-eight slots kept the file's own
+        // bytes and the first call through one was a wild jump.
+        let mut left = 65536;
+        loop {
             let thunk = u64_at(b, names)?;
             if thunk == 0 {
                 break;
             }
+            if left == 0 {
+                return None;
+            }
+            left -= 1;
             // The top bit means imported by ordinal: the low sixteen
             // bits are the number, to be found in the target's export
             // table. Dropping these used to leave the slot holding the
@@ -453,7 +463,7 @@ fn read_imports<B: Bytes + ?Sized>(b: &B, sections: &[Section], rva: u32) -> Opt
                 });
             } else {
                 let hint = file_offset(sections, thunk as u32)?;
-                let name = cstr_at(b, hint + 2, 128)?;
+                let name = cstr_at(b, hint + 2, 128).or_else(|| cstr_at(b, hint + 2, 4096))?;
                 out.push(Import { library: library.clone(), name, ordinal: None, slot_rva: slot });
             }
             names += 8;
@@ -463,6 +473,38 @@ fn read_imports<B: Bytes + ?Sized>(b: &B, sections: &[Section], rva: u32) -> Opt
         at += 20;
     }
     None
+}
+
+/// Reads an import table made here: one library, `count` functions, and
+/// whether the list has its end. How many were read, and whether the last
+/// is the last one asked for, in the last slot.
+pub fn long_import_list(count: u32, ended: bool) -> Option<(usize, bool)> {
+    // The descriptors, the library's name, one function's name that every
+    // entry but the last uses, the last one's, and the list.
+    const LIST: usize = 128;
+    let mut file = alloc::vec![0u8; LIST + 8 * count as usize + if ended { 8 } else { 0 }];
+    file[0..4].copy_from_slice(&(LIST as u32).to_le_bytes());
+    file[12..16].copy_from_slice(&48u32.to_le_bytes());
+    file[16..20].copy_from_slice(&0x10_0000u32.to_le_bytes());
+    file[48..53].copy_from_slice(b"A.dll");
+    file[66..71].copy_from_slice(b"Other");
+    file[82..86].copy_from_slice(b"Last");
+    for i in 0..count as usize {
+        let name = if i + 1 == count as usize { 80u64 } else { 64 };
+        file[LIST + 8 * i..LIST + 8 * i + 8].copy_from_slice(&name.to_le_bytes());
+    }
+    let whole = Section {
+        name: String::new(), rva: 0, virtual_size: file.len() as u32,
+        file_offset: 0, file_size: file.len() as u32, flags: SCN_READ,
+    };
+    // At address nought there is by definition no table, so it is read
+    // from one byte-for-byte copy placed a page up.
+    let placed = Section { rva: 0x100_0000, ..whole.clone() };
+    let read = read_imports(&file[..], &[whole, placed], 0x100_0000)?;
+    let last = read.last().is_some_and(|i| {
+        i.name == "Last" && i.library == "A.dll" && i.slot_rva == 0x10_0000 + 8 * (count - 1)
+    });
+    Some((read.len(), last))
 }
 
 /// Walks the base relocation table, calling `f` with each address that
