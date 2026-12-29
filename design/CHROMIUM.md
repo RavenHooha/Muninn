@@ -38,6 +38,10 @@ only when used: Bluetooth, printing, USB, smart cards. The 185 **[seen]**:
    export, with a family of COM interfaces behind it (factory, font
    collection, family, font, face, file loaders, glyph outlines). It has
    to be written here. This is the largest new piece. **[inferred]**
+   Written the same day: `userland/dwrite`, from what Skia's and
+   Chromium's sources ask of it, and tested against Microsoft's
+   (`tools/dwritecheck`). Chromium itself has not run on it. The test
+   disk has no fonts folder, so it needs one before text can appear.
 2. **Processes.** Chromium runs a browser, a card process and one per
    site, joined by named pipes and shared sections, with handles passed
    between them. `--single-process --no-sandbox` puts it all in one for a

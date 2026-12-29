@@ -5124,6 +5124,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_stack_walk();
     imports_by_number_and_imports_nobody_has();
     the_libraries_unity_asked_for();
+    directwrite();
     long_paths_through_win32();
     files_changed_through_win32();
     a_process_files_are_its_own();
@@ -8325,6 +8326,55 @@ fn the_libraries_unity_asked_for() {
         check::record(NAME, true,
                       "every function called; BSTR, VARIANT, SAFEARRAY and HSTRING round trips, \
                        the timer, random bytes; every refusal the documented error");
+    } else if status == user::UNRESOLVED_IMPORT {
+        serial_println!("  the import it stopped on: {}", trap);
+        check::record(NAME, false, "an import did not bind - the line above names it");
+    } else if (100..=250).contains(&status) {
+        check::record(NAME, false, "a check did not pass - the program's FAIL line says which");
+    } else {
+        check::record(NAME, false, "it did not finish its checks");
+    }
+}
+
+/// DirectWrite, which Chromium finds its fonts, their shapes and their
+/// pixels through.
+///
+/// `DWTEST.EXE` uses it as Skia does: the factory through the import table
+/// and through LoadLibrary, the system's font collection (empty here, for
+/// this disk has no fonts), and a font of its own through its own loader,
+/// as TrueType and as CFF, whose glyphs, measurements, outlines and pixels
+/// are known exactly. The same program passes on Windows. A line per
+/// check; 0 when every one passed, 100 and up for the first that did not.
+fn directwrite() {
+    serial_println!("");
+    serial_println!("  ---- DirectWrite ----");
+    const PROGRAM: &str = "DWTEST.EXE";
+    const NAME: &str = "DirectWrite: a program's own font measured, outlined and drawn to the pixel";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "DWTEST.EXE is not on this disk");
+        return;
+    }
+    user::LAST_TRAP.lock().clear();
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 30_000 {
+            check::record(NAME, false, "it did not finish within thirty seconds");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    let trap = user::LAST_TRAP.lock().clone();
+    let said = serial::log_text().contains("dwtest: all ");
+    serial_println!("  it ended with {:#x}", status);
+    if status == 0 && said {
+        check::record(NAME, true,
+                      "TrueType and CFF by a loader of its own: glyph numbers, widths, outlines and \
+                       pixels as they were drawn; half a font refused");
     } else if status == user::UNRESOLVED_IMPORT {
         serial_println!("  the import it stopped on: {}", trap);
         check::record(NAME, false, "an import did not bind - the line above names it");

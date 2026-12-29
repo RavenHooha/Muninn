@@ -573,6 +573,16 @@ ordinals), `crypt32` (stores, chains and the SSL policy, real - see
 `shcore` (96 dpi), `secur32` (a table with no packages) and `combase`
 (real HSTRINGs and apartments; no classes to activate). Each says what is
 true here, in its own comments. `DLLTEST.EXE` calls every function.
+DirectWrite (`dwrite`) is there for Chromium, behind its one export: the
+fonts in `C:\Windows\Fonts` by family, weight, stretch and style, a font
+from any bytes through a program's own loader, and glyph numbers,
+measurements, tables, outlines and pixels. The TrueType, CFF and
+variable-font reading and the rasteriser are written here, know nothing of
+Windows, and are held to Microsoft's answers on the build machine
+(`tools/dwritecheck`, which also feeds them broken fonts). Glyphs'
+hinting instructions are not run, and there is no text layout or
+analyser: Chromium lays its text out itself. `DWTEST.EXE` draws a font it
+makes.
 XInput is there under all three names a game probes for -
 `xinput1_4`, `xinput1_3`, `xinput9_1_0`, each with Windows' export
 numbers, the guide-button calls by number only - and says what is true:
