@@ -1213,6 +1213,11 @@ pub fn is_open(handle: u64, who: u64) -> bool {
     enter(|t| t.named(who, handle)).0.is_some()
 }
 
+/// Which socket a handle is on.
+pub fn which(handle: u64, who: u64) -> Option<u64> {
+    enter(|t| t.named(who, handle)).0.map(|id| id as u64)
+}
+
 /// A child's handle on a socket of its parent's, of the same number.
 pub fn inherit(handle: u64, parent: u64, child: u64) -> bool {
     with(|t| {

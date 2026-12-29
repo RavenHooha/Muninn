@@ -15,6 +15,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::handles::Object;
@@ -63,6 +64,7 @@ pub mod may {
         pub const VM_WRITE: u32 = 0x20;
         pub const DUP_HANDLE: u32 = 0x40;
         pub const CREATE_PROCESS: u32 = 0x80;
+        pub const SET_QUOTA: u32 = 0x100;
         pub const QUERY_INFORMATION: u32 = 0x400;
         pub const QUERY_LIMITED: u32 = 0x1000;
     }
@@ -87,7 +89,7 @@ fn now() -> u64 {
     FROM_1601_TO_1970 + boot * 10_000_000 + hundreds_of_ns(crate::time::cycles().saturating_sub(then))
 }
 
-fn hundreds_of_ns(cycles: u64) -> u64 {
+pub fn hundreds_of_ns(cycles: u64) -> u64 {
     (cycles as u128 * 10_000_000 / crate::time::hz().max(1) as u128) as u64
 }
 
@@ -144,6 +146,8 @@ pub struct Body {
     /// Its file, as the kernel spells paths.
     pub image: crate::lock::Mutex<String>,
     pub life: Life,
+    /// The jobs it is in, the innermost last. It stays in them when it is over.
+    pub(crate) jobs: crate::lock::Mutex<Vec<Arc<crate::job::Job>>>,
     /// The process, from when it can be found until it is taken apart.
     /// Read and written with the list of them locked (process.rs).
     pub(crate) running: AtomicPtr<Process>,
@@ -155,6 +159,9 @@ pub struct Strand {
     tid: AtomicU32,
     pub body: Arc<Body>,
     pub life: Life,
+    /// The mutexes of the kernel's that it has (signals.rs), or None once
+    /// it is over and can have none.
+    pub(crate) holds: crate::lock::Mutex<Option<Vec<Weak<crate::signals::Signal>>>>,
 }
 
 /// A process's number, from the kernel's own for it. Windows' are
@@ -170,6 +177,7 @@ impl Body {
             parent: AtomicU32::new(crate::process::current().map_or(0, |p| p.body.pid)),
             image: crate::lock::Mutex::new(String::new()),
             life: Life::new(),
+            jobs: crate::lock::Mutex::new(Vec::new()),
             running: AtomicPtr::new(core::ptr::null_mut()),
         });
         with_known(|k| {
@@ -177,6 +185,12 @@ impl Body {
             k.bodies.insert(body.pid, Arc::downgrade(&body));
         });
         body
+    }
+
+    /// It is over, with this code.
+    pub fn end(&self, code: u32, spent: u64) {
+        crate::job::process_over(self, spent);
+        self.life.end(code, spent);
     }
 
     pub fn image(&self) -> String {
@@ -192,7 +206,14 @@ impl Body {
 
 impl Strand {
     pub fn new(body: Arc<Body>) -> Arc<Strand> {
-        Arc::new(Strand { tid: AtomicU32::new(0), body, life: Life::new() })
+        let holds = crate::lock::Mutex::new(Some(Vec::new()));
+        Arc::new(Strand { tid: AtomicU32::new(0), body, life: Life::new(), holds })
+    }
+
+    /// It is over, with this code.
+    pub fn end(&self, code: u32, spent: u64) {
+        crate::signals::thread_over(self);
+        self.life.end(code, spent);
     }
 
     /// Which kernel thread it is. Said by whoever placed it and by the
@@ -365,7 +386,7 @@ struct Copy {
 }
 
 /// A `T` out of the caller's memory.
-fn record<T: core::marker::Copy>(at: u64) -> Result<T, u32> {
+pub fn record<T: core::marker::Copy>(at: u64) -> Result<T, u32> {
     let mut r = core::mem::MaybeUninit::<T>::zeroed();
     let bytes = unsafe { core::slice::from_raw_parts_mut(r.as_mut_ptr() as *mut u8, core::mem::size_of::<T>()) };
     if !crate::vm::copy_from_user(bytes, at) {
@@ -374,7 +395,7 @@ fn record<T: core::marker::Copy>(at: u64) -> Result<T, u32> {
     Ok(unsafe { r.assume_init() })
 }
 
-fn give<T>(at: u64, what: &T) -> Result<(), u32> {
+pub fn give<T>(at: u64, what: &T) -> Result<(), u32> {
     let bytes = unsafe { core::slice::from_raw_parts(what as *const T as *const u8, core::mem::size_of::<T>()) };
     if crate::vm::copy_to_user(at, bytes) { Ok(()) } else { Err(ERROR_NOACCESS) }
 }
@@ -561,7 +582,7 @@ pub fn call(op: u64, handle: u64, a: u64, b: u64) -> Result<u64, u32> {
         }
         4 => {
             let path = process(may::process::QUERY_LIMITED)?.image();
-            let units: alloc::vec::Vec<u16> = "C:".encode_utf16().chain(path.encode_utf16()).chain([0]).collect();
+            let units: Vec<u16> = "C:".encode_utf16().chain(path.encode_utf16()).chain([0]).collect();
             if (units.len() as u64) > b {
                 return Err(ERROR_INSUFFICIENT_BUFFER);
             }

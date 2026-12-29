@@ -4182,3 +4182,13 @@ instruction now, and the kernel's report names the library and the place.
 APITEST and DLLTEST had passed: neither starts a program through a C
 runtime. What a change touches decides which programs are to be run, not
 which are quickest.
+
+## 2026-12-29: waits that leaned on being woken for nothing
+
+A wait on what the kernel keeps came back to its program every tenth of a
+second to look again. When it was made to stay in the kernel, a thread sent
+elsewhere with SetThreadContext while it waited never went: it had only
+ever gone by the next needless return. The opposite had shown just before,
+the same day: a program that came back to look found its handle closed by
+another and the wait failed. A second look put in as a precaution hides
+what depends on it. When one is taken out, ask who else was living off it.

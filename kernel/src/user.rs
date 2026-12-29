@@ -938,6 +938,11 @@ pub const PE_VIEWS: u64 = crate::process::USER_BASE + 0x0600_0000;
 // enough for a shared region and not for two windows.
 pub const PE_VIEW_SPAN: u64 = 64 * 1024 * 1024;
 
+/// The program's own events, semaphores and mutexes, which kernel32 changes
+/// and the kernel reads (signals.rs). Between the heap and the views, with
+/// nothing mapped on either side.
+pub const PE_SIGNALS: u64 = crate::process::USER_BASE + 0x0580_0000;
+
 pub const PE_GROW: u64 = crate::process::USER_BASE + 0x0100_0000;
 pub const PE_GROW_MAX: u64 = 64 * 1024 * 1024;
 
@@ -1158,6 +1163,13 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // anything loaded later goes after them.
     process.dll_used.store(dll_span, core::sync::atomic::Ordering::Relaxed);
     let process = alloc::boxed::Box::into_raw(process);
+    unsafe {
+        if !map_signals(process, frames) {
+            crate::serial_println!("  no memory for the program's events");
+            release(process as u64, frames);
+            return None;
+        }
+    }
     // Borrowed, not taken. The thread laying a program out may already
     // be running one - which is exactly what happens when a program asks
     // for another program - and handing its attachment back at the end
@@ -1683,7 +1695,8 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
             && p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1 != 0
     };
     if goes_on() {
-        p.strand.life.end(code, spent);
+        p.signals.thread_over(p, p.strand.tid());
+        p.strand.end(code, spent);
         while goes_on() {
             crate::thread::arm(p.fewer());
             if goes_on() {
@@ -1763,8 +1776,8 @@ pub unsafe fn release(
                 p.id, p.name(), p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1,
                 LEAVING_MS);
             crate::process::unregister(raw);
-            strand.life.end(code, 0);
-            body.life.end(code, 0);
+            strand.end(code, 0);
+            body.end(code, 0);
             return;
         }
         crate::thread::yield_now();
@@ -1809,8 +1822,8 @@ pub unsafe fn release(
     unsafe { space.release(frames) };
     // The last of it, so that whoever waits for its end finds its files
     // closed and its memory free.
-    strand.life.end(code, first_ran);
-    body.life.end(code, spent);
+    strand.end(code, first_ran);
+    body.end(code, spent);
 }
 
 /// Lay one out, run it, and give the memory back. What a single
@@ -3008,6 +3021,10 @@ extern "C" fn user_thread_start() -> ! {
     unsafe {
         // Asked before: the process may be freed as soon as the bit is off.
         let fewer = (*process).fewer();
+        // Not where everything of it is going.
+        if !(*process).ending.load(core::sync::atomic::Ordering::Acquire) {
+            (*process).signals.thread_over(&*process, strand.tid());
+        }
         (*process)
             .threads_used
             .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
@@ -3017,7 +3034,7 @@ extern "C" fn user_thread_start() -> ! {
     // The process is not over - another thread may still be running it -
     // so only this thread finishes. Whoever waits for it finds everything
     // above done.
-    strand.life.end(code, spent);
+    strand.end(code, spent);
     drop(strand);
     crate::thread::finish()
 }
@@ -3367,6 +3384,33 @@ where
     true
 }
 
+/// Maps a program's tables of events, semaphores and mutexes, and keeps
+/// where they are in the kernel's own view of memory: another program's
+/// thread reads them there.
+///
+/// # Safety
+/// `process` is a live process of ours that has not run.
+unsafe fn map_signals<F>(process: *mut crate::process::Process, frames: &mut F) -> bool
+where
+    F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
+{
+    let end = PE_SIGNALS + crate::signals::TABLES_SIZE;
+    if !unsafe { map_fresh(process, PE_SIGNALS, end, data_flags(), frames) } {
+        return false;
+    }
+    let m = unsafe { (*process).space.mapper() };
+    let pages: Option<alloc::vec::Vec<u64>> = (PE_SIGNALS..end).step_by(0x1000)
+        .map(|at| {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+            let frame = m.translate_page(page).ok()?;
+            Some((crate::memory::phys_offset() + frame.start_address().as_u64()).as_u64())
+        })
+        .collect();
+    let Some(pages) = pages else { return false };
+    unsafe { (*process).signals = crate::signals::Tables::at(pages) };
+    true
+}
+
 /// Gives a module's implicit thread-local storage an index, writes the
 /// index where the module reads it, and gives every thread that exists a
 /// block of it. Returns the index.
@@ -3679,6 +3723,10 @@ pub unsafe fn spawn_process_on(
     unsafe {
         let p = process as *mut crate::process::Process;
         crate::dllpath::adopt((*p).id, name);
+        if let Err(code) = crate::job::put_in_with_parent(&given.jobs, &(*p).body, parent) {
+            release(process, &mut crate::memory::GlobalFrames);
+            return Err(code);
+        }
         [(*p).std_in, (*p).std_out, (*p).std_err] = given.hand_over(parent, &*p);
         if let Some(parent) = parent {
             (&*p).body.parent.store(parent.body.pid, core::sync::atomic::Ordering::Relaxed);

@@ -15,25 +15,26 @@
 //!   and threads, in the kernel's tables (`SYS_HANDLE`,
 //!   kernel/src/handles.rs), which hold their flags too and give a child
 //!   what is marked for it;
-//! - events, mutexes, semaphores and waitable timers (sync.rs) and
-//!   completion ports (iocp.rs), each a table of handles naming a table of
-//!   objects, with a count of handles on each object.
+//! - events, semaphores and mutexes, in the program's own until another
+//!   program is given one, and from then on in the kernel's (sync.rs);
+//! - waitable timers (sync.rs) and completion ports (iocp.rs), each a table
+//!   of handles naming a table of objects, with a count of handles on each
+//!   object.
 //!
 //! `DuplicateHandle` handed most of these back as the same number, so
 //! closing the "duplicate" closed the original (MISTAKES.md, 2026-12-24).
 //!
 //! What is not offered, and fails rather than pretends:
 //!
-//! - Another process's events, mutexes, semaphores, timers and ports, or
-//!   one of this process's for another: ERROR_NOT_SUPPORTED, for those are
-//!   not the kernel's.
+//! - Another process's timers and ports, or one of this process's for
+//!   another: ERROR_NOT_SUPPORTED, for those are not the kernel's.
 //! - The sound device, which is one handle by design (the kernel's
 //!   `AUDIO_MARK`): ERROR_NOT_SUPPORTED.
 //! - A directory search, a heap, a module or a window, which are not
 //!   kernel objects on Windows either: ERROR_INVALID_HANDLE.
-//! - A narrower access for the duplicate of one of the second lot. They
-//!   carry no access of their own; a duplicate has its source's whatever is
-//!   asked, as DUPLICATE_SAME_ACCESS asks.
+//! - A narrower access for the duplicate of a completion port. They carry
+//!   no access of their own; a duplicate has its source's whatever is asked,
+//!   as DUPLICATE_SAME_ACCESS asks.
 
 use super::*;
 use core::sync::atomic::AtomicU64;
@@ -60,6 +61,7 @@ const OP_SET_FLAGS: u64 = 2;
 const OP_DUPLICATE: u64 = 3;
 const OP_ABOUT: u64 = 4;
 const OP_CONSOLE: u64 = 5;
+const OP_SAME: u64 = 6;
 
 fn kernel(op: u64, a: u64, b: u64) -> Result<u64, u32> {
     let answer = unsafe { call(SYS_HANDLE, op, a, b) };
@@ -70,14 +72,20 @@ fn kernel(op: u64, a: u64, b: u64) -> Result<u64, u32> {
 fn is_kernels(handle: Handle) -> bool {
     let h = handle as usize;
     is_file(handle)
-        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK | LIFE_MARK)
+        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK | LIFE_MARK | JOB_MARK)
         || h & 0xFFFF_0000 == SOCKET_MARK
+        || crate::sync::is_kernels(handle)
 }
 
 /// Whether a handle is one a process or a thread would have, open or not:
 /// the two that are always this process and this thread among them.
 pub fn is_task(handle: Handle) -> bool {
     matches!(handle as isize, -1 | -2) || handle as usize & !0x00FF_FFFF == LIFE_MARK
+}
+
+/// Whether a wait on it is a question for the kernel.
+pub fn is_waited_there(handle: Handle) -> bool {
+    is_task(handle) || handle as usize & !0x00FF_FFFF == JOB_MARK
 }
 
 /// What it is asked for another handle with.
@@ -173,6 +181,7 @@ pub fn meant(handle: Handle) -> Handle {
 const PIPE_MARK: usize = 0x5000_0000;
 /// A process or a thread.
 const LIFE_MARK: usize = 0x5400_0000;
+const JOB_MARK: usize = 0x5500_0000;
 const SOCKET_MARK: usize = 0x6000_0000;
 pub const AUDIO_MARK: usize = 0x6800_0000;
 
@@ -186,6 +195,7 @@ pub enum Kind {
     Sync,
     Process,
     Thread,
+    Job,
     Port,
     Console,
 }
@@ -203,7 +213,9 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
             4 => Kind::Socket,
             5 => Kind::Console,
             6 => Kind::Process,
-            _ => Kind::Thread,
+            7 => Kind::Thread,
+            9 => Kind::Job,
+            _ => Kind::Sync,
         });
     }
     match h & 0xFF00_0000 {
@@ -217,7 +229,8 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
 // ---- the flags -------------------------------------------------------
 //
 // HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE. The kernel keeps
-// those of its own handles. For the others they are here by number - most
+// those of its own handles, and sync.rs has them in its. For completion
+// ports they are here by number - most
 // have neither, so only those with one are written down. A handle closed
 // takes its flags with it, so a later handle given the same number starts
 // clean.
@@ -241,6 +254,9 @@ pub fn flags_of(handle: Handle) -> u32 {
     if is_kernels(handle) {
         return kernel(OP_FLAGS, handle as u64, 0).unwrap_or(0) as u32;
     }
+    if crate::sync::is_sync_handle(handle) {
+        return crate::sync::flags(handle);
+    }
     if FLAG_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
@@ -257,6 +273,9 @@ pub fn set_flags(handle: Handle, bits: u32) -> bool {
     if is_kernels(handle) {
         let both = ((HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE) as u64) << 32;
         return kernel(OP_SET_FLAGS, handle as u64, both | bits as u64).is_ok();
+    }
+    if crate::sync::is_sync_handle(handle) {
+        return crate::sync::set_flags(handle, bits);
     }
     with_flags(|| {
         let at = FLAG_HANDLES.iter().position(|e| e.load(Ordering::Relaxed) == handle as u64);
@@ -285,12 +304,12 @@ pub fn set_flags(handle: Handle, bits: u32) -> bool {
     })
 }
 
-/// Whether a handle in a child's list is one the child cannot have yet: an
-/// event, say, which is this process's alone. It is said in the log, and
+/// Whether a handle in a child's list is one the child cannot have: a timer
+/// or a port, which are this process's alone. It is said in the log, and
 /// the rest of the list goes over. Error 87 for one not marked for it, as
 /// the kernel gives for its own.
 pub fn stays(handle: Handle) -> Result<bool, u32> {
-    if is_kernels(handle) {
+    if is_kernels(handle) || crate::sync::is_open(handle) && !crate::sync::is_timers(handle) {
         return Ok(false);
     }
     let kind = kind_of(handle).ok_or(crate::ERROR_INVALID_PARAMETER)?;
@@ -306,12 +325,14 @@ fn say_it_stays(handle: Handle, kind: Kind) {
         use core::fmt::Write;
         let _ = l.write_str("CreateProcess: handle ");
         l.handle(handle);
-        let _ = write!(l, " is marked for the child, which is not given it: {:?}s are not shared yet", kind);
+        let what = if kind == Kind::Port { "completion ports" } else { "timers" };
+        let _ = write!(l, " is marked for the child, which is not given it: {} are not shared", what);
     });
 }
 
 /// Says the same of every one that is marked.
 pub fn say_what_stays() {
+    crate::sync::marked_timers().for_each(|h| say_it_stays(h, Kind::Sync));
     if FLAG_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -327,7 +348,7 @@ pub fn say_what_stays() {
 
 /// Forgets a closed handle's flags. The kernel does for its own.
 pub fn forget_flags(handle: Handle) {
-    if !handle.is_null() && !is_kernels(handle) && FLAG_COUNT.load(Ordering::Acquire) != 0 {
+    if !handle.is_null() && !is_kernels(handle) && !crate::sync::is_sync_handle(handle) && FLAG_COUNT.load(Ordering::Acquire) != 0 {
         set_flags(handle, 0);
     }
 }
@@ -381,7 +402,10 @@ fn duplicate_here(source: Handle, access: u32, options: u32) -> Result<Handle, u
     let kind = kind_of(source);
     let made = match kind {
         Some(Kind::Audio) => return Err(ERROR_NOT_SUPPORTED),
-        Some(Kind::Sync) => crate::sync::duplicate(source)?,
+        Some(Kind::Sync) if !is_kernels(source) => {
+            let access = (options & DUPLICATE_SAME_ACCESS == 0).then_some(access);
+            return crate::sync::duplicate(source, access, options & DUPLICATE_INHERITED != 0);
+        }
         Some(Kind::Port) => crate::iocp::duplicate(source)?,
         Some(_) => another(HERE, source, HERE, access, options)?,
         None if is_task(source) => return another(HERE, source, HERE, access, options),
@@ -450,7 +474,8 @@ pub unsafe extern "win64" fn DuplicateHandle(
                 None if !is_task(source) => Err(ERROR_INVALID_HANDLE),
                 // Not something another process could use: what is behind
                 // the number is in this one's memory.
-                Some(Kind::Sync | Kind::Port | Kind::Audio) => {
+                Some(Kind::Port | Kind::Audio) => tasks::process(target_process).and(Err(ERROR_NOT_SUPPORTED)),
+                Some(Kind::Sync) if crate::sync::is_timers(source) => {
                     tasks::process(target_process).and(Err(ERROR_NOT_SUPPORTED))
                 }
                 // Closed below, by way of what else is known of it here.
@@ -527,4 +552,27 @@ pub extern "win64" fn SetHandleInformation(handle: Handle, mask: u32, flags: u32
         return 0;
     }
     1
+}
+
+/// Whether two handles are on one thing. ERROR_NOT_SAME_OBJECT where they
+/// are not.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CompareObjectHandles(a: Handle, b: Handle) -> i32 {
+    const ERROR_NOT_SAME_OBJECT: u32 = 1656;
+    let known = |h: Handle| is_task(h) || kind_of(h).is_some();
+    let same = if !known(a) || !known(b) {
+        Err(ERROR_INVALID_HANDLE)
+    } else if let Some(same) = crate::sync::same(a, b).or_else(|| crate::iocp::same(a, b)) {
+        Ok(same)
+    } else {
+        // One of the program's own is none of the kernel's.
+        Ok((is_kernels(a) || is_task(a)) && (is_kernels(b) || is_task(b)) && kernel(OP_SAME, a as u64, b as u64) == Ok(1))
+    };
+    let code = match same {
+        Ok(true) => return 1,
+        Ok(false) => ERROR_NOT_SAME_OBJECT,
+        Err(code) => code,
+    };
+    set_error(code);
+    0
 }

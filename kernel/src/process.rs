@@ -848,6 +848,8 @@ pub struct Process {
     /// Its handles' flags, and the handles no other table has
     /// (handles.rs).
     pub handles: crate::lock::Mutex<crate::handles::Table>,
+    /// Its own events, semaphores and mutexes, which are in its memory.
+    pub signals: crate::signals::Tables,
     /// Where this program's own exception dispatcher is, if it has
     /// registered one.
     ///
@@ -1081,6 +1083,7 @@ impl Process {
             view_holds: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             dispatching_threads: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             handles: crate::lock::Mutex::new(crate::handles::Table::default()),
+            signals: crate::signals::Tables::none(),
             modules: crate::lock::Mutex::new([Module::NONE; MAX_MODULES]),
             images_checked: crate::lock::Mutex::new([(0, 0); MAX_MODULES]),
             images_changed: AtomicU64::new(0),

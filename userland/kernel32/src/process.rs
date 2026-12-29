@@ -609,6 +609,7 @@ const DETACHED_PROCESS: u32 = 0x8;
 const CREATE_NEW_CONSOLE: u32 = 0x10;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // What kernel/src/start.rs is told of the handles.
@@ -619,6 +620,7 @@ const GIVE_NO_CONSOLE: u64 = 8;
 const GIVE_SUSPENDED: u64 = 16;
 const GIVE_MARKED_PROCESS: u64 = 32;
 const GIVE_MARKED_THREAD: u64 = 64;
+const GIVE_BREAKS_AWAY: u64 = 128;
 
 /// The attribute list a STARTUPINFOEX has, as `UpdateProcThreadAttribute`
 /// filled it.
@@ -628,6 +630,8 @@ struct Attributes<'a> {
     list: Option<&'a [u64]>,
     /// The process to be started by instead of this one, zero for none.
     parent: u64,
+    /// Jobs to begin in.
+    jobs: &'a [u64],
 }
 
 impl Attributes<'_> {
@@ -647,9 +651,7 @@ impl Attributes<'_> {
                 match attribute {
                     PARENT_PROCESS => out.parent = (value as *const u64).read_unaligned(),
                     HANDLE_LIST => out.list = Some(core::slice::from_raw_parts(value as *const u64, size / 8)),
-                    // A program that asks for this goes on to something
-                    // that needs it.
-                    JOB_LIST => return Err(ERROR_NOT_SUPPORTED),
+                    JOB_LIST => out.jobs = core::slice::from_raw_parts(value as *const u64, size / 8),
                     // Mostly how much less than usual the child may do.
                     _ => crate::files::report(false, |l| {
                         use core::fmt::Write;
@@ -767,6 +769,9 @@ unsafe fn create(
     if flags & CREATE_SUSPENDED != 0 {
         giving |= GIVE_SUSPENDED;
     }
+    if flags & CREATE_BREAKAWAY_FROM_JOB != 0 {
+        giving |= GIVE_BREAKS_AWAY;
+    }
     if flags & DETACHED_PROCESS != 0 {
         giving |= GIVE_NO_CONSOLE;
     } else if flags & (CREATE_NO_WINDOW | CREATE_NEW_CONSOLE) != 0 {
@@ -783,7 +788,7 @@ unsafe fn create(
     let wide = |s: &[u16]| [s.as_ptr() as u64, s.len() as u64];
     let [line, environment, directory, title, desktop] =
         [line, environment.all(), directory, asked.title, asked.desktop].map(wide);
-    let mut record: [u64; 30] = [
+    let mut record: [u64; 32] = [
         image.bytes().as_ptr() as u64, image.bytes().len() as u64,
         line[0], line[1], environment[0], environment[1], directory[0], directory[1],
         title[0], title[1], desktop[0], desktop[1], word(72), runtime,
@@ -792,6 +797,7 @@ unsafe fn create(
         giving,
         list.as_ref().map_or(0, |l| l.at as u64), list.as_ref().map_or(0, |l| l.all().len() as u64),
         attributes.parent,
+        attributes.jobs.as_ptr() as u64, attributes.jobs.len() as u64,
         0, 0, 0, 0,
     ];
     let made = unsafe { call(SYS_CREATE, record.as_mut_ptr() as u64, core::mem::size_of_val(&record) as u64, 0) };

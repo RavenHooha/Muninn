@@ -42,12 +42,14 @@ mod family;
 mod setup;
 mod version;
 mod handles;
+mod jobs;
 mod k32;
 mod libs;
 mod net;
 mod nls;
 mod screen;
 mod sections;
+mod shared;
 mod security;
 mod shell;
 mod start;
@@ -247,6 +249,8 @@ const GROUPS: &[(&str, fn())] = &[
     ("net", net::run),
     ("family", family::run),
     ("tasks", tasks::run),
+    ("shared", shared::run),
+    ("jobs", jobs::run),
     ("times", times::run),
 ];
 
@@ -273,6 +277,8 @@ pub extern "win64" fn start() -> ! {
     start::child();
     family::child();
     tasks::child();
+    shared::child();
+    jobs::child();
     explorer::child();
     for &(name, run) in GROUPS {
         if asked_for(name) {

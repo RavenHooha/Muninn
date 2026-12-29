@@ -814,14 +814,17 @@ closed independently: `DuplicateHandle`, a second `CreateEvent` or
 `OpenEvent` of a name, `CONOUT$` opened twice. Files, pipe ends, sockets,
 file mappings, the console, processes and threads are in the kernel's
 tables (`SYS_HANDLE`, `kernel/src/handles.rs`), by process, with what each
-handle allows and its two flags; events, mutexes, semaphores, waitable
-timers and completion ports are in the shim's, each object counting its
-handles. A closed handle is refused everywhere, waits included.
+handle allows and its two flags. Events, semaphores and mutexes are in
+tables of the program's own memory, where setting one or finding it set
+takes no system call; when a second program is given one it moves to the
+kernel, and so does one with a name (`kernel/src/signals.rs`). Waitable
+timers and completion ports are the shim's alone. A closed handle is
+refused everywhere, waits included.
 
 A child is given what its parent marked `HANDLE_FLAG_INHERIT`, or the
 handles in an attribute list, at the same numbers. `DuplicateHandle`
-reaches into any process there is a handle to that allows it, for what is
-in the kernel's tables; for the shim's it says ERROR_NOT_SUPPORTED.
+reaches into any process there is a handle to that allows it; for a timer
+or a port it says ERROR_NOT_SUPPORTED.
 `design/PROCESSES.md` has the whole of it, and what Windows does.
 
 `CONIN$`, `CONOUT$` and `CON` open the console, not a file, whatever
@@ -863,6 +866,11 @@ says yes to everything now and is where a sandbox will say no.
 objects by handle and the program's own words by address. A thread is
 marked as waiting for each first and looks at them after, so nothing that
 changes in between is slept through.
+
+**A job** is programs taken together (`job.rs`): counted, held to a number,
+and ended at one stroke, or when the job's last handle closes. A browser
+puts its children in one so that none outlives it. What they start is in it
+too.
 
 **Shared memory** is one named region's frames mapped into two address
 spaces. It is the deliberate exception to every other mapping being

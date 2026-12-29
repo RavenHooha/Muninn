@@ -1168,6 +1168,26 @@ pub fn leaving() -> bool {
     crate::process::ending() || told_to_end().is_some()
 }
 
+/// Whether the current thread is suspended, and so must take nothing that
+/// another could have: it hears of its resuming as a wake (`let_go`).
+pub fn suspended() -> bool {
+    me().is_some_and(|me| unsafe { held(&*me) })
+}
+
+/// Whether somebody has sent the current thread elsewhere since it came in
+/// from its program (`SetThreadContext`). A wait it is in is over then, as
+/// on Windows: nobody may ever end it otherwise.
+pub fn sent_elsewhere() -> bool {
+    use core::sync::atomic::Ordering;
+    me().is_some_and(|me| unsafe {
+        let frame = (*me).user_frame.load(Ordering::Acquire) as *const crate::interrupts::Frame;
+        // One word, written whole by whoever holds this thread still.
+        !frame.is_null()
+            && matches!((&raw const (*frame).error).read_volatile(),
+                crate::interrupts::RESTORE_ALL | crate::interrupts::REWRITTEN)
+    })
+}
+
 /// The most a thread can be suspended, which is Windows' own limit; a
 /// suspend past it is refused rather than wrapped.
 pub const MOST_SUSPENDED: u32 = 127;
@@ -1836,10 +1856,14 @@ pub fn arm_any(reasons: &[u64]) {
 
 /// A word of the running program's memory, to be woken by.
 pub fn word_of_ours(at: u64) -> Wait {
+    word_of(crate::process::current().map_or(0, |p| p.id), at)
+}
+
+/// The same of any program's, by its number.
+pub fn word_of(who: u64, at: u64) -> Wait {
     // A program's addresses end below bit 44. Above it goes which program,
     // as far as there is room: two of 4096 share a name, and wake each
     // other for nothing.
-    let who = crate::process::current().map_or(0, |p| p.id);
     Wait::Address(at & WORD_ADDRESS | (who & 0xFFF) << 44)
 }
 

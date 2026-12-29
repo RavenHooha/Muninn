@@ -30,11 +30,8 @@
 //! all one locked instruction anyway, and the orderings document which
 //! side of the lock each access belongs to.
 //!
-//! Named objects are names within the process: a second `Create` of a
-//! name hands back the first object with ERROR_ALREADY_EXISTS and `Open`
-//! finds it. What is not here: names shared between processes (two
-//! processes making "the same" event get two events). Alertable waits
-//! run the calling thread's APCs (apc.rs) and return WAIT_IO_COMPLETION.
+//! Alertable waits run the calling thread's APCs (apc.rs) and return
+//! WAIT_IO_COMPLETION.
 
 use super::*;
 use core::sync::atomic::{AtomicU64, AtomicI32};
@@ -42,6 +39,10 @@ use core::sync::atomic::{AtomicU64, AtomicI32};
 const SYS_ADDRESS: u64 = 60;
 
 const ERROR_TIMEOUT: u32 = 1460;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_NAME: u32 = 123;
+const ERROR_BAD_PATHNAME: u32 = 161;
 const ERROR_NOT_OWNER: u32 = 288;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
 const INFINITE: u32 = 0xFFFF_FFFF;
@@ -607,25 +608,30 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut u64) {
 // ---- events, semaphores and mutexes ----------------------------------
 //
 // The three objects a program refers to by handle and waits on with
-// `WaitForSingleObject`. There is no handle table in the kernel for
-// them, and none is needed: they are words of this process's memory and
-// nothing outside the process can name them. So they live in a fixed
-// table here, and a handle is a place in a second table, of handles,
-// which names a slot in the first - with a mark in its high byte.
+// `WaitForSingleObject`. The program's own are slots of a table in its own
+// memory, so that setting one or finding it set is a few instructions, and
+// a handle is a place in a second table, of handles, which names a slot in
+// the first - with a mark in its high byte. Each handle is its own place,
+// so two on one object can be closed independently (MISTAKES.md,
+// 2026-12-24); an object counts them and goes with the last.
 //
-// The handle was the slot itself, so a name opened twice gave the same
-// number twice and a duplicate was the original: closing either took
-// the other's handle with it (MISTAKES.md, 2026-12-24). Now each handle
-// is its own place, and an object counts its handles and goes with the
-// last.
+// The kernel put both tables there and knows their layout
+// (kernel/src/signals.rs), because an object that another program is given
+// a handle on moves there, and one with a name is there from the start.
+// `MOVED` in its state says so, for good. It may be written at any moment,
+// by another program's `DuplicateHandle`, so nothing here may store over a
+// state: every change is made to the state it was worked out from, or not
+// at all.
 //
 // Each slot's `state` is the word waiters sleep on:
 //   an event      - 1 set, 0 not;
 //   a semaphore   - the count;
-//   a mutex       - 0 free, otherwise held (`owner` says by whom).
+//   a mutex       - the thread that has it in the upper half, and in the
+//                   lower how often; or `LEFT_BEHIND`.
 
 const SYNC_MARK: usize = 0x5900_0000;
-const SYNC_SLOTS: usize = 1024;
+/// The kernel's own, which this library knows only by the number.
+const SHARED_MARK: usize = 0x5A00_0000;
 
 const KIND_FREE: u32 = 0;
 const KIND_EVENT_MANUAL: u32 = 1;
@@ -637,247 +643,416 @@ const KIND_MUTEX: u32 = 4;
 const KIND_CLAIMED: u32 = 5;
 /// Waitable timers: signalled when their due time passes, which is
 /// noticed by whoever looks - a wait, or the next look after a nap -
-/// rather than by a clock interrupt of their own.
+/// rather than by a clock interrupt of their own. They do not move.
 const KIND_TIMER_MANUAL: u32 = 6;
 const KIND_TIMER_AUTO: u32 = 7;
 
+/// In the kernel's hands.
+const MOVED: u64 = u64::MAX;
+/// A mutex nobody has, and whose last owner ended with it. The kernel says
+/// so when a thread is over.
+const LEFT_BEHIND: u64 = 1 << 31;
+
+#[repr(C, align(64))]
 struct Object {
     kind: AtomicU32,
-    state: AtomicU32,
-    /// A semaphore's ceiling, or a mutex's recursion depth.
-    extra: AtomicU32,
-    /// The thread holding a mutex.
-    owner: AtomicU32,
     /// Handles open on it: a name opened twice is one object with two
     /// handles, and it ends when the last is closed.
     refs: AtomicU32,
+    state: AtomicU64,
+    /// The most a semaphore may have.
+    most: AtomicU32,
+    /// The thread that set a timer with a completion routine - the one the
+    /// routine is queued to as an APC - and the routine and its argument.
+    apc_thread: AtomicU32,
+    apc_routine: AtomicU64,
+    apc_argument: AtomicU64,
     /// A timer's due time in the processor's clock, 0 when it is not
     /// set, and the period that moves it on each time it fires.
     due: AtomicU64,
     period: AtomicU64,
-    /// A timer's completion routine and its argument, and the thread
-    /// that set it - the one the routine is queued to as an APC.
-    apc_routine: AtomicU64,
-    apc_argument: AtomicU64,
-    apc_thread: AtomicU32,
 }
 
-static OBJECTS: [Object; SYNC_SLOTS] = [const {
-    Object {
-        kind: AtomicU32::new(KIND_FREE),
-        state: AtomicU32::new(0),
-        extra: AtomicU32::new(0),
-        owner: AtomicU32::new(0),
-        refs: AtomicU32::new(0),
-        due: AtomicU64::new(0),
-        period: AtomicU64::new(0),
-        apc_routine: AtomicU64::new(0),
-        apc_argument: AtomicU64::new(0),
-        apc_thread: AtomicU32::new(0),
-    }
-}; SYNC_SLOTS];
-
+const SLOTS: usize = 2048;
 /// Handles open at once, on any of the objects.
-const SYNC_HANDLES: usize = 4096;
+const PLACES: usize = 4096;
 
-/// By handle: the object's slot plus one, 0 for a free place.
-static HANDLES: [AtomicU32; SYNC_HANDLES] = [const { AtomicU32::new(0) }; SYNC_HANDLES];
-
-/// Whether a handle has this mark, for `CloseHandle` and the waits.
-pub fn is_sync_handle(handle: Handle) -> bool {
-    (handle as usize) & 0xFF00_0000 == SYNC_MARK
+/// The kernel's `user::PE_SIGNALS` and `signals::Tables`.
+struct Tables {
+    /// The first is no object: its `refs` is how many slots have ever been
+    /// used.
+    objects: [Object; SLOTS],
+    /// By handle: the object's slot, 0 for a free place, and the flags
+    /// below. In the upper half, what it allows.
+    handles: [AtomicU64; PLACES],
 }
 
-/// The slot an open handle names.
-fn slot_of(handle: Handle) -> Option<usize> {
-    if !is_sync_handle(handle) {
+fn tables() -> &'static Tables {
+    unsafe { &*(0x0000_0800_0580_0000 as *const Tables) }
+}
+
+const SLOT: u64 = 0xFFFF;
+/// HANDLE_FLAG_INHERIT and _PROTECT_FROM_CLOSE are at bit 16.
+const FLAGS_AT: u32 = 16;
+/// The kernel has this handle, given to this program by its parent, and
+/// the place is only kept for it.
+const KERNELS: u64 = 1 << 18;
+
+/// To wait for it; and to set an event or add to a semaphore.
+const MAY_WAIT: u32 = 0x0010_0000;
+const MAY_CHANGE: u32 = 2;
+
+fn all_access(kind: u32) -> u32 {
+    if kind == KIND_MUTEX { 0x001F_0001 } else { 0x001F_0003 }
+}
+
+/// What asking for `access` comes to: general rights in the object's own.
+fn rights(kind: u32, access: u32) -> u32 {
+    const ALL: u32 = 0x1000_0000;
+    const MAXIMUM: u32 = 0x0200_0000;
+    if access & (ALL | MAXIMUM) != 0 {
+        return all_access(kind);
+    }
+    let write = if kind == KIND_MUTEX { 0x0002_0000 } else { 0x0002_0002 };
+    [(31, 0x0002_0001), (30, write), (29, 0x0012_0000)].iter()
+        .fold(access & all_access(kind), |own, &(bit, means)| if access >> bit & 1 != 0 { own | means } else { own })
+}
+
+fn place_of(handle: Handle) -> Option<&'static AtomicU64> {
+    let h = handle as usize;
+    if h & !0x00FF_FFFF != SYNC_MARK {
         return None;
     }
-    let slot = HANDLES.get(((handle as usize) & 0x00FF_FFFF) >> 2)?.load(Ordering::Acquire);
-    (slot != 0).then(|| slot as usize - 1)
+    tables().handles.get((h & 0x00FF_FFFF) >> 2)
+}
+
+/// Whether a handle is one of the program's own of these, open or not: one
+/// that is closed here.
+pub fn is_sync_handle(handle: Handle) -> bool {
+    place_of(handle).is_some_and(|p| p.load(Ordering::Acquire) & KERNELS == 0)
+}
+
+/// Whether it is one that the kernel keeps, open or not.
+pub fn is_kernels(handle: Handle) -> bool {
+    handle as usize & !0x00FF_FFFF == SHARED_MARK
+        || place_of(handle).is_some_and(|p| p.load(Ordering::Acquire) & KERNELS != 0)
+}
+
+/// In a handle's number: it names a slot and not a place in the table of
+/// handles. `wait_on` has these, for what it is going to sleep on.
+const BY_SLOT: usize = 0x0080_0000;
+
+/// An open handle of the program's own: its word, and the object.
+fn own(handle: Handle) -> Option<(u64, &'static Object)> {
+    let word = if handle as usize & !0x007F_FFFF == SYNC_MARK | BY_SLOT {
+        (handle as u64 & 0x007F_FFFF) >> 2 | (u32::MAX as u64) << 32
+    } else {
+        place_of(handle)?.load(Ordering::Acquire)
+    };
+    let slot = (word & SLOT) as usize;
+    if slot == 0 || slot >= SLOTS {
+        return None;
+    }
+    let o = &tables().objects[slot];
+    match o.kind.load(Ordering::Acquire) {
+        KIND_FREE | KIND_CLAIMED => None,
+        _ => Some((word, o)),
+    }
 }
 
 fn object(handle: Handle) -> Option<&'static Object> {
-    let o = OBJECTS.get(slot_of(handle)?)?;
-    match o.kind.load(Ordering::Acquire) {
-        KIND_FREE | KIND_CLAIMED => None,
-        _ => Some(o),
-    }
+    own(handle).map(|(_, o)| o)
 }
 
-/// Whether a handle is an open one on one of these.
+/// Whether a handle is an open one of the program's own of these.
 pub fn is_open(handle: Handle) -> bool {
     object(handle).is_some()
 }
 
+/// Whether it is a timer's, which stays with this program.
+pub fn is_timers(handle: Handle) -> bool {
+    object(handle).is_some_and(|o| is_timer(o.kind.load(Ordering::Relaxed)))
+}
+
+/// Whether two of the program's own are on one thing; None if either is not
+/// one of them.
+pub fn same(a: Handle, b: Handle) -> Option<bool> {
+    Some(own(a)?.0 & SLOT == own(b)?.0 & SLOT)
+}
+
+/// The object by a handle that allows `need`.
+fn allowed(handle: Handle, need: u32) -> Result<&'static Object, u32> {
+    let (word, o) = own(handle).ok_or(ERROR_INVALID_HANDLE)?;
+    if (word >> 32) as u32 & need == need { Ok(o) } else { Err(ERROR_ACCESS_DENIED) }
+}
+
+/// The handle's two flags.
+pub fn flags(handle: Handle) -> u32 {
+    own(handle).map_or(0, |(word, _)| (word >> FLAGS_AT) as u32 & 3)
+}
+
+pub fn set_flags(handle: Handle, flags: u32) -> bool {
+    let Some(place) = place_of(handle) else { return false };
+    place.fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        (word & SLOT != 0).then_some(word & !(3 << FLAGS_AT) | (flags as u64 & 3) << FLAGS_AT)
+    }).is_ok()
+}
+
+/// Every handle on a timer that is marked for a child.
+pub fn marked_timers() -> impl Iterator<Item = Handle> {
+    (0..PLACES).map(|i| (SYNC_MARK | i << 2) as Handle).filter(|&h| flags(h) & 1 != 0 && is_timers(h))
+}
+
 /// A new handle on a slot whose count already includes it. Null when
 /// every place is taken.
-fn new_handle(slot: usize) -> Handle {
-    for (i, h) in HANDLES.iter().enumerate() {
-        if h.compare_exchange(0, slot as u32 + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+fn new_handle(slot: usize, access: u32, inherit: bool) -> Handle {
+    let word = slot as u64 | (inherit as u64) << FLAGS_AT | (access as u64) << 32;
+    for (i, h) in tables().handles.iter().enumerate() {
+        if h.load(Ordering::Relaxed) == 0 && h.compare_exchange(0, word, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
             return (SYNC_MARK | i << 2) as Handle;
         }
     }
     core::ptr::null_mut()
 }
 
-/// `DuplicateHandle` for one of these: one more handle on the object.
-pub fn duplicate(handle: Handle) -> Result<Handle, u32> {
-    let slot = slot_of(handle).filter(|_| object(handle).is_some()).ok_or(ERROR_INVALID_HANDLE)?;
-    let h = reopen(slot);
-    if h.is_null() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(h) }
-}
-
-fn make(kind: u32, state: u32, extra: u32, owner: u32) -> Handle {
-    for (i, o) in OBJECTS.iter().enumerate() {
-        if o.kind
-            .compare_exchange(KIND_FREE, KIND_CLAIMED, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            o.state.store(state, Ordering::Relaxed);
-            o.extra.store(extra, Ordering::Relaxed);
-            o.owner.store(owner, Ordering::Relaxed);
-            o.refs.store(1, Ordering::Relaxed);
-            o.due.store(0, Ordering::Relaxed);
-            o.period.store(0, Ordering::Relaxed);
-            o.apc_routine.store(0, Ordering::Relaxed);
-            o.apc_thread.store(0, Ordering::Relaxed);
-            o.kind.store(kind, Ordering::Release);
-            let h = new_handle(i);
-            if h.is_null() {
-                o.kind.store(KIND_FREE, Ordering::Release);
-                break;
-            }
-            return h;
-        }
+/// `DuplicateHandle` for one of the program's own, within it: one more
+/// handle on the object, that allows `access` or what the first does.
+pub fn duplicate(handle: Handle, access: Option<u32>, inherit: bool) -> Result<Handle, u32> {
+    let (word, o) = own(handle).ok_or(ERROR_INVALID_HANDLE)?;
+    // More than the first allows is had for the asking: it is this
+    // program's own.
+    let access = access.map_or((word >> 32) as u32, |a| rights(o.kind.load(Ordering::Relaxed), a));
+    o.refs.fetch_add(1, Ordering::AcqRel);
+    let h = new_handle((word & SLOT) as usize, access, inherit);
+    if h.is_null() {
+        o.refs.fetch_sub(1, Ordering::AcqRel);
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
-    set_error(ERROR_NOT_ENOUGH_MEMORY);
-    core::ptr::null_mut()
+    Ok(h)
 }
 
-/// `CloseHandle` for one of these: the handle goes, and the object with
-/// its last handle. A thread still waiting on an object whose last handle
-/// is closed keeps waiting on a slot that may be reused - which on
-/// Windows is equally the program's bug, since closing a handle another
-/// thread is waiting on is undefined there too.
+/// A new object of the program's own. None where there is no room.
+fn make(kind: u32, state: u64, most: u32, access: u32, inherit: bool) -> Option<Handle> {
+    let (used, objects) = (&tables().objects[0].refs, &tables().objects[1..]);
+    for (i, o) in objects.iter().enumerate() {
+        if o.kind.load(Ordering::Relaxed) != KIND_FREE
+            || o.kind.compare_exchange(KIND_FREE, KIND_CLAIMED, Ordering::Acquire, Ordering::Relaxed).is_err()
+        {
+            continue;
+        }
+        used.fetch_max(i as u32 + 1, Ordering::AcqRel);
+        o.state.store(state, Ordering::Relaxed);
+        o.most.store(most, Ordering::Relaxed);
+        o.refs.store(1, Ordering::Relaxed);
+        o.due.store(0, Ordering::Relaxed);
+        o.period.store(0, Ordering::Relaxed);
+        o.apc_routine.store(0, Ordering::Relaxed);
+        o.apc_thread.store(0, Ordering::Relaxed);
+        o.kind.store(kind, Ordering::Release);
+        let h = new_handle(i + 1, access, inherit);
+        if h.is_null() {
+            o.kind.store(KIND_FREE, Ordering::Release);
+            break;
+        }
+        return Some(h);
+    }
+    None
+}
+
+/// `CloseHandle` for one of the program's own: the handle goes, and the
+/// object with its last handle. A thread that sleeps on it has a count of
+/// its own (`Holds`).
 pub fn close(handle: Handle) -> i32 {
-    let place = HANDLES.get(((handle as usize) & 0x00FF_FFFF) >> 2).filter(|_| is_sync_handle(handle));
-    let slot = match place.map(|p| p.swap(0, Ordering::AcqRel)) {
-        Some(s) if s != 0 => s as usize - 1,
+    let slot = match place_of(handle).map(|p| p.swap(0, Ordering::AcqRel) & SLOT) {
+        Some(s) if s != 0 && (s as usize) < SLOTS => s as usize,
         _ => {
             set_error(ERROR_INVALID_HANDLE);
             return 0;
         }
     };
-    let o = &OBJECTS[slot];
-    if o.refs.fetch_sub(1, Ordering::AcqRel) <= 1 {
-        // A closed timer fires no more routines.
-        set_timer_routine(o, 0, 0);
-        forget_name(slot);
-        o.kind.store(KIND_FREE, Ordering::Release);
-    }
+    one_less(slot);
     1
 }
 
-/// Tries to take one object without waiting: consumes an auto-reset
-/// event's signal or one unit of a semaphore, or takes a mutex. True if
-/// a wait on it would be satisfied now.
-fn try_take(o: &Object, me: u32) -> bool {
-    match o.kind.load(Ordering::Acquire) {
+/// A handle on a slot is gone, or whatever else was counted on it.
+fn one_less(slot: usize) {
+    let o = &tables().objects[slot];
+    if o.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if is_timer(o.kind.load(Ordering::Relaxed)) {
+            // A closed timer fires no more routines.
+            set_timer_routine(o, 0, 0);
+            forget_name(slot);
+        } else if o.state.load(Ordering::Acquire) == MOVED {
+            let _ = kernel(OVER, slot as u64, 0);
+        }
+        o.kind.store(KIND_FREE, Ordering::Release);
+    }
+}
+
+/// What a wait sleeps on, by names of its own: one of the program's own is
+/// counted and named by its slot, so that closing the handle meanwhile, as
+/// another program may, does not take it away.
+struct Holds {
+    list: [Handle; 64],
+    n: usize,
+}
+
+impl Holds {
+    fn new(list: &[Handle]) -> Holds {
+        let mut held = Holds { list: [core::ptr::null_mut(); 64], n: list.len() };
+        for (h, &given) in held.list.iter_mut().zip(list) {
+            *h = given;
+            if let Some((word, o)) = own(given) {
+                // None left is closed since it was looked at.
+                let counted = o.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n != 0).then(|| n + 1));
+                if counted.is_ok() {
+                    *h = (SYNC_MARK | BY_SLOT | ((word & SLOT) as usize) << 2) as Handle;
+                }
+            }
+        }
+        held
+    }
+
+    fn list(&self) -> &[Handle] {
+        &self.list[..self.n]
+    }
+}
+
+impl Drop for Holds {
+    fn drop(&mut self) {
+        for &h in self.list() {
+            if h as usize & !0x007F_FFFF == SYNC_MARK | BY_SLOT {
+                one_less((h as usize & 0x007F_FFFF) >> 2);
+            }
+        }
+    }
+}
+
+// ---- those in the kernel's hands -------------------------------------------
+
+/// Its part of these (kernel/src/signals.rs), and of a wait on anything of
+/// its own.
+const SYS_SYNC: u64 = 114;
+const TAKE: u64 = 0;
+const WAITABLE: u64 = 1;
+const SET: u64 = 2;
+const RESET: u64 = 3;
+const RELEASE: u64 = 4;
+const LET_GO: u64 = 5;
+const MAKE: u64 = 6;
+const OPEN: u64 = 7;
+const TAKE_ALL: u64 = 8;
+const PUT_BACK: u64 = 9;
+const OVER: u64 = 10;
+const FAILED: u64 = 0xFFFF_FFFF_0000_0000;
+
+fn kernel(op: u64, a: u64, b: u64) -> Result<u64, u32> {
+    let answer = unsafe { call(SYS_SYNC, op, a, b) };
+    if answer & FAILED == FAILED { Err(answer as u32) } else { Ok(answer) }
+}
+
+/// What came of trying to take something.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Took {
+    Yes,
+    No,
+    /// A mutex whose last owner ended with it.
+    LeftBehind,
+}
+
+impl Took {
+    fn from(answer: u64) -> Took {
+        match answer {
+            0 => Took::Yes,
+            2 => Took::LeftBehind,
+            _ => Took::No,
+        }
+    }
+}
+
+/// Tries to take one of the program's own without waiting: consumes an
+/// auto-reset event's signal or one unit of a semaphore, or takes a mutex.
+/// None where it is the kernel's.
+fn try_take(o: &Object, me: u32) -> Option<Took> {
+    let kind = o.kind.load(Ordering::Acquire);
+    let had = |had: bool| Some(if had { Took::Yes } else { Took::No });
+    match kind {
         KIND_TIMER_MANUAL => {
             fire_if_due(o);
-            o.state.load(Ordering::Acquire) != 0
+            return had(o.state.load(Ordering::Acquire) != 0);
         }
         KIND_TIMER_AUTO => {
             fire_if_due(o);
-            o.state.compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            return had(o.state.compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).is_ok());
         }
-        KIND_EVENT_MANUAL => o.state.load(Ordering::Acquire) != 0,
-        KIND_EVENT_AUTO => o
-            .state
-            .compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok(),
-        KIND_SEMAPHORE => {
-            let mut n = o.state.load(Ordering::Relaxed);
-            while n > 0 {
-                match o.state.compare_exchange_weak(n, n - 1, Ordering::Acquire, Ordering::Relaxed) {
-                    Ok(_) => return true,
-                    Err(now) => n = now,
-                }
-            }
-            false
-        }
-        KIND_MUTEX => {
-            if o.owner.load(Ordering::Relaxed) == me {
-                o.extra.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            if o.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                o.owner.store(me, Ordering::Relaxed);
-                o.extra.store(1, Ordering::Relaxed);
-                return true;
-            }
-            false
-        }
-        _ => false,
+        _ => {}
     }
+    let mut state = o.state.load(Ordering::Acquire);
+    loop {
+        if state == MOVED {
+            return None;
+        }
+        let next = match kind {
+            KIND_EVENT_MANUAL => return had(state != 0),
+            KIND_EVENT_AUTO if state != 0 => 0,
+            KIND_SEMAPHORE if state != 0 => state - 1,
+            KIND_MUTEX if (state >> 32) as u32 == me => state + 1,
+            KIND_MUTEX if state >> 32 == 0 => (me as u64) << 32 | 1,
+            _ => return Some(Took::No),
+        };
+        match o.state.compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(LEFT_BEHIND) if kind == KIND_MUTEX => return Some(Took::LeftBehind),
+            Ok(_) => return Some(Took::Yes),
+            Err(now) => state = now,
+        }
+    }
+}
+
+fn wake_waiters(o: &Object) {
+    wake(o.state.as_ptr() as *const c_void);
 }
 
 /// Gives back what `try_take` took, for a wait-for-all that got some of
 /// its objects and not the rest.
-fn give_back(o: &Object) {
-    match o.kind.load(Ordering::Acquire) {
-        KIND_EVENT_AUTO => {
-            o.state.store(1, Ordering::Release);
-            wake(o.state.as_ptr() as *const c_void);
-        }
-        KIND_TIMER_AUTO => {
-            o.state.store(1, Ordering::Release);
-            wake(o.due.as_ptr() as *const c_void);
-        }
-        KIND_SEMAPHORE => {
-            o.state.fetch_add(1, Ordering::Release);
-            wake(o.state.as_ptr() as *const c_void);
-        }
-        KIND_MUTEX => release_mutex(o),
-        _ => {}
+fn give_back(handle: Handle, o: &Object, took: Took) {
+    let left = took == Took::LeftBehind;
+    let kind = o.kind.load(Ordering::Acquire);
+    let back = |state: u64| match kind {
+        _ if state == MOVED => None,
+        KIND_EVENT_AUTO | KIND_TIMER_AUTO => Some(1),
+        KIND_SEMAPHORE => Some(state + 1),
+        KIND_MUTEX if state as u32 > 1 => Some(state - 1),
+        KIND_MUTEX => Some(if left { LEFT_BEHIND } else { 0 }),
+        _ => Some(state),
+    };
+    if o.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, back).is_err() {
+        // It moved since.
+        let _ = kernel(PUT_BACK, handle as u64, left as u64);
+    } else if kind == KIND_TIMER_AUTO {
+        wake(o.due.as_ptr() as *const c_void);
+    } else {
+        wake_waiters(o);
     }
-}
-
-fn release_mutex(o: &Object) {
-    if o.extra.fetch_sub(1, Ordering::Relaxed) > 1 {
-        return;
-    }
-    o.owner.store(0, Ordering::Relaxed);
-    o.state.store(0, Ordering::Release);
-    wake(o.state.as_ptr() as *const c_void);
 }
 
 // ---- waiting ---------------------------------------------------------------
 
-/// The kernel's part of a wait on something of its own (kernel/src/wait.rs):
-/// takes it if it can be had, or says whether it may be waited on.
-const SYS_SYNC: u64 = 114;
-const TAKE: u64 = 0;
-const MAY_WAIT: u64 = 1;
 const SYS_WAIT: u64 = 115;
-const FAILED: u64 = 0xFFFF_FFFF_0000_0000;
-
-fn kernels(op: u64, handle: Handle) -> Result<bool, u32> {
-    let answer = unsafe { call(SYS_SYNC, op, handle as u64, 0) };
-    if answer & FAILED == FAILED { Err(answer as u32) } else { Ok(answer == 0) }
-}
 
 /// One thing a sleep ends by, as the kernel has it: a handle of its own, or
 /// a word that no longer holds what it did.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Item {
-    /// 0 for a handle, or how many bytes the word has.
+    /// `LOOK` or `TAKE_IT` for a handle, or how many bytes the word has.
     what: u64,
     at: u64,
     seen: u64,
 }
+
+/// A handle of the kernel's to end the sleep by, and one to take as well.
+const LOOK: u64 = 0;
+const TAKE_IT: u64 = 16;
 
 /// Every handle there can be in one wait, and this thread's APCs.
 const MOST: usize = 65;
@@ -918,10 +1093,10 @@ impl Sleep {
     }
 
     /// One handle of a wait that was not satisfied. False where it is by
-    /// now.
-    fn handle(&mut self, handle: Handle) -> bool {
+    /// now. The kernel does with one of its own what is said.
+    fn handle(&mut self, handle: Handle, kernels: u64) -> bool {
         let Some(o) = object(handle) else {
-            self.on(0, handle as u64, 0);
+            self.on(kernels, handle as u64, 0);
             return true;
         };
         let kind = o.kind.load(Ordering::Relaxed);
@@ -935,18 +1110,37 @@ impl Sleep {
             return o.state.load(Ordering::Acquire) == 0;
         }
         let seen = o.state.load(Ordering::Acquire);
-        self.word(&o.state, seen);
-        // Held is what a mutex is waited for in; the others are at zero.
-        if kind == KIND_MUTEX { seen != 0 } else { seen == 0 }
+        if seen == MOVED {
+            self.on(kernels, handle as u64, 0);
+            return true;
+        }
+        self.on(8, o.state.as_ptr() as u64, seen);
+        // Owned is what a mutex is waited for in; the others are at zero.
+        if kind == KIND_MUTEX { seen >> 32 != 0 } else { seen == 0 }
     }
 
     /// Sleeps. Afterwards it is worth looking again, whatever ended it.
     pub fn now(self) {
+        self.sleep();
+    }
+
+    /// The same. What the kernel took, if it was told to take: its place
+    /// among the handles.
+    fn sleep(self) -> Option<(usize, Took)> {
+        const TOOK: u64 = 0x100;
+        const TOOK_LEFT_BEHIND: u64 = 0x200;
         let answer = unsafe { call(SYS_WAIT, self.items.as_ptr() as u64, self.n as u64, self.until) };
         if self.n == 0 || answer & FAILED == FAILED {
             // A handle closed meanwhile, which whoever looks again finds
             // out. Not a spin until then.
             unsafe { call(SYS_REST, 1, 1, 0) };
+            return None;
+        }
+        let i = (answer & 0xFF) as usize;
+        match answer & !0xFF {
+            TOOK => Some((i, Took::Yes)),
+            TOOK_LEFT_BEHIND => Some((i, Took::LeftBehind)),
+            _ => None,
         }
     }
 }
@@ -973,35 +1167,115 @@ pub fn is_past(until: u64) -> bool {
 /// was never one, is WAIT_FAILED with ERROR_INVALID_HANDLE.
 fn waitable(handle: Handle) -> Result<(), u32> {
     if is_sync_handle(handle) {
-        object(handle).map(|_| ()).ok_or(ERROR_INVALID_HANDLE)
-    } else if crate::handles::is_task(handle) {
-        kernels(MAY_WAIT, handle).map(|_| ())
+        allowed(handle, MAY_WAIT).map(|_| ())
+    } else if is_the_kernels(handle) {
+        kernel(WAITABLE, handle as u64, 0).map(|_| ())
     } else {
         crate::handles::kind_of(handle).map(|_| ()).ok_or(ERROR_INVALID_HANDLE)
     }
 }
 
+/// Whether the kernel is to be asked about a handle that is not one of the
+/// program's own.
+fn is_the_kernels(handle: Handle) -> bool {
+    crate::handles::is_waited_there(handle) || is_kernels(handle)
+}
+
 /// Takes what a wait on a handle takes, if it can be had now.
-fn take(handle: Handle, me: u32) -> Result<bool, u32> {
+fn take(handle: Handle, me: u32) -> Result<Took, u32> {
     if let Some(o) = object(handle) {
-        return Ok(try_take(o, me));
+        if let Some(took) = try_take(o, me) {
+            return Ok(took);
+        }
+    } else if is_sync_handle(handle) {
+        return Err(ERROR_INVALID_HANDLE);
+    } else if !is_the_kernels(handle) {
+        // A file, a pipe or the console is always signalled here.
+        return Ok(Took::Yes);
     }
-    if crate::handles::is_task(handle) {
-        return kernels(TAKE, handle);
+    kernel(TAKE, handle as u64, 0).map(Took::from)
+}
+
+/// Takes all of them or none. Where it is none, the place of one that could
+/// not be had.
+///
+/// The program's own are taken one by one and given back if a later one
+/// cannot be had - so no thread ever holds part of a set while sleeping for
+/// the rest, which is the deadlock taking them in turn would otherwise
+/// build. Then the kernel takes its own at one stroke, or none of them.
+fn take_all(list: &[Handle], me: u32) -> Result<Result<Took, usize>, u32> {
+    let mut mine = [(0u8, Took::No); 64];
+    let mut theirs = [core::ptr::null_mut::<c_void>(); 64];
+    let mut whose = [0u8; 64];
+    let (mut n, mut k) = (0, 0);
+    let mut missing = None;
+    let mut error = None;
+    let mut all = Took::Yes;
+    for (i, &h) in list.iter().enumerate() {
+        match object(h).map(|o| try_take(o, me)) {
+            Some(Some(Took::No)) => {
+                missing = Some(i);
+                break;
+            }
+            Some(Some(took)) => {
+                if took == Took::LeftBehind {
+                    all = took;
+                }
+                mine[n] = (i as u8, took);
+                n += 1;
+            }
+            None if is_sync_handle(h) => {
+                error = Some(ERROR_INVALID_HANDLE);
+                break;
+            }
+            // Always there, as in `take`.
+            None if !is_the_kernels(h) => {}
+            _ => {
+                theirs[k] = h;
+                whose[k] = i as u8;
+                k += 1;
+            }
+        }
     }
-    // A file, a pipe or the console is always signalled here; an object
-    // that is gone never.
-    if is_sync_handle(handle) { Err(ERROR_INVALID_HANDLE) } else { Ok(true) }
+    if missing.is_none() && error.is_none() && k != 0 {
+        const MISSING: u64 = 0x100;
+        match kernel(TAKE_ALL, theirs.as_ptr() as u64, k as u64) {
+            Err(code) => error = Some(code),
+            Ok(answer) if answer & MISSING != 0 => missing = Some(whose[(answer & 0x3F) as usize] as usize),
+            Ok(answer) => {
+                if Took::from(answer) == Took::LeftBehind {
+                    all = Took::LeftBehind;
+                }
+            }
+        }
+    }
+    if missing.is_none() && error.is_none() {
+        return Ok(Ok(all));
+    }
+    for &(i, took) in &mine[..n] {
+        let h = list[i as usize];
+        if let Some(o) = object(h) {
+            give_back(h, o, took);
+        }
+    }
+    match error {
+        Some(code) => Err(code),
+        None => Ok(Err(missing.unwrap_or(0))),
+    }
+}
+
+/// Whether two of them are one thing, which "all" does not allow. The
+/// kernel looks among its own.
+fn has_one_twice(list: &[Handle]) -> bool {
+    let slot = |h: Handle| own(h).map(|(word, _)| word & SLOT);
+    list.iter().enumerate().any(|(i, &a)| {
+        list[..i].iter().any(|&b| a == b || slot(a).is_some_and(|s| slot(b) == Some(s)))
+    })
 }
 
 /// Waiting for any returns the index of the first that is satisfied;
 /// waiting for all returns once every one is, having taken all of them
 /// together; a timeout returns WAIT_TIMEOUT.
-///
-/// For "all", the objects are taken one by one and given back if a later
-/// one cannot be had, then tried again - so no thread ever holds part of
-/// a set while sleeping for the rest, which is the deadlock taking them
-/// in turn would otherwise build.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn WaitForMultipleObjects(
     count: u32,
@@ -1038,30 +1312,32 @@ pub unsafe fn wait_for(
 }
 
 fn wait_on(list: &[Handle], all: bool, ms: u32, alertable: bool) -> Result<u32, u32> {
+    /// A mutex was had, and its last owner ended with it.
+    const WAIT_ABANDONED: u32 = 0x80;
+    let answer = |i: usize, took: Took| Ok(i as u32 + if took == Took::LeftBehind { WAIT_ABANDONED } else { 0 });
     for &h in list {
         waitable(h)?;
     }
+    if all && list.len() > 1 && has_one_twice(list) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
     let me = GetCurrentThreadId();
     let mut until = None;
+    let mut held: Option<Holds> = None;
     loop {
-        // How many could be had, where it takes all of them.
-        let mut got = 0;
+        let list = held.as_ref().map_or(list, Holds::list);
+        // The one that could not be had, where it takes all of them.
+        let mut missing = 0;
         if all {
-            while got < list.len() && take(list[got], me)? {
-                got += 1;
-            }
-            if got == list.len() {
-                return Ok(0);
-            }
-            for &h in &list[..got] {
-                if let Some(o) = object(h) {
-                    give_back(o);
-                }
+            match take_all(list, me)? {
+                Ok(took) => return answer(0, took),
+                Err(i) => missing = i,
             }
         } else {
             for (i, &h) in list.iter().enumerate() {
-                if take(h, me)? {
-                    return Ok(i as u32);
+                let took = take(h, me)?;
+                if took != Took::No {
+                    return answer(i, took);
                 }
             }
         }
@@ -1076,12 +1352,19 @@ fn wait_on(list: &[Handle], all: bool, ms: u32, alertable: bool) -> Result<u32, 
         if is_past(until) {
             return Ok(WAIT_TIMEOUT);
         }
+        // From here on what is waited for is had by names of this wait's.
+        let Some(held) = &held else {
+            held = Some(Holds::new(list));
+            continue;
+        };
+        let list = held.list();
         let mut sleep = Sleep::until(until);
         // All of them cannot be had before the one that could not.
-        let missing = if all { &list[got..=got] } else { list };
-        let wait = missing.iter().all(|&h| sleep.handle(h)) && (!alertable || sleep.apcs());
-        if wait {
-            sleep.now();
+        let (missing, kernels) = if all { (&list[missing..=missing], LOOK) } else { (list, TAKE_IT) };
+        if missing.iter().all(|&h| sleep.handle(h, kernels)) && (!alertable || sleep.apcs()) {
+            if let Some((i, took)) = sleep.sleep() {
+                return answer(i, took);
+            }
         }
     }
 }
@@ -1120,208 +1403,357 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
 /// waiter cannot tell apart from being slow to look.
 #[unsafe(no_mangle)]
 pub extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, alertable: i32) -> u32 {
-    let Some(o) = object(signal) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return WAIT_FAILED;
-    };
-    let kind = o.kind.load(Ordering::Acquire);
-    let ok = if is_event(kind) {
-        SetEvent(signal)
-    } else if is_semaphore(kind) {
-        unsafe { ReleaseSemaphore(signal, 1, core::ptr::null_mut()) }
-    } else if is_mutex(kind) {
-        ReleaseMutex(signal)
-    } else {
-        set_error(ERROR_INVALID_HANDLE);
-        0
-    };
-    if ok == 0 {
+    // Of whichever kind it is, only one of these does anything.
+    let done = change(signal, SET)
+        .or_else(|code| if code == ERROR_INVALID_HANDLE { add(signal, 1).map(|_| ()) } else { Err(code) })
+        .or_else(|code| if code == ERROR_INVALID_HANDLE { let_go(signal) } else { Err(code) });
+    if let Err(code) = done {
+        set_error(code);
         return WAIT_FAILED;
     }
     unsafe { wait_for(1, &wait, 0, ms, alertable != 0) }
 }
 
+/// A call's yes, or its no with the error.
+fn said(done: Result<(), u32>) -> i32 {
+    match done {
+        Ok(()) => 1,
+        Err(code) => {
+            set_error(code);
+            0
+        }
+    }
+}
+
+/// Makes one, or with a name in use hands back the one that has it, with
+/// ERROR_ALREADY_EXISTS. A new one leaves the last error 0, which is how a
+/// caller tells the two apart.
+///
+/// `first` is what it begins with: a semaphore's count, or 1 for an event
+/// that is set and a mutex its maker has. One that is there keeps what it
+/// has, and is not taken by asking for it owned.
+unsafe fn create(kind: u32, security: *const c_void, name: Option<&[u16]>, first: u32, most: u32, access: u32) -> Handle {
+    let inherit = unsafe { crate::handles::inherits(security) };
+    let name = match name.map(key) {
+        Some(Err(code)) => {
+            set_error(code);
+            return core::ptr::null_mut();
+        }
+        Some(Ok(key)) => key,
+        None => &[],
+    };
+    if name.is_empty() {
+        let access = rights(kind, access);
+        let state = if kind == KIND_MUTEX && first != 0 { (GetCurrentThreadId() as u64) << 32 | 1 } else { first as u64 };
+        if let Some(h) = make(kind, state, most, access, inherit) {
+            set_error(ERROR_SUCCESS);
+            return h;
+        }
+        // No more room here. The kernel has some.
+    }
+    from_kernel(MAKE, kind, first, most, access, inherit, name)
+}
+
+fn from_kernel(op: u64, kind: u32, first: u32, most: u32, access: u32, inherit: bool, name: &[u16]) -> Handle {
+    /// As signals.rs has it.
+    #[repr(C)]
+    struct Make {
+        what: u32,
+        most: u32,
+        first: u32,
+        access: u32,
+        inherit: u32,
+        name_length: u32,
+        name: u64,
+    }
+    const EXISTED: u64 = 1 << 32;
+    let ask = Make {
+        what: kind, most, first, access, inherit: inherit as u32,
+        name_length: name.len() as u32, name: name.as_ptr() as u64,
+    };
+    match kernel(op, &raw const ask as u64, 0) {
+        Ok(h) => {
+            if op == MAKE {
+                set_error(if h & EXISTED != 0 { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS });
+            }
+            h as u32 as usize as Handle
+        }
+        Err(code) => {
+            set_error(code);
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// An existing one by name: ERROR_FILE_NOT_FOUND when nothing has the
+/// name, ERROR_INVALID_HANDLE when something of another kind does.
+unsafe fn open(kind: u32, access: u32, inherit: i32, name: *const u16) -> Handle {
+    if name.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    match key(unsafe { crate::env::text(name) }) {
+        Ok(key) if !key.is_empty() => from_kernel(OPEN, kind, 0, 1, access, inherit != 0, key),
+        Ok(_) => {
+            set_error(ERROR_INVALID_PARAMETER);
+            core::ptr::null_mut()
+        }
+        Err(code) => {
+            set_error(code);
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// What a name is known by: `Local\` is where names go anyway, so it is
+/// taken off. `Global\` stays, and is somewhere else. An empty name is none.
+pub fn key(name: &[u16]) -> Result<&[u16], u32> {
+    const LONGEST: usize = 32_766;
+    let after = |prefix: &str| {
+        let n = prefix.len();
+        (name.len() >= n && name.iter().zip(prefix.bytes()).all(|(&a, b)| a == b as u16)).then(|| &name[n..])
+    };
+    let (local, global) = (after("Local\\"), after("Global\\"));
+    let rest = local.or(global).unwrap_or(name);
+    if rest.is_empty() && !name.is_empty() {
+        return Err(ERROR_INVALID_NAME);
+    }
+    match rest.iter().position(|&u| u == b'\\' as u16) {
+        Some(0) if rest.len() == name.len() => return Err(ERROR_BAD_PATHNAME),
+        Some(_) => return Err(ERROR_PATH_NOT_FOUND),
+        None => {}
+    }
+    let mut name = local.unwrap_or(name);
+    // As a UNICODE_STRING has it.
+    if name.len() > LONGEST {
+        name = &name[..LONGEST];
+    }
+    Ok(name)
+}
+
+/// `create` with a name as the calls are given it.
+unsafe fn create_w(kind: u32, security: *const c_void, name: *const u16, first: u32, most: u32, access: u32) -> Handle {
+    unsafe { create(kind, security, (!name.is_null()).then(|| crate::env::text(name)), first, most, access) }
+}
+
+unsafe fn create_a(kind: u32, security: *const c_void, name: *const u8, first: u32, most: u32, access: u32) -> Handle {
+    if name.is_null() {
+        return unsafe { create(kind, security, None, first, most, access) };
+    }
+    match unsafe { crate::env::widened(name) } {
+        Some(name) => unsafe { create(kind, security, Some(name.all()), first, most, access) },
+        None => {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            core::ptr::null_mut()
+        }
+    }
+}
+
 // Events.
+
+fn event_kind(manual: i32) -> u32 {
+    if manual != 0 { KIND_EVENT_MANUAL } else { KIND_EVENT_AUTO }
+}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateEventA(
-    _security: *mut c_void, manual: i32, initial: i32, _name: *const u8,
+    security: *mut c_void, manual: i32, initial: i32, name: *const u8,
 ) -> Handle {
-    let kind = if manual != 0 { KIND_EVENT_MANUAL } else { KIND_EVENT_AUTO };
-    make(kind, (initial != 0) as u32, 0, 0)
+    unsafe { create_a(event_kind(manual), security, name, (initial != 0) as u32, 1, all_access(KIND_EVENT_AUTO)) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateEventW(
     security: *mut c_void, manual: i32, initial: i32, name: *const u16,
 ) -> Handle {
-    named(name, is_event, || CreateEventA(security, manual, initial, core::ptr::null()))
+    unsafe { create_w(event_kind(manual), security, name, (initial != 0) as u32, 1, all_access(KIND_EVENT_AUTO)) }
 }
 
 /// CREATE_EVENT_MANUAL_RESET is 1 and CREATE_EVENT_INITIAL_SET is 2.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateEventExW(
-    security: *mut c_void, name: *const u16, flags: u32, _access: u32,
+    security: *mut c_void, name: *const u16, flags: u32, access: u32,
 ) -> Handle {
-    CreateEventW(security, (flags & 1) as i32, (flags & 2) as i32, name)
+    unsafe { create_w(event_kind((flags & 1) as i32), security, name, flags >> 1 & 1, 1, access) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn OpenEventW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
-    open_named(name, is_event)
+pub extern "win64" fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle {
+    unsafe { open(KIND_EVENT_AUTO, access, inherit, name) }
+}
+
+/// Sets an event, or with `RESET` unsets it.
+fn change(handle: Handle, op: u64) -> Result<(), u32> {
+    if !is_kernels(handle) {
+        let o = allowed(handle, MAY_CHANGE)?;
+        if !is_event(o.kind.load(Ordering::Relaxed)) {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        let to = (op == SET) as u64;
+        if o.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != MOVED).then_some(to)).is_ok() {
+            if op == SET {
+                wake_waiters(o);
+            }
+            return Ok(());
+        }
+    }
+    kernel(op, handle as u64, 0).map(|_| ())
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetEvent(handle: Handle) -> i32 {
-    match object(handle) {
-        Some(o) if matches!(o.kind.load(Ordering::Relaxed), KIND_EVENT_MANUAL | KIND_EVENT_AUTO) => {
-            o.state.store(1, Ordering::Release);
-            wake(o.state.as_ptr() as *const c_void);
-            1
-        }
-        _ => {
-            set_error(ERROR_INVALID_HANDLE);
-            0
-        }
-    }
+    said(change(handle, SET))
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn ResetEvent(handle: Handle) -> i32 {
-    match object(handle) {
-        Some(o) if matches!(o.kind.load(Ordering::Relaxed), KIND_EVENT_MANUAL | KIND_EVENT_AUTO) => {
-            o.state.store(0, Ordering::Release);
-            1
-        }
-        _ => {
-            set_error(ERROR_INVALID_HANDLE);
-            0
-        }
-    }
+    said(change(handle, RESET))
 }
 
 // Semaphores.
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateSemaphoreA(
-    _security: *mut c_void, initial: i32, maximum: i32, _name: *const u8,
+    security: *mut c_void, initial: i32, maximum: i32, name: *const u8,
 ) -> Handle {
     if maximum <= 0 || initial < 0 || initial > maximum {
         set_error(ERROR_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }
-    make(KIND_SEMAPHORE, initial as u32, maximum as u32, 0)
+    unsafe { create_a(KIND_SEMAPHORE, security, name, initial as u32, maximum as u32, all_access(KIND_SEMAPHORE)) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateSemaphoreW(
     security: *mut c_void, initial: i32, maximum: i32, name: *const u16,
 ) -> Handle {
-    named(name, is_semaphore, || CreateSemaphoreA(security, initial, maximum, core::ptr::null()))
+    CreateSemaphoreExW(security, initial, maximum, name, 0, all_access(KIND_SEMAPHORE))
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateSemaphoreExW(
     security: *mut c_void, initial: i32, maximum: i32, name: *const u16,
-    _flags: u32, _access: u32,
+    _flags: u32, access: u32,
 ) -> Handle {
-    CreateSemaphoreW(security, initial, maximum, name)
+    if maximum <= 0 || initial < 0 || initial > maximum {
+        set_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    unsafe { create_w(KIND_SEMAPHORE, security, name, initial as u32, maximum as u32, access) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn OpenSemaphoreW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
-    open_named(name, is_semaphore)
+pub extern "win64" fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> Handle {
+    unsafe { open(KIND_SEMAPHORE, access, inherit, name) }
 }
 
 /// Adds to the count, all or nothing: a release that would pass the
-/// maximum changes nothing and fails, as Windows' does.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn ReleaseSemaphore(handle: Handle, add: i32, previous: *mut i32) -> i32 {
-    let Some(o) = object(handle).filter(|o| o.kind.load(Ordering::Relaxed) == KIND_SEMAPHORE) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if add <= 0 {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let max = o.extra.load(Ordering::Relaxed);
-    let mut n = o.state.load(Ordering::Relaxed);
-    loop {
-        if n as u64 + add as u64 > max as u64 {
-            set_error(ERROR_TOO_MANY_POSTS);
-            return 0;
+/// maximum changes nothing and fails, as Windows' does. What there was.
+fn add(handle: Handle, n: i32) -> Result<i32, u32> {
+    if !is_kernels(handle) {
+        let o = allowed(handle, MAY_CHANGE)?;
+        if o.kind.load(Ordering::Relaxed) != KIND_SEMAPHORE {
+            return Err(ERROR_INVALID_HANDLE);
         }
-        match o.state.compare_exchange_weak(n, n + add as u32, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(now) => n = now,
+        if n <= 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let most = o.most.load(Ordering::Relaxed) as u64;
+        let had = o.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            (s != MOVED && s + n as u64 <= most).then(|| s + n as u64)
+        });
+        match had {
+            Ok(had) => {
+                wake_waiters(o);
+                return Ok(had as i32);
+            }
+            Err(MOVED) => {}
+            Err(_) => return Err(ERROR_TOO_MANY_POSTS),
         }
     }
-    if !previous.is_null() {
-        unsafe { *previous = n as i32 };
-    }
-    wake(o.state.as_ptr() as *const c_void);
-    1
+    kernel(RELEASE, handle as u64, n.max(0) as u64).map(|had| had as i32)
 }
 
-// Mutexes. They returned a constant handle and excluded nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ReleaseSemaphore(handle: Handle, n: i32, previous: *mut i32) -> i32 {
+    said(add(handle, n).map(|had| {
+        if !previous.is_null() {
+            unsafe { *previous = had };
+        }
+    }))
+}
+
+// Mutexes.
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn CreateMutexA(_security: *mut c_void, owned: i32, _name: *const u8) -> Handle {
-    if owned != 0 {
-        make(KIND_MUTEX, 1, 1, GetCurrentThreadId())
-    } else {
-        make(KIND_MUTEX, 0, 0, 0)
-    }
+pub extern "win64" fn CreateMutexA(security: *mut c_void, owned: i32, name: *const u8) -> Handle {
+    unsafe { create_a(KIND_MUTEX, security, name, (owned != 0) as u32, 1, all_access(KIND_MUTEX)) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateMutexW(security: *mut c_void, owned: i32, name: *const u16) -> Handle {
-    // An existing mutex opened by name is not taken by asking for it
-    // owned, as on Windows: the caller has to wait for it.
-    named(name, is_mutex, || CreateMutexA(security, owned, core::ptr::null()))
+    unsafe { create_w(KIND_MUTEX, security, name, (owned != 0) as u32, 1, all_access(KIND_MUTEX)) }
 }
 
 /// CREATE_MUTEX_INITIAL_OWNER is 1.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateMutexExW(
-    security: *mut c_void, name: *const u16, flags: u32, _access: u32,
+    security: *mut c_void, name: *const u16, flags: u32, access: u32,
 ) -> Handle {
-    CreateMutexW(security, (flags & 1) as i32, name)
+    unsafe { create_w(KIND_MUTEX, security, name, flags & 1, 1, access) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "win64" fn OpenMutexW(_access: u32, _inherit: i32, name: *const u16) -> Handle {
-    open_named(name, is_mutex)
+pub extern "win64" fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Handle {
+    unsafe { open(KIND_MUTEX, access, inherit, name) }
+}
+
+/// Lets a mutex go, once for each time it was taken. No right is asked for:
+/// whoever has it may.
+fn let_go(handle: Handle) -> Result<(), u32> {
+    if !is_kernels(handle) {
+        let o = allowed(handle, 0)?;
+        if o.kind.load(Ordering::Relaxed) != KIND_MUTEX {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        let me = GetCurrentThreadId();
+        let had = o.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            (s != MOVED && (s >> 32) as u32 == me).then(|| if s as u32 > 1 { s - 1 } else { 0 })
+        });
+        match had {
+            Ok(had) => {
+                if had as u32 == 1 {
+                    wake_waiters(o);
+                }
+                return Ok(());
+            }
+            Err(MOVED) => {}
+            Err(_) => return Err(ERROR_NOT_OWNER),
+        }
+    }
+    kernel(LET_GO, handle as u64, 0).map(|_| ())
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn ReleaseMutex(handle: Handle) -> i32 {
-    let Some(o) = object(handle).filter(|o| o.kind.load(Ordering::Relaxed) == KIND_MUTEX) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if o.owner.load(Ordering::Relaxed) != GetCurrentThreadId() {
-        set_error(ERROR_NOT_OWNER);
-        return 0;
-    }
-    release_mutex(o);
-    1
+    said(let_go(handle))
 }
 
-// ---- names --------------------------------------------------------------
+// ---- names of timers ----------------------------------------------------
 //
-// A short table of names and the slot each names, behind a spin lock -
-// creating a named object is rare and quick, and the lock is never held
-// across anything that waits. Names are compared exactly, as Windows
-// compares them, with the `Local\` prefix meaning the same as none: this
-// process's session is the only one.
+// Timers stay in the program, and their names with them: a second `Create`
+// of one hands back the first, and no other program finds it. Events,
+// semaphores and mutexes have theirs in the kernel, for everybody.
+//
+// A short table of names and the slot each names, behind a lock - creating
+// a named object is rare and quick, and the lock is never held across
+// anything that waits.
 
-const NAMES: usize = 64;
+const NAMES: usize = 32;
 const NAME_MAX: usize = 260;
 
 struct Name {
-    /// The slot it names, plus one; 0 for an unused entry.
+    /// The slot it names; 0 for an unused entry.
     slot: AtomicU32,
     text: core::cell::UnsafeCell<[u16; NAME_MAX]>,
     len: AtomicU32,
@@ -1377,7 +1809,7 @@ fn find_name(key: &[u16]) -> Option<usize> {
 fn forget_name(slot: usize) {
     lock_names();
     for e in &NAME_TABLE {
-        if e.slot.load(Ordering::Relaxed) == slot as u32 + 1 {
+        if e.slot.load(Ordering::Relaxed) == slot as u32 {
             e.slot.store(0, Ordering::Relaxed);
         }
     }
@@ -1385,31 +1817,18 @@ fn forget_name(slot: usize) {
 }
 
 fn is_event(kind: u32) -> bool { matches!(kind, KIND_EVENT_MANUAL | KIND_EVENT_AUTO) }
-fn is_semaphore(kind: u32) -> bool { kind == KIND_SEMAPHORE }
-fn is_mutex(kind: u32) -> bool { kind == KIND_MUTEX }
 fn is_timer(kind: u32) -> bool { matches!(kind, KIND_TIMER_MANUAL | KIND_TIMER_AUTO) }
 
-/// Another handle to an existing object, of its own: one more reference.
-/// Null, with ERROR_NOT_ENOUGH_MEMORY, when no place is free.
-fn reopen(slot: usize) -> Handle {
-    OBJECTS[slot].refs.fetch_add(1, Ordering::AcqRel);
-    let h = new_handle(slot);
-    if h.is_null() {
-        OBJECTS[slot].refs.fetch_sub(1, Ordering::AcqRel);
-        set_error(ERROR_NOT_ENOUGH_MEMORY);
-    }
-    h
-}
-
-/// Makes an object, or with a name already in use hands back the one
-/// that has it - ERROR_ALREADY_EXISTS for the same kind,
-/// ERROR_INVALID_HANDLE for a name taken by another kind, as Windows
-/// answers. A new object leaves the last error 0, which is how a caller
-/// tells the two apart.
-fn named(name: *const u16, kind_ok: fn(u32) -> bool, make_one: impl FnOnce() -> Handle) -> Handle {
+/// Makes a timer, or with a name already in use hands back the one that has
+/// it, with ERROR_ALREADY_EXISTS. A new one leaves the last error 0.
+fn named(name: *const u16, access: u32, make_one: impl FnOnce() -> Option<Handle>) -> Handle {
     let mut buf = [0u16; NAME_MAX];
+    let made = |h: Option<Handle>| {
+        set_error(if h.is_some() { ERROR_SUCCESS } else { ERROR_NOT_ENOUGH_MEMORY });
+        h.unwrap_or(core::ptr::null_mut())
+    };
     let key = match unsafe { name_key(name, &mut buf) } {
-        None => return make_one(),
+        None => return made(make_one()),
         Some(Err(())) => {
             set_error(206); // ERROR_FILENAME_EXCED_RANGE
             return core::ptr::null_mut();
@@ -1417,68 +1836,29 @@ fn named(name: *const u16, kind_ok: fn(u32) -> bool, make_one: impl FnOnce() -> 
         Some(Ok(k)) => k,
     };
     lock_names();
-    if let Some(i) = find_name(key) {
-        let slot = NAME_TABLE[i].slot.load(Ordering::Relaxed) as usize - 1;
-        let kind = OBJECTS[slot].kind.load(Ordering::Acquire);
-        if !kind_ok(kind) {
-            unlock_names();
-            set_error(ERROR_INVALID_HANDLE);
-            return core::ptr::null_mut();
-        }
-        let h = reopen(slot);
-        unlock_names();
-        if !h.is_null() {
+    let h = 'h: {
+        if let Some(i) = find_name(key) {
+            let slot = NAME_TABLE[i].slot.load(Ordering::Relaxed) as usize;
+            let o = &tables().objects[slot];
+            o.refs.fetch_add(1, Ordering::AcqRel);
+            let h = new_handle(slot, rights(KIND_TIMER_AUTO, access), false);
+            if h.is_null() {
+                o.refs.fetch_sub(1, Ordering::AcqRel);
+                break 'h made(None);
+            }
             set_error(ERROR_ALREADY_EXISTS);
+            break 'h h;
         }
-        return h;
-    }
-    let h = make_one();
-    if !h.is_null() {
-        match NAME_TABLE.iter().position(|e| e.slot.load(Ordering::Relaxed) == 0) {
-            Some(i) => {
-                let e = &NAME_TABLE[i];
-                unsafe { (&mut *e.text.get())[..key.len()].copy_from_slice(key) };
-                e.len.store(key.len() as u32, Ordering::Relaxed);
-                e.slot.store(slot_of(h).map_or(0, |s| s as u32 + 1), Ordering::Relaxed);
-            }
-            None => {
-                // No room for the name: the object would exist without
-                // the name it was asked to have, so it is not made.
-                unlock_names();
-                close(h);
-                set_error(ERROR_NOT_ENOUGH_MEMORY);
-                return core::ptr::null_mut();
-            }
+        // With no room for the name it would exist without the name it was
+        // asked to have, so it is not made.
+        let Some(e) = NAME_TABLE.iter().find(|e| e.slot.load(Ordering::Relaxed) == 0) else { break 'h made(None) };
+        let h = make_one();
+        if let Some((word, _)) = h.and_then(own) {
+            unsafe { (&mut *e.text.get())[..key.len()].copy_from_slice(key) };
+            e.len.store(key.len() as u32, Ordering::Relaxed);
+            e.slot.store((word & SLOT) as u32, Ordering::Relaxed);
         }
-        set_error(ERROR_SUCCESS);
-    }
-    unlock_names();
-    h
-}
-
-/// An existing object by name: ERROR_FILE_NOT_FOUND when nothing has the
-/// name, ERROR_INVALID_HANDLE when something of another kind does.
-fn open_named(name: *const u16, kind_ok: fn(u32) -> bool) -> Handle {
-    let mut buf = [0u16; NAME_MAX];
-    let key = match unsafe { name_key(name, &mut buf) } {
-        Some(Ok(k)) => k,
-        _ => {
-            set_error(ERROR_INVALID_PARAMETER);
-            return core::ptr::null_mut();
-        }
-    };
-    lock_names();
-    let found = find_name(key).map(|i| NAME_TABLE[i].slot.load(Ordering::Relaxed) as usize - 1);
-    let h = match found {
-        Some(slot) if kind_ok(OBJECTS[slot].kind.load(Ordering::Acquire)) => reopen(slot),
-        Some(_) => {
-            set_error(ERROR_INVALID_HANDLE);
-            core::ptr::null_mut()
-        }
-        None => {
-            set_error(ERROR_FILE_NOT_FOUND);
-            core::ptr::null_mut()
-        }
+        made(h)
     };
     unlock_names();
     h
@@ -1566,7 +1946,7 @@ pub fn fire_my_apc_timers() {
         return;
     }
     let me = GetCurrentThreadId();
-    for o in OBJECTS.iter() {
+    for o in used() {
         if o.apc_thread.load(Ordering::Acquire) == me && is_timer(o.kind.load(Ordering::Acquire)) {
             fire_if_due(o);
         }
@@ -1579,11 +1959,17 @@ fn next_apc_timer() -> Option<u64> {
         return None;
     }
     let me = GetCurrentThreadId();
-    OBJECTS.iter()
+    used()
         .filter(|o| o.apc_thread.load(Ordering::Acquire) == me && is_timer(o.kind.load(Ordering::Acquire)))
         .map(|o| o.due.load(Ordering::Acquire))
         .filter(|&due| due != 0)
         .min()
+}
+
+/// Every slot there has been something in.
+fn used() -> impl Iterator<Item = &'static Object> {
+    let objects = &tables().objects;
+    objects[1..=(objects[0].refs.load(Ordering::Acquire) as usize).min(SLOTS - 1)].iter()
 }
 
 fn set_timer_routine(o: &Object, routine: u64, argument: u64) {
@@ -1603,7 +1989,7 @@ fn set_timer_routine(o: &Object, routine: u64, argument: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateWaitableTimerExW(
-    _security: *mut c_void, name: *const u16, flags: u32, _access: u32,
+    security: *mut c_void, name: *const u16, flags: u32, access: u32,
 ) -> Handle {
     const MANUAL_RESET: u32 = 1;
     const HIGH_RESOLUTION: u32 = 2;
@@ -1612,12 +1998,13 @@ pub extern "win64" fn CreateWaitableTimerExW(
         return core::ptr::null_mut();
     }
     let kind = if flags & MANUAL_RESET != 0 { KIND_TIMER_MANUAL } else { KIND_TIMER_AUTO };
-    named(name, is_timer, || make(kind, 0, 0, 0))
+    let inherit = unsafe { crate::handles::inherits(security) };
+    named(name, access, || make(kind, 0, 0, rights(kind, access), inherit))
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn CreateWaitableTimerW(security: *mut c_void, manual: i32, name: *const u16) -> Handle {
-    CreateWaitableTimerExW(security, name, (manual != 0) as u32, 0)
+    CreateWaitableTimerExW(security, name, (manual != 0) as u32, all_access(KIND_TIMER_AUTO))
 }
 
 #[unsafe(no_mangle)]
@@ -1651,9 +2038,12 @@ pub unsafe extern "win64" fn SetWaitableTimer(
     timer: Handle, due: *const i64, period: i32, routine: *mut c_void, argument: *mut c_void,
     resume: i32,
 ) -> i32 {
-    let Some(o) = object(timer).filter(|o| is_timer(o.kind.load(Ordering::Relaxed))) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
+    let o = match allowed(timer, MAY_CHANGE) {
+        Ok(o) if is_timer(o.kind.load(Ordering::Relaxed)) => o,
+        other => {
+            set_error(other.err().unwrap_or(ERROR_INVALID_HANDLE));
+            return 0;
+        }
     };
     if due.is_null() || period < 0 {
         set_error(ERROR_INVALID_PARAMETER);
@@ -1688,9 +2078,12 @@ pub unsafe extern "win64" fn SetWaitableTimer(
 /// is, as Windows leaves it.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CancelWaitableTimer(timer: Handle) -> i32 {
-    let Some(o) = object(timer).filter(|o| is_timer(o.kind.load(Ordering::Relaxed))) else {
-        set_error(ERROR_INVALID_HANDLE);
-        return 0;
+    let o = match allowed(timer, MAY_CHANGE) {
+        Ok(o) if is_timer(o.kind.load(Ordering::Relaxed)) => o,
+        other => {
+            set_error(other.err().unwrap_or(ERROR_INVALID_HANDLE));
+            return 0;
+        }
     };
     o.due.store(0, Ordering::Release);
     wake(o.due.as_ptr() as *const c_void);

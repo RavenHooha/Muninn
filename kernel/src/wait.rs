@@ -2,9 +2,10 @@
 //!
 //! What a program waits for is a word of its own memory, which it knows
 //! how to read, or something of the kernel's by its handle. A thread names
-//! all of them at once, sleeps until one may have changed, and then looks
-//! again itself: nothing here takes anything, so nothing here can take it
-//! wrongly. `SYS_SYNC` does the taking.
+//! all of them at once and sleeps until one may have changed. A word it
+//! looks at again itself. What is the kernel's is taken for it here, so
+//! that a wait goes on to its end though the handle is closed meanwhile,
+//! as on Windows.
 //!
 //! No change is slept through, for the reason a sleep on one word misses
 //! none: the thread is marked as waiting for each thing first, and looks at
@@ -14,20 +15,18 @@ use alloc::vec::Vec;
 
 use crate::handles::Object;
 use crate::life::may;
+use crate::signals::Took;
 use crate::thread::Wait;
 
 /// `wait(list, count, until)`: sleeps until one of the things in the list
 /// may have changed, or the clock (`SYS_UPTIME`) says `until`; `u64::MAX`
 /// is never. Zero where it is worth looking again, which may be for no
-/// reason, and 1 where the time is up.
+/// reason, 1 where the time is up, and `TOOK` or `TOOK_LEFT_BEHIND` with its
+/// place in the list where one was had.
 pub const SYS_WAIT: u64 = 115;
 
-/// `sync(op, handle)`. By `op`:
-///
-/// 0. takes what a wait on `handle` would, if it can be had now: 0 where
-///    it was, 1 where a wait would go on;
-/// 1. nothing, but says whether it may be waited on.
-pub const SYS_SYNC: u64 = 114;
+const TOOK: u64 = 0x100;
+const TOOK_LEFT_BEHIND: u64 = 0x200;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -42,7 +41,7 @@ pub const MOST: usize = 65;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Item {
-    /// 0 for a handle, or how many bytes a word has.
+    /// `LOOK` or `TAKE` for a handle, or how many bytes a word has.
     what: u64,
     /// The handle, or where the word is.
     at: u64,
@@ -51,20 +50,34 @@ struct Item {
     seen: u64,
 }
 
+const LOOK: u64 = 0;
+const TAKE: u64 = 16;
+
 impl Object {
+    /// Takes what a wait would, if it can be had now.
+    pub fn take(&self) -> Took {
+        match self {
+            Object::Signal(signal) => signal.take(),
+            // What has ended stays so.
+            _ => if self.waited().is_some_and(|(over, _)| over) { Took::Yes } else { Took::No },
+        }
+    }
+
     /// Whether a wait on it is over, and what wakes one that is not. None
     /// for what cannot be waited for.
-    fn waited(&self) -> Option<(bool, Wait)> {
+    pub fn waited(&self) -> Option<(bool, Wait)> {
         match self {
             Object::Console => None,
             Object::Process(body) => Some((body.life.over(), body.life.reason())),
             Object::Thread(strand) => Some((strand.life.over(), strand.life.reason())),
+            Object::Signal(signal) => Some(signal.waited()),
+            Object::Job(holder) => Some(holder.job.waited()),
         }
     }
 }
 
 /// What a handle names, for a wait.
-fn waitable(h: u64) -> Result<Object, u32> {
+pub fn waitable(h: u64) -> Result<Object, u32> {
     let (object, access) = crate::handles::named(h)?;
     if object.waited().is_none() {
         return Err(ERROR_INVALID_HANDLE);
@@ -73,18 +86,6 @@ fn waitable(h: u64) -> Result<Object, u32> {
         return Err(ERROR_ACCESS_DENIED);
     }
     Ok(object)
-}
-
-/// `SYS_SYNC`.
-pub fn sync(op: u64, h: u64) -> Result<u64, u32> {
-    match op {
-        0 => {
-            let object = waitable(h)?;
-            Ok(!object.waited().is_some_and(|(over, _)| over) as u64)
-        }
-        1 => waitable(h).map(|_| 0),
-        _ => Err(ERROR_INVALID_PARAMETER),
-    }
 }
 
 /// How long a thread sleeps at most before it looks again on its own.
@@ -112,7 +113,7 @@ pub fn wait(list: u64, count: u64, until: u64) -> Result<u64, u32> {
     let mut reasons = [0u64; MOST];
     for (item, reason) in items.iter().zip(&mut reasons) {
         *reason = match item.what {
-            0 => {
+            LOOK | TAKE => {
                 let object = waitable(item.at)?;
                 let Some((_, why)) = object.waited() else { return Err(ERROR_INVALID_HANDLE) };
                 objects.push(object);
@@ -125,24 +126,52 @@ pub fn wait(list: u64, count: u64, until: u64) -> Result<u64, u32> {
         };
     }
 
-    crate::thread::arm_any(&reasons[..count]);
-    let mut object = objects.iter();
-    let news = items.iter().any(|item| match item.what {
-        0 => object.next().and_then(|o| o.waited()).is_none_or(|(over, _)| over),
-        size => {
-            // A word that is gone is news too: its owner finds out.
-            let mut word = [0u8; 8];
-            let mask = if size == 8 { u64::MAX } else { (1 << (size * 8)) - 1 };
-            !crate::vm::copy_from_user(&mut word[..size as usize], item.at)
-                || u64::from_le_bytes(word) != item.seen & mask
+    // What is new, by the answer for it. To a suspended thread nothing is:
+    // what it would take is for whoever is running.
+    let news = || {
+        if crate::thread::suspended() {
+            return None;
         }
-    });
-    // Being told to end wakes a sleeper once, and that may have been before
-    // it was one.
-    if !news && !crate::thread::leaving() {
-        let backstop = crate::time::cycles() + crate::time::ms(LOOK_AGAIN_MS);
-        crate::thread::sleep_until(until.min(backstop));
+        let mut object = objects.iter();
+        items.iter().enumerate().find_map(|(i, item)| match item.what {
+            TAKE => match object.next()?.take() {
+                Took::No => None,
+                Took::Yes => Some(TOOK | i as u64),
+                Took::LeftBehind => Some(TOOK_LEFT_BEHIND | i as u64),
+            },
+            LOOK => object.next()?.waited().is_none_or(|(over, _)| over).then_some(0),
+            size => {
+                // A word that is gone is news too: its owner finds out.
+                let mut word = [0u8; 8];
+                let mask = if size == 8 { u64::MAX } else { (1 << (size * 8)) - 1 };
+                let changed = !crate::vm::copy_from_user(&mut word[..size as usize], item.at)
+                    || u64::from_le_bytes(word) != item.seen & mask;
+                changed.then_some(0)
+            }
+        })
+    };
+    loop {
+        crate::thread::arm_any(&reasons[..count]);
+        if let Some(answer) = news() {
+            crate::thread::disarm();
+            return Ok(answer);
+        }
+        // Being told to end wakes a sleeper once, and that may have been
+        // before it was one. So does being sent elsewhere.
+        let leaving = crate::thread::leaving() || crate::thread::sent_elsewhere();
+        if !leaving {
+            let backstop = crate::time::cycles() + crate::time::ms(LOOK_AGAIN_MS);
+            crate::thread::sleep_until(until.min(backstop));
+        }
+        crate::thread::disarm();
+        if let Some(answer) = news() {
+            return Ok(answer);
+        }
+        if crate::time::cycles() >= until {
+            return Ok(1);
+        }
+        if leaving || crate::thread::leaving() || crate::thread::sent_elsewhere() {
+            return Ok(0);
+        }
     }
-    crate::thread::disarm();
-    Ok((crate::time::cycles() >= until) as u64)
 }

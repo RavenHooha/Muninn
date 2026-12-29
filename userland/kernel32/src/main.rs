@@ -56,6 +56,7 @@ mod heap;
 mod mem;
 mod apc;
 mod iocp;
+mod jobs;
 mod threadpool;
 mod wanted_by_game;
 mod context;

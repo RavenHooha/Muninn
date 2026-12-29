@@ -7,8 +7,9 @@
 //! (`Process::mappings`), pipes in pipe.rs, sockets in socket.rs, and the
 //! rest in `Table`. This is what they have in common.
 //!
-//! Events, semaphores and the like that no other program has seen are
-//! kernel32's own, and so are its completion ports: those are not here.
+//! Events, semaphores and mutexes that no other program has seen are in
+//! tables of the program's own (signals.rs), which are looked in as well.
+//! Its timers and completion ports are kernel32's alone, and not here.
 //!
 //! What a call is told is a program's word. Every number is looked up in
 //! the table of the program it is said to be good in, and each access is
@@ -20,8 +21,10 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::job::Holder;
 use crate::life::{may, Body, Strand};
 use crate::process::Process;
+use crate::signals::Signal;
 use crate::thread::NoPreempt;
 
 /// `handle(op, a, b)`; `vm::FAILED` and Windows' error where it is
@@ -33,7 +36,8 @@ use crate::thread::NoPreempt;
 ///    its low;
 /// 3. another handle on what one names: `a` is where a `Duplicate` is;
 /// 4. what `a` is: its `Kind`, and above bit 32 what it allows;
-/// 5. a new handle on the console: `a` is `CONSOLE_INPUT` or _OUTPUT.
+/// 5. a new handle on the console: `a` is `CONSOLE_INPUT` or _OUTPUT;
+/// 6. 1 if `a` and `b` are on one thing, and else 0.
 pub const SYS_HANDLE: u64 = 112;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -52,7 +56,14 @@ const SECTION_MARK: u32 = 0x1200_0000;
 const CONSOLE_MARK: u32 = 0x4400_0000;
 /// A process or a thread.
 const LIFE_MARK: u32 = 0x5400_0000;
+const JOB_MARK: u32 = 0x5500_0000;
 const SOCKET_MARK: u32 = 0x6000_0000;
+/// An event, a semaphore or a mutex: one with a place in the program's own
+/// table, and one of the kernel's. A child is given the first sort too, at
+/// the parent's number, and there the kernel has it and the table only keeps
+/// the place.
+pub const OWN_SIGNAL_MARK: u32 = 0x5900_0000;
+const SIGNAL_MARK: u32 = 0x5A00_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
@@ -64,6 +75,8 @@ pub enum Kind {
     Console = 5,
     Process = 6,
     Thread = 7,
+    Signal = 8,
+    Job = 9,
 }
 
 /// Whose table a number would be in. Not that there is such a handle.
@@ -75,13 +88,17 @@ enum Place {
     Socket,
     /// `Table`, here.
     Here,
+    /// The program's own (signals.rs).
+    Own,
 }
 
-fn place(h: u32) -> Option<Place> {
+fn place(p: &Process, h: u32) -> Option<Place> {
     Some(match h & 0xFF00_0000 {
         0 if h > 2 => Place::File,
         SECTION_MARK => Place::Section,
-        CONSOLE_MARK | LIFE_MARK => Place::Here,
+        CONSOLE_MARK | LIFE_MARK | JOB_MARK | SIGNAL_MARK => Place::Here,
+        OWN_SIGNAL_MARK if with(p, |t| t.entries.contains_key(&h)) => Place::Here,
+        OWN_SIGNAL_MARK => Place::Own,
         m if m == crate::syscall::PIPE_MARK as u32 => Place::Pipe(crate::syscall::pipe_slot(h as u64)?),
         SOCKET_MARK if h & 0x00FF_0000 == 0 => Place::Socket,
         _ => return None,
@@ -110,6 +127,8 @@ pub enum Object {
     Console,
     Process(Arc<Body>),
     Thread(Arc<Strand>),
+    Signal(Arc<Signal>),
+    Job(Arc<Holder>),
 }
 
 impl Object {
@@ -118,6 +137,19 @@ impl Object {
             Object::Console => Kind::Console,
             Object::Process(_) => Kind::Process,
             Object::Thread(_) => Kind::Thread,
+            Object::Signal(_) => Kind::Signal,
+            Object::Job(_) => Kind::Job,
+        }
+    }
+
+    /// Which one of its kind it is.
+    fn which(&self) -> u64 {
+        match self {
+            Object::Console => 0,
+            Object::Process(b) => Arc::as_ptr(b) as u64,
+            Object::Thread(s) => Arc::as_ptr(s) as u64,
+            Object::Signal(s) => Arc::as_ptr(s) as u64,
+            Object::Job(j) => Arc::as_ptr(j) as u64,
         }
     }
 
@@ -126,6 +158,8 @@ impl Object {
         match self {
             Object::Console => (CONSOLE_MARK, 0x10),
             Object::Process(_) | Object::Thread(_) => (LIFE_MARK | 4, 4),
+            Object::Signal(_) => (SIGNAL_MARK | 4, 4),
+            Object::Job(_) => (JOB_MARK | 4, 4),
         }
     }
 
@@ -134,10 +168,15 @@ impl Object {
     pub fn rights(&self, access: u32) -> u32 {
         const ALL: u32 = 0x1000_0000;
         const MAXIMUM: u32 = 0x0200_0000;
+        let all = match self {
+            Object::Signal(s) => crate::signals::general(s.what)[3],
+            Object::Job(_) => crate::job::GENERAL[3],
+            _ => may::ALL,
+        };
         if access & (ALL | MAXIMUM) != 0 {
-            return may::ALL;
+            return all;
         }
-        let own = access & may::ALL;
+        let own = access & all;
         // GENERIC_READ, _WRITE and _EXECUTE, and the full right to ask,
         // which has the limited one in it.
         let (read, write, execute, ask, limited) = match self {
@@ -146,6 +185,14 @@ impl Object {
                                    may::process::QUERY_INFORMATION, may::process::QUERY_LIMITED),
             Object::Thread(_) => (0x0002_0048, 0x0002_0437, 0x0012_1800,
                                   may::thread::QUERY_INFORMATION, may::thread::QUERY_LIMITED),
+            Object::Signal(s) => {
+                let [read, write, execute, _] = crate::signals::general(s.what);
+                (read, write, execute, 0, 0)
+            }
+            Object::Job(_) => {
+                let [read, write, execute, _] = crate::job::GENERAL;
+                (read, write, execute, 0, 0)
+            }
         };
         let own = [(31, read), (30, write), (29, execute)].iter()
             .fold(own, |own, &(bit, means)| if access >> bit & 1 != 0 { own | means } else { own });
@@ -207,12 +254,13 @@ fn number(h: u64) -> Result<u32, u32> {
 
 /// What an open handle is and what it allows, in its own kind's terms.
 pub fn about(p: &Process, h: u32) -> Option<(Kind, u32)> {
-    Some(match place(h)? {
+    Some(match place(p, h)? {
         Place::File => (Kind::File, crate::vfs::info_in(h as u64, p.id)?.0),
         Place::Section => (Kind::Section, p.mapping(h as u64 & 0x00FF_FFFF)?.access),
         Place::Pipe(slot) => (Kind::Pipe, crate::pipe::is_open(slot, p.id)?),
         Place::Socket => (Kind::Socket, crate::socket::is_open(h as u64, p.id).then_some(0)?),
         Place::Here => with(p, |t| t.entries.get(&h).map(|e| (e.object.kind(), e.access)))?,
+        Place::Own => (Kind::Signal, p.signals.allows(h)?),
     })
 }
 
@@ -237,7 +285,11 @@ pub fn named(h: u64) -> Result<(Object, u32), u32> {
         return Ok((object, may::ALL));
     }
     let h = number(h)?;
-    with(p, |t| t.entries.get(&h).map(|e| (e.object.clone(), e.access))).ok_or(ERROR_INVALID_HANDLE)
+    let entry = with(p, |t| t.entries.get(&h).map(|e| (e.object.clone(), e.access)));
+    if entry.is_none() && h & 0xFF00_0000 == OWN_SIGNAL_MARK {
+        return crate::signals::moved(p, h).ok_or(ERROR_INVALID_HANDLE);
+    }
+    entry.ok_or(ERROR_INVALID_HANDLE)
 }
 
 /// -1 is the process whose handles are asked about. -2 is a thread, and
@@ -250,8 +302,29 @@ fn pseudo(of: &Process, h: u64) -> Option<Object> {
     }
 }
 
+/// Which thing a handle is on: its kind, and a number that no other of the
+/// kind has while there is a handle on it.
+fn which(p: &Process, h: u64) -> Result<(Kind, u64), u32> {
+    let n = match pseudo(p, h) {
+        Some(_) => 0,
+        None => number(h)?,
+    };
+    let found = match place(p, n) {
+        Some(Place::File) => crate::vfs::which(h, p.id).map(|w| (Kind::File, w)),
+        Some(Place::Section) => p.mapping(h & 0x00FF_FFFF).map(|held| (Kind::Section, held.region)),
+        Some(Place::Pipe(slot)) => crate::pipe::which(slot, p.id).map(|w| (Kind::Pipe, w)),
+        Some(Place::Socket) => crate::socket::which(h, p.id).map(|w| (Kind::Socket, w)),
+        // One of its own that has not moved is no other's.
+        _ => return named(h).map(|(object, _)| (object.kind(), object.which())),
+    };
+    found.ok_or(ERROR_INVALID_HANDLE)
+}
+
 fn flags(p: &Process, h: u32) -> u8 {
-    with(p, |t| t.flags.get(&h).copied().unwrap_or(0))
+    match with(p, |t| t.flags.get(&h).copied()) {
+        None if h & 0xFF00_0000 == OWN_SIGNAL_MARK => p.signals.flags(h),
+        flags => flags.unwrap_or(0),
+    }
 }
 
 fn set_flags(p: &Process, h: u32, mask: u8, bits: u8) {
@@ -278,7 +351,7 @@ pub fn close(p: &Process, h: u32) -> Result<(), u32> {
     if flags(p, h) & PROTECT != 0 {
         return Err(ERROR_INVALID_HANDLE);
     }
-    let done = match place(h).ok_or(ERROR_INVALID_HANDLE)? {
+    let done = match place(p, h).ok_or(ERROR_INVALID_HANDLE)? {
         Place::File => crate::vfs::close_in(p.id, h as u64),
         Place::Section => match p.take_mapping(h as u64 & 0x00FF_FFFF) {
             Some(region) => crate::shm::close(region),
@@ -287,7 +360,14 @@ pub fn close(p: &Process, h: u32) -> Result<(), u32> {
         Place::Pipe(slot) => crate::pipe::close_in(slot, p.id),
         Place::Socket => crate::socket::close_in(h as u64, p.id).is_some(),
         // Dropped once the table is unlocked, like anything taken out of it.
-        Place::Here => with(p, |t| t.entries.remove(&h)).is_some(),
+        Place::Here => {
+            let gone = with(p, |t| t.entries.remove(&h));
+            if gone.is_some() && h & 0xFF00_0000 == OWN_SIGNAL_MARK {
+                p.signals.keep(h, false);
+            }
+            gone.is_some()
+        }
+        Place::Own => p.signals.close(h),
     };
     closed(p, h as u64);
     if done { Ok(()) } else { Err(ERROR_INVALID_HANDLE) }
@@ -297,7 +377,7 @@ pub fn close(p: &Process, h: u32) -> Result<(), u32> {
 /// the same process. It allows `access`, in that kind's own terms, or what
 /// the first does.
 pub fn duplicate(from: &Process, h: u32, to: &Process, access: Option<u32>) -> Result<u32, u32> {
-    let made = match place(h).ok_or(ERROR_INVALID_HANDLE)? {
+    let made = match place(from, h).ok_or(ERROR_INVALID_HANDLE)? {
         Place::File => crate::vfs::duplicate(h as u64, from.id, to.id, access).map_err(|e| e.win32())?,
         Place::Section => {
             let held = from.hold_section(h as u64 & 0x00FF_FFFF, access)?;
@@ -314,8 +394,18 @@ pub fn duplicate(from: &Process, h: u32, to: &Process, access: Option<u32>) -> R
             let entry = with(from, |t| t.entries.get(&h).cloned()).ok_or(ERROR_INVALID_HANDLE)?;
             duplicate_entry(entry, h, to, access)? as u64
         }
+        Place::Own => duplicate_entry(own(from, h)?, h, to, access)? as u64,
     };
     number(made)
+}
+
+/// One of a program's own, which from now on is the kernel's.
+fn own(p: &Process, h: u32) -> Result<Entry, u32> {
+    let (signal, access) = p.signals.share(p, h)?;
+    let object = Object::Signal(signal);
+    // The program's word for it, so in the bounds of what there is.
+    let access = object.rights(access);
+    Ok(Entry { object, access })
 }
 
 fn duplicate_entry(mut entry: Entry, h: u32, to: &Process, access: Option<u32>) -> Result<u32, u32> {
@@ -375,10 +465,13 @@ pub fn check_list(from: &Process, list: &[u32]) -> Result<(), u32> {
 pub fn pass_on(from: &Process, to: &Process, list: Option<&[u32]>) {
     let marked: Vec<u32> = match list {
         Some(list) => list.to_vec(),
-        None => with(from, |t| t.flags.iter().filter(|(_, &f)| f & INHERIT != 0).map(|(&h, _)| h).collect()),
+        None => with(from, |t| t.flags.iter().filter(|(_, &f)| f & INHERIT != 0).map(|(&h, _)| h).collect::<Vec<_>>())
+            .into_iter()
+            .chain(from.signals.marked())
+            .collect(),
     };
     for h in marked {
-        let Some(place) = place(h) else { continue };
+        let Some(place) = place(from, h) else { continue };
         let done = match place {
             Place::File => crate::vfs::inherit(h as u64, from.id, to.id),
             Place::Section => match from.hold_section(h as u64 & 0x00FF_FFFF, None) {
@@ -387,13 +480,20 @@ pub fn pass_on(from: &Process, to: &Process, list: Option<&[u32]>) {
             },
             Place::Pipe(slot) => crate::pipe::inherit(slot, from.id, to.id),
             Place::Socket => crate::socket::inherit(h as u64, from.id, to.id),
-            Place::Here => match with(from, |t| t.entries.get(&h).cloned()) {
-                Some(entry) => {
+            Place::Here | Place::Own => {
+                let entry = match place {
+                    Place::Own => own(from, h).ok(),
+                    _ => with(from, |t| t.entries.get(&h).cloned()),
+                };
+                let there = entry.is_some();
+                if let Some(entry) = entry {
                     with(to, |t| t.entries.insert(h, entry));
-                    true
+                    if h & 0xFF00_0000 == OWN_SIGNAL_MARK {
+                        to.signals.keep(h, true);
+                    }
                 }
-                None => false,
-            },
+                there
+            }
         };
         // One that is inherited is marked itself. A parent's other thread
         // may have closed it meanwhile, and then there is none.
@@ -514,6 +614,7 @@ pub fn call(op: u64, a: u64, b: u64) -> Result<u64, u32> {
                 .map(|h| h as u64)
                 .ok_or(ERROR_NOT_ENOUGH_MEMORY)
         }
+        6 => Ok((which(p, a)? == which(p, b)?) as u64),
         _ => Err(ERROR_INVALID_PARAMETER),
     }
 }

@@ -1232,6 +1232,12 @@ pub fn duplicate(h: u64, from: u64, to: u64, access: Option<u32>) -> Result<u64,
     Ok(open.claim(to, held))
 }
 
+/// Which open file a handle is on: the same number for a duplicate of it,
+/// and for no other.
+pub fn which(h: u64, who: u64) -> Option<u64> {
+    object(who, h).map(|held| Arc::as_ptr(&held.object) as u64)
+}
+
 /// A second, private open of the file behind a handle, with the same
 /// access but a position of its own that nothing moves, outside the
 /// share modes: for a file mapping, which reads and writes its file at

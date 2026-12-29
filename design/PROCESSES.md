@@ -9,7 +9,7 @@ beside itself. This is the plan for doing that as Windows does.
 Lines are of main at 3e2b4ad. What Windows itself does was asked first and
 is at the end.
 
-Done so far (2026-12-29): stages 0 to 3.
+Done so far (2026-12-29): stages 0 to 5, and most of 6.
 
 - A program finds what it was started with where Windows puts it
   (`kernel/src/start.rs`), and kernel32's env.rs and process.rs read and
@@ -33,12 +33,24 @@ Done so far (2026-12-29): stages 0 to 3.
 - `DuplicateHandle` works between processes, both ways, for everything
   the kernel keeps. The other process does not take part, so it may be
   suspended or not have run yet.
-- An event or a port that is marked for a child is not given to it yet,
-  and a duplicate of one into another process is error 50. kernel32 says
-  both in the log.
+- Events, semaphores and mutexes are shared by moving them to the kernel,
+  as the model below says, and have their names there
+  (`kernel/src/signals.rs`, kernel32's sync.rs). apitest's `shared` group
+  has two programs use each other's, and one that takes them from another
+  while two of its threads pass a turn by them 12,000 times.
+- What a handle on one of these allows is held to, and a mutex whose thread
+  has ended is had with WAIT_ABANDONED.
+
+- Jobs (`kernel/src/job.rs`, kernel32's jobs.rs), one inside another, by
+  handle, by name and from the attribute list. Ending what is left when the
+  last handle closes, the most processes there may be, and breaking away are
+  held to. apitest's `jobs` group.
 
 Not as on Windows, and known:
 
+- A job's other limits - memory, time, priority, processors, what is on the
+  screen - are kept and told, and not held to; the log says so where one is
+  set. A job tells no completion port what happens in it: error 50.
 - Writing a changed file mapping back to its file is done by kernel32 in
   the process that made the mapping. What another process writes through a
   section it was given reaches the file only if the maker still has its
@@ -114,8 +126,26 @@ once:
 4. A slot stays `MOVED` until its last handle in the process closes, so
    its numbers stay good.
 
+A handle that came from another process is never in those tables, where the
+program could give itself more rights by it. It is in the kernel's, under a
+mark of its own. A child's inherited handle has its parent's number, so
+there the child's table keeps the place and says that the kernel has it.
+
+Taking all of several is done at one stroke for the kernel's own, after
+the program's own have been taken. There is no call that gives back what a
+wait took of something shared: a program that may only wait for an event
+could set it with that.
+
+A wait that sleeps holds what it waits for, because a program may take a
+handle with DUPLICATE_CLOSE_SOURCE while another's thread sleeps on it. So
+it stays in the kernel until there is news, and does not go back to its
+program to look again. Two things end it besides: the thread being ended,
+and its registers being set. A suspended thread takes nothing.
+
 Completion ports and waitable timers are not shared: a duplicate into
-another process is refused, and says so in the log.
+another process is refused with error 50, and one that is marked for a
+child is not given to it. The log says so in both cases. A timer's name is
+its own process's too.
 
 **Rights.** A duplicate has more than its source only where the object
 itself grants it, as sections do now. Taking a handle out of a
@@ -138,10 +168,10 @@ Errors are `vm::FAILED | code`, as `SYS_SECTION`'s are.
 
 | No. | Call | What |
 |---|---|---|
-| 111 | create process | one record: image (UTF-8 path); line, environment, directory, title, desktop (UTF-16, with lengths); lpReserved2; STARTUPINFO's numbers; three standard handles; flags. To come: handle list, parent, job list |
+| 111 | create process | one record: image (UTF-8 path); line, environment, directory, title, desktop (UTF-16, with lengths); lpReserved2; STARTUPINFO's numbers; three standard handles; flags; handle list, parent, job list |
 | 112 | handle | close, flags, set flags, duplicate, describe, same object, count |
 | 113 | process | open, terminate, about, read memory, write memory, open thread, list |
-| 114 | sync | create, open by name, signal, reset, try to take, last close of a promoted slot |
+| 114 | sync | create, open by name, signal, reset, try to take, take all, last close of a promoted slot |
 | 115 | wait | a list of words and handles, one sleep |
 | 116 | job | create, assign, limits, about, is in, terminate |
 
@@ -265,5 +295,38 @@ was given.
 - Writing to another process's page that may only be read: 998, and the
   count is left as it was.
 - A dead process's pipes are broken by the time its handle signals, 8 of 8.
+
+**Events, semaphores and mutexes.**
+- `Local\` in front of a name changes nothing, `Global\` is another place.
+  Case matters. Any length. A backslash in the rest: 3; in front: 161;
+  nothing after the prefix: 123.
+- A name of another kind, sections among them: 6, made or opened.
+- Opened for no access: 5. SYNCHRONIZE alone cannot set one (5), and
+  EVENT_MODIFY_STATE alone cannot be waited on, by itself or among others.
+  Letting a mutex go asks for no right.
+- A mutex whose thread ended or was ended: WAIT_ABANDONED once, plus its
+  place among several; for all of several, WAIT_ABANDONED.
+- All of several with one of them twice: 87.
+- A thread asleep on a handle that another process takes with
+  DUPLICATE_CLOSE_SOURCE sleeps on, and is woken by what was taken.
+
+- A thread suspended in a wait takes nothing: an event set meanwhile is
+  there for others, and the thread waits on when it is resumed. Setting its
+  registers ends the wait.
+
+**Jobs.**
+- A handle that may not put a process in it can still be asked about it.
+- What a process in a job starts is in it, and in all around it.
+- Told to end, a job is signalled, with nothing in it as well. The job
+  around it is not.
+- The last handle of one with KILL_ON_JOB_CLOSE: its processes end with 0.
+- The basic limits, asked for, come with the flags of all; setting them
+  leaves the extended ones.
+- One process too many: starting it is refused with 1816, whether by one
+  inside or into the job by its starter. Put in by handle, it is refused
+  and goes on.
+- CREATE_BREAKAWAY_FROM_JOB where the job does not allow it: 5.
+- In the attribute list something that is no job: 6.
+- A child with a console of its own brings that console's host into the job.
 
 Still to ask: what `UnityCrashHandler64.exe` is started with, and calls.

@@ -13,10 +13,12 @@
 //! file to run, which is a path as the kernel spells them.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::handles::Object;
+use crate::job::Job;
 use crate::life::may;
 
 /// One program starts another: the record's address and its size. Zero, and
@@ -46,11 +48,14 @@ const LIST: usize = 23;
 /// A handle to the process it is to be a child of, and to have handles
 /// from; zero for the caller.
 const PARENT: usize = 25;
+/// The jobs it is to begin in besides its parent's, eight bytes each, and
+/// how many.
+const JOBS: usize = 26;
 /// Written back: a handle to the process, one to its first thread, and
 /// the numbers of both.
-const ANSWER: usize = 26;
+const ANSWER: usize = 28;
 /// How many words there are.
-pub const WORDS: usize = 30;
+pub const WORDS: usize = 32;
 
 /// bInheritHandles.
 const INHERIT: u64 = 1;
@@ -69,6 +74,8 @@ const SUSPENDED: u64 = 16;
 /// thread's.
 const MARK_PROCESS: u64 = 32;
 const MARK_THREAD: u64 = 64;
+/// CREATE_BREAKAWAY_FROM_JOB: it is not to be in its parent's jobs.
+const BREAKS_AWAY: u64 = 128;
 
 /// The most handles a list may name.
 const LONGEST_LIST: u64 = 4096;
@@ -211,6 +218,8 @@ pub struct Given {
     pub console: Console,
     /// Whether it is to wait before its first instruction.
     pub suspended: bool,
+    /// The jobs it begins in, its parent's among them.
+    pub jobs: Vec<Arc<Job>>,
 }
 
 impl Given {
@@ -301,6 +310,20 @@ pub unsafe fn create(record: u64, size: u64) -> Result<(), u32> {
         numbers,
     };
     let flag = |bit: u64| r[FLAGS] & bit != 0;
+    let me = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
+    let named = match r[PARENT] {
+        0 => None,
+        h => Some(match crate::handles::named(h)? {
+            (_, access) if access & may::process::CREATE_PROCESS == 0 => return Err(ERROR_ACCESS_DENIED),
+            (Object::Process(body), _) => crate::process::pin(&body).ok_or(ERROR_ACCESS_DENIED)?,
+            _ => return Err(ERROR_INVALID_HANDLE),
+        }),
+    };
+    let parent = named.as_deref().unwrap_or(me);
+    let mut jobs = crate::job::inherited(&parent.body, flag(BREAKS_AWAY))?;
+    for h in text::<u64>(r[JOBS], r[JOBS + 1], LONGEST_LIST)? {
+        jobs.push(crate::job::to_start_in(h)?);
+    }
     let given = Given {
         inherit: flag(INHERIT),
         list: match r[LIST] {
@@ -315,17 +338,8 @@ pub unsafe fn create(record: u64, size: u64) -> Result<(), u32> {
             _ => Console::Shared,
         },
         suspended: flag(SUSPENDED),
+        jobs,
     };
-    let me = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
-    let named = match r[PARENT] {
-        0 => None,
-        h => Some(match crate::handles::named(h)? {
-            (_, access) if access & may::process::CREATE_PROCESS == 0 => return Err(ERROR_ACCESS_DENIED),
-            (Object::Process(body), _) => crate::process::pin(&body).ok_or(ERROR_ACCESS_DENIED)?,
-            _ => return Err(ERROR_INVALID_HANDLE),
-        }),
-    };
-    let parent = named.as_deref().unwrap_or(me);
     // Asked before there is a program that nobody could be told of.
     let answer = record + (ANSWER * 8) as u64;
     if !crate::user::writable(answer, 32) {

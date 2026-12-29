@@ -803,6 +803,12 @@ pub fn is_open(handle: usize, who: u64) -> Option<u32> {
     })
 }
 
+/// Which end a handle is on: the same for a duplicate of it, and for no
+/// other.
+pub fn which(handle: usize, who: u64) -> Option<u64> {
+    ALL.lock().open_in(handle, who).ok().map(|o| o.object)
+}
+
 // ---- handles -------------------------------------------------------------------
 
 /// What a handle allows.

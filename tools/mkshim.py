@@ -234,6 +234,9 @@ WANTED = [
     "RtlFreeAnsiString", "ApiSetQueryApiSetPresence", "ApiSetQueryApiSetPresenceEx",
     # Chromium's (wanted_by_chromium.rs, ntkeys.rs).
     "QueryThreadCycleTime", "QueryProcessCycleTime", "GetCurrentThreadStackLimits", "GetThreadId", "GetProcessIdOfThread",
+    "CreateJobObjectW", "CreateJobObjectA", "OpenJobObjectW", "AssignProcessToJobObject", "TerminateJobObject",
+    "IsProcessInJob", "SetInformationJobObject", "QueryInformationJobObject", "CompareObjectHandles",
+    "QueryUnbiasedInterruptTime", "QueryUnbiasedInterruptTimePrecise",
     "GetThreadPriorityBoost", "SetThreadPriorityBoost", "SetThreadInformation", "GetThreadGroupAffinity",
     "GetActiveProcessorCount", "GetMaximumProcessorCount", "GetMaximumProcessorGroupCount", "GetCurrentProcessorNumber",
     "GetLogicalProcessorInformation", "SetPriorityClass", "GetPriorityClass", "SetProcessInformation",

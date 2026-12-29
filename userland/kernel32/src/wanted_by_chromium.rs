@@ -1587,4 +1587,23 @@ pub unsafe extern "win64" fn UnregisterWait(registration: Handle) -> i32 {
     unsafe { UnregisterWaitEx(registration, core::ptr::null_mut()) }
 }
 
+/// Time since the start, without any the machine slept through, which it
+/// does not: in hundreds of nanoseconds.
+fn unbiased() -> u64 {
+    (unsafe { call(SYS_UPTIME, 0, 0, 0) } as u128 * 10_000_000 / clock_hz().max(1) as u128) as u64
+}
 
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32 {
+    if time.is_null() {
+        return no(ERROR_INVALID_PARAMETER);
+    }
+    unsafe { time.write_unaligned(unbiased()) };
+    1
+}
+
+/// The same: the other is as fine here.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn QueryUnbiasedInterruptTimePrecise(time: *mut u64) {
+    unsafe { time.write_unaligned(unbiased()) };
+}

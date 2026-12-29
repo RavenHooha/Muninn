@@ -164,6 +164,11 @@ pub fn is_open(handle: Handle) -> bool {
     port_of(handle).is_some()
 }
 
+/// Whether two handles are on one port; None if either is on none.
+pub fn same(a: Handle, b: Handle) -> Option<bool> {
+    Some(port_of(a)?.0 == port_of(b)?.0)
+}
+
 /// `DuplicateHandle` for a port: one more handle on it.
 pub fn duplicate(handle: Handle) -> Result<Handle, u32> {
     let (i, p) = port_of(handle).ok_or(ERROR_INVALID_HANDLE)?;

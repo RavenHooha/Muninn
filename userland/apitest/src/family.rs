@@ -35,6 +35,8 @@ unsafe extern "system" {
         flags: u32, environment: *const c_void, directory: *const u16, startup: *const Startup, info: *mut Made,
     ) -> i32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn ResumeThread(h: Handle) -> u32;
+    fn GetCurrentProcessId() -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     fn ExitProcess(code: u32) -> !;
     fn InitializeProcThreadAttributeList(list: *mut u64, count: u32, flags: u32, size: *mut usize) -> i32;
@@ -78,6 +80,7 @@ pub struct Made {
 
 const PARENT_PROCESS: usize = 0x2_0000;
 const HANDLE_LIST: usize = 0x2_0002;
+const JOB_LIST: usize = 0x2_000D;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 8;
 const EXTENDED: u32 = 0x8_0000;
@@ -184,11 +187,13 @@ pub struct How<'a> {
     pub standard: Option<[Handle; 3]>,
     /// Another process for it to be a child of.
     pub parent: Option<Handle>,
+    /// Jobs for it to begin in.
+    pub jobs: Option<&'a [Handle]>,
 }
 
 impl How<'_> {
     pub const USUAL: How<'static> =
-        How { what: b" family-child ", inherit: false, flags: 0, list: None, standard: None, parent: None };
+        How { what: b" family-child ", inherit: false, flags: 0, list: None, standard: None, parent: None, jobs: None };
 }
 
 /// Starts this program as a child. Error 0 and what was made, or the error.
@@ -209,10 +214,10 @@ pub unsafe fn start(how: &How) -> (u32, Made) {
         }
         let mut place = [0u64; 32];
         let mut flags = how.flags;
-        let more = how.list.is_some() || how.parent.is_some();
+        let more = how.list.is_some() || how.parent.is_some() || how.jobs.is_some();
         if more {
             let mut size = 256usize;
-            InitializeProcThreadAttributeList(place.as_mut_ptr(), 2, 0, &mut size);
+            InitializeProcThreadAttributeList(place.as_mut_ptr(), 3, 0, &mut size);
             startup.list = place.as_mut_ptr();
             flags |= EXTENDED;
         }
@@ -221,6 +226,9 @@ pub unsafe fn start(how: &How) -> (u32, Made) {
         };
         if let Some(list) = how.list {
             say(HANDLE_LIST, list.as_ptr() as *const c_void, list.len() * 8);
+        }
+        if let Some(jobs) = how.jobs {
+            say(JOB_LIST, jobs.as_ptr() as *const c_void, jobs.len() * 8);
         }
         if let Some(parent) = &how.parent {
             say(PARENT_PROCESS, &raw const *parent as *const c_void, 8);
@@ -235,6 +243,27 @@ pub unsafe fn start(how: &How) -> (u32, Made) {
         }
         (error, made)
     }
+}
+
+pub unsafe fn resume(thread: Handle) {
+    unsafe { ResumeThread(thread) };
+}
+
+pub fn own_id() -> u32 {
+    unsafe { GetCurrentProcessId() }
+}
+
+/// This program's file, open to be read.
+pub fn own_file() -> Handle {
+    let mut own = [0u16; 300];
+    unsafe {
+        GetModuleFileNameW(null_mut(), own.as_mut_ptr(), 300);
+        CreateFileW(own.as_ptr(), 0x8000_0000, 7, null(), 3, 0, null_mut())
+    }
+}
+
+pub unsafe fn exit_code(process: Handle, code: &mut u32) {
+    unsafe { GetExitCodeProcess(process, code) };
 }
 
 /// Runs one to its end: its exit code, which is 7, or the error above 1000.

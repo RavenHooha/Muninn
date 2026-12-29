@@ -675,7 +675,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_WALLCLOCK => "wallclock", SYS_ADDRESS => "address",
-        crate::life::SYS_PROCESS => "process", crate::wait::SYS_SYNC => "sync",
+        crate::life::SYS_PROCESS => "process", crate::signals::SYS_SYNC => "sync", crate::job::SYS_JOB => "job",
         crate::wait::SYS_WAIT => "wait", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl", SYS_FUNCTIONS => "functions",
@@ -1064,7 +1064,9 @@ fn serve(r: &mut Regs) {
         }
         crate::life::SYS_PROCESS => crate::life::call(r.rdi, r.rsi, r.rdx, r.r10)
             .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
-        crate::wait::SYS_SYNC => crate::wait::sync(r.rdi, r.rsi)
+        crate::job::SYS_JOB => crate::job::call(r.rdi, r.rsi, r.rdx, r.r10)
+            .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
+        crate::signals::SYS_SYNC => crate::signals::call(r.rdi, r.rsi, r.rdx)
             .unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         crate::wait::SYS_WAIT => crate::wait::wait(r.rdi, r.rsi, r.rdx)
             .unwrap_or_else(|e| crate::vm::FAILED | e as u64),

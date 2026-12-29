@@ -82,6 +82,11 @@ static REGIONS: crate::lock::Mutex<Vec<Option<Region>>> = crate::lock::Mutex::ne
 pub fn create(name: Option<&str>, made: Made, access: u32) -> Result<(u64, u64, bool), u32> {
     let pages = made.bytes.div_ceil(0x1000).max(1);
 
+    // One name for all kinds of thing. Asked before this lock is taken,
+    // which the other side takes with its own held (names.rs).
+    if name.is_some_and(crate::names::taken) {
+        return Err(ERROR_INVALID_HANDLE);
+    }
     let mut regions = REGIONS.lock();
     if let Some((i, region)) = named(&mut regions, name) {
         if access & !region.made.grant != 0 {
@@ -146,11 +151,19 @@ fn named<'a>(regions: &'a mut [Option<Region>], name: Option<&str>) -> Option<(u
         .find(|(_, r)| r.name.as_deref() == Some(name))
 }
 
+/// Whether a region has the name, which nothing of another kind then can.
+pub fn has_name(name: &str) -> bool {
+    named(&mut REGIONS.lock(), Some(name)).is_some()
+}
+
 /// Takes another handle on a region that already exists, and nothing
 /// else - this is `OpenFileMapping`, which must not create one. A child
 /// that creates the region it meant to open gets a region of zeroes and
 /// no indication that the parent's is somewhere else.
 pub fn open(name: &str, access: u32) -> Result<(u64, u64), u32> {
+    if crate::names::taken(name) {
+        return Err(ERROR_INVALID_HANDLE);
+    }
     let mut regions = REGIONS.lock();
     let (handle, region) = named(&mut regions, Some(name)).ok_or(ERROR_FILE_NOT_FOUND)?;
     if access & !region.made.grant != 0 {
