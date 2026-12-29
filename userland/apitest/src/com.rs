@@ -255,16 +255,195 @@ fn blocks() {
         check(resize(out, 5) == S_OK && stat(out, &mut about, 1) == S_OK && about[1] as u32 == 3 && about[2] == 5, b"SetSize, and Stat says so");
         check(GetHGlobalFromILockBytes(out, &mut behind) == S_OK && GlobalSize(behind) == 5, b"GetHGlobalFromILockBytes");
 
-        // A compound file is written or refused.
-        const STGM_CREATE_READWRITE_EXCLUSIVE: u32 = 0x1012;
-        let mut storage = 5 as Pointer;
-        let result = StgCreateDocfileOnILockBytes(out, STGM_CREATE_READWRITE_EXCLUSIVE, 0, &mut storage);
-        let answered = (result == S_OK) != storage.is_null();
-        check_val(answered, b"StgCreateDocfileOnILockBytes gives a storage or an error", result as u64);
-        if result == S_OK {
-            release(storage);
-        }
+        compound(out);
         check(release(out) == 0, b"the byte array goes");
+    }
+}
+
+/// An `IStorage`.
+#[derive(Clone, Copy)]
+struct Storage(Pointer);
+
+/// For reading and writing, and for one at a time.
+const STGM_OPEN: u32 = 0x12;
+const STGM_CREATE: u32 = 0x1000;
+
+impl Storage {
+    /// CreateStream or CreateStorage.
+    fn create(self, storage: bool, name: *const u16, mode: u32) -> (u32, Pointer) {
+        type Create = unsafe extern "system" fn(Pointer, *const u16, u32, u32, u32, *mut Pointer) -> u32;
+        let mut new = 5 as Pointer;
+        unsafe {
+            let create: Create = transmute(slot(self.0, if storage { 5 } else { 3 }));
+            (create(self.0, name, mode, 0, 0, &mut new), new)
+        }
+    }
+
+    fn open_stream(self, name: *const u16) -> (u32, Pointer) {
+        type Open = unsafe extern "system" fn(Pointer, *const u16, Pointer, u32, u32, *mut Pointer) -> u32;
+        let mut new = 5 as Pointer;
+        unsafe {
+            let open: Open = transmute(slot(self.0, 4));
+            (open(self.0, name, NULL, STGM_OPEN, 0, &mut new), new)
+        }
+    }
+
+    fn commit(self) -> u32 {
+        unsafe {
+            let commit: unsafe extern "system" fn(Pointer, u32) -> u32 = transmute(slot(self.0, 9));
+            commit(self.0, 0)
+        }
+    }
+
+    fn destroy(self, name: *const u16) -> u32 {
+        unsafe {
+            let destroy: unsafe extern "system" fn(Pointer, *const u16) -> u32 = transmute(slot(self.0, 12));
+            destroy(self.0, name)
+        }
+    }
+
+    fn rename(self, name: *const u16, to: *const u16) -> u32 {
+        unsafe {
+            let rename: unsafe extern "system" fn(Pointer, *const u16, *const u16) -> u32 =
+                transmute(slot(self.0, 13));
+            rename(self.0, name, to)
+        }
+    }
+
+    fn copy_to(self, to: Storage) -> u32 {
+        type Copy = unsafe extern "system" fn(Pointer, u32, *const Guid, *const *const u16, Pointer) -> u32;
+        unsafe {
+            let copy: Copy = transmute(slot(self.0, 7));
+            copy(self.0, 0, core::ptr::null(), core::ptr::null(), to.0)
+        }
+    }
+
+    /// The first letter and the kind of each thing inside, in order.
+    fn inside(self) -> ([(u16, u32); 6], usize) {
+        type List = unsafe extern "system" fn(Pointer, u32, Pointer, u32, *mut Pointer) -> u32;
+        type Next = unsafe extern "system" fn(Pointer, u32, *mut [u64; 10], *mut u32) -> u32;
+        let (mut found, mut count, mut list) = ([(0, 0); 6], 0, NULL);
+        unsafe {
+            let enumerate: List = transmute(slot(self.0, 11));
+            if enumerate(self.0, 0, NULL, 0, &mut list) != S_OK {
+                return (found, usize::MAX);
+            }
+            let next: Next = transmute(slot(list, 3));
+            let (mut stat, mut got) = ([0u64; 10], 0);
+            while count < 6 && next(list, 1, &mut stat, &mut got) == S_OK {
+                found[count] = (*(stat[0] as *const u16), stat[1] as u32);
+                crate::shell::free(stat[0] as Pointer);
+                count += 1;
+            }
+            release(list);
+        }
+        (found, count)
+    }
+}
+
+/// A compound file on a byte array.
+fn compound(bytes: Pointer) {
+    const STG_E_FILENOTFOUND: u32 = 0x8003_0002;
+    const STG_E_ACCESSDENIED: u32 = 0x8003_0005;
+    const STG_E_FILEALREADYEXISTS: u32 = 0x8003_0050;
+    const STG_E_INVALIDNAME: u32 = 0x8003_00FC;
+    const STG_E_INVALIDFLAG: u32 = 0x8003_00FF;
+    const STG_E_REVERTED: u32 = 0x8003_0102;
+    unsafe {
+        let (mut root, mut second) = (5 as Pointer, 5 as Pointer);
+        let result = StgCreateDocfileOnILockBytes(bytes, STGM_OPEN, 0, &mut root);
+        check_val(result == STG_E_FILEALREADYEXISTS && root.is_null(),
+                  b"StgCreateDocfileOnILockBytes without STGM_CREATE", result as u64);
+        let result = StgCreateDocfileOnILockBytes(bytes, STGM_CREATE | 2, 0, &mut root);
+        check_val(result == STG_E_INVALIDFLAG, b"  and for sharing", result as u64);
+        let result = StgCreateDocfileOnILockBytes(bytes, STGM_CREATE | STGM_OPEN, 0, &mut root);
+        if !check_val(result == S_OK, b"StgCreateDocfileOnILockBytes", result as u64) {
+            return;
+        }
+        let root = Storage(root);
+
+        // A short stream, a long one, and one in a storage.
+        let (text, long, sub) = (w!("Text").as_ptr(), w!("Longer").as_ptr(), w!("Sub").as_ptr());
+        let (result, made) = root.create(false, text, STGM_OPEN);
+        check_val(result == S_OK, b"CreateStream", result as u64);
+        let short = Stream(made);
+        check(short.write(b"hello") == (S_OK, 5) && short.seek(1, 0) == (S_OK, 1), b"  which is written");
+        let mut into = [0u8; 8];
+        check(short.read(&mut into) == (S_OK, 4) && into == *b"ello\0\0\0\0", b"  and read");
+        check(root.create(false, text, STGM_OPEN).0 == STG_E_ACCESSDENIED, b"  not made twice while it is open");
+        check(root.open_stream(text).0 == STG_E_ACCESSDENIED, b"  nor opened twice");
+        short.release();
+        check(root.create(false, w!("tEXT").as_ptr(), STGM_OPEN).0 == STG_E_FILEALREADYEXISTS,
+              b"  nor made over, in whatever case");
+        let (result, made) = root.create(false, long, STGM_OPEN);
+        if check_val(result == S_OK, b"a second stream", result as u64) {
+            let mut all = true;
+            for i in 0..1000u32 {
+                all &= Stream(made).write(&i.wrapping_mul(0x0101_0101).to_le_bytes()).0 == S_OK;
+                all &= Stream(made).write(&[i as u8; 8]).0 == S_OK;
+            }
+            check(all && Stream(made).stat() == (S_OK, 2, 12_000, STGM_OPEN), b"  of 12000 bytes");
+            release(made);
+        }
+        check(root.create(false, w!("a/b").as_ptr(), STGM_OPEN).0 == STG_E_INVALIDNAME, b"a name with a slash");
+        check(root.create(false, w!("12345678901234567890123456789012").as_ptr(), STGM_OPEN).0 == STG_E_INVALIDNAME,
+              b"  or of 32 characters");
+        check(root.open_stream(w!("none").as_ptr()).0 == STG_E_FILENOTFOUND, b"a stream there is not");
+
+        let (result, made) = root.create(true, sub, STGM_OPEN);
+        check_val(result == S_OK, b"CreateStorage", result as u64);
+        let (result, inner) = Storage(made).create(false, text, STGM_OPEN);
+        check_val(result == S_OK && Stream(inner).write(b"in").0 == S_OK, b"  and a stream in it", result as u64);
+        release(made);
+        check(Stream(inner).write(b"late").0 == STG_E_REVERTED, b"  which ends with its storage");
+        release(inner);
+        check(root.inside() == ([(b'S' as u16, 1), (b'T' as u16, 2), (b'L' as u16, 2), (0, 0), (0, 0), (0, 0)], 3),
+              b"EnumElements: the shorter name first");
+
+        // The file itself, by its first bytes and its length.
+        check(root.commit() == S_OK, b"Commit");
+        let read: unsafe extern "system" fn(Pointer, u64, *mut u8, u32, *mut u32) -> u32 = transmute(slot(bytes, 3));
+        let (mut head, mut done) = ([0u8; 32], 0);
+        read(bytes, 0, head.as_mut_ptr(), 32, &mut done);
+        check(head[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] && head[24..] == [0x3E, 0, 3, 0, 0xFE, 0xFF, 9, 0],
+              b"  and the byte array is a compound file");
+
+        // Into another.
+        let mut other = NULL;
+        CreateILockBytesOnHGlobal(NULL, 1, &mut other);
+        let result = StgCreateDocfileOnILockBytes(other, STGM_CREATE | STGM_OPEN, 0, &mut second);
+        check_val(result == S_OK, b"a second file", result as u64);
+        let second = Storage(second);
+        check(root.copy_to(second) == S_OK && second.inside() == root.inside(), b"CopyTo has all of it");
+        let (result, made) = second.open_stream(long);
+        if check_val(result == S_OK, b"  and the long stream", result as u64) {
+            let copy = Stream(made);
+            copy.seek(11_988, 0);
+            check(copy.read(&mut into) == (S_OK, 8) && into == *b"\xE7\xEA\xEA\xEA\xE7\xE7\xE7\xE7",
+                  b"  to its end");
+            check(second.destroy(long) == S_OK && copy.read(&mut into).0 == STG_E_REVERTED, b"DestroyElement, open as it is");
+            release(made);
+        }
+        check(second.rename(text, sub) == STG_E_ACCESSDENIED, b"RenameElement to one there is");
+        check(second.rename(text, long) == S_OK && second.open_stream(text).0 == STG_E_FILENOTFOUND, b"  and to a new one");
+        // A storage that is transacted: not there until it is committed.
+        const STGM_TRANSACTED: u32 = 0x1_0000;
+        let (result, made) = second.create(true, w!("Later").as_ptr(), STGM_TRANSACTED | STGM_OPEN);
+        if check_val(result == S_OK, b"CreateStorage, transacted", result as u64) {
+            let later = Storage(made);
+            let one = later.create(false, text, STGM_OPEN);
+            check(one.0 == S_OK && later.commit() == S_OK, b"  a stream in it, committed");
+            let two = later.create(false, sub, STGM_OPEN);
+            let revert: unsafe extern "system" fn(Pointer) -> u32 = transmute(slot(made, 10));
+            check(two.0 == S_OK && later.inside().1 == 2 && revert(made) == S_OK && later.inside().1 == 1,
+                  b"  and Revert goes back to that");
+            check(Stream(two.1).write(b"x").0 == STG_E_REVERTED, b"  with what was open");
+            release(one.1);
+            release(two.1);
+            release(made);
+        }
+        check(release(second.0) == 0 && release(other) == 0, b"  it goes");
+        check(release(root.0) == 0, b"and the first");
     }
 }
 

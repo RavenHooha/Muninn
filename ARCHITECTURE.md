@@ -605,7 +605,9 @@ property store and order of variants. `apitest only devices nowrite`
 asks the same of Windows.
 
 `ole32` has COM's streams, initialising with its counts and spies, and
-the ends of clipboard media, and no classes. Compound files are refused.
+the ends of clipboard media, and no classes. A new compound file
+(`docfile/`) is a tree in memory, written whole to its byte array when it
+is committed or let go; an old one is not opened.
 
 ### Security descriptors, and no tokens (`userland/advapi32`)
 

@@ -2,7 +2,7 @@
 //! its own. It is a stream's block and lock (`common/stream.rs`) behind
 //! another table.
 //!
-//! It is what a compound file is kept in, which is not made here yet.
+//! It is what a compound file is kept in (`docfile`).
 //! Windows says yes to locking a part of it and does nothing; here that
 //! is STG_E_INVALIDFUNCTION, as `Stat` says no kind of lock is supported.
 
@@ -198,27 +198,4 @@ pub unsafe extern "win64" fn GetHGlobalFromILockBytes(bytes: *mut c_void, out: *
             None => E_INVALIDARG,
         }
     }
-}
-
-/// A compound file: a file system in one file, as old Office documents
-/// are. There is no writer of them here.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn StgCreateDocfileOnILockBytes(
-    bytes: *mut c_void, _mode: u32, reserved: u32, out: *mut *mut c_void,
-) -> i32 {
-    const STG_E_INVALIDPOINTER: i32 = 0x8003_0009u32 as i32;
-    const STG_E_INVALIDPARAMETER: i32 = 0x8003_0057u32 as i32;
-    unsafe {
-        if out.is_null() {
-            return STG_E_INVALIDPOINTER;
-        }
-        out.write_unaligned(core::ptr::null_mut());
-    }
-    if bytes.is_null() {
-        return STG_E_INVALIDPOINTER;
-    }
-    if reserved != 0 {
-        return STG_E_INVALIDPARAMETER;
-    }
-    E_NOTIMPL
 }
