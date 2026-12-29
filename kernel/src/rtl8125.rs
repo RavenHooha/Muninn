@@ -31,6 +31,8 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use crate::nicring::{self, Slots, BUFFER};
+
 /// This card's window, clear of the disk's and the Intel card's.
 const REGS: u64 = 0x_7777_0000_0000 + 0x8_0000;
 
@@ -68,8 +70,25 @@ const EOR: u32 = 1 << 30;
 const FS: u32 = 1 << 29;
 const LS: u32 = 1 << 28;
 
-const RING: usize = 16;
-const BUFFER: usize = 2048;
+/// How many frames may be waiting to be taken, and to go. At a gigabit a
+/// thousand of the largest are twelve milliseconds; the sixteen there used
+/// to be were a fifth of one, looked at once a millisecond.
+const RX: usize = 1024;
+const TX: usize = 256;
+
+// What holds interrupts back on this chip. The names and what clearing
+// them does are from OpenBSD's rge(4), (c) 2019-2025 Kevin Lo, ISC
+// licence; nothing else of it is here.
+const INT_CFG0: u64 = 0x34;
+const INT_CFG0_HELD_BACK: u8 = 0x01 | 0x02 | 0x04;
+const INT_CFG1: u64 = 0x7A;
+const TIMERINT: [u64; 4] = [0x58, 0x5C, 0x8C, 0xF4];
+const INTMITI: u64 = 0xA00;
+const IM: u64 = 0xE2;
+
+/// What to be interrupted for: a frame, a bad one, no descriptor to put
+/// one in, the link changing, the card's own memory over, the bus.
+const WANTED: u32 = 0x01 | 0x02 | 0x10 | 0x20 | 0x40 | 0x8000;
 
 /// Realtek's descriptor: flags and length in one word, two words of
 /// vlan and checksum fields, then the buffer. Sixteen bytes, and the
@@ -87,10 +106,12 @@ pub struct Rtl8125 {
     mac: [u8; 6],
     rx: *mut Desc,
     tx: *mut Desc,
-    rx_buffers: [(VirtAddr, u64); RING],
-    tx_buffers: [(VirtAddr, u64); RING],
+    rx_buffers: Slots,
+    tx_buffers: Slots,
     rx_at: usize,
     tx_at: usize,
+    /// As the Intel card's: nobody waits for a ring that does not empty.
+    stuck: bool,
 }
 
 unsafe impl Send for Rtl8125 {}
@@ -158,48 +179,26 @@ impl Rtl8125 {
             }
         }
 
-        let Some((rx_page, rx_phys)) = crate::nvme::Nvme::scratch_frame(mapper, frames, 64)
+        let Some(((rx, rx_phys), (tx, tx_phys))) = nicring::ring(RX, mapper).zip(nicring::ring(TX, mapper))
         else {
-            crate::serial_println!("  no page for the Realtek's receive ring");
+            crate::serial_println!("  no memory for the Realtek's rings");
             return None;
         };
-        let Some((tx_page, tx_phys)) = crate::nvme::Nvme::scratch_frame(mapper, frames, 65)
-        else {
-            crate::serial_println!("  no page for the Realtek's transmit ring");
+        let Some((rx_buffers, tx_buffers)) = Slots::new(RX, mapper).zip(Slots::new(TX, mapper)) else {
+            crate::serial_println!("  no memory for the Realtek's buffers");
             return None;
         };
-        let mut rx_buffers = [(VirtAddr::new(0), 0u64); RING];
-        let mut tx_buffers = [(VirtAddr::new(0), 0u64); RING];
-        for pair in 0..RING / 2 {
-            let Some((page, phys)) =
-                crate::nvme::Nvme::scratch_frame(mapper, frames, 66 + pair as u64)
-            else {
-                crate::serial_println!("  no page for the Realtek's receive buffers");
-                return None;
-            };
-            rx_buffers[pair * 2] = (page, phys);
-            rx_buffers[pair * 2 + 1] = (page + BUFFER as u64, phys + BUFFER as u64);
-        }
-        for pair in 0..RING / 2 {
-            let Some((page, phys)) =
-                crate::nvme::Nvme::scratch_frame(mapper, frames, 74 + pair as u64)
-            else {
-                crate::serial_println!("  no page for the Realtek's transmit buffers");
-                return None;
-            };
-            tx_buffers[pair * 2] = (page, phys);
-            tx_buffers[pair * 2 + 1] = (page + BUFFER as u64, phys + BUFFER as u64);
-        }
 
         let card = Rtl8125 {
             regs: VirtAddr::new(REGS),
             mac: [0; 6],
-            rx: rx_page.as_mut_ptr(),
-            tx: tx_page.as_mut_ptr(),
+            rx,
+            tx,
             rx_buffers,
             tx_buffers,
             rx_at: 0,
             tx_at: 0,
+            stuck: false,
         };
 
         // What it looked like before anything was done to it, because a
@@ -224,8 +223,8 @@ impl Rtl8125 {
         }
         crate::serial_println!("  realtek reset in {} ms", reset_took);
 
-        // Nothing is to interrupt: this card is polled and there is no
-        // handler for it.
+        // Nothing is to interrupt until there is somebody to have it
+        // (`listen`).
         card.w32(IMR, 0);
         card.w32(ISR, 0xFFFF_FFFF);
 
@@ -240,18 +239,31 @@ impl Rtl8125 {
         // be asked for by name.
         card.w8(EEPROM_CR, 0xC0);
 
+        // And when it does, at once, for the first of them: what comes
+        // while that one is being seen to is held back by the mask.
+        for at in TIMERINT {
+            card.w32(at, 0);
+        }
+        for i in 0..32 {
+            card.w32(INTMITI + i * 4, 0);
+        }
+        card.w8(INT_CFG0, card.r8(INT_CFG0) & !INT_CFG0_HELD_BACK);
+        card.w16(INT_CFG1, 0);
+        card.w16(IM, 0);
+
         unsafe {
-            for i in 0..RING {
-                let last = if i == RING - 1 { EOR } else { 0 };
+            for i in 0..RX {
                 card.rx.add(i).write_volatile(Desc {
-                    flags: OWN | last | BUFFER as u32,
+                    flags: OWN | if i == RX - 1 { EOR } else { 0 } | BUFFER as u32,
                     vlan: 0,
-                    address: rx_buffers[i].1,
+                    address: card.rx_buffers.phys(i),
                 });
+            }
+            for i in 0..TX {
                 card.tx.add(i).write_volatile(Desc {
-                    flags: last,
+                    flags: if i == TX - 1 { EOR } else { 0 },
                     vlan: 0,
-                    address: tx_buffers[i].1,
+                    address: card.tx_buffers.phys(i),
                 });
             }
         }
@@ -308,21 +320,13 @@ impl crate::net::Nic for Rtl8125 {
             return false;
         }
         let slot = self.tx_at;
-        let mut waited = 0;
-        while unsafe { self.tx.add(slot).read_volatile().flags } & OWN != 0 {
-            waited += 1;
-            if waited > 1000 {
-                return false;
-            }
-            crate::time::spin_ms(1);
+        let tx = self.tx;
+        if !nicring::room(&mut self.stuck, || unsafe { tx.add(slot).read_volatile().flags } & OWN == 0) {
+            return false;
         }
-        let last = if slot == RING - 1 { EOR } else { 0 };
+        let last = if slot == TX - 1 { EOR } else { 0 };
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                self.tx_buffers[slot].0.as_mut_ptr::<u8>(),
-                frame.len(),
-            );
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), self.tx_buffers.at(slot), frame.len());
             // The buffer and the length first, the ownership last: the
             // card may look the instant that bit is set, and a
             // descriptor it owns with a length not yet written is a
@@ -330,15 +334,15 @@ impl crate::net::Nic for Rtl8125 {
             self.tx.add(slot).write_volatile(Desc {
                 flags: 0,
                 vlan: 0,
-                address: self.tx_buffers[slot].1,
+                address: self.tx_buffers.phys(slot),
             });
             self.tx.add(slot).write_volatile(Desc {
                 flags: OWN | FS | LS | last | frame.len() as u32,
                 vlan: 0,
-                address: self.tx_buffers[slot].1,
+                address: self.tx_buffers.phys(slot),
             });
         }
-        self.tx_at = (slot + 1) % RING;
+        self.tx_at = (slot + 1) % TX;
         // Ring the doorbell. Two things differ from the older chip and
         // this had one of them: the register moved to 0x90, which was
         // right, and the write is sixteen bits of bit zero rather than a
@@ -376,39 +380,36 @@ impl crate::net::Nic for Rtl8125 {
                                self.r32(RDSAR) as u64 | ((self.r32(RDSAR + 4) as u64) << 32),
                                self.r32(TNPDS) as u64 | ((self.r32(TNPDS + 4) as u64) << 32));
 
-        // Who owns each descriptor. `.` is ours, `C` is the card's.
-        let mut rx = alloc::string::String::new();
-        let mut tx = alloc::string::String::new();
-        for i in 0..RING {
-            let r = unsafe { self.rx.add(i).read_volatile() };
-            let t = unsafe { self.tx.add(i).read_volatile() };
-            rx.push(if r.flags & OWN != 0 { 'C' } else { '.' });
-            tx.push(if t.flags & OWN != 0 { 'C' } else { '.' });
-        }
-        say!("  rx owners {}  (at {})", rx, self.rx_at);
-        say!("  tx owners {}  (at {})", tx, self.tx_at);
+        // Who owns each descriptor.
+        let owned = |ring: *mut Desc, n: usize| {
+            (0..n).filter(|&i| unsafe { ring.add(i).read_volatile() }.flags & OWN != 0).count()
+        };
+        say!("  rx: the card has {} of {}, and we look at {}", owned(self.rx, RX), RX, self.rx_at);
+        say!("  tx: the card has {} of {}, and we are at {}", owned(self.tx, TX), TX, self.tx_at);
         let first = unsafe { self.rx.add(0).read_volatile() };
         say!("  rx[0] flags {:#010x} length {}",
                                first.flags, first.flags & 0x3FFF);
-        let sent = unsafe { self.tx.add(self.tx_at.wrapping_sub(1) % RING).read_volatile() };
+        let sent = unsafe { self.tx.add((self.tx_at + TX - 1) % TX).read_volatile() };
         say!("  last tx flags {:#010x}", sent.flags);
     }
 
     fn poll(&mut self, into: &mut [u8]) -> Option<usize> {
-        // Receive descriptors unavailable (bit 4) and receive FIFO
-        // overflow (bit 6) say the ring filled while nobody was taking
-        // frames. They are cleared by writing them back, which Linux's
-        // driver does on every pass; left set, the laptop's card was
-        // found taking nothing at all, every slot waiting and none
-        // filled, minutes after the boot's own checks had used it.
-        const RX_STALLED: u32 = 0x10 | 0x40;
-        let status = self.r32(ISR);
-        if status & RX_STALLED != 0 {
-            self.w32(ISR, status & RX_STALLED);
-        }
         let slot = self.rx_at;
         let desc = unsafe { self.rx.add(slot).read_volatile() };
         if desc.flags & OWN != 0 {
+            // Receive descriptors unavailable (bit 4) and receive FIFO
+            // overflow (bit 6) say the ring filled while nobody was taking
+            // frames. They are cleared by writing them back, which Linux's
+            // driver does on every pass; left set, the laptop's card was
+            // found taking nothing at all, every slot waiting and none
+            // filled, minutes after the boot's own checks had used it.
+            // Asked once a pass and not once a frame: a read of the card
+            // takes longer than taking a frame does.
+            const RX_STALLED: u32 = 0x10 | 0x40;
+            let status = self.r32(ISR);
+            if status & RX_STALLED != 0 {
+                self.w32(ISR, status & RX_STALLED);
+            }
             return None;
         }
         // The length includes the frame checksum, which is not part of
@@ -418,19 +419,27 @@ impl crate::net::Nic for Rtl8125 {
             .min(into.len())
             .min(BUFFER);
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.rx_buffers[slot].0.as_ptr::<u8>(),
-                into.as_mut_ptr(),
-                length,
-            );
-            let last = if slot == RING - 1 { EOR } else { 0 };
+            core::ptr::copy_nonoverlapping(self.rx_buffers.at(slot), into.as_mut_ptr(), length);
+            let last = if slot == RX - 1 { EOR } else { 0 };
             self.rx.add(slot).write_volatile(Desc {
                 flags: OWN | last | BUFFER as u32,
                 vlan: 0,
-                address: self.rx_buffers[slot].1,
+                address: self.rx_buffers.phys(slot),
             });
         }
-        self.rx_at = (slot + 1) % RING;
+        self.rx_at = (slot + 1) % RX;
         Some(length)
+    }
+
+    fn hush(&self) -> Option<(u64, u32)> {
+        Some((self.regs.as_u64() + IMR, 0))
+    }
+
+    fn listen(&mut self) {
+        // What has happened is forgotten by writing it back. Anything
+        // between that and the mask interrupts as soon as it may.
+        let status = self.r32(ISR);
+        self.w32(ISR, status);
+        self.w32(IMR, WANTED);
     }
 }

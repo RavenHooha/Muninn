@@ -1625,6 +1625,8 @@ pub enum Wait {
     /// Something about the pipes a process is watching, by its number; or,
     /// for zero, a named pipe with a server's end free.
     PipeNews(u64),
+    /// The network card to have something: only its keeper waits for this.
+    Card,
     /// Another thread to finish, named by core and slot.
     Thread(Handle),
     /// A completion to appear on one of the disk's queues.
@@ -1681,6 +1683,7 @@ impl Wait {
             Wait::Address(at) => (7, at),
             Wait::Net(who) => (9, who),
             Wait::PipeNews(who) => (8, who),
+            Wait::Card => (11, 0),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
@@ -1702,6 +1705,7 @@ impl Wait {
             7 => Wait::Address(subject),
             9 => Wait::Net(subject),
             8 => Wait::PipeNews(subject),
+            11 => Wait::Card,
             _ => return None,
         })
     }

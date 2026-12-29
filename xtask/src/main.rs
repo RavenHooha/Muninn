@@ -225,6 +225,10 @@ fn main() {
                 &stick,
                 "-device",
                 "usb-storage,bus=xhci.0,drive=stick",
+                // A network card that interrupts by a message, as the
+                // laptop's does, and a network behind it with a way out.
+                "-nic",
+                "user,model=e1000e",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",
@@ -412,6 +416,7 @@ fn build_programs(root: &Path) {
         ("dlltest.exe", "userland/dlltest"),
         ("dwtest.exe", "userland/dwtest"),
         ("socktest.exe", "userland/socktest"),
+        ("netspeed.exe", "userland/netspeed"),
         ("pathtest.exe", "userland/pathtest"),
         ("apitest.exe", "userland/apitest"),
         ("filetest.exe", "userland/filetest"),
@@ -635,6 +640,7 @@ fn report_artifacts(root: &Path) {
         ("DLLTEST.EXE", root.join("userland/dlltest/target/x86_64-pc-windows-msvc/release/dlltest.exe")),
         ("DWTEST.EXE", root.join("userland/dwtest/target/x86_64-pc-windows-msvc/release/dwtest.exe")),
         ("SOCKTEST.EXE", root.join("userland/socktest/target/x86_64-pc-windows-msvc/release/socktest.exe")),
+        ("NETSPEED.EXE", root.join("userland/netspeed/target/x86_64-pc-windows-msvc/release/netspeed.exe")),
         ("PATHTEST.EXE", root.join("userland/pathtest/target/x86_64-pc-windows-msvc/release/pathtest.exe")),
         ("APITEST.EXE", root.join("userland/apitest/target/x86_64-pc-windows-msvc/release/apitest.exe")),
         ("FILETEST.EXE", root.join("userland/filetest/target/x86_64-pc-windows-msvc/release/filetest.exe")),

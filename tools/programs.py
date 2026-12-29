@@ -172,6 +172,8 @@ PROGRAMS = [
     # And one that asks Winsock everything a browser relies on of its
     # sockets, between two of its own over 127.0.0.1.
     ("socktest", "x86_64-pc-windows-msvc", "socktest.exe", "SOCKTEST.EXE"),
+    # And one that says how fast the network is.
+    ("netspeed", "x86_64-pc-windows-msvc", "netspeed.exe", "NETSPEED.EXE"),
     # And one that uses DirectWrite as Skia does, on a font it makes
     # itself: glyphs, measurements, outlines and pixels, each known.
     ("dwtest", "x86_64-pc-windows-msvc", "dwtest.exe", "DWTEST.EXE"),

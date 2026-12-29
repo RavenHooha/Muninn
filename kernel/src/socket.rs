@@ -116,9 +116,11 @@ const ALL: usize = 32_768;
 const HALF_OPEN: usize = 128;
 /// The most a listener keeps waiting to be accepted.
 const BACKLOG: usize = 200;
-/// What a connection may hold each way unless the program says, and what
-/// all of them together are kept to by giving each less.
+/// What a connection may hold each way to begin with unless the program
+/// says, how far that may grow where the line can carry more, and what all
+/// of them together are kept to by giving each less.
 const BUFFER: usize = 256 << 10;
+const GROWN: usize = 4 << 20;
 const SMALLEST: usize = 16 << 10;
 const BUDGET: usize = 64 << 20;
 /// The most a program can ask for.
@@ -314,6 +316,8 @@ struct Table {
     ports: BTreeMap<(bool, u16), Vec<u32>>,
     out: VecDeque<Out>,
     wakes: Vec<u64>,
+    /// Connections that have had something and not answered for it yet.
+    unsettled: Vec<u32>,
 }
 
 static TABLE: crate::lock::Mutex<Table> = crate::lock::Mutex::new(Table {
@@ -324,6 +328,7 @@ static TABLE: crate::lock::Mutex<Table> = crate::lock::Mutex::new(Table {
     ports: BTreeMap::new(),
     out: VecDeque::new(),
     wakes: Vec::new(),
+    unsettled: Vec::new(),
 });
 
 /// The subject of a wait for any of a process's sockets, beside those
@@ -371,7 +376,15 @@ fn flush() {
             emit(out);
         }
         SENDING.store(false, Ordering::Release);
-        if enter(|t| t.out.is_empty()).0 {
+        // What was for this machine has all been handed over, so whoever
+        // got it answers for it. While the card's frames are being taken
+        // it is not all, and whoever takes them sees to it (`settle`).
+        if enter(|t| {
+            if t.out.is_empty() && !TAKING.load(Ordering::Acquire) {
+                t.settle();
+            }
+            t.out.is_empty()
+        }).0 {
             return;
         }
     }
@@ -404,6 +417,21 @@ fn emit(out: Out) {
 }
 
 // ---- what the network brings -------------------------------------------
+
+/// Whether frames are being taken off the card, one after another.
+static TAKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Several segments may be about to come at once: one acknowledgement does
+/// for all that `settle` finds.
+pub fn more_to_come() {
+    TAKING.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// That was all there is for now.
+pub fn settle() {
+    TAKING.store(false, core::sync::atomic::Ordering::Release);
+    with(|t| t.settle());
+}
 
 /// A TCP segment has come for this machine.
 pub fn segment(s: Segment) {
@@ -449,6 +477,13 @@ impl Table {
             self.changed(id, was, is);
         }
         Some(r)
+    }
+
+    /// Every connection that something came for in order answers for it.
+    fn settle(&mut self) {
+        while let Some(id) = self.unsettled.pop() {
+            self.work(id, |c, now, to| c.settle(now, to));
+        }
     }
 
     fn changed(&mut self, id: u32, was: Look, is: Look) {
@@ -546,12 +581,17 @@ impl Table {
         if !crate::random::fill(&mut first) {
             first = (crate::time::cycles() as u32).to_le_bytes();
         }
-        let each = (BUDGET / (self.connections.len() + 1)).clamp(SMALLEST, BUFFER);
+        let share = BUDGET / (self.connections.len() + 1);
+        let each = share.clamp(SMALLEST, BUFFER);
+        let most = share.clamp(each, GROWN);
+        let (incoming, outgoing) = (s.and_then(|s| s.incoming), s.and_then(|s| s.outgoing));
         Shape {
             first: u32::from_le_bytes(first),
             mss: if local(to) { 16_384 } else { (crate::net::MTU - 40) as u16 },
-            in_limit: s.and_then(|s| s.incoming).unwrap_or(each),
-            out_limit: s.and_then(|s| s.outgoing).unwrap_or(each),
+            in_limit: incoming.unwrap_or(each),
+            out_limit: outgoing.unwrap_or(each),
+            in_most: incoming.is_none().then_some(most),
+            out_most: outgoing.is_none().then_some(most),
         }
     }
 
@@ -571,7 +611,13 @@ impl Table {
         if let Some(&id) = self.connections.get(&key) {
             let resting = matches!(self.sockets.get(&id), Some(Socket { body: Body::Stream(c), .. }) if c.state == State::TimeWait);
             if !(resting && s.flags & (SYN | ACK | RST) == SYN) {
-                self.work(id, |c, now, to| c.arrive(s, now, to));
+                let owes = self.work(id, |c, now, to| {
+                    c.arrive(s, now, to);
+                    c.unsettled()
+                });
+                if owes == Some(true) && !self.unsettled.contains(&id) {
+                    self.unsettled.push(id);
+                }
                 return;
             }
             // The last connection between these two is only being kept in

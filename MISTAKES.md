@@ -4170,3 +4170,14 @@ with the entry linked to itself, whenever the caller's rbx ended in a zero
 byte. Its test had passed for months on what rbx happened to hold. Assembly
 that borrows a register names every other one it uses, and its test sets
 the borrowed one to the worst value.
+
+## 2026-12-29: two runs ended for frozen ones
+
+A test run's log stood still and the run was ended as frozen, twice in ten
+minutes. The first was near its end: that log is written in blocks. The
+second had sat for three and a half minutes in the clock's calibration and
+had just come out of it. What settled it was in the log all along, the time
+the run began beside the time the guest read off its clock, and that was
+the bug: a measurement that failed after seven seconds in every emulator
+boot, and said nothing. Standing still is a reason to measure, not to end.
+A measurement that fails says so.

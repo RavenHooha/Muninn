@@ -5,11 +5,12 @@
 //! shaped like either. A socket is a socket; which API asked for it is
 //! the front end's business.
 
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
 /// What the stack needs of a card, and all it needs.
 ///
-/// Polled rather than interrupt-driven. An interrupt would be better and
-/// is not the hard part of a network stack; this way the driver is a
-/// hundred lines and the thing being got right is the protocols.
+/// Taking frames is asking for the next one until there is none. An
+/// interrupt only says when to begin: `hush` and `listen`.
 pub trait Nic: Send {
     /// This card's hardware address.
     fn mac(&self) -> [u8; 6];
@@ -28,6 +29,15 @@ pub trait Nic: Send {
     /// hands them over - and those are three different pieces of work.
     /// Nothing above the driver can tell them apart.
     fn diagnose(&self, _quiet: bool) {}
+    /// The register that keeps the card from interrupting and what to
+    /// write there: all an interrupt's handler may do with a card that
+    /// somebody else may be holding. None for one that cannot interrupt.
+    fn hush(&self) -> Option<(u64, u32)> {
+        None
+    }
+    /// Has the card interrupt for the next frame. Whatever came before is
+    /// forgotten, so look for it once more after this.
+    fn listen(&mut self) {}
 }
 
 /// The card this machine has, once it is up.
@@ -41,8 +51,12 @@ fn with_card<R>(f: impl FnOnce(&mut dyn Nic) -> R) -> Option<R> {
     CARD.lock().as_mut().map(|c| f(c.as_mut()))
 }
 
-pub fn attach(card: alloc::boxed::Box<dyn Nic>) {
+/// Where on the bus the card is, for its keeper to have it interrupt.
+static AT: crate::lock::Mutex<Option<crate::pci::Address>> = crate::lock::Mutex::new(None);
+
+pub fn attach(card: alloc::boxed::Box<dyn Nic>, at: crate::pci::Address) {
     *CARD.lock() = Some(card);
+    *AT.lock() = Some(at);
 }
 
 pub fn present() -> bool {
@@ -324,11 +338,6 @@ fn handle_arp(body: &[u8]) {
     }
 }
 
-/// Takes whatever has arrived and files it.
-///
-/// Called from anything that is waiting: there is no interrupt, so the
-/// stack only moves when somebody asks it to. Returns how many frames it
-/// dealt with.
 /// About a millisecond, given away rather than spun. Every wait in this
 /// file used to spin: a name lookup held its core for up to five
 /// seconds and a connect for up to ten, and on the laptop the mouse
@@ -346,31 +355,115 @@ pub fn wait_a_moment() {
     }
 }
 
+/// What `Nic::hush` said, for the handler.
+static HUSH: (AtomicU64, AtomicU32) = (AtomicU64::new(0), AtomicU32::new(0));
+/// How often the card has interrupted, and how often its keeper found
+/// frames it had not been told of.
+static HEARD: AtomicU64 = AtomicU64::new(0);
+static UNHEARD: AtomicU64 = AtomicU64::new(0);
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+/// The card interrupted: no more of that until its keeper has looked.
+fn frame_arrived() {
+    let (at, value) = (HUSH.0.load(Ordering::Relaxed), HUSH.1.load(Ordering::Relaxed));
+    if at != 0 {
+        // Safety: a register of the card's, mapped for as long as there
+        // is one, that does nothing but this.
+        unsafe { (at as *mut u32).write_volatile(value) };
+    }
+    HEARD.fetch_add(1, Ordering::Relaxed);
+    crate::thread::wake(crate::thread::Wait::Card);
+    // Not at the next tick: now, if whoever runs here can be stopped.
+    crate::apic::arm_in(1);
+}
+
+/// Has the card interrupt this core, where its keeper is. False if it
+/// cannot.
+fn arrange_interrupts() -> bool {
+    let Some(at) = *AT.lock() else { return false };
+    let Some((register, value)) = with_card(|c| c.hush()).flatten() else { return false };
+    let Some(mut msi) = crate::msi::Msi::open(at) else { return false };
+    HUSH.1.store(value, Ordering::Relaxed);
+    HUSH.0.store(register, Ordering::Release);
+    let Some(vector) = crate::interrupts::claim_vector(frame_arrived) else { return false };
+    if msi.aim(crate::apic::id(), vector, 1) == 0 {
+        crate::interrupts::release_vector(vector);
+        return false;
+    }
+    msi.enable();
+    crate::serial_println!("  the network card interrupts apic {} at vector {:#04x}", crate::apic::id(), vector);
+    true
+}
+
+/// How often the card has interrupted, and how often its keeper found
+/// frames without. None when it is asked instead.
+pub fn heard() -> Option<(u64, u64)> {
+    LISTENING.load(Ordering::Relaxed)
+        .then(|| (HEARD.load(Ordering::Relaxed), UNHEARD.load(Ordering::Relaxed)))
+}
+
 /// The card, kept serviced while nobody is waiting on it. Every frame
 /// used to be taken only by a program in the middle of a network call,
 /// so between programs the receive ring filled with whatever the
 /// network was broadcasting and nobody answered the router asking who
 /// had this machine's address. Minutes after the boot's checks, PuTTY's
-/// lookup of github.com came back with nothing. Five milliseconds
-/// between turns is long enough to cost nothing and short enough that
-/// the ring never fills.
+/// lookup of github.com came back with nothing.
 ///
-/// While there are sockets it turns every millisecond, because it is
-/// what programs waiting on them wait for: nobody else need ask the card
-/// anything. And while frames keep coming it does not stop at all.
+/// The card says when there is something, and is not asked otherwise:
+/// it used to be, every millisecond while there were sockets, and that
+/// millisecond was the shortest any answer could take. While frames keep
+/// coming the keeper goes on looking and the card says nothing. Beside
+/// that there are clocks to keep: every few milliseconds while there are
+/// connections.
 pub extern "C" fn keeper() -> ! {
+    use crate::thread::Wait;
+    /// This many times in a row that a frame was there and nobody said:
+    /// the card's interrupts do not reach this machine.
+    const DEAF: u32 = 8;
+    let mut listening = arrange_interrupts();
+    LISTENING.store(listening, Ordering::Relaxed);
+    let (mut missed, mut missed_at) = (0, 0);
+    let mut slept_out = false;
+    let mut heard_before = 0;
     loop {
         let came = pump();
+        if came > 0 && slept_out && listening {
+            // One that came just as the time was up counts too, so they
+            // only add up while not one interrupt comes between them.
+            let heard = HEARD.load(Ordering::Relaxed);
+            if heard == heard_before {
+                missed = if heard == missed_at { missed + 1 } else { 1 };
+                missed_at = heard;
+                UNHEARD.fetch_add(1, Ordering::Relaxed);
+            }
+            if missed == DEAF {
+                crate::log_println!("  the network card's interrupts do not arrive: asking it every millisecond");
+                listening = false;
+                LISTENING.store(false, Ordering::Relaxed);
+            }
+        }
+        slept_out = false;
         crate::socket::tick();
         parked_tick();
         if came > 0 {
             crate::thread::yield_now();
             continue;
         }
-        let ms = if crate::socket::busy() { 1 } else { 5 };
-        let until = crate::time::cycles() + crate::time::ms(ms).max(1);
-        crate::thread::arm(crate::thread::Wait::Until(until));
-        crate::thread::sleep();
+        let busy = crate::socket::busy();
+        if !listening {
+            let until = crate::time::cycles() + crate::time::ms(if busy { 1 } else { 5 }).max(1);
+            crate::thread::arm(Wait::Until(until));
+            crate::thread::sleep();
+            crate::thread::disarm();
+            continue;
+        }
+        crate::thread::arm(Wait::Card);
+        heard_before = HEARD.load(Ordering::Relaxed);
+        with_card(|c| c.listen());
+        if pump() == 0 {
+            crate::thread::sleep_at_most(if busy { 5 } else { 100 });
+            slept_out = true;
+        }
         crate::thread::disarm();
     }
 }
@@ -388,8 +481,11 @@ pub fn keep_serviced() {
     if crate::thread::ready() && !STARTED.swap(true, Ordering::AcqRel) {
         crate::thread::spawn("net keeper", keeper);
     }
+    // It sleeps long while there is no socket, and there is about to be.
+    crate::thread::wake(crate::thread::Wait::Card);
 }
 
+/// Takes what has arrived. Returns how many frames.
 ///
 /// One thread at a time: two taking frames in turn would deliver them
 /// out of order. Whoever finds another at it leaves it to them.
@@ -403,11 +499,13 @@ pub fn pump() -> usize {
     let mut buffer = [0u8; FRAME];
     let mut seen = 0;
     // Not for ever: this has the core to itself for as long as it runs.
+    crate::socket::more_to_come();
     while seen < 256 {
         let Some(n) = poll(&mut buffer) else { break };
         seen += 1;
         deliver(&buffer[..n]);
     }
+    crate::socket::settle();
     PUMPING.store(false, Ordering::Release);
     seen
 }
@@ -451,33 +549,39 @@ pub fn resolve(ip: [u8; 4], ms: u64) -> Option<[u8; 6]> {
 
 /// The one's-complement sum every one of these protocols uses.
 pub fn checksum(parts: &[&[u8]]) -> u16 {
-    let mut sum = 0u32;
-    let mut odd = None;
+    // Eight bytes at a time, in this machine's byte order: a sum of
+    // sixteen-bit pieces that carries round comes out the same whichever
+    // order the bytes are in, only itself swapped (RFC 1071).
+    let mut sum = 0u64;
+    let mut add = |v: u64| {
+        let (s, carried) = sum.overflowing_add(v);
+        sum = s + u64::from(carried);
+    };
+    // A part that begins at an odd byte has every byte in the other half.
+    let mut odd = false;
     for part in parts {
-        let mut at = 0;
-        if let Some(high) = odd.take() {
-            if !part.is_empty() {
-                sum += u32::from(u16::from_be_bytes([high, part[0]]));
-                at = 1;
-            } else {
-                odd = Some(high);
-            }
+        let mut part = *part;
+        if odd && !part.is_empty() {
+            add(u64::from(part[0]) << 8);
+            part = &part[1..];
+            odd = false;
         }
-        while at + 1 < part.len() {
-            sum += u32::from(u16::from_be_bytes([part[at], part[at + 1]]));
-            at += 2;
+        let mut words = part.chunks_exact(8);
+        for w in &mut words {
+            add(u64::from_le_bytes(w.try_into().unwrap()));
         }
-        if at < part.len() {
-            odd = Some(part[at]);
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            add(u64::from_le_bytes(last));
         }
-    }
-    if let Some(high) = odd {
-        sum += u32::from(u16::from_be_bytes([high, 0]));
+        odd ^= part.len() % 2 == 1;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    !(sum as u16)
+    !(sum as u16).swap_bytes()
 }
 
 /// What arrived over IP, before anything has looked at it.
@@ -655,6 +759,19 @@ fn handle_icmp(from: [u8; 4], body: &[u8]) {
 
 /// Pings a host. Returns how many milliseconds it took to answer.
 pub fn ping(to: [u8; 4], ms: u64) -> Option<u64> {
+    echo(to, ms, || {
+        pump();
+        wait_a_moment();
+    }).map(|cycles| cycles / crate::time::ms(1).max(1))
+}
+
+/// The same with nobody but the card's keeper looking for the answer, and
+/// in cycles.
+pub fn ping_unasked(to: [u8; 4], ms: u64) -> Option<u64> {
+    echo(to, ms, crate::thread::yield_now)
+}
+
+fn echo(to: [u8; 4], ms: u64, meanwhile: impl Fn()) -> Option<u64> {
     let id = next_id();
     let seq = 1u16;
     let mut body = [0u8; 16];
@@ -673,13 +790,10 @@ pub fn ping(to: [u8; 4], ms: u64) -> Option<u64> {
         return None;
     }
     while crate::time::ms_since(began) < ms {
-        pump();
-        if let Some((got_id, got_seq)) = *ECHO.lock() {
-            if got_id == id && got_seq == seq {
-                return Some(crate::time::ms_since(began));
-            }
+        if *ECHO.lock() == Some((id, seq)) {
+            return Some(crate::time::cycles() - began);
         }
-        wait_a_moment();
+        meanwhile();
     }
     None
 }

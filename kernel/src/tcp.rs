@@ -15,11 +15,13 @@
 //! connections; the segment size and window scale options; segments out
 //! of order kept until the hole is filled; the retransmission timer of
 //! RFC 6298; slow start, congestion avoidance and fast recovery (RFC
-//! 5681, 6582); probing a closed window; keep-alives; the reset checks
-//! of RFC 5961.
+//! 5681, 6582); selective acknowledgement, both ways, and recovery that
+//! goes by it (RFC 2018, 6675); a probe for a loss at the very end (the
+//! idea of RFC 8985); windows that grow with the line; probing a closed
+//! window; keep-alives; the reset checks of RFC 5961.
 //!
-//! What is not: selective acknowledgement, timestamps, urgent data, and
-//! Nagle's delay - every write goes out as soon as the windows let it.
+//! What is not: timestamps, urgent data, and Nagle's delay - every write
+//! goes out as soon as the windows let it.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -73,6 +75,11 @@ pub struct Segment {
     /// how far its windows are shifted.
     pub mss: Option<u16>,
     pub scale: Option<u8>,
+    /// On a SYN: this end understands the next.
+    pub sack_ok: bool,
+    /// What has come past a hole, from each first number to the one after
+    /// its last; the newest first.
+    pub sacks: Vec<(u32, u32)>,
     pub data: Vec<u8>,
 }
 
@@ -95,7 +102,8 @@ impl Segment {
             (0, self.seq.wrapping_add(self.length()), RST | ACK)
         };
         Some(Segment {
-            from: self.to, to: self.from, seq, ack, flags, window: 0, mss: None, scale: None, data: Vec::new(),
+            from: self.to, to: self.from, seq, ack, flags, window: 0, mss: None, scale: None,
+            sack_ok: false, sacks: Vec::new(), data: Vec::new(),
         })
     }
 
@@ -108,6 +116,17 @@ impl Segment {
         }
         if let Some(scale) = self.scale {
             options.extend_from_slice(&[1, 3, 3, scale]);
+        }
+        if self.sack_ok {
+            options.extend_from_slice(&[1, 1, 4, 2]);
+        }
+        if !self.sacks.is_empty() {
+            let blocks = &self.sacks[..self.sacks.len().min(BLOCKS)];
+            options.extend_from_slice(&[1, 1, 5, 2 + 8 * blocks.len() as u8]);
+            for (from, to) in blocks {
+                options.extend_from_slice(&from.to_be_bytes());
+                options.extend_from_slice(&to.to_be_bytes());
+            }
         }
         let header = 20 + options.len();
         let mut b = Vec::with_capacity(header + self.data.len());
@@ -136,7 +155,7 @@ impl Segment {
         }
         let two = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
         let four = |at: usize| u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
-        let (mut mss, mut scale) = (None, None);
+        let (mut mss, mut scale, mut sack_ok, mut sacks) = (None, None, false, Vec::new());
         let mut options = &body[20..header];
         while let [kind, rest @ ..] = options {
             match kind {
@@ -150,6 +169,11 @@ impl Segment {
                     match (kind, length) {
                         (2, 4) => mss = Some(u16::from_be_bytes([options[2], options[3]])),
                         (3, 3) => scale = Some(options[2].min(14)),
+                        (4, 2) => sack_ok = true,
+                        (5, 10 | 18 | 26 | 34) => {
+                            let number = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                            sacks = options[2..length].chunks_exact(8).map(|b| (number(b), number(&b[4..]))).collect();
+                        }
                         _ => {}
                     }
                     options = &options[length..];
@@ -165,6 +189,8 @@ impl Segment {
             window: two(14),
             mss,
             scale,
+            sack_ok,
+            sacks,
             data: Vec::from(&body[header..]),
         })
     }
@@ -193,11 +219,20 @@ const TRIES: u32 = 8;
 const LINGER: u64 = 30_000;
 /// How long a connection nobody holds waits for the other end to finish.
 const ORPHAN: u64 = 60_000;
-/// Our window is told in units of 2^5, enough for two megabytes.
-const OUR_SCALE: u8 = 5;
-/// The most kept of what came out of order, in pieces.
-const PIECES: usize = 512;
-const CWND_LIMIT: u32 = 4 << 20;
+/// Our window is told in units of 2^7, enough for eight megabytes.
+const OUR_SCALE: u8 = 7;
+/// The most kept of what came out of order, in pieces: a large window's
+/// worth of segments.
+const PIECES: usize = 4096;
+const CWND_LIMIT: u32 = 8 << 20;
+/// How many stretches one segment can tell of: what fits its options.
+const BLOCKS: usize = 4;
+/// How many segments that came in order one acknowledgement may answer
+/// for, while more are at hand (`settle`).
+const ONE_ANSWER: u32 = 8;
+/// The most stretches kept of what they say has come. Each is a hole; a
+/// line that makes more is past helping, and memory is not theirs to use.
+const STRETCHES: usize = 256;
 
 /// Keep-alives: after how long a silence, how far apart, and how many
 /// unanswered ones are the end.
@@ -239,13 +274,32 @@ pub struct Conn {
     threshold: u32,
     repeats: u32,
     recover: Option<u32>,
+    /// Both ends offered selective acknowledgement.
+    sack: bool,
+    /// What they say has come past `una`, in order and apart.
+    got: Vec<(u32, u32)>,
+    /// How far the holes have been filled in this recovery.
+    mended: u32,
+    /// The clock ran out with this much sent: until it is acknowledged,
+    /// a gap is what is being sent again and no new loss.
+    after_timeout: Option<u32>,
+    /// The end of what was sent has been asked after; and the question
+    /// has been answered, so that whatever is missing before it was sent
+    /// two round trips ago and is not merely late (as RFC 8985 has it).
+    asked: bool,
+    overdue: bool,
 
     // ---- what they send ----
     rcv: u32,
     inbox: VecDeque<u8>,
     in_limit: usize,
-    /// What came past a hole, in order.
-    later: Vec<(u32, Vec<u8>)>,
+    /// What came past a hole, in order, and how many bytes that is.
+    later: VecDeque<(u32, Vec<u8>)>,
+    later_bytes: usize,
+    /// The stretches of it, the one that grew last first.
+    recent: Vec<(u32, u32)>,
+    /// Segments that came in order and have not been answered for.
+    unanswered: u32,
     fin_at: Option<u32>,
     /// Whether they have finished, and everything before it has come.
     pub their_fin: bool,
@@ -264,10 +318,21 @@ pub struct Conn {
     tries: u32,
     give_up: u64,
     until: Option<u64>,
+    /// The alarm is a question (`probe`), and not the end of the wait.
+    asking: bool,
     ack_due: bool,
     pub keep: Option<KeepAlive>,
     heard: u64,
     probes: u32,
+
+    // ---- growing ----
+    /// How large each window may grow by itself: None where the program
+    /// has said how large it is to be.
+    in_most: Option<usize>,
+    out_most: Option<usize>,
+    /// Since when, and how much, has been read in this round trip.
+    read_from: u64,
+    read_bytes: usize,
 }
 
 /// How a connection is to be made.
@@ -279,6 +344,10 @@ pub struct Shape {
     pub mss: u16,
     pub in_limit: usize,
     pub out_limit: usize,
+    /// How far those may grow when the line can carry more: None for not
+    /// at all.
+    pub in_most: Option<usize>,
+    pub out_most: Option<usize>,
 }
 
 impl Conn {
@@ -305,10 +374,19 @@ impl Conn {
             threshold: CWND_LIMIT,
             repeats: 0,
             recover: None,
+            sack: false,
+            got: Vec::new(),
+            mended: shape.first,
+            after_timeout: None,
+            asked: false,
+            overdue: false,
             rcv: 0,
             inbox: VecDeque::new(),
             in_limit: shape.in_limit,
-            later: Vec::new(),
+            later: VecDeque::new(),
+            later_bytes: 0,
+            recent: Vec::new(),
+            unanswered: 0,
             fin_at: None,
             their_fin: false,
             told: 0,
@@ -321,10 +399,15 @@ impl Conn {
             tries: 0,
             give_up: 0,
             until: None,
+            asking: false,
             ack_due: false,
             keep: None,
             heard: now,
             probes: 0,
+            in_most: shape.in_most,
+            out_most: shape.out_most,
+            read_from: now,
+            read_bytes: 0,
         }
     }
 
@@ -357,6 +440,7 @@ impl Conn {
             self.their_scale = scale;
             self.our_scale = OUR_SCALE;
         }
+        self.sack = syn.sack_ok;
         // A SYN's own window is never scaled.
         self.window = syn.window as u32;
         self.window_seq = syn.seq;
@@ -380,6 +464,8 @@ impl Conn {
             window: window as u16,
             mss: Some(self.mss as u16),
             scale: offer.then_some(OUR_SCALE),
+            sack_ok: !answering || self.sack,
+            sacks: Vec::new(),
             data: Vec::new(),
         });
         self.nxt = self.una.wrapping_add(1);
@@ -416,6 +502,11 @@ impl Conn {
         self.inbox.len()
     }
 
+    /// How much the other end has been told it may send.
+    pub fn window(&self) -> usize {
+        self.told.wrapping_sub(self.rcv) as usize
+    }
+
     /// Whether anything written has still to be acknowledged.
     pub fn unsent(&self) -> bool {
         !self.out.is_empty()
@@ -430,6 +521,7 @@ impl Conn {
         into[first..n].copy_from_slice(&b[..n - first]);
         if !leave && n > 0 {
             self.inbox.drain(..n);
+            self.widen(n, now);
             // They are told of the room when it is worth a segment, or
             // when they had been left with next to none.
             let grown = self.offer().wrapping_sub(self.told);
@@ -442,8 +534,29 @@ impl Conn {
     }
 
     pub fn limits(&mut self, incoming: Option<usize>, outgoing: Option<usize>) {
-        self.in_limit = incoming.unwrap_or(self.in_limit);
-        self.out_limit = outgoing.unwrap_or(self.out_limit);
+        if let Some(n) = incoming {
+            (self.in_limit, self.in_most) = (n, None);
+        }
+        if let Some(n) = outgoing {
+            (self.out_limit, self.out_most) = (n, None);
+        }
+    }
+
+    /// Makes the window they send into fit the line. What was read in one
+    /// round trip is what one window let through, so a program that read
+    /// more than half of it may have been waiting for the line, and the
+    /// window becomes twice what it read. One that reads slowly, or gets
+    /// little, keeps the small one.
+    fn widen(&mut self, n: usize, now: u64) {
+        let Some(most) = self.in_most else { return };
+        self.read_bytes += n;
+        let trip = self.smooth.map_or(FIRST_WAIT, |(mean, _)| mean.max(1));
+        if now.saturating_sub(self.read_from) >= trip {
+            let want = (2 * self.read_bytes).min(most);
+            self.in_limit = self.in_limit.max(want);
+            self.read_from = now;
+            self.read_bytes = 0;
+        }
     }
 
     /// Nothing more will be written. What was is still sent, and FIN
@@ -492,7 +605,11 @@ impl Conn {
         self.state = State::Closed;
         self.ended = why;
         self.out = VecDeque::new();
-        self.later = Vec::new();
+        self.later = VecDeque::new();
+        self.later_bytes = 0;
+        self.recent = Vec::new();
+        self.got = Vec::new();
+        self.unanswered = 0;
         self.alarm = None;
         self.until = None;
         self.ack_due = false;
@@ -506,8 +623,7 @@ impl Conn {
     /// The highest number they may be told to send up to. It never goes
     /// back: what was offered stays offered.
     fn offer(&self) -> u32 {
-        let kept: usize = self.later.iter().map(|p| p.1.len()).sum();
-        let free = self.in_limit.saturating_sub(self.inbox.len() + kept) as u32;
+        let free = self.in_limit.saturating_sub(self.inbox.len() + self.later_bytes) as u32;
         let most = 0xFFFFu32 << self.our_scale;
         let new = self.rcv.wrapping_add(free.min(most) >> self.our_scale << self.our_scale);
         if before(new, self.told) { self.told } else { new }
@@ -527,8 +643,150 @@ impl Conn {
         let units = (offer.wrapping_sub(self.rcv).div_ceil(unit)).min(0xFFFF);
         self.told = self.rcv.wrapping_add(units << self.our_scale);
         self.ack_due = false;
+        self.unanswered = 0;
+        let sacks = if self.sack && flags & RST == 0 { self.recent.clone() } else { Vec::new() };
+        // A full segment has no room for them; its receiver has the data
+        // to go by, and the next bare acknowledgement tells.
+        let sacks = if data.is_empty() { sacks } else { Vec::new() };
         Segment {
-            from: self.us, to: self.them, seq, ack: self.rcv, flags, window: units as u16, mss: None, scale: None, data,
+            from: self.us, to: self.them, seq, ack: self.rcv, flags, window: units as u16, mss: None, scale: None,
+            sack_ok: false, sacks, data,
+        }
+    }
+
+    /// No more is at hand for now: whatever came in order and has not
+    /// been answered for is. The holder calls this after each lot.
+    pub fn settle(&mut self, now: u64, to: &mut Vec<Segment>) {
+        if self.unanswered > 0 {
+            self.ack_due = true;
+            self.push(now, to);
+        }
+    }
+
+    /// Whether `settle` would do anything.
+    pub fn unsettled(&self) -> bool {
+        self.unanswered > 0
+    }
+
+    // ---- what has come of what was sent --------------------------------
+
+    /// Writes down what they say has come past a hole. It is their word:
+    /// only what was sent and is not acknowledged counts.
+    fn told_of(&mut self, sacks: &[(u32, u32)]) {
+        for &(from, to) in sacks {
+            if !before(from, to) || before(from, self.una) || from == self.una || before(self.max, to) {
+                continue;
+            }
+            // Where it goes, and every stretch it touches with it.
+            let first = self.got.iter().position(|g| !before(g.1, from)).unwrap_or(self.got.len());
+            let past = self.got.iter().position(|g| before(to, g.0)).unwrap_or(self.got.len());
+            if first < past {
+                let low = if before(self.got[first].0, from) { self.got[first].0 } else { from };
+                let high = if before(to, self.got[past - 1].1) { self.got[past - 1].1 } else { to };
+                self.got[first] = (low, high);
+                self.got.drain(first + 1..past);
+            } else if self.got.len() < STRETCHES {
+                self.got.insert(first, (from, to));
+            }
+        }
+    }
+
+    /// Forgets what is acknowledged now.
+    fn trim(&mut self) {
+        let una = self.una;
+        self.got.retain(|g| before(una, g.1));
+        if let Some(g) = self.got.first_mut() {
+            if before(g.0, una) {
+                g.0 = una;
+            }
+        }
+    }
+
+    /// The holes below what has come, each with how much has come above.
+    fn holes(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        let mut above: u32 = self.got.iter().map(|g| g.1.wrapping_sub(g.0)).sum();
+        let mut at = self.una;
+        self.got.iter().map(move |&(from, to)| {
+            let hole = (at, from, above);
+            above -= to.wrapping_sub(from);
+            at = to;
+            hole
+        })
+    }
+
+    /// Whether what is missing is lost and not merely late: more than two
+    /// segments sent after it have come (RFC 6675), or one sent long after.
+    fn lost(&self, above: u32) -> bool {
+        above > 2 * self.mss || self.overdue && above > 0
+    }
+
+    /// How much is thought to be on its way (RFC 6675's pipe): what was
+    /// sent, without what has come and what is lost, and with what was
+    /// sent again.
+    fn on_its_way(&self) -> u32 {
+        let end = if before(self.nxt, self.max) && self.recover.is_none() { self.nxt } else { self.max };
+        let mut total = 0u32;
+        let mut top = self.una;
+        for (from, to, above) in self.holes() {
+            top = to;
+            if !before(from, end) {
+                return total;
+            }
+            let to = if before(end, to) { end } else { to };
+            let gone = self.recover.is_some() && self.lost(above);
+            // Of a lost one, only what was sent again.
+            let counted = if !gone { to } else if before(self.mended, from) { from } else if before(self.mended, to) { self.mended } else { to };
+            total += counted.wrapping_sub(from);
+        }
+        if let Some(last) = self.got.last() {
+            top = last.1;
+        }
+        if before(top, end) { total + end.wrapping_sub(top) } else { total }
+    }
+
+    /// Sends again from `seq`, at most to `end`, as much as goes in one.
+    /// Returns the number after it.
+    fn resend(&mut self, seq: u32, end: u32, to: &mut Vec<Segment>) -> u32 {
+        let last = self.last();
+        let stop = if before(end, last) { end } else { last };
+        let n = if before(seq, stop) { stop.wrapping_sub(seq).min(self.mss) } else { 0 };
+        let after = seq.wrapping_add(n);
+        let fin = self.finish && after == last && self.max == last.wrapping_add(1);
+        let data = self.slice(seq, n as usize);
+        let segment = self.segment(seq, ACK | if fin { FIN } else { 0 }, data);
+        to.push(segment);
+        self.timed = None;
+        after.wrapping_add(fin as u32)
+    }
+
+    /// Fills the holes that are known, as far as the window of the line
+    /// allows.
+    fn mend(&mut self, to: &mut Vec<Segment>) {
+        while self.recover.is_some() && self.congestion >= self.on_its_way() + self.mss {
+            let mended = self.mended;
+            let next = self.holes().filter(|h| self.lost(h.2))
+                .map(|(from, to, _)| (if before(from, mended) { mended } else { from }, to))
+                .find(|(from, to)| before(*from, *to));
+            let Some((from, end)) = next else { return };
+            self.mended = self.resend(from, end, to);
+        }
+    }
+
+    /// Sets the clock for what is on its way. Before the wait proper, and
+    /// once, it asks: the last segment of all has none after it whose
+    /// arrival would show it missing, and the wait for it is long.
+    fn wait_for_it(&mut self, now: u64) {
+        self.asking = false;
+        self.alarm = Some(now + self.wait);
+        let quiet = self.recover.is_none() && self.after_timeout.is_none() && self.tries == 0 && self.window > 0;
+        if let (true, true, Some((mean, _))) = (self.sack, quiet, self.smooth) {
+            // One alone may be answered late.
+            let alone = self.max.wrapping_sub(self.una) <= self.mss;
+            let ask = (2 * mean + if alone { 50 } else { 5 }).max(10);
+            if ask < self.wait {
+                self.asking = true;
+                self.alarm = Some(now + ask);
+            }
         }
     }
 
@@ -549,12 +807,35 @@ impl Conn {
             return;
         }
         if self.state != State::TimeWait {
+            self.mend(to);
             loop {
+                // Sending again after the clock ran out: what has come is
+                // stepped over.
+                let mut whole = u32::MAX;
+                if before(self.nxt, self.max) {
+                    while let Some(g) = self.got.iter().find(|g| before(self.nxt, g.1)) {
+                        if before(self.nxt, g.0) {
+                            whole = g.0.wrapping_sub(self.nxt);
+                            break;
+                        }
+                        self.nxt = g.1;
+                    }
+                }
                 let flight = self.nxt.wrapping_sub(self.una);
-                let allowed = self.window.min(self.congestion).saturating_sub(flight);
+                let on_its_way = if self.got.is_empty() { flight } else { self.on_its_way() };
+                let allowed = self.window.saturating_sub(flight).min(self.congestion.saturating_sub(on_its_way));
                 let last = self.last();
                 let unsent = if before(self.nxt, last) { last.wrapping_sub(self.nxt) } else { 0 };
                 let n = unsent.min(allowed).min(self.mss);
+                // Up to what has come is no crumb.
+                if whole <= n {
+                    let again = self.nxt.wrapping_add(whole);
+                    self.nxt = self.resend(self.nxt, again, to);
+                    if self.alarm.is_none() {
+                        self.wait_for_it(now);
+                    }
+                    continue;
+                }
                 // A crumb of window is not worth a segment while another
                 // is on its way and will bring news of more.
                 if n < unsent && n < self.mss && flight > 0 {
@@ -575,8 +856,8 @@ impl Conn {
                         self.timed = Some((self.nxt, now));
                     }
                 }
-                if self.alarm.is_none() {
-                    self.alarm = Some(now + self.wait);
+                if self.alarm.is_none() || self.asking {
+                    self.wait_for_it(now);
                 }
                 if fin {
                     self.state = match self.state {
@@ -590,6 +871,7 @@ impl Conn {
             // Their window is shut and nothing is on its way that would
             // bring news of it opening: ask, when the time comes.
             if self.alarm.is_none() && before(self.nxt, self.last()) {
+                self.asking = false;
                 self.alarm = Some(now + self.wait);
             }
         }
@@ -601,14 +883,8 @@ impl Conn {
 
     /// Sends the oldest unacknowledged segment again.
     fn again(&mut self, to: &mut Vec<Segment>) {
-        let last = self.last();
-        let n = if before(self.una, last) { last.wrapping_sub(self.una).min(self.mss) } else { 0 };
-        let end = self.una.wrapping_add(n);
-        let fin = self.finish && end == last && self.max == last.wrapping_add(1);
-        let data = self.slice(self.una, n as usize);
-        let segment = self.segment(self.una, ACK | if fin { FIN } else { 0 }, data);
-        to.push(segment);
-        self.timed = None;
+        let end = self.got.first().map_or(self.max, |g| g.0);
+        self.mended = self.resend(self.una, end, to);
     }
 
     /// Time has passed.
@@ -621,6 +897,16 @@ impl Conn {
                 self.abort(to);
             }
             self.over(None);
+            return;
+        }
+        if self.asking && self.alarm.is_some_and(|at| now >= at) {
+            // The end of what was sent, again: what is missing before it
+            // will be told of in the answer.
+            self.asking = false;
+            let whole = self.max.wrapping_sub(self.una).min(self.mss);
+            self.resend(self.max.wrapping_sub(whole), self.max, to);
+            self.asked = true;
+            self.alarm = Some(now + self.wait);
             return;
         }
         if self.alarm.is_some_and(|at| now >= at) {
@@ -652,11 +938,20 @@ impl Conn {
                 self.alarm = Some(now + self.wait);
                 return;
             }
+            // Twice for the same: what they said had come may not have been
+            // kept, and all of it goes again (RFC 2018, 8).
+            if self.tries > 1 {
+                self.got.clear();
+            }
             let flight = self.max.wrapping_sub(self.una);
-            self.threshold = (flight / 2).max(2 * self.mss);
+            if self.tries == 1 {
+                self.threshold = (flight / 2).max(2 * self.mss);
+            }
             self.congestion = self.mss;
             self.repeats = 0;
             self.recover = None;
+            (self.asked, self.overdue) = (false, false);
+            self.after_timeout = Some(self.max);
             self.nxt = self.una;
             self.push(now, to);
             return;
@@ -763,8 +1058,16 @@ impl Conn {
                 self.abort(to);
                 return;
             }
+            // In order, with nothing missing before or after: what comes
+            // with it may share its answer. Anything else is told at once,
+            // because the other end acts on it.
+            let (whole, was) = (self.later.is_empty() && s.flags & FIN == 0 && s.seq == self.rcv, self.rcv);
             self.take(s);
-            self.ack_due = true;
+            if whole && self.rcv != was && self.unanswered + 1 < ONE_ANSWER {
+                self.unanswered += 1;
+            } else {
+                self.ack_due = true;
+            }
             self.finished(now);
         }
         self.push(now, to);
@@ -835,6 +1138,10 @@ impl Conn {
         }
         let window = (s.window as u32) << self.their_scale;
         let fresh = s.ack.wrapping_sub(self.una);
+        if self.sack {
+            self.told_of(&s.sacks);
+            self.overdue |= self.asked && self.got.last().is_some_and(|g| g.1 == self.max);
+        }
         if before(self.una, s.ack) {
             let gone = (s.ack.wrapping_sub(self.base) as usize).min(self.out.len());
             if !before(s.ack, self.base) {
@@ -845,10 +1152,19 @@ impl Conn {
             if before(self.nxt, self.una) {
                 self.nxt = self.una;
             }
+            self.trim();
+            if before(self.mended, self.una) {
+                self.mended = self.una;
+            }
+            if self.after_timeout.is_some_and(|here| !before(s.ack, here)) {
+                self.after_timeout = None;
+            }
             self.clock(s.ack, now);
             self.tries = 0;
             self.repeats = 0;
             match self.recover {
+                // The holes are known, and `push` fills them.
+                Some(to_here) if before(s.ack, to_here) && self.sack => {}
                 Some(to_here) if before(s.ack, to_here) => {
                     // Part of what was out when a loss was seen: the next
                     // hole is the next to fill.
@@ -859,11 +1175,24 @@ impl Conn {
                     self.recover = None;
                     self.congestion = self.threshold;
                 }
-                None if self.congestion < self.threshold => self.congestion += fresh.min(2 * self.mss),
-                None => self.congestion += (self.mss * self.mss / self.congestion).max(1),
+                // By what was acknowledged, as one answer may be for many.
+                None if self.congestion < self.threshold => self.congestion += fresh.min(16 * self.mss),
+                None => self.congestion += (self.mss as u64 * fresh as u64 / self.congestion as u64).max(1) as u32,
             }
             self.congestion = self.congestion.min(CWND_LIMIT);
-            self.alarm = (self.una != self.max).then_some(now + self.wait);
+            // Room for a round trip's worth beyond what is on its way, so
+            // that it is not what the program may write that sets the pace.
+            if let Some(most) = self.out_most {
+                self.out_limit = self.out_limit.max((2 * self.congestion as usize).min(most));
+            }
+            if self.recover.is_none() {
+                (self.asked, self.overdue) = (false, false);
+            }
+            if self.una == self.max {
+                self.alarm = None;
+            } else {
+                self.wait_for_it(now);
+            }
             // Our FIN is the last number there is.
             if self.finish && self.una == self.last().wrapping_add(1) {
                 match self.state {
@@ -882,7 +1211,10 @@ impl Conn {
             // The same again: something after it has arrived and
             // something before that has not.
             self.repeats += 1;
-            if self.repeats == 3 && self.recover.is_none() {
+            // One that tells what came is gone by below; and what is sent
+            // again after the clock ran out brings repeats of its own.
+            if self.sack || self.after_timeout.is_some() {
+            } else if self.repeats == 3 && self.recover.is_none() {
                 self.threshold = (self.max.wrapping_sub(self.una) / 2).max(2 * self.mss);
                 self.congestion = self.threshold + 3 * self.mss;
                 self.recover = Some(self.max);
@@ -890,6 +1222,20 @@ impl Conn {
                 self.alarm = Some(now + self.wait);
             } else if self.repeats > 3 {
                 self.congestion = (self.congestion + self.mss).min(CWND_LIMIT);
+            }
+        }
+        if self.sack && self.recover.is_none() && self.after_timeout.is_none() && self.window > 0 {
+            let hole = self.holes().next();
+            if hole.is_some_and(|h| self.lost(h.2) || self.repeats >= 3) {
+                self.threshold = (self.max.wrapping_sub(self.una) / 2).max(2 * self.mss);
+                self.congestion = self.threshold;
+                self.recover = Some(self.max);
+                self.asking = false;
+                self.nxt = self.max;
+                // The first whatever the window says: it is what the rest
+                // waits for.
+                self.again(to);
+                self.alarm = Some(now + self.wait);
             }
         }
         // A window from a segment older than the last is old news.
@@ -936,27 +1282,52 @@ impl Conn {
             return;
         }
         if seq != self.rcv {
-            if self.later.len() < PIECES {
-                let at = self.later.iter().position(|p| !before(p.0, seq)).unwrap_or(self.later.len());
-                // The same piece again is not worth keeping twice.
-                if self.later.get(at).is_none_or(|p| p.0 != seq || p.1.len() < data.len()) {
-                    self.later.insert(at, (seq, data));
-                }
-            }
+            self.set_aside(seq, data);
             return;
         }
         self.keep_data(data);
-        while let Some((seq, _)) = self.later.first() {
+        while let Some((seq, _)) = self.later.front() {
             if before(self.rcv, *seq) {
                 break;
             }
-            let (seq, mut data) = self.later.remove(0);
+            let Some((seq, mut data)) = self.later.pop_front() else { break };
+            self.later_bytes -= data.len();
             let old = self.rcv.wrapping_sub(seq) as usize;
             if old < data.len() {
                 data.drain(..old);
                 self.keep_data(data);
             }
         }
+        let rcv = self.rcv;
+        self.recent.retain(|r| before(rcv, r.0));
+    }
+
+    /// Keeps what came past a hole until the hole is filled.
+    fn set_aside(&mut self, seq: u32, data: Vec<u8>) {
+        if self.later.len() >= PIECES {
+            return;
+        }
+        // Mostly it goes at the end.
+        let at = self.later.iter().rposition(|p| before(p.0, seq)).map_or(0, |i| i + 1);
+        let end = seq.wrapping_add(data.len() as u32);
+        // The same piece again is not worth keeping twice.
+        if self.later.get(at).is_none_or(|p| p.0 != seq || p.1.len() < data.len()) {
+            self.later_bytes += data.len();
+            self.later.insert(at, (seq, data));
+        }
+        // The stretch it is part of now, with those it joined, is what
+        // they are told of first.
+        let mut whole = (seq, end);
+        self.recent.retain(|r| {
+            let apart = before(r.1, whole.0) || before(whole.1, r.0);
+            if !apart {
+                whole.0 = if before(r.0, whole.0) { r.0 } else { whole.0 };
+                whole.1 = if before(whole.1, r.1) { r.1 } else { whole.1 };
+            }
+            apart
+        });
+        self.recent.insert(0, whole);
+        self.recent.truncate(8 * BLOCKS);
     }
 
     fn keep_data(&mut self, data: Vec<u8>) {

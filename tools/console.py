@@ -72,13 +72,8 @@ args = [
     # guest a gateway, a DHCP server and a way out to the real internet
     # without needing anything of the host - which is what makes the
     # protocols testable on every run instead of once a reboot.
-    # An HD Audio controller, present only because it is the one device
-    # QEMU offers with a plain MSI capability and no MSI-X. The e1000
-    # here is the legacy 82540EM, which has neither; everything else
-    # emulated - NVMe, xHCI - uses MSI-X. Without this the MSI path is
-    # unreachable in the emulator and could only be exercised by
-    # rebooting the laptop, where the graphics card is the device that
-    # needs it. Nothing drives this yet; audio is a later phase.
+    # An HD Audio controller, the one device QEMU offers with a plain
+    # MSI capability and no MSI-X.
     "-device", "intel-hda",
     # The controller alone has nothing on its serial link, so a reset
     # finds no codecs and there is nobody to send a verb to. This is
@@ -87,7 +82,9 @@ args = [
     "-device", "hda-duplex,audiodev=none0",
     "-audiodev", "none,id=none0",
     "-netdev", "user,id=net0",
-    "-device", "e1000,netdev=net0",
+    # The 82574L, for it interrupts by a message, as the laptop's card
+    # does. MUNINN_NIC=e1000 has the older one, which can only be asked.
+    "-device", os.environ.get("MUNINN_NIC", "e1000e") + ",netdev=net0",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
     "-m", "4096M", "-no-reboot", "-display", "none",

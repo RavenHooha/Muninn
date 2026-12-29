@@ -100,6 +100,7 @@ pub mod msc;
 pub mod msi;
 pub mod msix;
 pub mod net;
+mod nicring;
 pub mod noise;
 pub mod nvidia;
 pub mod nvintr;
@@ -4025,9 +4026,12 @@ fn a_large_window_maps(
 /// device willing to raise one, and is the next thing - but it does
 /// prove the layout, which is the part that is silent when wrong.
 fn plain_msi_can_be_programmed(devices: &[pci::Device]) {
-    let Some(d) = devices.iter().find(|d| d.capability(0x05).is_some()) else {
+    // One nobody is using: a device that interrupts while it is aimed
+    // elsewhere interrupts whatever is there.
+    let idle = |d: &&pci::Device| msi::Msi::open(d.at).is_some_and(|m| !m.is_enabled());
+    let Some(d) = devices.iter().find(idle) else {
         check::absent("plain msi programs and reads back",
-                      "no device on this machine has an MSI capability");
+                      "no device on this machine has an MSI capability to spare");
         return;
     };
     let Some(mut m) = msi::Msi::open(d.at) else {
@@ -9259,7 +9263,7 @@ fn the_network_card(
     // port window first for compatibility and its registers second.
     let intel = cards
         .iter()
-        .find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F));
+        .find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F | 0x10D3));
     let realtek = cards
         .iter()
         .find(|d| d.vendor == 0x10EC && matches!(d.id, 0x8125 | 0x8168 | 0x8169));
@@ -9289,7 +9293,7 @@ fn the_network_card(
         unsafe { rtl8125::Rtl8125::new(bar, d.at, mapper, frames) }
             .map(|c| alloc::boxed::Box::new(c) as alloc::boxed::Box<dyn net::Nic>)
     } else {
-        unsafe { e1000::E1000::new(bar, d.at, mapper, frames) }
+        unsafe { e1000::E1000::new(bar, d.at, d.id == 0x10D3, mapper, frames) }
             .map(|c| alloc::boxed::Box::new(c) as alloc::boxed::Box<dyn net::Nic>)
     };
     let Some(card) = brought_up else {
@@ -9297,7 +9301,7 @@ fn the_network_card(
         return;
     };
     let mac = card.mac();
-    net::attach(card);
+    net::attach(card, d.at);
 
     println!("  {:04x}:{:04x}, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
              d.vendor, d.id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -9444,11 +9448,74 @@ fn both_socket_personalities() {
                       "this machine has no address");
         return;
     }
+    the_card_says_when();
+    the_quick_sum_is_the_plain_one();
     a_program_on_the_network("NETTEST.EXE", "a program talks over Winsock",
                              "WSAStartup, getaddrinfo, socket, connect, send and recv");
     a_program_on_the_network("LINUXNET.ELF", "a program talks over the Linux socket calls",
                              "socket 41, connect 42, write, read and close");
     a_program_kept_offline();
+}
+
+/// The gateway is asked something and nobody looks at the card for the
+/// answer: its interrupt has to bring its keeper, and the keeper the
+/// answer. How long that takes is what every answer over the network
+/// takes at least.
+fn the_card_says_when() {
+    const TITLE: &str = "the network card says when a frame is there";
+    if net::heard().is_none() {
+        check::absent(TITLE, "this card is asked, every millisecond");
+        return;
+    }
+    let mut best = u64::MAX;
+    let mut brought = 0;
+    for _ in 0..5 {
+        // The keeper stays up for a moment after an answer, to see if
+        // there is more, and needs no interrupt for what comes then.
+        for _ in 0..3 {
+            net::wait_a_moment();
+        }
+        let (before, _) = net::heard().unwrap_or((0, 0));
+        if let Some(cycles) = net::ping_unasked(*net::GATEWAY.lock(), 1_000) {
+            let (after, _) = net::heard().unwrap_or((0, 0));
+            brought += u32::from(after > before);
+            best = best.min(cycles);
+        }
+    }
+    let us = if best == u64::MAX { 0 } else { best / (time::hz() / 1_000_000).max(1) };
+    println!("  {} of 5 answers came by interrupt, the quickest in {} us", brought, us);
+    check::record(TITLE, brought == 5,
+                  if brought == 5 { "its interrupt woke its keeper, who had the answer" }
+                  else { "an answer came without one, or did not come" });
+}
+
+/// The checksum is made eight bytes at a time. Held to the way the
+/// standard describes it, over every length and any split into parts.
+fn the_quick_sum_is_the_plain_one() {
+    let mut bytes = [0u8; 97];
+    let mut seed = 0x9E37_79B9u32;
+    let mut wrong = 0;
+    for round in 0..2_000usize {
+        for b in bytes.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Carries are where it could go wrong: now and then all ones.
+            *b = if round % 5 == 0 { 0xFF } else { (seed >> 24) as u8 };
+        }
+        let whole = &bytes[..round % 98];
+        let (a, b) = whole.split_at((seed as usize >> 8) % (whole.len() + 1));
+        let (b, c) = b.split_at((seed as usize >> 16) % (b.len() + 1));
+        let mut plain = 0u32;
+        for pair in whole.chunks(2) {
+            plain += (pair[0] as u32) << 8 | *pair.get(1).unwrap_or(&0) as u32;
+        }
+        while plain >> 16 != 0 {
+            plain = (plain & 0xFFFF) + (plain >> 16);
+        }
+        wrong += u32::from(net::checksum(&[a, b, c]) != !(plain as u16));
+    }
+    check::record("the network checksum is right", wrong == 0,
+                  if wrong == 0 { "2000 pieces of every length up to 97, in three parts each" }
+                  else { "some differ from the sum done two bytes at a time" });
 }
 
 /// The same Winsock program, started as an AUTORUN line marked `offline`

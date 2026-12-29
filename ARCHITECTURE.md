@@ -650,8 +650,20 @@ connection a segment belongs to, and who is waiting. A process may have
 4096 and all of them together 32768. A segment or datagram for this
 machine is handed from one to the other there and never reaches the card;
 the rest goes through `net.rs`. A kernel thread, the net keeper, takes
-what the card brings and moves the clocks on, every millisecond while
-anybody has a socket.
+what the card brings and moves the clocks on. The card's interrupt brings
+it (`Nic::hush` and `listen`): the handler masks the card and wakes the
+keeper, which takes frames until there are none, unmasks it, and looks
+once more. While anybody has a socket it also looks at the clocks every
+five milliseconds. A card whose interrupts turn out not to arrive is asked
+every millisecond instead, and the log says so. `NETSPEED.EXE` says how
+fast it all is, on Windows as well.
+
+A lost segment is asked for by name: selective acknowledgement both ways,
+and a probe when the end of what was sent is not answered for, because
+nothing after it would show it missing. The window begins at 256 KB and
+grows to 4 MB for a reader that keeps up with a line that can carry more.
+One acknowledgement answers for all that was taken off the card in one go,
+eight segments at most.
 
 What happens to a socket is written down as it happens - data came, there
 is room again, it connected, the other end finished - in Winsock's own

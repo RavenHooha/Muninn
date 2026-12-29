@@ -1695,6 +1695,11 @@ fn nic_cmd(_: &[&str], _ctx: &mut Ctx) {
         crate::serial_println!("  no card is driven on this machine");
         return;
     }
+    match crate::net::heard() {
+        Some((told, not)) => crate::serial_println!(
+            "  it has interrupted {} times; {} times frames were found that it had said nothing of", told, not),
+        None => crate::serial_println!("  it does not interrupt, and is asked every millisecond"),
+    }
     crate::serial_println!("  before:");
     crate::net::diagnose();
 
