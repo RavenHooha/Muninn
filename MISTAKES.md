@@ -4214,7 +4214,14 @@ never in a run of its own. Two causes, and neither was the sound. Windows
 gives a silent program behind other windows coarse timers, and the
 suite's emulator has a window where the other tool's has none. And in one
 boot of ten the processor's clock had been measured too fast, by up to
-60 %: the smallest of three windows is no good when all three were
-stretched. That number had been in the first lines of every log for
-months. A check of time that fails now and then is measuring something,
-and "the PC was busy" is a guess until it is shown.
+60 %. That number had been in the first lines of every log for months. A
+check of time that fails now and then is measuring something, and "the PC
+was busy" is a guess until it is shown.
+
+The repair was then a guess as well. "The smallest of three windows, and
+all three were stretched", so it measured up to thirty until two agreed.
+There had never been three: in the emulator every window after the first
+waited seven seconds for a pin that does not fall there before a count is
+loaded, and gave up. Thirty of them stood for minutes at the start of each
+boot, and the next one still came out at 4.5 GHz. What the three windows
+had measured was one line of output away.

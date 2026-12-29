@@ -399,6 +399,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if hz > 0 {
         println!("  tsc           {}.{:03} GHz, measured against the PIT",
                  hz / 1_000_000_000, (hz / 1_000_000) % 1000);
+        match time::doubt() {
+            Some(d) => println!("                to within {} in a million, at try {}", d, time::tries()),
+            None => println!("                by its pin alone, which may be too much"),
+        }
     } else {
         // Worth saying loudly. Every device timeout and the preemption
         // window are expressed in milliseconds, so an uncalibrated clock
