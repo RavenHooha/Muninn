@@ -140,6 +140,8 @@ struct Set {
     events: bool,
     event: Handle,
     running: bool,
+    /// Whether the log has it.
+    told: bool,
     volumes: Vec<f32>,
     /// The last position given, so that none is ever before it.
     position: u64,
@@ -166,8 +168,14 @@ impl Set {
     fn heard(&mut self) -> (u64, u64) {
         let when = sound::now();
         let (whole, part) = self.playing.stream.heard(when);
-        let own = ((whole as u128) << 32 | part as u128) * self.format.rate as u128 / RATE as u128;
-        self.position = self.position.max(((own >> 32) as u64).min(self.given));
+        let own = if whole >= self.playing.stream.written() {
+            // The last few frames stay in the resampler, and are done with
+            // when everything before them is.
+            self.given
+        } else {
+            (((whole as u128) << 32 | part as u128) * self.format.rate as u128 / RATE as u128 >> 32) as u64
+        };
+        self.position = self.position.max(own.min(self.given));
         (self.position, when)
     }
 
@@ -201,6 +209,9 @@ impl Drop for Client {
         let whose = self as *const Client as usize;
         if let Some(mut set) = self.set.with(|s| s.take()) {
             set.stop(whose);
+            if set.told {
+                sound::log(alloc::format!("mmdevapi: a stream ends, short of {} frame(s) while it ran\0", set.playing.stream.starved()).as_bytes());
+            }
             set.session.detach(&*set.playing);
             if !set.event.is_null() {
                 unsafe { CloseHandle(set.event) };
@@ -331,7 +342,7 @@ unsafe fn set_up(this: Object, flags: u32, wish: i64, format: Format, session: *
                 buffer: alloc::vec![0; frames as usize * format.align as usize],
                 got: None, given: 0,
                 events: flags & EVENTCALLBACK != 0, event: core::ptr::null_mut(),
-                running: false, volumes: alloc::vec![1.0; format.channels as usize], position: 0,
+                running: false, told: false, volumes: alloc::vec![1.0; format.channels as usize], position: 0,
             });
             S_OK
         })
@@ -537,6 +548,13 @@ unsafe extern "system" fn client_start(this: Object) -> i32 {
             }
             s.running = true;
             s.session.runs(true);
+            // Which program plays, and how, is the first thing to know of
+            // one that is not heard. Once, for some start for every sound.
+            if !s.told {
+                s.told = true;
+                sound::log(alloc::format!("mmdevapi: a stream starts: {} Hz, {} channel(s), {} bytes a frame, a buffer of {}{}\0",
+                    s.format.rate, s.format.channels, s.format.align, s.frames, if s.events { ", with events" } else { "" }).as_bytes());
+            }
             S_OK
         })
     }

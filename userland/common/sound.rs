@@ -71,6 +71,17 @@ pub struct About {
     pub place: u32,
 }
 
+impl About {
+    /// What it is and what drives it, the way Windows names the two.
+    pub fn names(&self) -> (&'static str, &'static str) {
+        const REALTEK: u32 = 0x10EC;
+        (
+            if self.leads_to == 2 { "Headphones" } else { "Speakers" },
+            if self.codec >> 16 == REALTEK { "Realtek(R) Audio" } else { "High Definition Audio Device" },
+        )
+    }
+}
+
 /// The device there is, if any. Asked of the kernel once.
 pub fn about() -> Option<About> {
     /// 0 not asked, 1 being asked, 2 none, 3 there is one.
@@ -252,6 +263,11 @@ impl Stream {
     /// How many frames the kernel has taken since the last reset.
     pub fn read(&self) -> u64 {
         self.word(head::READ).load(Acquire).min(self.written())
+    }
+
+    /// Frames of silence it was given for want of its own.
+    pub fn starved(&self) -> u64 {
+        self.word(head::STARVED).load(Relaxed)
     }
 
     pub fn room(&self) -> u64 {

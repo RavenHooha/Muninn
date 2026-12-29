@@ -26,7 +26,7 @@
 //! - Another process's handles, either side. A process handle that names
 //!   another process is ERROR_NOT_SUPPORTED; anything that is not a
 //!   process handle at all is ERROR_INVALID_HANDLE.
-//! - The sound device, which is one handle by design (the kernel's
+//! - A stream to the sound device, whose end nothing counts (the kernel's
 //!   `AUDIO_MARK`): ERROR_NOT_SUPPORTED.
 //! - A directory search, a heap, a module or a window, which are not
 //!   kernel objects on Windows either: ERROR_INVALID_HANDLE.
@@ -209,7 +209,7 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
         THREAD_MARK => thread_entry(handle).map(|_| Kind::Thread),
         CONSOLE_MARK => console_of(handle).map(|_| Kind::Console),
         PIPE_MARK => crate::pipes::is_open(handle).then_some(Kind::Pipe),
-        AUDIO_MARK => (h == AUDIO_MARK).then_some(Kind::Audio),
+        AUDIO_MARK => Some(Kind::Audio),
         crate::mem::MAPPING_MARK => crate::mem::mapping_open(handle).then_some(Kind::Mapping),
         _ if h & 0xFFFF_0000 == SOCKET_MARK => {
             (unsafe { call(SYS_SOCKREADY, h as u64, 0, 0) } >> 63 == 1).then_some(Kind::Socket)

@@ -11,8 +11,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
-use crate::object::Lock;
-use crate::pump::{self, Bell};
+use crate::sync::{self, Bell, INFINITE, Lock};
 
 type Job = Box<dyn FnOnce()>;
 
@@ -34,7 +33,7 @@ pub fn later(job: impl FnOnce() + 'static) {
     let job: Job = Box::new(job);
     TOLD.with(|t| {
         if !t.started {
-            t.started = pump::begin(run);
+            t.started = sync::begin(run, core::ptr::null_mut());
         }
         t.jobs.push(job);
     });
@@ -48,7 +47,6 @@ pub fn watch_volume(on: bool) {
 }
 
 extern "system" fn run(_: *mut c_void) -> u32 {
-    const INFINITE: u32 = u32::MAX;
     loop {
         let bell = BELL.read();
         let jobs = TOLD.with(|t| core::mem::take(&mut t.jobs));

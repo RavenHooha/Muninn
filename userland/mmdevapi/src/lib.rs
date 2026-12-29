@@ -36,6 +36,8 @@ mod heap;
 mod samples;
 #[path = "../../common/sound.rs"]
 mod sound;
+#[path = "../../common/sync.rs"]
+mod sync;
 
 mod activate;
 mod client;

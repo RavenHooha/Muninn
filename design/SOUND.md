@@ -82,6 +82,35 @@ given to the kernel for each stream, and the endpoint's, which is the
 machine's (`audio volume` at the prompt sets it too). All of them glide over a period, so that turning one does not
 click.
 
+`waveOut` (`winmm`) is a second way in to the same streams: a thread for
+each open device feeds the buffers it was given and calls back when one is
+played.
+
 Refused, in the log and in the words Windows has: exclusive mode (as when
 the user has turned it off), loopback, hardware offload, rate adjustment,
 spatial sound, device topology.
+
+## Measured
+
+In the emulator, the chip's output written to a file and compared with
+what was sent (`PLAYTEST.EXE`, `tools/wavcheck.py`): tones at 48, 44.1 and
+22.05 kHz, from two programs at once, by WASAPI and by `waveOut`, come out
+at the loudness they went in with and nothing else above -98 dB, which is
+what sixteen bits leave. Events come 10.0 ms apart, 2 to 4 ms off at the
+worst, and with two spinning threads on every core as well; nothing ran
+dry. A frame is heard 39 to 42 ms after it is written, of which 22 are the
+program's own buffer. The mixer takes 61 us of every 10 ms there;
+`audio mixer` at the prompt says what it is on any machine.
+
+Unity's player (FMOD) opens one stream of 48 kHz, 16 bit stereo with a buffer
+of 1920 frames, and asks how much is left instead of waiting for events. The
+log has a line when a stream first starts and one when it ends, with the
+frames it was short of; the last period of any sound counts among them.
+
+## Not done
+
+- The output is 48 kHz and sixteen bits. The codec can do more.
+- What adds up to more than full scale is cut, where Windows has a limiter.
+- Plugging in headphones while something plays does not move the sound to
+  them, and `IMMNotificationClient` is never called.
+- No recording of any kind.

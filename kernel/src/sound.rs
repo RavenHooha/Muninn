@@ -740,10 +740,16 @@ fn start(owner: u64, id: u32, audible: bool) -> Result<(), u32> {
         }
     }
     let news = with(|o| -> Result<bool, u32> {
+        let silent = !o.streams.iter().flatten().any(|s| s.running);
         let s = o.find(owner, id)?;
         // From the first sample as loud as it is to be.
         s.gain = s.wanted_gain();
         s.running = true;
+        if silent {
+            // The device's volume too, which may have been turned down since
+            // the last period: a moment of the old one would be heard.
+            o.now = o.wanted();
+        }
         if o.on {
             // Its first frames go in with the next period.
             return Ok(false);
@@ -865,7 +871,9 @@ pub fn call(op: u64, a: u64, b: u64) -> Result<u64, u32> {
         // `a` is the level, and the channel above it.
         6 => {
             let gain = b as u32;
-            if gain > FULL {
+            // Every program reads the level back, so it is one: the bits
+            // of the floats from 0 to 1 are in their order.
+            if gain > FULL || a as u32 > LEVEL_FULL {
                 return Err(ERROR_INVALID_PARAMETER);
             }
             with(|o| {

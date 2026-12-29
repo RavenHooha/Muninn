@@ -225,6 +225,14 @@ fn main() {
                 &stick,
                 "-device",
                 "usb-storage,bus=xhci.0,drive=stick",
+                // A sound chip, whose sound goes nowhere: this runs on a
+                // PC somebody is using.
+                "-device",
+                "intel-hda",
+                "-device",
+                "hda-duplex,audiodev=snd0",
+                "-audiodev",
+                "none,id=snd0",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",

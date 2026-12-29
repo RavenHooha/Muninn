@@ -1,7 +1,7 @@
 """Looks at what Muninn played, from the file QEMU wrote it into.
 
     MUNINN_WAV=C:/tmp/out.wav python3 tools/console.py "run PLAYTEST.EXE" exit
-    python3 -I tools/wavcheck.py C:/tmp/out.wav [440:0.25,1000:0.25[@0.8-1.9]/...]
+    python3 -I tools/wavcheck.py C:/tmp/out.wav [440:0.25,1000:0.25[@0.8-1.9]+...]
 
 Says where there was sound and for how long, every gap inside it, and - for
 the tones named, as frequency:amplitude - how loud each really is and how
@@ -9,11 +9,12 @@ much of the sound is neither of them. A gap, a click, a sample played twice
 or a stream mixed in at the wrong rate all end up in that remainder; an ear
 would hear most of them, and nobody is listening.
 
-One list of tones is for every sound there was; several, parted by a slash,
-are for the first, the second and so on. After an @ is which part of it, in
+One list of tones is for every sound there was; several, parted by a plus,
+are for the first, the second and so on, and an x is for one that is not
+looked at, such as the kernel's own check at boot. After an @ is which part of it, in
 seconds, for a tone that joins another. What PLAYTEST.EXE plays:
 
-    997:.5/440:.25/1000:.25/600:.2,1500:.3@.8-2/1000:.2/1000:.1189
+    x+997:.5+440:.25+1000:.25+600:.2,1500:.3@.8-2+1000:.2+1000:.1189+1200:.35
 """
 import array, math, sys
 
@@ -95,6 +96,8 @@ def fit(x, rate, tones):
 
 def one(text):
     """The tones of one list, and which part of the sound they are in."""
+    if text == "x":
+        return None, None
     tones, _, part = text.partition("@")
     return ([tuple(map(float, t.split(":"))) for t in tones.split(",")],
             [float(t) for t in part.split("-")] if part else None)
@@ -103,7 +106,7 @@ def one(text):
 def main():
     rate, l, r = load(sys.argv[1])
     print(f"{len(l) / rate:.2f} s at {rate} Hz")
-    lists = [one(t) for t in sys.argv[2].split("/")] if len(sys.argv) > 2 else []
+    lists = [one(t) for t in sys.argv[2].split("+")] if len(sys.argv) > 2 else []
     found = stretches(l, r, rate, 0.3)
     good = len(lists) in (0, 1, len(found))
     if not good:
@@ -117,6 +120,13 @@ def main():
         # out, where over the whole it would be lost.
         if i < len(lists) or len(lists) == 1:
             want, part = lists[i % len(lists)]
+            if not want:
+                continue
+            # The tenths leave out how a sound begins and ends.
+            most = sum(amp for _, amp in want)
+            if max(top) > most + 0.005:
+                print(f"  louder than {most:.3f} somewhere")
+                good = False
             if part:
                 a, b = a + int(part[0] * rate), a + int(part[1] * rate)
             step, worst, seen = rate // 10, 0.0, []

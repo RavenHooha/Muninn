@@ -1,4 +1,4 @@
-//! The sound devices and WASAPI, and avrt's threads that play. The answers
+//! The sound devices, WASAPI and waveOut, and avrt's threads that play. The answers
 //! are Windows 11's, and this group runs there as well (`apitest only audio
 //! nowrite`): it plays nothing but digital silence, changes no volume but
 //! its own streams', and leaves no settings behind.
@@ -66,6 +66,10 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn CreateEventW(security: Pointer, manual: i32, set: i32, name: *const u16) -> Pointer;
     fn CloseHandle(handle: Pointer) -> i32;
+    fn CreateFileA(
+        name: *const u8, access: u32, share: u32, security: Pointer, how: u32, flags: u32, like: Pointer,
+    ) -> Pointer;
+    fn WriteFile(handle: Pointer, from: *const u8, bytes: u32, wrote: *mut u32, overlapped: Pointer) -> i32;
     fn WaitForSingleObject(handle: Pointer, milliseconds: u32) -> u32;
     fn Sleep(milliseconds: u32);
     fn LoadLibraryA(name: *const u8) -> Pointer;
@@ -257,6 +261,8 @@ pub fn run() {
             session(device);
             endpoint(device);
             release(device);
+            wave();
+            by_file();
         }
         release(e);
         threads();
@@ -934,6 +940,187 @@ unsafe fn endpoint(device: Pointer) {
         is(ask!(v, 3, &mut f => *mut f32), S_OK, b"how loud it is now");
         check((0.0..=1.0).contains(&f), b"which is between nought and one");
         release(v);
+    }
+}
+
+#[link(name = "winmm", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn waveOutGetNumDevs() -> u32;
+    fn waveOutGetDevCapsW(device: usize, caps: *mut u16, size: u32) -> u32;
+    fn waveOutOpen(out: *mut Pointer, device: u32, format: *const Format, callback: usize, with: usize, flags: u32) -> u32;
+    fn waveOutClose(wave: Pointer) -> u32;
+    fn waveOutPrepareHeader(wave: Pointer, header: *mut Buffer, size: u32) -> u32;
+    fn waveOutUnprepareHeader(wave: Pointer, header: *mut Buffer, size: u32) -> u32;
+    fn waveOutWrite(wave: Pointer, header: *mut Buffer, size: u32) -> u32;
+    fn waveOutReset(wave: Pointer) -> u32;
+    fn waveOutPause(wave: Pointer) -> u32;
+    fn waveOutRestart(wave: Pointer) -> u32;
+    fn waveOutGetPosition(wave: Pointer, time: *mut [u32; 3], size: u32) -> u32;
+}
+
+/// WAVEHDR.
+#[repr(C)]
+struct Buffer {
+    data: *const u8,
+    length: u32,
+    recorded: u32,
+    user: usize,
+    flags: u32,
+    loops: u32,
+    next: usize,
+    reserved: usize,
+}
+
+/// How many times `waveOut` said each of its three things.
+static SAID: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+unsafe extern "system" fn wave_says(_wave: Pointer, message: u32, with: usize, _header: usize, _: usize) {
+    if with == 77 && (0x3BB..=0x3BD).contains(&message) {
+        SAID[message as usize - 0x3BB].fetch_add(1, SeqCst);
+    }
+}
+
+/// A tenth of a second of nothing, at 44.1 kHz.
+static NOTHING: [u32; 4410] = [0; 4410];
+
+fn buffer() -> Buffer {
+    Buffer {
+        data: &raw const NOTHING as *const u8, length: 4410 * 4, recorded: 0, user: 0, flags: 0, loops: 0, next: 0,
+        reserved: 0,
+    }
+}
+
+/// What the way before WASAPI answers, on the same device.
+unsafe fn wave() {
+    section(b"waveOut");
+    const MAPPER: u32 = u32::MAX;
+    unsafe {
+        check(waveOutGetNumDevs() >= 1, b"there is a device");
+        let mut caps = [0xEEEEu16; 42];
+        is(waveOutGetDevCapsW(0, caps.as_mut_ptr(), 84), 0, b"what it can do");
+        check(text_length(caps.as_ptr().add(4)) > 3 && caps[38] == 2, b"it has a name and two channels");
+        is(waveOutGetDevCapsW(MAPPER as usize, caps.as_mut_ptr(), 84), 0, b"and so has the mapper");
+        is(waveOutGetDevCapsW(99, caps.as_mut_ptr(), 84), 2, b"one there is none of: MMSYSERR_BADDEVICEID");
+        is(waveOutGetDevCapsW(0, caps.as_mut_ptr(), 10), 11, b"to too little room: MMSYSERR_INVALPARAM");
+        let good = format(PCM, 2, 44_100, 16);
+        let mut h = 1 as Pointer;
+        is(waveOutOpen(null_mut(), MAPPER, &good, 0, 0, 1), 0, b"whether it plays a format");
+        is(waveOutOpen(null_mut(), MAPPER, &good, 0, 0, 0), 11, b"opened to nowhere: MMSYSERR_INVALPARAM");
+        is(waveOutOpen(&mut h, 99, &good, 0, 0, 0), 2, b"one there is none of: MMSYSERR_BADDEVICEID");
+        check(h.is_null(), b"and null");
+        is(waveOutOpen(&mut h, MAPPER, &format(0x55, 2, 44_100, 16), 0, 0, 0), 32, b"for MP3: WAVERR_BADFORMAT");
+        is(waveOutOpen(&mut h, MAPPER, &good, 0, 0, 4), 10, b"mapped, by the mapper: MMSYSERR_INVALFLAG");
+        for f in [format(PCM, 1, 11_025, 8), format(PCM, 2, 48_000, 24), format(FLOAT, 2, 48_000, 32)] {
+            is(waveOutOpen(&mut h, MAPPER, &f, 0, 0, 0), 0, b"opened for eight bits, 24, or floats");
+            is(waveOutClose(h), 0, b"and closed");
+        }
+        is(waveOutClose(h), 5, b"and again: MMSYSERR_INVALHANDLE");
+
+        let how = wave_says as unsafe extern "system" fn(Pointer, u32, usize, usize, usize) as usize;
+        is(waveOutOpen(&mut h, MAPPER, &good, how, 77, 0x3_0000), 0, b"one that calls back");
+        check(SAID[0].load(SeqCst) == 1, b"which it does on being opened");
+        const SIZE: u32 = size_of::<Buffer>() as u32;
+        let mut b = buffer();
+        is(waveOutWrite(h, &mut b, SIZE), 34, b"a buffer not prepared: WAVERR_UNPREPARED");
+        is(waveOutPrepareHeader(h, &mut b, 40), 11, b"half a header: MMSYSERR_INVALPARAM");
+        is(waveOutPrepareHeader(h, &mut b, SIZE), 0, b"prepared");
+        check(b.flags == 2, b"as it says");
+        is(waveOutWrite(h, &mut b, SIZE), 0, b"written");
+        let flags = &raw const b.flags;
+        check(flags.read_volatile() == 0x12, b"and in the queue");
+        is(waveOutWrite(h, &mut b, SIZE), 33, b"twice at once: WAVERR_STILLPLAYING");
+        is(waveOutUnprepareHeader(h, &mut b, SIZE), 33, b"taken back as it plays: WAVERR_STILLPLAYING");
+        is(waveOutClose(h), 33, b"closed as it plays: WAVERR_STILLPLAYING");
+        let mut empty = Buffer { length: 0, ..buffer() };
+        waveOutPrepareHeader(h, &mut empty, SIZE);
+        is(waveOutWrite(h, &mut empty, SIZE), 0, b"an empty one after it");
+        let done = |n: u32| {
+            for _ in 0..200 {
+                if SAID[2].load(SeqCst) >= n {
+                    break;
+                }
+                Sleep(5);
+            }
+            SAID[2].load(SeqCst) == n
+        };
+        check(done(2), b"and it says of both that they are done");
+        check(flags.read_volatile() == 3, b"which is in the buffer as well");
+        Sleep(60);
+        let mut time = [4u32, 0, 0];
+        is(waveOutGetPosition(h, &mut time, 12), 0, b"where it is");
+        check_val(time[1] == 4410 * 4, b"is after as many bytes", time[1] as u64);
+        time[0] = 2;
+        waveOutGetPosition(h, &mut time, 12);
+        check_val(time[0] == 2 && time[1] == 4410, b"or samples", time[1] as u64);
+        time[0] = 1;
+        waveOutGetPosition(h, &mut time, 12);
+        check(time[0] == 4, b"but not milliseconds: it says bytes instead");
+
+        waveOutPause(h);
+        waveOutWrite(h, &mut b, SIZE);
+        Sleep(150);
+        check(flags.read_volatile() == 0x12, b"held back, a buffer waits");
+        waveOutRestart(h);
+        check(done(3), b"and is played when it goes on");
+        b.flags |= 0xC;
+        b.loops = 3;
+        let mut from = 0;
+        QueryPerformanceCounter(&mut from);
+        waveOutWrite(h, &mut b, SIZE);
+        let all = done(4);
+        let (mut to, mut hz) = (0, 0);
+        QueryPerformanceCounter(&mut to);
+        QueryPerformanceFrequency(&mut hz);
+        let took = (to - from) * 1000 / hz;
+        check_val(all && (250..450).contains(&took), b"three times round one: as long as three", took);
+        b.flags &= !0xC;
+        waveOutWrite(h, &mut b, SIZE);
+        is(waveOutReset(h), 0, b"reset");
+        check(SAID[2].load(SeqCst) == 5 && flags.read_volatile() == 3, b"it is given back before that returns");
+        time[0] = 4;
+        waveOutGetPosition(h, &mut time, 12);
+        check(time[1] == 0, b"and all begins at nought");
+        is(waveOutUnprepareHeader(h, &mut b, SIZE), 0, b"unprepared");
+        is(waveOutClose(h), 0, b"closed");
+        check(SAID[1].load(SeqCst) == 1, b"which it says too");
+        is(waveOutReset(h), 5, b"a closed one: MMSYSERR_INVALHANDLE");
+
+        let event = CreateEventW(null_mut(), 0, 0, null());
+        is(waveOutOpen(&mut h, 0, &good, event as usize, 0, 0x5_0000), 0, b"one that sets an event");
+        check(WaitForSingleObject(event, 0) == 0, b"which it does on being opened");
+        b = buffer();
+        waveOutPrepareHeader(h, &mut b, SIZE);
+        waveOutWrite(h, &mut b, SIZE);
+        check(WaitForSingleObject(event, 1000) == 0 && (&raw const b.flags).read_volatile() & 1 != 0, b"and when a buffer is done");
+        waveOutReset(h);
+        is(waveOutClose(h), 0, b"closed");
+        CloseHandle(event);
+    }
+}
+
+/// Muninn's own way in for a program that knows nothing of Windows: a file
+/// that is the loudspeaker. Windows has none, and there this asks nothing.
+unsafe fn by_file() {
+    unsafe {
+        let open = || CreateFileA(c"\\\\.\\audio".as_ptr() as *const u8, 0x4000_0000, 0, null_mut(), 3, 0, null_mut());
+        let two = [open(), open()];
+        if two[0] as isize == -1 {
+            return;
+        }
+        section(b"the file called audio");
+        check(two[1] as isize != -1 && two[0] != two[1], b"opened twice, since it is mixed");
+        for h in two {
+            let (mut wrote, mut ok) = (0, true);
+            for _ in 0..4 {
+                let mut n = 0;
+                ok &= WriteFile(h, &raw const NOTHING as *const u8, 2050, &mut n, null_mut()) != 0;
+                wrote += n;
+            }
+            // Whole frames only.
+            check_val(ok && wrote == 4 * 2048, b"written to", wrote as u64);
+        }
+        for h in two {
+            check(CloseHandle(h) == 1, b"and closed");
+        }
     }
 }
 

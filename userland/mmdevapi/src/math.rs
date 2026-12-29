@@ -1,10 +1,5 @@
 //! What a C runtime would bring: the two functions the volume's decibels
-//! need, and two names the compiler asks for.
-
-/// The compiler asks for this in anything that has floating point in it; a
-/// C runtime would have it.
-#[unsafe(no_mangle)]
-pub static _fltused: i32 = 0;
+//! need, and a name the compiler asks for.
 
 /// The handler named by the unwinding tables of Rust's own `alloc`, which
 /// is built to unwind. This library stops at a panic, so it is never

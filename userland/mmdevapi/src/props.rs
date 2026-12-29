@@ -71,10 +71,7 @@ fn device_format() -> [u8; 40] {
 }
 
 pub fn new(a: &About) -> Object {
-    // What it is and what drives it, the way Windows names the two.
-    let what = if a.leads_to == 2 { "Headphones" } else { "Speakers" };
-    const REALTEK: u32 = 0x10EC;
-    let by = if a.codec >> 16 == REALTEK { "Realtek(R) Audio" } else { "High Definition Audio Device" };
+    let (what, by) = a.names();
     let mut both = wide(what);
     both.extend(wide(" ("));
     both.extend(wide(by));

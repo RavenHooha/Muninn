@@ -47,9 +47,10 @@ unsafe fn library(class: &Guid) -> Option<Vec<u16>> {
 }
 
 fn say(class: &Guid, what: &str) {
+    let last = u64::from_be_bytes(class.data4);
     let line = alloc::format!(
-        "ole32: class {:08x}-{:04x}-{:04x}-{:016x} {}\0",
-        class.data1, class.data2, class.data3, u64::from_be_bytes(class.data4), what
+        "ole32: class {:08x}-{:04x}-{:04x}-{:04x}-{:012x} {}\0",
+        class.data1, class.data2, class.data3, last >> 48, last & 0xFFFF_FFFF_FFFF, what
     );
     unsafe { OutputDebugStringA(line.as_ptr()) };
 }

@@ -140,6 +140,11 @@ fn weights(f: &Format) -> Vec<[f32; 2]> {
     if named.iter().all(|w| *w == [0.0; 2]) { of(usual) } else { named }
 }
 
+/// The compiler asks for this in anything that has floating point in it; a
+/// C runtime would have it.
+#[unsafe(no_mangle)]
+pub static _fltused: i32 = 0;
+
 /// How many frames are worked on at a time.
 const BLOCK: usize = 256;
 

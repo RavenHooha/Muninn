@@ -4170,3 +4170,39 @@ with the entry linked to itself, whenever the caller's rbx ended in a zero
 byte. Its test had passed for months on what rbx happened to hold. Assembly
 that borrows a register names every other one it uses, and its test sets
 the borrowed one to the worst value.
+
+## 2026-12-29: one question with two things changed
+
+Windows was asked how long a sound buffer it gives, for a dozen rates, and
+the answers were written down as facts. The test written from them failed
+on Windows itself: the questions had left out the flag every real program
+sets with the other, and with it each buffer is 52 frames longer. "Any
+number of channels will do" was true only of the long form of a format.
+What was asked, flags and all, belongs beside the answer, and the test is
+run on Windows before anything is built to it.
+
+## 2026-12-29: a handle that grew a number
+
+The file called `audio` had one handle. With a mixer there may be many, so
+the kernel put each stream's number in it, and kernel32 went on comparing
+with the one. The check at boot passed, since it is in the kernel; BEEP
+could open the device and not write to it. A check on one side of a
+boundary says nothing about the boundary.
+
+## 2026-12-29: a sound nobody heard
+
+The check at boot plays two streams, muted, and closed them. The chip was
+to stop by itself two seconds later, in an interrupt - and right after the
+check the boot goes on with interrupts off, so it went round the last
+80 ms until they came back. Every check passed. The file the emulator
+writes of what was played had it in the first line. What starts a device
+stops it, and what a device did is looked at where it comes out.
+
+## 2026-12-29: printed, and not compared
+
+The tool that looks at what was played printed the peak of each sound and
+judged only the tones, a tenth of a second at a time, without the ends. A
+tone that was to be 0.119 had begun at 0.393 in every run: the volume,
+turned down just before, slid there from the old one. The number stood in
+the output each time and the line under it said all was well. A tool that
+can tell what is wrong from what it prints has to say so.

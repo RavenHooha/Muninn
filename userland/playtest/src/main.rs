@@ -7,7 +7,7 @@
 //!
 //! The programme: a tone at the mixer's own rate, one at 44.1 kHz, one in
 //! mono at 22.05 kHz, two programs at once, one at half its session's
-//! volume, one at half the device's. LOUD is in thousandths of all there
+//! volume, one at half the device's, one by waveOut. LOUD is in thousandths of all there
 //! is. Each says how regularly its events came and how far behind the
 //! program its sound was.
 //!
@@ -39,6 +39,27 @@ unsafe extern "system" {
     fn CoInitializeEx(reserved: Pointer, model: u32) -> i32;
     fn CoCreateInstance(class: *const Guid, outer: Pointer, context: u32, iid: *const Guid, out: *mut Pointer) -> i32;
 }
+#[link(name = "winmm", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn waveOutOpen(out: *mut Pointer, device: u32, format: *const [u32; 5], callback: usize, with: usize, flags: u32) -> u32;
+    fn waveOutPrepareHeader(wave: Pointer, header: *mut Buffer, size: u32) -> u32;
+    fn waveOutWrite(wave: Pointer, header: *mut Buffer, size: u32) -> u32;
+    fn waveOutClose(wave: Pointer) -> u32;
+}
+
+/// WAVEHDR.
+#[repr(C)]
+struct Buffer {
+    data: *const i16,
+    length: u32,
+    recorded: u32,
+    user: usize,
+    flags: u32,
+    loops: u32,
+    next: usize,
+    reserved: usize,
+}
+
 #[link(name = "avrt", kind = "raw-dylib")]
 unsafe extern "system" {
     fn AvSetMmThreadCharacteristicsA(name: *const u8, index: *mut u32) -> Pointer;
@@ -276,6 +297,49 @@ unsafe fn play(p: Part, volume: f32) {
     }
 }
 
+/// The same tone by `waveOut`: four buffers of 20 ms, each written again
+/// when it is done.
+unsafe fn play_wave(p: Part) {
+    const FRAMES: usize = 882;
+    static mut SAMPLES: [[i16; FRAMES * 2]; 4] = [[0; FRAMES * 2]; 4];
+    const SIZE: u32 = size_of::<Buffer>() as u32;
+    unsafe {
+        let format: [u32; 5] = [1 | 2 << 16, p.rate, p.rate * 4, 4 | 16 << 16, 0];
+        let event = CreateEventW(null_mut(), 0, 0, null());
+        let mut wave = null_mut();
+        let r = waveOutOpen(&mut wave, u32::MAX, &format, event as usize, 0, 0x5_0000);
+        if r != 0 {
+            quit(b"waveOutOpen", r as i32);
+        }
+        let mut tone = Tone::new(p.hz, p.rate);
+        let mut buffers: [Buffer; 4] = core::array::from_fn(|i| Buffer {
+            data: (&raw const SAMPLES[i]).cast(), length: FRAMES as u32 * 4, recorded: 0, user: 0, flags: 0, loops: 0,
+            next: 0, reserved: 0,
+        });
+        for b in &mut buffers {
+            waveOutPrepareHeader(wave, b, SIZE);
+        }
+        // The last whole buffer ends the tone.
+        let total = (p.rate as usize * p.ms as usize / 1000).div_ceil(FRAMES);
+        for n in 0..total {
+            let b = &mut buffers[n % 4];
+            while (&raw const b.flags).read_volatile() & 0x10 != 0 {
+                WaitForSingleObject(event, 1000);
+            }
+            for f in 0..FRAMES {
+                let v = (tone.next() * p.loud as f64 * 32.768) as i32 as i16;
+                (b.data as *mut i16).add(f * 2).write(v);
+                (b.data as *mut i16).add(f * 2 + 1).write(v);
+            }
+            waveOutWrite(wave, b, SIZE);
+        }
+        while waveOutClose(wave) == 33 {
+            WaitForSingleObject(event, 1000);
+        }
+        Line::new().text(b"playtest: ").number(p.hz as u64).text(b" Hz by waveOut").end();
+    }
+}
+
 /// Starts this program again with other words.
 unsafe fn also(words: &[u8]) -> Pointer {
     unsafe {
@@ -331,6 +395,8 @@ unsafe fn programme() {
         ask!(v, 7, was => f32, null() => *const Guid);
         release(v);
         release(d);
+        Sleep(500);
+        play_wave(Part { rate: 44_100, bits: 16, hz: 1200, loud: 350, ..USUAL });
     }
 }
 

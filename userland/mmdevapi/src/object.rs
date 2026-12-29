@@ -1,20 +1,19 @@
-//! What the objects here have in common: a table first, a count after it,
-//! and a lock around what changes.
+//! What the objects here have in common: a table first, and a count after
+//! it. What changes in one is in a `Lock`, and nothing of a program's is
+//! called with that held.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering::*};
 
 use crate::com::{self, E_NOINTERFACE, E_POINTER, Guid, S_OK};
+pub use crate::sync::Lock;
 
 pub type Object = *mut c_void;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn AcquireSRWLockExclusive(lock: *mut usize);
-    fn ReleaseSRWLockExclusive(lock: *mut usize);
     fn GetProcessHeap() -> *mut c_void;
     fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
 }
@@ -110,32 +109,6 @@ pub unsafe extern "system" fn forever_release(_this: Object) -> u32 {
 
 pub fn give<T>(object: T) -> Object {
     Box::into_raw(Box::new(object)) as Object
-}
-
-/// A slim lock with what it is for inside.
-pub struct Lock<T> {
-    lock: UnsafeCell<usize>,
-    inside: UnsafeCell<T>,
-}
-
-// What is inside is only reached with the lock held.
-unsafe impl<T> Sync for Lock<T> {}
-unsafe impl<T> Send for Lock<T> {}
-
-impl<T> Lock<T> {
-    pub const fn new(inside: T) -> Lock<T> {
-        Lock { lock: UnsafeCell::new(0), inside: UnsafeCell::new(inside) }
-    }
-
-    /// Runs `f` with it. Nothing of a program's is called in there.
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        unsafe {
-            AcquireSRWLockExclusive(self.lock.get());
-            let r = f(&mut *self.inside.get());
-            ReleaseSRWLockExclusive(self.lock.get());
-            r
-        }
-    }
 }
 
 /// Memory the caller frees with `CoTaskMemFree`, which is the process heap

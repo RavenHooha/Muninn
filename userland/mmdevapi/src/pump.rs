@@ -8,59 +8,15 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering::*};
 
-use crate::object::Lock;
 use crate::sound;
+use crate::sync::{self, Bell, INFINITE, Lock};
 
 type Handle = *mut c_void;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn CreateThread(security: *const c_void, stack: usize, run: extern "system" fn(*mut c_void) -> u32,
-                    with: *mut c_void, flags: u32, id: *mut u32) -> Handle;
-    fn CloseHandle(handle: Handle) -> i32;
     fn SetEvent(event: Handle) -> i32;
-}
-#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn WaitOnAddress(at: *const c_void, was: *const c_void, size: usize, ms: u32) -> i32;
-    fn WakeByAddressAll(at: *const c_void);
-}
-
-const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x1_0000;
-
-/// Something a thread sleeps on until it is called.
-pub struct Bell(AtomicU32);
-
-impl Bell {
-    pub const fn new() -> Bell {
-        Bell(AtomicU32::new(0))
-    }
-    /// What it reads before the thread looks at whether there is work.
-    pub fn read(&self) -> u32 {
-        self.0.load(Acquire)
-    }
-    pub fn wait(&self, was: u32, ms: u32) {
-        unsafe { WaitOnAddress(self.0.as_ptr() as *const c_void, &raw const was as *const c_void, 4, ms) };
-    }
-    pub fn ring(&self) {
-        self.0.fetch_add(1, AcqRel);
-        unsafe { WakeByAddressAll(self.0.as_ptr() as *const c_void) };
-    }
-}
-
-/// Starts a thread of this library's own.
-pub fn begin(run: extern "system" fn(*mut c_void) -> u32) -> bool {
-    unsafe {
-        let thread = CreateThread(core::ptr::null(), 64 << 10, run, core::ptr::null_mut(),
-            STACK_SIZE_PARAM_IS_A_RESERVATION, core::ptr::null_mut());
-        if thread.is_null() {
-            return false;
-        }
-        CloseHandle(thread);
-        true
-    }
 }
 
 struct Pump {
@@ -78,7 +34,7 @@ static BELL: Bell = Bell::new();
 pub fn add(whose: usize, event: Handle) -> bool {
     let ready = PUMP.with(|p| {
         if !p.started {
-            p.started = begin(run);
+            p.started = sync::begin(run, core::ptr::null_mut());
         }
         if p.started {
             p.events.push((whose, event as usize));
@@ -95,7 +51,6 @@ pub fn remove(whose: usize) {
 }
 
 extern "system" fn run(_: *mut c_void) -> u32 {
-    const INFINITE: u32 = u32::MAX;
     sound::urgent(true);
     // Not a count there ever is, so that the first answer comes at once.
     let mut seen = u64::MAX;
