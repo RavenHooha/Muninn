@@ -37,6 +37,8 @@ mod cff;
 mod com;
 mod fallback;
 mod family;
+#[path = "../../common/fontnames.rs"]
+mod fontnames;
 mod glyf;
 mod mem;
 mod names;

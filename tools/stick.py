@@ -267,6 +267,29 @@ def keep_wallpaper(stick):
     print(f"  {'WALLPAPR.RAW':<16} copied, {os.path.getsize(dst)} bytes")
 
 
+# What tools/fonts/fetch.py unpacks.
+FONTS = os.path.join(ROOT, "target", "fonts", "Fonts")
+
+
+def put_fonts(stick):
+    """The fonts programs draw text with, in the folder they are looked
+    for. Fonts somebody else put there stay."""
+    folder = os.path.join(stick, "Fonts")
+    os.makedirs(folder, exist_ok=True)
+    copied = 0
+    names = sorted(os.listdir(FONTS))
+    for name in names:
+        src, dst = os.path.join(FONTS, name), os.path.join(folder, name)
+        want = digest(src)
+        if os.path.exists(dst) and digest(dst) == want:
+            continue
+        shutil.copyfile(src, dst)
+        if digest(dst) != want:
+            sys.exit(f"Fonts/{name} copied but does not match - bad write")
+        copied += 1
+    print(f"  {'Fonts':<16} {copied} of {len(names)} copied, the rest already current")
+
+
 def main():
     stick = find_stick()
     print(f"stick: {stick}")
@@ -377,6 +400,7 @@ def main():
     # What makes a stick a boot stick rather than a folder of files.
     make_bootable(stick)
     keep_wallpaper(stick)
+    put_fonts(stick)
 
     print(f"{changed} file(s) updated, all verified")
     print(f"staged build:   {stamp}")

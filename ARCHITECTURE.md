@@ -626,22 +626,43 @@ fails with `ERROR_NOT_SUPPORTED`. There are no access tokens either:
 with a token fail, so a program that would build a sandbox from them
 hears that it has none.
 
-### Overlapped sockets (`userland/ws2_32`)
+### Sockets (`kernel/src/tcp.rs`, `kernel/src/socket.rs`, `userland/ws2_32`)
 
-Chromium has one thread for all its sockets and never blocks on one: it
-starts a receive, and an event or a completion port says when it is done.
-The kernel's sockets only block or say "would block", so ws2_32 makes the
-difference up. A send finishes in the call. So does a receive with
-something there; one with nothing there returns `WSA_IO_PENDING` and is
-finished by a thread of the library's own, which looks once a millisecond
-while any receive waits (`pending.rs`). `closesocket` completes what is
-left as aborted. `CancelIo` does not reach it yet.
+TCP is a state machine that touches nothing: `tcp.rs` is given segments
+and the time and says what to send, so `tools/tcpcheck` runs two of them
+against each other on the build machine, over a wire that loses, repeats
+and reorders. `socket.rs` holds every socket in one table under one lock -
+streams, listeners, datagram sockets - with who is bound where, which
+connection a segment belongs to, and who is waiting. A process may have
+4096 and all of them together 32768. A segment or datagram for this
+machine is handed from one to the other there and never reaches the card;
+the rest goes through `net.rs`. A kernel thread, the net keeper, takes
+what the card brings and moves the clocks on, every millisecond while
+anybody has a socket.
 
-`WSASendTo` and `WSARecvFrom` are two kernel calls of their own, so that
-the sender's address comes with its datagram. A bound port keeps the
-datagrams it has not been asked for in a queue, and a datagram to
-127.0.0.0/8 or to the machine's own address is delivered here without a
-card. There is no loopback for TCP.
+What happens to a socket is written down as it happens - data came, there
+is room again, it connected, the other end finished - in Winsock's own
+bits, whether or not a program has asked. `SYS_SOCKNEWS` reads and takes
+them, and `SYS_SOCKWAIT` sleeps until any of a process's watched sockets
+has some. ws2_32 builds everything that is told later on those two:
+
+- `WSAEventSelect`, `WSAEnumNetworkEvents` and `WSAAsyncSelect`
+  (`events.rs`), with Windows' rules for when an event is said again;
+- overlapped operations (`pending.rs`): what cannot be finished at once
+  returns `WSA_IO_PENDING`, is written down, and is finished in order by
+  one thread of the library's own. `closesocket` ends what is left as
+  aborted, and `muninn_ws2_cancel` is there for kernel32's `CancelIo`;
+- the functions had through `WSAIoctl` (`extensions.rs`): ConnectEx,
+  AcceptEx, GetAcceptExSockaddrs, DisconnectEx, TransmitFile, WSARecvMsg
+  and WSASendMsg.
+
+An option that asks for something not done is refused, not accepted
+(`options.rs`): multicast groups, the control data of a datagram, urgent
+data. A datagram to another machine has to fit one frame, 1472 bytes,
+because nothing is sent in fragments; to this one it may be 65507.
+
+`SOCKTEST.EXE` asks all of this between sockets of its own, 252 checks. It
+was run on Windows 11 first, and what Windows answered is what it expects.
 
 ### Trusting a server (`userland/crypt32`)
 

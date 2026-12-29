@@ -4104,6 +4104,17 @@ nothing maps, which the same boot log says a few thousand lines earlier, and
 the next four programs all lost the card. A value that is read back is
 compared, and the step fails on it.
 
+## 2026-12-29: a thread that was started and never was
+
+The net keeper takes frames off the card while no program is asking, and
+was written for a lookup that failed minutes after the boot. It was
+started when the network got its address, which is before this core has
+any threads. `spawn` said nothing, the flag beside it said "started", and
+no boot ever had one. Every program so far waited inside a call that
+asked the card itself, so nothing showed it until one waited on a
+completion port. What cannot be done is said by whoever could not do it,
+and "done" is written down after.
+
 ## 2026-12-29: the desktop's limit taken for the window's
 
 The desktop does not let a pane be dragged smaller than 320 by 200, and
@@ -4112,3 +4123,20 @@ creation, so it did no harm. The new window core applied it there, as
 Windows applies its own, and a program that asked for 256 by 160 was given
 320 by 200. The quick checks passed; only the full suite, which starts a
 program that measures its window, said so.
+
+## 2026-12-29: a test whose child failed, and passed
+
+PIPETEST gives a pipe to a child and waits for it. When pipes learned to
+go only to a child they are marked for, the test did not mark its own, so
+the child could read nothing, said so, and exited with 1. The parent
+waited, said "the child is done" and passed, for days. It looks at the
+child's code now. A test in two programs has two results.
+
+## 2026-12-29: odd events
+
+Handles counted 1, 2, 3 here. On Windows they are multiples of four, and
+the lowest bit of an event's in an OVERLAPPED means that no completion
+port is to be told. So every other event lost its packets and set its
+neighbour instead. Two people found it on one day, reading for something
+else. A number handed to programs keeps every property the real one has,
+used here yet or not.

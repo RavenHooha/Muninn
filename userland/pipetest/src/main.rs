@@ -53,6 +53,8 @@ unsafe extern "system" {
         handle: Handle, buffer: *mut u8, to_read: u32,
         read: *mut u32, overlapped: *mut c_void,
     ) -> i32;
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
     fn GetLastError() -> u32;
     fn CreateProcessA(
@@ -171,17 +173,9 @@ pub extern "win64" fn start() -> ! {
 
     if let Some(given) = unsafe { trailing_number() } {
         let read_end = given as usize as Handle;
-        // The child inherits every handle its parent held, including the
-        // write end it has no use for - and a reader that is also a
-        // writer never reaches the end of the stream, because it is
-        // waiting for itself. Closing the end you do not use is what a
-        // program with a pipe is supposed to do and is not optional
-        // here.
-        //
-        // The parent's write end is the read end's handle plus one: they
-        // are handed out together, read first. Knowing that is a liberty
-        // this test takes because it made both.
-        unsafe { CloseHandle((given as usize + 1) as Handle) };
+        // Only the read end was marked for a child, so this is all there
+        // is of the pipe here. A child that had the write end too would
+        // be waiting for itself, and never reach the end of the stream.
         let mut buffer = [0u8; 64];
         let mut total = 0usize;
         loop {
@@ -227,6 +221,12 @@ pub extern "win64" fn start() -> ! {
         unsafe { ExitProcess(3) }
     }
 
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    if unsafe { SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        say(out, b"  parent: the read end cannot be marked for a child\n");
+        unsafe { ExitProcess(3) }
+    }
+
     // The read end's handle, written into the child's command line.
     let mut line = *b"PIPETEST.EXE 0000000000\0";
     let mut v = read_end as usize as u64;
@@ -265,10 +265,16 @@ pub extern "win64" fn start() -> ! {
     unsafe { CloseHandle(write_end) };
 
     unsafe { WaitForSingleObject(info.process, 0xFFFF_FFFF) };
-    say(out, b"  parent: the child is done\n");
+    // What the child says of it, which this did not ask for a while: its
+    // child could not read at all, and it still passed.
+    let mut code = u32::MAX;
+    unsafe { GetExitCodeProcess(info.process, &mut code) };
+    say(out, b"  parent: the child is done, with ");
+    number(out, code as u64);
+    say(out, b"\n");
 
     // 7 only if everything the child was sent arrived.
-    unsafe { ExitProcess(if put as usize == MESSAGE.len() { 7 } else { 5 }) }
+    unsafe { ExitProcess(if put as usize == MESSAGE.len() && code == 0 { 7 } else { 5 }) }
 }
 
 #[panic_handler]

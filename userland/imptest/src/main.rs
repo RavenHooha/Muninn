@@ -85,7 +85,8 @@ unsafe extern "system" {
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
-const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const DIGCF_PRESENT: u32 = 0x2;
 const DIGCF_DEVICEINTERFACE: u32 = 0x10;
 
@@ -210,13 +211,12 @@ pub extern "win64" fn start() -> ! {
         let mut handle = 7u32;
         SetLastError(0);
         let size = GetFileVersionInfoSizeA(b"IMPTEST.EXE\0".as_ptr(), &mut handle);
-        require(size == 0 && handle == 0 && GetLastError() == ERROR_NOT_SUPPORTED, 115,
-                b"GetFileVersionInfoSizeA: 0, ERROR_NOT_SUPPORTED for a file that is there");
+        require(size == 0 && handle == 0 && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, 115,
+                b"GetFileVersionInfoSizeA: 0, ERROR_RESOURCE_TYPE_NOT_FOUND for a file that has no version");
         SetLastError(0);
         let size = GetFileVersionInfoSizeA(b"NOSUCH.EXE\0".as_ptr(), &mut handle);
-        let error = GetLastError();
-        require(size == 0 && error != 0 && error != ERROR_NOT_SUPPORTED, 116,
-                b"GetFileVersionInfoSizeA: 0, and the file system's error for one that is not");
+        require(size == 0 && GetLastError() == ERROR_FILE_NOT_FOUND, 116,
+                b"GetFileVersionInfoSizeA: 0, ERROR_FILE_NOT_FOUND for one that is not there");
 
         // 5. The trap. Nothing after this line should run.
         say(b"  calling an import nothing provides\n");

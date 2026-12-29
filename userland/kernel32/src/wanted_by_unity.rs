@@ -1579,10 +1579,29 @@ pub extern "win64" fn SetFileAttributesW(name: *const u16, attributes: u32) -> i
 
 // ---- overlapped I/O ---------------------------------------------------------------
 //
-// Every read and write of a file or a socket completes before the call
-// returns: `ReadFile` fills in the OVERLAPPED's status and count and
-// signals its event on the way out, and there is nothing to cancel. Only
-// a pipe's are left pending (pipes.rs).
+// Every read and write of a file completes before the call returns:
+// `ReadFile` fills in the OVERLAPPED's status and count and signals its
+// event on the way out, and there is nothing to cancel. A pipe's can be
+// left pending (pipes.rs), and a socket's (ws2_32).
+
+/// Ends what is pending on a socket, which ws2_32 keeps: all of it, or
+/// one call's, or one thread's. Whether there was any.
+fn cancel_socket(socket: Handle, overlapped: *mut usize, thread: u32) -> bool {
+    type Cancel = unsafe extern "win64" fn(usize, *mut usize, u32) -> u32;
+    if !handles::is_socket(socket) {
+        return false;
+    }
+    unsafe {
+        // No library, no socket calls.
+        let library = GetModuleHandleA(b"ws2_32.dll\0".as_ptr());
+        let found = if library.is_null() {
+            core::ptr::null_mut()
+        } else {
+            GetProcAddress(library, b"muninn_ws2_cancel\0".as_ptr())
+        };
+        !found.is_null() && core::mem::transmute::<*mut c_void, Cancel>(found)(socket as usize, overlapped, thread) != 0
+    }
+}
 
 /// TRUE, having ended what this thread had going on the handle.
 #[unsafe(no_mangle)]
@@ -1592,6 +1611,7 @@ pub extern "win64" fn CancelIo(file: Handle) -> i32 {
         return 0;
     }
     pipes::cancel(file, None, Some(GetCurrentThreadId()));
+    cancel_socket(file, core::ptr::null_mut(), GetCurrentThreadId());
     1
 }
 
@@ -1603,7 +1623,9 @@ pub extern "win64" fn CancelIoEx(file: Handle, overlapped: *mut usize) -> i32 {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    if pipes::cancel(file, (!overlapped.is_null()).then_some(overlapped), None) {
+    if pipes::cancel(file, (!overlapped.is_null()).then_some(overlapped), None)
+        || cancel_socket(file, overlapped, 0)
+    {
         return 1;
     }
     set_error(ERROR_NOT_FOUND);

@@ -138,6 +138,7 @@ pub mod trial;
 mod terminal;
 mod therm;
 mod thread;
+mod tcp;
 pub mod serial;
 pub mod time;
 pub mod tlb;
@@ -601,6 +602,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
         x86_64::instructions::interrupts::enable();
     }
     thread::start_idle_thread();
+    if net::present() {
+        net::keep_serviced();
+    }
     let full = full_checks_wanted();
     FULL_CHECKS.store(full, core::sync::atomic::Ordering::Relaxed);
     if !full {
@@ -5124,6 +5128,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     a_stack_walk();
     imports_by_number_and_imports_nobody_has();
     the_libraries_unity_asked_for();
+    sockets_to_ourselves();
     directwrite();
     long_paths_through_win32();
     files_changed_through_win32();
@@ -8352,6 +8357,45 @@ fn the_libraries_unity_asked_for() {
     }
 }
 
+/// What a browser relies on of its sockets, asked of them.
+///
+/// `SOCKTEST.EXE` makes both ends of everything itself, over 127.0.0.1,
+/// so this needs no network and no card: names and options, connecting
+/// without waiting, what WSAEventSelect tells and when it tells it
+/// again, `select` and WSAPoll, datagrams, and ConnectEx, AcceptEx,
+/// DisconnectEx, TransmitFile and the message calls. The same program
+/// passes on Windows 11, which is where its expectations come from. A
+/// line per check; 0 when every one passed, 100 and up when not.
+fn sockets_to_ourselves() {
+    serial_println!("");
+    serial_println!("  ---- sockets, between two of our own ----");
+    const PROGRAM: &str = "SOCKTEST.EXE";
+    const NAME: &str = "TCP and UDP over 127.0.0.1 do what they do on Windows";
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "SOCKTEST.EXE is not on this disk");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    let began = time::cycles();
+    while !thread::finished(slot) {
+        thread::yield_now();
+        if time::ms_since(began) > 60_000 {
+            check::record(NAME, false, "it did not finish within sixty seconds");
+            return;
+        }
+    }
+    let status = thread::status(slot);
+    serial_println!("  it ended with {:#x}", status);
+    match status {
+        0 => check::record(NAME, true, "network events, connecting without waiting, overlapped calls and the extension functions"),
+        100..=200 => check::record(NAME, false, "a check did not pass - the program's FAIL line says which"),
+        _ => check::record(NAME, false, "it did not finish its checks"),
+    }
+}
+
 /// DirectWrite, which Chromium finds its fonts, their shapes and their
 /// pixels through.
 ///
@@ -9285,7 +9329,6 @@ fn the_network_card(
     // only arrangement that works on a network somebody else runs.
     let got = net::dhcp(5_000);
     if got {
-        net::keep_serviced();
         println!("  address   {}", net::dotted(net::ours()));
         println!("  netmask   {}", net::dotted(*net::NETMASK.lock()));
         println!("  gateway   {}", net::dotted(*net::GATEWAY.lock()));
@@ -9351,30 +9394,26 @@ fn the_network_card(
     // ends of. Connect, ask, read until the other end says it is
     // finished, close.
     let Some(address) = found else { return };
-    let Some(link) = net::tcp_connect(address, 80, 5_000) else {
+    let Some(link) = socket::kernel_connect((address, 80), 5_000) else {
         println!("  could not connect to {} on port 80", net::dotted(address));
         check::record("a page comes back over TCP", false,
                       "the handshake did not complete");
         return;
     };
     let request = b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n";
-    let sent = net::tcp_send(link, request);
+    let sent = socket::kernel_send(link, request);
     let mut page = alloc::vec::Vec::new();
     let mut chunk = [0u8; 1024];
     let began = time::cycles();
     while time::ms_since(began) < 8_000 && page.len() < 64 * 1024 {
-        let n = net::tcp_recv(link, &mut chunk);
+        let Some(n) = socket::kernel_recv(link, &mut chunk) else { break };
         if n > 0 {
             page.extend_from_slice(&chunk[..n]);
             continue;
         }
-        if net::tcp_finished(link) {
-            break;
-        }
         time::spin_ms(2);
     }
-    net::tcp_close(link);
-    net::tcp_release(link);
+    socket::kernel_close(link);
 
     let head = core::str::from_utf8(&page[..page.len().min(15)]).unwrap_or("");
     println!("  sent {} bytes, read {} back", sent, page.len());
@@ -9511,7 +9550,18 @@ fn the_stack_survives_bad_frames() {
     let mut sent = 0usize;
     let mut feed = |what: &str, frame: &[u8]| {
         serial_println!("  {}", what);
-        net::deliver(frame);
+        // With the checksums right, or it would be thrown away for those
+        // before anything read the lengths this is about.
+        let mut frame = alloc::vec::Vec::from(frame);
+        if frame.len() >= 34 && frame[12..14] == [8, 0] {
+            let sum = net::checksum(&[&frame[14..34]]);
+            frame[24..26].copy_from_slice(&sum.to_be_bytes());
+            if frame[23] == 6 && frame.len() >= 54 {
+                let sum = net::sum_over([0; 4], ours, 6, &frame[34..54]);
+                frame[50..52].copy_from_slice(&sum.to_be_bytes());
+            }
+        }
+        net::deliver(&frame);
         sent += 1;
     };
 

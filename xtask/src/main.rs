@@ -393,6 +393,7 @@ fn build_programs(root: &Path) {
         ("imptest.exe", "userland/imptest"),
         ("dlltest.exe", "userland/dlltest"),
         ("dwtest.exe", "userland/dwtest"),
+        ("socktest.exe", "userland/socktest"),
         ("pathtest.exe", "userland/pathtest"),
         ("apitest.exe", "userland/apitest"),
         ("filetest.exe", "userland/filetest"),
@@ -450,6 +451,17 @@ fn build_programs(root: &Path) {
     step(
         "gcctest.exe",
         Command::new("sh").arg(root.join("userland/gcctest/build.sh")).current_dir(root),
+    );
+    // The fonts the stick carries, fetched once and checked like DXVK.
+    step(
+        "fonts",
+        Command::new(python()).arg(root.join("tools/fonts/fetch.py")).current_dir(root),
+    );
+    // The version resource a program looks for in a system library's file,
+    // which the Rust build has no step for.
+    step(
+        "library versions",
+        Command::new(python()).arg(root.join("tools/stamp.py")).current_dir(root),
     );
     step(
         "disk image",
@@ -599,6 +611,7 @@ fn report_artifacts(root: &Path) {
         ("IMPTEST.EXE", root.join("userland/imptest/target/x86_64-pc-windows-msvc/release/imptest.exe")),
         ("DLLTEST.EXE", root.join("userland/dlltest/target/x86_64-pc-windows-msvc/release/dlltest.exe")),
         ("DWTEST.EXE", root.join("userland/dwtest/target/x86_64-pc-windows-msvc/release/dwtest.exe")),
+        ("SOCKTEST.EXE", root.join("userland/socktest/target/x86_64-pc-windows-msvc/release/socktest.exe")),
         ("PATHTEST.EXE", root.join("userland/pathtest/target/x86_64-pc-windows-msvc/release/pathtest.exe")),
         ("APITEST.EXE", root.join("userland/apitest/target/x86_64-pc-windows-msvc/release/apitest.exe")),
         ("FILETEST.EXE", root.join("userland/filetest/target/x86_64-pc-windows-msvc/release/filetest.exe")),
