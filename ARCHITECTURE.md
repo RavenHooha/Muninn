@@ -580,6 +580,23 @@ XInput is there under all three names a game probes for -
 numbers, the guide-button calls by number only - and says what is true:
 no controller is connected.
 
+### Security descriptors, and no tokens (`userland/advapi32`)
+
+SIDs, access-control lists, security descriptors and SDDL are data
+formats, and advapi32 has them whole (`security/`): text into
+descriptors with conditional, object, label and attribute entries,
+validity, and `SetEntriesInAclW`'s merging. `tools/secref.py` loads the
+built library beside Windows' own and asks both the same generated
+questions; the bytes agree.
+
+What a descriptor is for is not there. There is one user and no access
+check, so the answer to "how is this protected" is the descriptor that
+means not at all - owned by Everyone, a NULL DACL - and setting any other
+fails with `ERROR_NOT_SUPPORTED`. There are no access tokens either:
+`OpenProcessToken`, `CreateRestrictedToken` and `CreateProcessAsUserW`
+with a token fail, so a program that would build a sandbox from them
+hears that it has none.
+
 ### Overlapped sockets (`userland/ws2_32`)
 
 Chromium has one thread for all its sockets and never blocks on one: it
