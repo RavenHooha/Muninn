@@ -43,6 +43,7 @@ mod wanted_by_dxvk;
 mod winpath;
 mod codepage;
 mod nlsdata;
+mod statusdata;
 mod convert;
 mod section;
 mod files;
@@ -438,9 +439,16 @@ pub extern "win64" fn NtQueryVolumeInformationFile(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn RtlNtStatusToDosError(status: i32) -> u32 {
-    match status {
-        0 => ERROR_SUCCESS,
-        s => pipes::error_of(s as u32).unwrap_or(ERROR_NOT_SUPPORTED),
+    const ERROR_MR_MID_NOT_FOUND: u32 = 317;
+    // Without the bit that marks an error's status inside an HRESULT.
+    let status = if status as u32 >> 28 == 0xD { status as u32 & !0x1000_0000 } else { status as u32 };
+    // An RPC server's status, and an HRESULT's own: the error is in it.
+    if matches!(status >> 16, 0xC001 | 0xC007) {
+        return status & 0xFFFF;
+    }
+    match statusdata::STATUSES.binary_search_by_key(&status, |s| s.0) {
+        Ok(i) => statusdata::STATUSES[i].1,
+        Err(_) => ERROR_MR_MID_NOT_FOUND,
     }
 }
 
@@ -2650,7 +2658,6 @@ const SYS_KEY: u64 = 30;
 const SYS_MOUSE: u64 = 50;
 const SYS_LIBRARY: u64 = 51;
 const SYS_LOG: u64 = 52;
-const SYS_SOCKREADY: u64 = 53;
 const SYS_GLYPH: u64 = 32;
 const SYS_REST: u64 = 33;
 const SYS_CLONE: u64 = 34;

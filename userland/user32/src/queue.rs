@@ -737,8 +737,8 @@ fn collect() {
             input(m);
         }
     }
-    // A socket the program asked to hear about, through WSAAsyncSelect:
-    // the window and message it named.
+    // The answer to a name the program asked Winsock to look up: the
+    // window and message it gave.
     for _ in 0..64 {
         let mut event = [0u64; 4];
         if unsafe { crate::muninn_net_event(event.as_mut_ptr()) } == 0 {

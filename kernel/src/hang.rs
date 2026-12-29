@@ -180,6 +180,8 @@ fn wait(p: &Process, w: Wait) -> alloc::string::String {
                 format!("the clock, which passed {} ms ago", (now - when) / ms)
             }
         }
+        Wait::Net(id) if id >> 48 == 0 => format!("something to happen to socket {}", id),
+        Wait::Net(_) => alloc::string::String::from("something to happen to any of its sockets"),
         Wait::Gpu => alloc::string::String::from("the graphics card to release a semaphore"),
         Wait::PipeData(n) => format!("bytes in pipe {} from its {}", n / 2, ["server", "client"][n % 2]),
         Wait::PipeRoom(n) => format!("room in pipe {} for its {}", n / 2, ["server", "client"][n % 2]),

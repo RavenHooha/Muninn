@@ -1650,30 +1650,26 @@ fn fetch_cmd(args: &[&str], _ctx: &mut Ctx) {
         return;
     };
     crate::serial_println!("  {} is {}", name, crate::net::dotted(address));
-    let Some(link) = crate::net::tcp_connect(address, 80, 5_000) else {
+    let Some(link) = crate::socket::kernel_connect((address, 80), 5_000) else {
         crate::serial_println!("  it would not connect");
         return;
     };
     let request = alloc::format!(
         "GET / HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", name);
-    crate::net::tcp_send(link, request.as_bytes());
+    crate::socket::kernel_send(link, request.as_bytes());
 
     let mut page = alloc::vec::Vec::new();
     let mut chunk = [0u8; 1024];
     let began = crate::time::cycles();
     while crate::time::ms_since(began) < 10_000 && page.len() < 32 * 1024 {
-        let n = crate::net::tcp_recv(link, &mut chunk);
+        let Some(n) = crate::socket::kernel_recv(link, &mut chunk) else { break };
         if n > 0 {
             page.extend_from_slice(&chunk[..n]);
             continue;
         }
-        if crate::net::tcp_finished(link) {
-            break;
-        }
         crate::time::spin_ms(2);
     }
-    crate::net::tcp_close(link);
-    crate::net::tcp_release(link);
+    crate::socket::kernel_close(link);
 
     crate::serial_println!("  {} bytes", page.len());
     // The head of it, which is the part worth reading on a screen that
