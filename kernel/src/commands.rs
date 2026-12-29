@@ -48,7 +48,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask | take | core | window | same | ours]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "boost", help: "boost [auto | on | off] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
@@ -921,7 +921,7 @@ fn roots_cmd(words: &[&str], _: &mut Ctx) {
 /// This stops the controllers and the disk first and then asks the
 /// firmware, which is what an operating system is supposed to do and
 /// also removes a variable from a problem we have not solved.
-fn poweroff(_: &[&str], ctx: &mut Ctx) {
+pub(crate) fn poweroff(_: &[&str], ctx: &mut Ctx) {
     let Some(off) = crate::acpi::power_off() else {
         crate::serial_println!("  no acpi power-off method on this machine.");
         return;
@@ -3532,7 +3532,7 @@ fn compress_cmd(words: &[&str]) {
 /// and a wedged card does not report that, it stops answering. One
 /// crash and a reboot is the right price for that; a kernel that no
 /// longer boots is not.
-fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
+fn gpu_cmd(words: &[&str], ctx: &mut Ctx) {
     // Needs nothing of the card, so it is answered before the card is
     // opened: the switch between two runs of one program.
     if words.first() == Some(&"compress") {
@@ -3545,7 +3545,7 @@ fn gpu_cmd(words: &[&str], _ctx: &mut Ctx) {
         return;
     }
     if words.first() == Some(&"display") {
-        crate::scanout::command(&words[1..]);
+        crate::scanout::command(&words[1..], ctx);
         return;
     }
     let all = crate::pci::scan();
@@ -7442,6 +7442,20 @@ pub(crate) fn channel_facts() -> Option<(u32, u32, u32)> {
     (u != 0 && m != 0 && r != 0).then_some((u, m, r & 0x7fff_ffff))
 }
 
+/// Whether the firmware was found not to answer while the display was being
+/// taken. Every call then waits eight seconds for nothing, and with a black
+/// panel in front of somebody the way out must be short.
+static FIRMWARE_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn firmware_gone() -> bool {
+    FIRMWARE_GONE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn give_the_firmware_up() {
+    crate::log_println!("  the firmware does not answer; it is asked nothing more this boot");
+    FIRMWARE_GONE.store(true, core::sync::atomic::Ordering::Release);
+}
+
 impl Firmware<'_> {
     /// Hand an externally-owned address space our page directory.
     pub(crate) fn hand_over(&mut self, root: u64, space: u32) -> bool {
@@ -7458,6 +7472,9 @@ impl Firmware<'_> {
     }
 
     fn call(&mut self, function: u32, body: &[u8]) -> Option<::alloc::vec::Vec<u8>> {
+        if firmware_gone() {
+            return None;
+        }
         ask_the_firmware(self.card, self.rpc.block_at, &self.plan,
                          &mut self.rpc.link, self.rpc.regions_at,
                          self.rpc.app_version, function, body, 8000)
@@ -13419,6 +13436,7 @@ pub fn desktop_shutdown() {
     crate::println!("  the desktop is down after {} frame(s); the \
         console has the glass back.",
         DESKTOP_FRAMES.load(Ordering::Acquire));
+    crate::scanout::leave();
 
     let desk = DESKTOP.lock().take();
     // Two seconds for whoever is mid-conversation to finish; a
@@ -13426,6 +13444,10 @@ pub fn desktop_shutdown() {
     // skipped rather than waited for for ever - the machine still goes
     // off, and the log below still gets written.
     let rpc = match crate::thread::hold_for(&DESKTOP_RPC, 2000) {
+        Some(_) if firmware_gone() => {
+            crate::println!("  the firmware stopped answering; the goodbye is skipped");
+            None
+        }
         Some(mut held) => held.take(),
         None => {
             crate::println!("  the firmware conversation is held and has not been let go in \

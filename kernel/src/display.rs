@@ -283,6 +283,141 @@ impl Piece {
     }
 }
 
+/// The instance memory as it will be written: names, and the pieces they
+/// stand for. Under this firmware it is ours to fill in, whole.
+pub struct Instance {
+    pub words: Vec<u32>,
+}
+
+impl Instance {
+    pub fn new() -> Instance {
+        Instance { words: alloc::vec![0; INSTANCE_BYTES as usize / 4] }
+    }
+
+    /// Put a piece at a place past the hash table. The first place there is
+    /// left alone, as NVIDIA's driver does.
+    pub fn piece(&mut self, at: u32, piece: &Piece) -> bool {
+        let free = HASH_ENTRIES * 8 < at && at as u64 + 32 <= INSTANCE_BYTES && at % 32 == 0;
+        if free {
+            self.words[at as usize / 4..][..5].copy_from_slice(&piece.words());
+        }
+        free
+    }
+
+    /// Name a piece for a channel: in the slot it hashes to, or the next
+    /// free one.
+    pub fn name(&mut self, client: u32, channel: u32, handle: u32, at: u32) -> bool {
+        let first = hash_slot(client, channel, handle);
+        for i in 0..HASH_ENTRIES {
+            let slot = ((first + i) % HASH_ENTRIES) as usize * 2;
+            if self.words[slot..slot + 2] == [0, 0] {
+                self.words[slot] = handle;
+                self.words[slot + 1] = hash_context(client, channel, at);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// A piece of the card's memory that may be read and written, by rows.
+pub const CARDS_OWN: u32 = 5;
+
+/// Words for a channel's push buffer: a header, then the words for that
+/// method and those after it.
+pub struct Push(pub Vec<u32>);
+
+impl Push {
+    pub fn send(&mut self, method: u32, words: &[u32]) {
+        self.0.push((words.len() as u32) << 18 | method);
+        self.0.extend_from_slice(words);
+    }
+}
+
+/// Where a picture is: the name of the memory it is in, and its address.
+#[derive(Clone, Copy)]
+pub struct Surface {
+    pub name: u32,
+    pub at: u64,
+}
+
+/// Where the card says it has taken an update: the memory's name, and the
+/// byte in it.
+#[derive(Clone, Copy)]
+pub struct Notifier {
+    pub name: u32,
+    pub at: u32,
+}
+
+/// The switches of the window's colour conversions, and the bit that is on:
+/// a matrix's is 0, a table's is 4. One that is on needs its coefficients or
+/// entries sent too, which `window_whole` does not do.
+const CONVERSIONS: [(u32, u32); 6] =
+    [(0x45c, 1), (0x4a0, 0x10), (0x4bc, 1), (0x53c, 1), (0x580, 0x10), (0x59c, 1)];
+
+/// Everything a window needs to show `surface` (section 3.1), the rest as
+/// `armed` says it is now. None when the window does something this does not
+/// know how to say: a colour conversion, or a lookup table.
+pub fn window_whole(armed: impl Fn(u32) -> u32, surface: Surface, taken: Notifier) -> Option<Push> {
+    if CONVERSIONS.iter().any(|&(c, on)| armed(c) & on != 0) || armed(CONTEXT_DMA_ILUT) != 0 {
+        return None;
+    }
+    let mut p = Push(Vec::new());
+    let same = |p: &mut Push, first: u32, count: u32| {
+        let words: Vec<u32> = (0..count).map(|i| armed(first + i * 4)).collect();
+        p.send(first, &words);
+    };
+    p.send(0x21c, &[taken.name, taken.at]);
+    p.send(0x218, &[0]);
+    p.send(0x338, &[0]);
+    // At every blank and not between: a picture is never half another.
+    p.send(0x308, &[1]);
+    same(&mut p, SIZE, 4);
+    p.send(CONTEXT_DMA_ISO, &[surface.name]);
+    p.send(OFFSET, &[(surface.at >> 8) as u32]);
+    same(&mut p, 0x290, 1);
+    same(&mut p, 0x298, 1);
+    same(&mut p, 0x2a4, 1);
+    same(&mut p, 0x2a8, 1);
+    same(&mut p, 0x2ec, 7);
+    same(&mut p, 0x33c, 1);
+    same(&mut p, 0x400, 12);
+    p.send(0x440, &[armed(0x440), 0, 0]);
+    for (c, _) in &CONVERSIONS[..3] {
+        same(&mut p, *c, 1);
+    }
+    p.send(0x528, &[0]);
+    for (c, _) in &CONVERSIONS[3..] {
+        same(&mut p, *c, 1);
+    }
+    // The UEFI's update waited for the core channel's. Ours waits for
+    // nobody: the core is never sent one, and the window would wait for ever.
+    p.send(0x370, &[0, 0]);
+    p.send(0x200, &[1]);
+    Some(p)
+}
+
+/// Another picture of the same shape (section 3.3).
+pub fn flip(surface: Surface, taken: Notifier) -> Push {
+    let mut p = Push(Vec::new());
+    p.send(0x21c, &[taken.name, taken.at]);
+    p.send(OFFSET, &[(surface.at >> 8) as u32]);
+    p.send(0x370, &[0, 0]);
+    p.send(0x200, &[1]);
+    p
+}
+
+/// What a notifier's first word says: nothing yet, on the glass, or done.
+pub fn begun(word: u32) -> bool {
+    word >> 30 == 1
+}
+
+/// Whether a channel's exception word complains. Its low bits name the last
+/// method, which is no complaint.
+pub fn complains(status: u32) -> bool {
+    status >> 12 & 7 != 0
+}
+
 /// Parameters of a call: so many bytes of 0, but for these words.
 pub fn params(bytes: usize, words: &[(usize, u32)]) -> Vec<u8> {
     let mut p = alloc::vec![0u8; bytes];
@@ -351,6 +486,74 @@ mod tests {
         assert_eq!(all.words(), [5, 0, 0, 0x17f_ffff, 0]);
         let high = Piece { kind: 3, first: 0x12_3456_7800, last: 0x12_3456_78ff };
         assert_eq!(Piece::read(high.words()), high);
+    }
+
+    /// Written, then found the way the card looks for it.
+    #[test]
+    fn a_name_is_found_again() {
+        let mut m = Instance::new();
+        let all = Piece { kind: CARDS_OWN, first: 0, last: (6144 << 20) - 1 };
+        assert!(m.piece(0x2020, &all));
+        assert!(!m.piece(0x2000, &all) && !m.piece(0x2030, &all) && !m.piece(0x1_0000, &all));
+        // The second finds its slot taken by the first.
+        assert!(m.name(CLIENT, 1, 0x4d55_0d00, 0x2020) && m.name(CLIENT, 1, 0x4d55_0d00, 0x2040));
+        assert_eq!(m.words[0x698 / 4..][..4], [0x4d55_0d00, 0x0240_4001, 0x4d55_0d00, 0x0240_8001]);
+        assert_eq!(m.words[0x2020 / 4..][..5], [5, 0, 0, 0x17f_ffff, 0]);
+        assert_eq!(m.words.iter().filter(|w| **w != 0).count(), 6);
+        assert_eq!(m.words.len(), 0x4000);
+    }
+
+    #[test]
+    fn a_window_is_said_whole() {
+        // What this laptop's UEFI left armed (2026-12-28).
+        let armed = |at: u32| match at {
+            0x224 | 0x298 | 0x2a4 => 0x05a0_0a00,
+            0x22c => 0xcf,
+            0x230 => 0x100,
+            0x240 => 0x4556_4144,
+            0x2a8 => 0x11,
+            0x2ec => 0x1_0000,
+            0x2f4 | 0x370 | 0x374 => 1,
+            0x400 | 0x414 | 0x428 => 0xfffc,
+            _ => 0,
+        };
+        let (surface, taken) = (Surface { name: 0xd00, at: 0x190_0000 }, Notifier { name: 0xd01, at: 0x20 });
+        let p = window_whole(armed, surface, taken).unwrap().0;
+        assert_eq!(p.len(), 72);
+        assert_eq!(p[..3], [0x0008_021c, 0xd01, 0x20]);
+        assert_eq!(p[p.len() - 5..], [0x0008_0370, 0, 0, 0x0004_0200, 1]);
+        // Played back, it is what was armed, but for what is ours.
+        let (mut state, mut i) = (alloc::collections::BTreeMap::new(), 0);
+        while i < p.len() {
+            let (count, method) = (p[i] >> 18, p[i] & 0x3fff);
+            for n in 0..count {
+                assert_eq!(state.insert(method + n * 4, p[i + 1 + n as usize]), None);
+            }
+            i += 1 + count as usize;
+        }
+        for (at, v) in state {
+            let ours = match at {
+                0x200 | 0x308 => Some(1),
+                0x21c => Some(0xd01),
+                0x220 => Some(0x20),
+                0x240 => Some(0xd00),
+                0x260 => Some(0x1_9000),
+                0x370 | 0x374 => Some(0),
+                _ => None,
+            };
+            assert_eq!(v, ours.unwrap_or_else(|| armed(at)), "{at:#x}");
+        }
+        assert!(window_whole(|a| if a == 0x4bc { 1 } else { armed(a) }, surface, taken).is_none());
+        assert!(window_whole(|a| if a == 0x580 { 0x10 } else { armed(a) }, surface, taken).is_none());
+        assert!(window_whole(|a| if a == 0x444 { 1 } else { armed(a) }, surface, taken).is_none());
+        assert_eq!(flip(surface, taken).0,
+                   [0x0008_021c, 0xd01, 0x20, 0x0004_0260, 0x1_9000, 0x0008_0370, 0, 0, 0x0004_0200, 1]);
+    }
+
+    #[test]
+    fn what_the_card_says_back() {
+        assert!(begun(0x4000_0001) && !begun(0) && !begun(0x8000_0001));
+        assert!(!complains(0x80) && complains(0x1080));
     }
 
     #[test]

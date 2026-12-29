@@ -5,7 +5,7 @@ card's memory. The firmware keeps the tags of compressed memory in the
 same place (design/COMPRESSION.md), so compressed targets draw black lines
 on the glass and the desktop destroys their tags. This is how Muninn takes
 the display: first the same picture from memory of our own, then flips
-instead of a copy. Nothing here has run on the card yet.
+instead of a copy. Steps 1 and 2 have run on the card (section 7).
 
 What a claim rests on:
 
@@ -426,7 +426,8 @@ panel with a frame count that stands still means the head.
 - **The log comes first.** `serial::save_now` before each risky call names
   the call, so a machine that hangs in it still says which it was.
 - **Can you read this?** After each risky call the command prints a line
-  and waits 20 seconds for a key. A key: done. No key: it goes back (next
+  and waits 20 seconds for a digit it names, a new one each time: any other
+  key is what somebody at a black panel tries. That digit: done. No digit: it goes back (next
   item), waits 20 seconds more, and then runs `poweroff`. The person at a
   black panel need do nothing.
 - **The way back** exists from step 6 on: the same window update with OFFSET
@@ -517,6 +518,26 @@ answers; only the first two calls and the object are needed.
 Proves the plan wrong: 0x0073 or the internal controls refused. Then our
 start of the firmware leaves its display side out, and that is the thing to
 find first (the registry we send is empty).
+
+**Steps 1 and 2 on the card, 2026-12-28, build db0e034.** Every value that
+was due was there: the mode, the size, the pitch, a surface at 0, 33 frames
+in 200 ms before, between and after. What was not known:
+
+- 0x610010 reads 1 and 0x610014 reads 0. The UEFI's instance memory is
+  switched off, so its table cannot be copied. The head shows its picture
+  all the same: the window holds what the look-up gave. Its name is
+  0x45564144, and as its base is 0, step 3 defines that name itself.
+- The window's update was interlocked with the core's (0x370 and 0x374 are
+  1). Ours sends 0.
+- No input LUT, no colour conversion, no output LUT, no DSC. Format 0xcf.
+  The format coefficients are 0xfffc and not 0x10000.
+- PUT of window 0 reads 0x80000000: locked, to the UEFI.
+- An exception word at rest is 0x80: its low bits name the last method,
+  0x200. 0x611ec0 is the interrupts pending, and bit 0 is the blank.
+- IP version 4.1.0. Four heads, eight windows. The panel is display 0x400,
+  on output 1, DisplayPort B, 4 lanes at 5.4 Gbit/s. Its brightness is
+  refused (0x56), as in the trace. Others there can be: 0x100
+  (DisplayPort), 0x200 and 0x800 (HDMI).
 
 ### Step 3: `gpu display take` (about 220 lines)
 

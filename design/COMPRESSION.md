@@ -232,7 +232,8 @@ images are few and small enough for their tags to stay in the card's
 cache. The lines on the wallpaper on 5274ef0, blamed on the card's slow
 memory, were most likely these; compression was on in that boot.
 
-This fits all that was seen and has not been proved: `gpu compress` now
-asks the firmware for the store's address (0x801306). Until the picture
+The firmware says so too: asked for the store's address (0x801306, build
+db0e034) it answered 0x0, 0x1900000 bytes, in video memory. The picture is
+in the first 0x1680000 of that. Until the picture
 is somewhere else nothing is offered compression, whatever the switch
 says (`compression::in_the_way`). Moving it takes a display driver.

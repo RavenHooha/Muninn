@@ -54,10 +54,28 @@ pub fn pending() -> bool {
     !INJECTED.lock().is_empty()
 }
 
+/// The last key somebody pressed, whoever it went to, and a count of them
+/// above it so that the same one twice is seen as two.
+static TYPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many keys have been pressed, and the last. For a question that is
+/// answered whichever window has the keyboard.
+pub fn typed() -> (u32, Option<char>) {
+    let v = TYPED.load(Ordering::Relaxed);
+    ((v >> 32) as u32, char::from_u32(v as u32).filter(|c| *c != '\0'))
+}
+
 pub fn key() -> Option<char> {
     if let Some(c) = INJECTED.lock().pop_front() {
         return Some(c);
     }
+    let c = pressed()?;
+    let count = (typed().0 as u64).wrapping_add(1) << 32;
+    TYPED.store(count | c as u64, Ordering::Relaxed);
+    Some(c)
+}
+
+fn pressed() -> Option<char> {
     if let Some(c) = crate::serial::poll() {
         return Some(c);
     }

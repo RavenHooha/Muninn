@@ -531,6 +531,10 @@ pub mod regs {
         /// later programs - there are several. `fill`, `read` and `write`
         /// hold this; `aim` on its own is for boot code that owns the
         /// card outright.
+        ///
+        /// Always with preemption off: a system call asks for it with
+        /// interrupts off, and would spin for ever on the core of a
+        /// thread stopped while holding it.
         static HELD: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
 
         /// `_TARGET_VID_MEM`, in bits 25:24.
@@ -563,12 +567,14 @@ pub mod regs {
         pub fn fill(card: &crate::nvidia::Card, at: u64, bytes: u64, with: u32)
             -> bool
         {
-            let _held = HELD.lock();
             if at % 4 != 0 || bytes % 4 != 0 {
                 return false;
             }
             let mut done = 0;
             while done < bytes {
+                // Held for one reach of the window and not the whole span.
+                let _here = crate::thread::NoPreempt::new();
+                let _held = HELD.lock();
                 let here = at + done;
                 let base = here & !(STRIDE - 1);
                 let Some(window) = aim(card, base) else { return false };
@@ -591,6 +597,7 @@ pub mod regs {
         /// verifying what an engine wrote where no mapping exists -
         /// slow per word and honest for it.
         pub fn read(card: &crate::nvidia::Card, at: u64) -> Option<u32> {
+            let _here = crate::thread::NoPreempt::new();
             let _held = HELD.lock();
             read_held(card, at)
         }
@@ -611,6 +618,7 @@ pub mod regs {
         pub fn write(card: &crate::nvidia::Card, at: u64, bytes: &[u8])
             -> bool
         {
+            let _here = crate::thread::NoPreempt::new();
             let _held = HELD.lock();
             if at % 4 != 0 {
                 return false;
