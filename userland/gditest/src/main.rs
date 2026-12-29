@@ -7,7 +7,7 @@
 //! a terminal wraps a column early - so this program asks for each
 //! one and then reads the pixels back out of the surface it drew on.
 //!
-//! It draws into a bitmap of its own rather than onto a window: the
+//! It draws into a bitmap in a memory context rather than onto a window: the
 //! path to the screen is already proven by `windowtest`, and what is
 //! in question here is whether a brush fills what it says it fills.
 //! Reading its own memory is not a weaker test for that - it is the
@@ -38,7 +38,10 @@ unsafe extern "system" {
 
 #[link(name = "gdi32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn CreateCompatibleBitmap(dc: Handle, w: i32, h: i32) -> Handle;
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, from: *const u8) -> Handle;
+    fn DeleteDC(dc: Handle) -> i32;
+    fn DeleteObject(object: Handle) -> i32;
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
     fn CreateSolidBrush(colour: u32) -> Handle;
     fn CreatePen(style: i32, width: i32, colour: u32) -> Handle;
@@ -87,8 +90,12 @@ fn same(got: u32, want: u32) -> bool {
 pub extern "win64" fn start() -> ! {
     let mut trouble = 0u32;
     unsafe {
-        let dc = CreateCompatibleBitmap(core::ptr::null_mut(), W, H);
-        if dc.is_null() {
+        let dc = CreateCompatibleDC(core::ptr::null_mut());
+        let bitmap = CreateBitmap(W, H, 1, 32, core::ptr::null());
+        // A new one starts black, and the first thing it is selected
+        // over is the one-pixel bitmap every memory context begins with.
+        let first = SelectObject(dc, bitmap);
+        if dc.is_null() || bitmap.is_null() || first.is_null() {
             say("  gditest: no surface to draw on\n");
             ExitProcess(40);
         }
@@ -130,8 +137,9 @@ pub extern "win64" fn start() -> ! {
                                  &mut fit, dx.as_mut_ptr(),
                                  size.as_mut_ptr()) == 0
             || size[0] != ave * 8 || size[1] != height
-            || dx[0] != ave || dx[7] != ave * 8
-            || fit != 3
+            || dx[0] != ave || dx[2] != ave * 3
+            // Windows says how far the ones that fit reach, and no more.
+            || dx[3] != 0 || fit != 3
         {
             trouble |= 8;
         }
@@ -217,6 +225,12 @@ pub extern "win64" fn start() -> ! {
             if lfh != height {
                 trouble |= 8192;
             }
+        }
+
+        // ---- a handle is good until its object is deleted --------
+        SelectObject(dc, first);
+        if DeleteObject(bitmap) == 0 || DeleteObject(bitmap) != 0 || !SelectObject(dc, bitmap).is_null() || DeleteDC(dc) == 0 {
+            trouble |= 0x4000;
         }
     }
 

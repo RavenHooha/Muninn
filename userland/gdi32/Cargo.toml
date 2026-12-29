@@ -8,7 +8,8 @@ name = "gdi32"
 crate-type = ["cdylib"]
 
 [profile.release]
-opt-level = "s"
+# Its loops are over pixels.
+opt-level = 3
 panic = "abort"
 lto = true
 

@@ -268,81 +268,7 @@ pub extern "win64" fn TrackPopupMenu(
     0
 }
 
-// ---- cursors, icons and the pointer ----------------------------------
-
-const CURSOR_MARK: usize = 0x1600_0000;
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn LoadCursorA(
-    _instance: Handle, _name: *const u8,
-) -> Handle {
-    (CURSOR_MARK | 1) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn LoadIconA(
-    _instance: Handle, _name: *const u8,
-) -> Handle {
-    (CURSOR_MARK | 2) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn LoadImageA(
-    _instance: Handle, _name: *const u8, _kind: u32, _cx: i32, _cy: i32,
-    _flags: u32,
-) -> Handle {
-    (CURSOR_MARK | 3) as Handle
-}
-
-/// The wide forms, with the same answers: the name is not looked at, so
-/// its width changes nothing.
-#[unsafe(no_mangle)]
-pub extern "win64" fn LoadIconW(instance: Handle, name: *const u16) -> Handle {
-    LoadIconA(instance, name as *const u8)
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn LoadImageW(
-    instance: Handle, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32,
-) -> Handle {
-    LoadImageA(instance, name as *const u8, kind, cx, cy, flags)
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn DestroyIcon(_icon: Handle) -> i32 {
-    1
-}
-
-/// A cursor this library handed out is given back; nothing is held for
-/// it, so there is nothing to free. Anything else is not a cursor.
-#[unsafe(no_mangle)]
-pub extern "win64" fn DestroyCursor(cursor: Handle) -> i32 {
-    const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
-    if cursor as usize & 0xFF00_0000 == CURSOR_MARK && cursor as usize & 0xFF != 0 {
-        return 1;
-    }
-    crate::fail(ERROR_INVALID_CURSOR_HANDLE);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn DrawIconEx(
-    _dc: Handle, _x: i32, _y: i32, _icon: Handle, _cx: i32, _cy: i32,
-    _step: u32, _brush: Handle, _flags: u32,
-) -> i32 {
-    0
-}
-
-/// The compositor draws the pointer and nothing here changes it.
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetCursor(_cursor: Handle) -> Handle {
-    (CURSOR_MARK | 1) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn ShowCursor(show: i32) -> i32 {
-    if show != 0 { 0 } else { -1 }
-}
+// ---- the pointer -------------------------------------------------------
 
 /// Where the pointer is, in the window's own pixels - which is what
 /// this system has instead of a screen position.
@@ -409,7 +335,8 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         4 => 24,    // SM_CYCAPTION
         5 | 6 => 1, // border width and height
         32 | 33 => 4,  // SM_CXFRAME, SM_CYFRAME
-        45 | 46 => 32, // icon size
+        11..=14 => 32, // SM_CXICON, SM_CYICON, SM_CXCURSOR, SM_CYCURSOR
+        45 | 46 => 2,  // SM_CXEDGE, SM_CYEDGE
         49 | 50 => 16, // small icon
         // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN: the one monitor is at
         // the origin.
@@ -418,34 +345,6 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         80 | 81 => 1,
         _ => 0,
     }
-}
-
-/// The dialog palette, so a program drawing its own controls matches
-/// the ones this library draws.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetSysColor(index: i32) -> u32 {
-    match index {
-        0 => 0x0099_6633,  // COLOR_SCROLLBAR
-        1 => 0x0060_3010,  // COLOR_BACKGROUND
-        5 | 15 => 0x00F0_F0F0,  // WINDOW, 3DFACE
-        6 => 0x0064_6464,  // WINDOWFRAME
-        8 | 18 => 0x0000_0000,  // WINDOWTEXT, BTNTEXT
-        13 => 0x00D7_7800,  // HIGHLIGHT
-        14 => 0x00FF_FFFF,  // HIGHLIGHTTEXT
-        16 => 0x0080_8080,  // 3DSHADOW
-        17 => 0x0080_8080,  // GRAYTEXT
-        20 => 0x00FF_FFFF,  // 3DHILIGHT
-        _ => 0x00F0_F0F0,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetSysColorBrush(index: i32) -> Handle {
-    // Brush handles in `gdi32` are the colour with a tag on top, so
-    // one can be made here without asking - the two agree because the
-    // shape is written down in both places and checked by use.
-    const TAG_BRUSH: usize = 0x0400_0000;
-    (TAG_BRUSH | (GetSysColor(index) as usize & 0xFF_FFFF)) as Handle
 }
 
 #[unsafe(no_mangle)]
@@ -792,25 +691,6 @@ pub unsafe extern "win64" fn AdjustWindowRectEx(
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn AdjustWindowRect(rect: *mut i32, style: u32, menu: i32) -> i32 {
     unsafe { AdjustWindowRectEx(rect, style, menu, 0) }
-}
-
-/// A raised or sunken edge, as the one-pixel line this system draws
-/// everything else with.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn DrawEdge(
-    dc: Handle, rect: *mut i32, _edge: u32, _flags: u32,
-) -> i32 {
-    unsafe {
-        if rect.is_null() {
-            return 0;
-        }
-        let l = rect.read_unaligned();
-        let t = rect.add(1).read_unaligned();
-        let r = rect.add(2).read_unaligned();
-        let b = rect.add(3).read_unaligned();
-        dialog::outline(dc, l, t, r - l, b - t, GetSysColor(16));
-        1
-    }
 }
 
 // ---- scroll information ----------------------------------------------
