@@ -266,6 +266,8 @@ LIBRARIES = [
     ("userenv", "x86_64-pc-windows-msvc", "userenv.dll", "USERENV.DLL"),
     ("powrprof", "x86_64-pc-windows-msvc", "powrprof.dll", "POWRPROF.DLL"),
     ("propsys", "x86_64-pc-windows-msvc", "propsys.dll", "PROPSYS.DLL"),
+    ("oleacc", "x86_64-pc-windows-msvc", "oleacc.dll", "OLEACC.DLL"),
+    ("dxcore", "x86_64-pc-windows-msvc", "dxcore.dll", "DXCORE.DLL"),
     ("wtsapi32", "x86_64-pc-windows-msvc", "wtsapi32.dll", "WTSAPI32.DLL"),
     ("cfgmgr32", "x86_64-pc-windows-msvc", "cfgmgr32.dll", "CFGMGR32.DLL"),
     ("urlmon", "x86_64-pc-windows-msvc", "urlmon.dll", "URLMON.DLL"),

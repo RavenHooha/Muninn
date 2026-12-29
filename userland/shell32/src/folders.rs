@@ -1,5 +1,5 @@
 //! Where the user's folders are: `SHGetKnownFolderPath` and the older
-//! `SHGetFolderPathW`.
+//! `SHGetFolderPathW` and `SHGetSpecialFolderPathW`.
 //!
 //! On Windows each user has a profile directory, `C:\Users\<name>`, and
 //! the folders a program asks for are fixed places inside it -
@@ -393,4 +393,23 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
     }
     unsafe { core::ptr::copy_nonoverlapping(path.units.as_ptr(), into, path.n + 1) };
     S_OK
+}
+
+/// The oldest of the three: the same numbers and the same buffer, with
+/// whether to make the folder as an argument, and yes or no for an
+/// answer. The last error is not part of it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SHGetSpecialFolderPathW(
+    window: *mut c_void, into: *mut u16, csidl: i32, create: i32,
+) -> i32 {
+    const CSIDL_FLAG_CREATE: i32 = 0x8000;
+    // Only the number: the flags belong to the later call.
+    let csidl = csidl & 0xFF | if create != 0 { CSIDL_FLAG_CREATE } else { 0 };
+    let mut path = [0u16; MAX_PATH];
+    if into.is_null() || unsafe { SHGetFolderPathW(window, csidl, core::ptr::null_mut(), 0, path.as_mut_ptr()) } != S_OK {
+        return 0;
+    }
+    let n = path.iter().position(|&c| c == 0).unwrap_or(0);
+    unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), into, n + 1) };
+    1
 }

@@ -1,13 +1,16 @@
 //! The rest of what Chromium's headless shell and its Vulkan loader ask
 //! the small libraries for: the device tree (cfgmgr32, setupapi), a
 //! device's reports (hid), logins by package (secur32), how long to
-//! wait for a server (winhttp), and what identifies a program file to a
-//! symbol server (dbghelp).
+//! wait for a server (winhttp), what identifies a program file to a
+//! symbol server (dbghelp), and which adapters there are (dxcore).
 //!
 //! `apitest only setup nowrite` asks the same of Windows, where there is
 //! more in the tree; what is asked here holds for both.
 
-use crate::common::{Guid, guid};
+use core::mem::transmute;
+
+use crate::common::{Guid, guid, release, slot};
+use crate::libs::no_writing;
 use crate::shell::Pointer;
 use crate::{check, check_val, last_error, section, set_last_error, w, wide_eq};
 
@@ -62,6 +65,10 @@ unsafe extern "system" {
 #[link(name = "dbghelp", kind = "raw-dylib")]
 unsafe extern "system" {
     fn SymSrvGetFileIndexInfoW(file: *const u16, info: *mut FileIndex, flags: u32) -> i32;
+}
+#[link(name = "dxcore", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn DXCoreCreateAdapterFactory(iid: *const Guid, out: *mut Pointer) -> u32;
 }
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -122,6 +129,7 @@ pub fn run() {
     logins();
     timeouts();
     index();
+    adapters();
 }
 
 const ROOT_ID: &str = "HTREE\\ROOT\\0";
@@ -310,5 +318,66 @@ fn index() {
         refused(SymSrvGetFileIndexInfoW(w!("C:\\no such file").as_ptr(), info, 0), 2, b"a file that is not there: ERROR_FILE_NOT_FOUND");
         info.size -= 1;
         refused(SymSrvGetFileIndexInfoW(path.as_ptr(), info, 0), 87, b"a structure of another size: ERROR_INVALID_PARAMETER");
+    }
+}
+
+unsafe extern "system" fn never(_what: u32, _object: Pointer, _context: Pointer) {}
+
+fn adapters() {
+    section(b"dxcore: which adapters there are");
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    const FACTORY: Guid = guid(0x78EE_5945, 0xC36E, 0x4B13, [0xA6, 0x69, 0x00, 0x5D, 0xD1, 0x1C, 0x0F, 0x06]);
+    const LIST: Guid = guid(0x526C_7776, 0x40E9, 0x459B, [0xB7, 0x11, 0xF3, 0x2A, 0xD7, 0x6D, 0xFC, 0x28]);
+    const ADAPTER: Guid = guid(0xF0DB_4C7F, 0xFE5A, 0x42A2, [0xBD, 0x62, 0xF2, 0xA6, 0xCF, 0x6F, 0xC8, 0x3E]);
+    /// DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS, and one nothing has.
+    const D3D12_GRAPHICS: Guid = guid(0x0C9E_CE4D, 0x2F6E, 0x4F01, [0x8C, 0x96, 0xE8, 0x9E, 0x33, 0x1B, 0x47, 0xB1]);
+    const NOTHING: Guid = guid(0x1111_1111, 0, 0, [0; 8]);
+    unsafe {
+        let (mut factory, mut again) = (NULL, NULL);
+        let r = DXCoreCreateAdapterFactory(&FACTORY, &mut factory);
+        if !check_val(r == 0 && !factory.is_null(), b"DXCoreCreateAdapterFactory", r as u64) {
+            return;
+        }
+        DXCoreCreateAdapterFactory(&FACTORY, &mut again);
+        check(again == factory, b"there is one factory");
+        release(again);
+        let r = DXCoreCreateAdapterFactory(&NOTHING, &mut again);
+        check_val(r == 0x8000_4002 && again.is_null(), b"as something else: E_NOINTERFACE", r as u64);
+
+        let list: unsafe extern "system" fn(Pointer, u32, *const Guid, *const Guid, *mut Pointer) -> u32 = transmute(slot(factory, 3));
+        let mut none = NULL;
+        let r = list(factory, 1, &NOTHING, &LIST, &mut none);
+        if check_val(r == 0, b"a list of the adapters with an attribute nothing has", r as u64) {
+            let adapter: unsafe extern "system" fn(Pointer, u32, *const Guid, *mut Pointer) -> u32 = transmute(slot(none, 3));
+            let count: unsafe extern "system" fn(Pointer) -> u32 = transmute(slot(none, 4));
+            let stale: unsafe extern "system" fn(Pointer) -> bool = transmute(slot(none, 5));
+            check(count(none) == 0 && !stale(none), b"  is empty, and good");
+            let mut out = 5 as Pointer;
+            let r = adapter(none, 0, &ADAPTER, &mut out);
+            check_val(r == E_INVALIDARG && out.is_null(), b"  its first: E_INVALIDARG", r as u64);
+
+            let tell: unsafe extern "system" fn(Pointer, Pointer, u32, unsafe extern "system" fn(u32, Pointer, Pointer), Pointer, *mut u32) -> u32 =
+                transmute(slot(factory, 6));
+            let stop: unsafe extern "system" fn(Pointer, u32) -> u32 = transmute(slot(factory, 7));
+            let mut cookie = 0;
+            let r = tell(factory, none, 0, never, NULL, &mut cookie);
+            check_val(r == 0 && cookie != 0, b"  to be told when it goes stale", r as u64);
+            check(stop(factory, cookie) == 0 && stop(factory, cookie) == E_INVALIDARG, b"  and no longer, once");
+            let r = tell(factory, none, 2, never, NULL, &mut cookie);
+            check_val(r == E_INVALIDARG && cookie == 0, b"  it has no memory budget to be told of: E_INVALIDARG", r as u64);
+            release(none);
+        }
+        let r = list(factory, 0, core::ptr::null(), &LIST, &mut none);
+        check_val(r == E_INVALIDARG && none.is_null(), b"a list for no attribute: E_INVALIDARG", r as u64);
+        let r = list(factory, 1, &D3D12_GRAPHICS, &LIST, &mut none);
+        if check_val(r == 0, b"a list of those for Direct3D 12", r as u64) {
+            if !no_writing() {
+                let count: unsafe extern "system" fn(Pointer) -> u32 = transmute(slot(none, 4));
+                let n = count(none);
+                check_val(n == 0, b"  of which there is none", n as u64);
+            }
+            release(none);
+        }
+        release(factory);
     }
 }

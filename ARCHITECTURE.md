@@ -602,7 +602,20 @@ records, `userenv`'s environment blocks and app container SIDs,
 `wtsapi32`'s one session, `urlmon`'s zones (from the address alone;
 nobody has named an intranet, so it guesses at none) and `propsys`'s
 property store and order of variants. `apitest only devices nowrite`
-asks the same of Windows.
+asks the same of Windows, and `only setup nowrite` for the device tree,
+sets of devices (`setupapi`), report arithmetic (`hid`) and logins by
+package (`secur32`, which has none).
+
+`shell32` has the shell's tree as items and folders (`places.rs`,
+`items.rs`): the drives hang from the desktop, a path is taken as
+strictly as Windows' shell takes one, and comes back as the disk spells
+it. An item list is checked in full before it is used, since it comes
+back from the program it was given to. `ShellExecuteEx` starts programs
+and says ERROR_NO_ASSOCIATION for everything else; no call here opens a
+window. `oleacc` has the standard accessible object for a window - its
+frame parts, which no window here has, are invisible - and hands an
+object of a window's own to whoever asks, inside one process. `dxcore`
+lists adapters with a Direct3D 12 or compute driver, and there are none.
 
 `ole32` has COM's streams, initialising with its counts and spies, and
 the ends of clipboard media, and no classes. A new compound file

@@ -22,6 +22,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+mod access;
 mod appmodel;
 mod chromium;
 mod com;
@@ -35,6 +36,7 @@ mod drawing;
 mod desk;
 mod text;
 mod devices;
+mod explorer;
 mod setup;
 mod version;
 mod handles;
@@ -224,6 +226,8 @@ const GROUPS: &[(&str, fn())] = &[
     ("com", com::run),
     ("devices", devices::run),
     ("setup", setup::run),
+    ("explorer", explorer::run),
+    ("access", access::run),
     ("version", version::run),
     ("user32", user32::run),
     ("windows", windows::run),
@@ -261,6 +265,7 @@ pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     traps::child();
     start::child();
+    explorer::child();
     for &(name, run) in GROUPS {
         if asked_for(name) {
             run();
