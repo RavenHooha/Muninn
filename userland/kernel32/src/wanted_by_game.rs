@@ -32,13 +32,13 @@ unsafe extern "C" {
     static __shim_end: u8;
 }
 
-fn is_this_process(process: Handle) -> bool {
+pub(super) fn is_this_process(process: Handle) -> bool {
     process as isize == -1 || GetProcessId(process) == GetCurrentProcessId()
 }
 
 /// The `i`th module: 0 is the program, then the libraries in the order
 /// the kernel placed them. Its base, and its file name in `name`.
-fn module_at(i: usize, name: &mut [u8; 260]) -> Option<(u64, usize)> {
+pub(super) fn module_at(i: usize, name: &mut [u8; 260]) -> Option<(u64, usize)> {
     if i == 0 {
         let mut wide = [0u16; 260];
         let n = unsafe { GetModuleFileNameW(core::ptr::null_mut(), wide.as_mut_ptr(), 260) } as usize;
@@ -75,7 +75,7 @@ fn module_index(module: Handle) -> Option<(u64, usize, [u8; 260])> {
 }
 
 /// An image's size and entry point, from its own headers.
-fn image_extent(base: u64) -> (u32, u64) {
+pub(super) fn image_extent(base: u64) -> (u32, u64) {
     unsafe {
         let b = base as *const u8;
         if (b as *const u16).read_unaligned() != 0x5A4D {

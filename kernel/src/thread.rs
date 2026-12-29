@@ -279,6 +279,11 @@ pub struct Thread {
     /// Cycles this thread has held a core, accrued at every switch
     /// away from it. Read across cores by `ps`, so atomic.
     pub ran_cycles: core::sync::atomic::AtomicU64,
+    /// What `ran_cycles` had come to when this thread took up the process
+    /// it is in: a program's time is counted from there, and not from
+    /// whatever the thread did before - the shell's runs one program after
+    /// another.
+    pub counted_from: core::sync::atomic::AtomicU64,
     /// The process this thread is running in ring 3, if any. Null for
     /// a thread that is only ever the kernel's.
     pub process: *mut crate::process::Process,
@@ -365,6 +370,7 @@ impl Thread {
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
             ran_cycles: core::sync::atomic::AtomicU64::new(0),
+            counted_from: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -409,6 +415,7 @@ impl Thread {
             weight: core::sync::atomic::AtomicU32::new(1),
             slice_left: 0,
             ran_cycles: core::sync::atomic::AtomicU64::new(0),
+            counted_from: core::sync::atomic::AtomicU64::new(0),
             process: core::ptr::null_mut(),
             kernel_stack: landing_top,
             start_arg: 0,
@@ -476,6 +483,7 @@ impl Thread {
         self.weight.store(1, Ordering::Relaxed);
         self.slice_left = 0;
         self.ran_cycles.store(0, Ordering::Relaxed);
+        self.counted_from.store(0, Ordering::Relaxed);
         self.process = core::ptr::null_mut();
         self.start_arg = arg;
         self.terminal = 0;
@@ -939,6 +947,39 @@ pub fn set_status(handle: Handle, status: u64) {
 /// ever.
 pub fn finished(handle: Handle) -> bool {
     with_thread(handle, |th| th.done.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(true)
+}
+
+/// Cycles the thread in a slot has held its core, the turn it is in now
+/// included. The ledger is written at a switch, and a thread nothing
+/// competes with goes a long time without one.
+///
+/// Read across cores: the count and the turn's start are read until two
+/// reads of the count agree, so a switch in between is not counted twice.
+fn held_so_far(t: &Threads, slot: usize) -> u64 {
+    use core::sync::atomic::Ordering;
+    let Some(th) = t.list[slot].as_ref() else { return 0 };
+    let mut ran = th.ran_cycles.load(Ordering::Acquire);
+    for _ in 0..4 {
+        let current = unsafe { core::ptr::read_volatile(&raw const t.current) };
+        let since = unsafe { core::ptr::read_volatile(&raw const t.last_switch) };
+        let again = th.ran_cycles.load(Ordering::Acquire);
+        if again == ran {
+            return if current == slot { ran + crate::time::cycles().saturating_sub(since) } else { ran };
+        }
+        ran = again;
+    }
+    ran
+}
+
+/// Cycles a program's thread has spent in its program. None for a handle
+/// that names no thread now.
+pub fn ran(handle: Handle) -> Option<u64> {
+    let from = with_thread(handle, |th| th.counted_from.load(core::sync::atomic::Ordering::Relaxed))?;
+    let at = unsafe { (*(&raw const THREADS))[handle.core as usize] };
+    let all = held_so_far(unsafe { &*at }, handle.slot as usize);
+    // The slot may have been given to another thread in between.
+    with_thread(handle, |_| ())?;
+    Some(all.saturating_sub(from))
 }
 
 /// Which process a thread is running, as a bare pointer - null for a
@@ -2154,7 +2195,11 @@ pub unsafe fn attach_process(p: *mut crate::process::Process) {
     unsafe {
         let t = threads();
         let i = t.current;
+        let so_far = held_so_far(t, i);
         if let Some(th) = t.list[i].as_mut() {
+            if !p.is_null() && th.process != p {
+                th.counted_from.store(so_far, core::sync::atomic::Ordering::Relaxed);
+            }
             th.process = p;
             if !p.is_null() {
                 th.owner.store(p, core::sync::atomic::Ordering::Release);
@@ -2205,11 +2250,20 @@ pub unsafe fn swap_process(p: *mut crate::process::Process) -> *mut crate::proce
     }
 }
 
+/// Leaves the process this thread was in, and leaves it the time spent
+/// there: a program's total is its living threads' and what its finished
+/// ones left. Every caller still holds the process here - the thread that
+/// frees it waits for this one, or is this one and frees it next.
 pub fn detach_process() {
     unsafe {
         let t = threads();
         let i = t.current;
+        let so_far = held_so_far(t, i);
         if let Some(th) = t.list[i].as_mut() {
+            if !th.process.is_null() {
+                let mine = so_far.saturating_sub(th.counted_from.load(core::sync::atomic::Ordering::Relaxed));
+                (*th.process).spent.fetch_add(mine, core::sync::atomic::Ordering::Relaxed);
+            }
             th.process = core::ptr::null_mut();
         }
     }

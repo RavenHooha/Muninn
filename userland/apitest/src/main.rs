@@ -23,6 +23,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod appmodel;
+mod chromium;
 mod game;
 mod dbghelp;
 mod handles;
@@ -188,6 +189,7 @@ macro_rules! w {
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     k32::run();
+    chromium::run();
     wwise::run();
     handles::run();
     libs::run();

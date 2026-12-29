@@ -37,7 +37,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// How long a NUL-terminated wide string is, bounded so a missing
 /// terminator cannot run off forever.
-unsafe fn wlen(s: *const u16, most: usize) -> usize {
+pub(super) unsafe fn wlen(s: *const u16, most: usize) -> usize {
     if s.is_null() {
         return 0;
     }
@@ -53,7 +53,7 @@ unsafe fn wlen(s: *const u16, most: usize) -> usize {
 /// A wide answer copied out the way the "how much room" functions do:
 /// characters written without the NUL, or the room needed with it when
 /// there is not enough.
-unsafe fn give_wide(text: &[u16], into: *mut u16, room: u32) -> u32 {
+pub(super) unsafe fn give_wide(text: &[u16], into: *mut u16, room: u32) -> u32 {
     let n = text.len() as u32;
     if into.is_null() || room <= n {
         return n + 1;
@@ -110,7 +110,7 @@ fn days_since_1601(year: u32, month: u32, day: u32) -> u64 {
 
 /// A SYSTEMTIME as a FILETIME, or None if any field is out of range -
 /// the day of the week is ignored, as Windows ignores it.
-fn filetime_of(t: &Civil) -> Option<u64> {
+pub(super) fn filetime_of(t: &Civil) -> Option<u64> {
     let (y, mo, d) = (t.year as u32, t.month as u32, t.day as u32);
     if !(1601..=30827).contains(&y) || !(1..=12).contains(&mo) || d == 0
         || d > days_in_month(y, mo) || t.hour > 23 || t.minute > 59 || t.second > 59
@@ -260,6 +260,48 @@ pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
             return 0;
         }
         local.write_unaligned(wanted_by_putty::civil_of(local_ft as u64));
+        1
+    }
+}
+
+/// The other way: a zone's local time to universal. A local time in the
+/// hour that daylight time skips or repeats is taken as standard time in
+/// the first case and daylight time in the second, which is where the
+/// comparisons below leave it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn TzSpecificLocalTimeToSystemTime(
+    zone: *const u8, local: *const Civil, universal: *mut Civil,
+) -> i32 {
+    unsafe {
+        let given = if local.is_null() || universal.is_null() { None } else { filetime_of(&local.read_unaligned()) };
+        let Some(at) = given else {
+            set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let mut system = [0u8; 172];
+        let tz = if zone.is_null() {
+            wanted_by_putty::GetTimeZoneInformation(system.as_mut_ptr());
+            system.as_ptr()
+        } else {
+            zone
+        };
+        let standard = tz_date(tz, TZ_STANDARD_DATE);
+        let daylight = tz_date(tz, TZ_DAYLIGHT_DATE);
+        let (dst_bias, std_bias) = (tz_i32(tz, TZ_DAYLIGHT_BIAS) as i64, tz_i32(tz, TZ_STANDARD_BIAS) as i64);
+        let mut in_daylight = false;
+        if standard.month != 0 && daylight.month != 0 {
+            // Each change is written in the clock it changes from: daylight
+            // time begins at a standard time, and the first moment of it
+            // the clock shows is later by the difference.
+            let year = local.read_unaligned().year as u32;
+            let jump = (std_bias - dst_bias) * 600_000_000;
+            if let (Some(s), Some(e)) = (transition(&daylight, year), transition(&standard, year)) {
+                let (s, e, t) = (s as i64 + jump, e as i64, at as i64);
+                in_daylight = if s < e { t >= s && t < e } else { !(t >= e && t < s) };
+            }
+        }
+        let bias = tz_i32(tz, TZ_BIAS) as i64 + if in_daylight { dst_bias } else { std_bias };
+        universal.write_unaligned(wanted_by_putty::civil_of((at as i64 + bias * 600_000_000) as u64));
         1
     }
 }

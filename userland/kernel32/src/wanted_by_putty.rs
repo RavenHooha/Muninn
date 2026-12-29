@@ -18,7 +18,7 @@ const ENOENT: u32 = 2;
 
 // ---- strings, both widths ------------------------------------------
 
-unsafe fn wide_len(s: *const u16) -> usize {
+pub(super) unsafe fn wide_len(s: *const u16) -> usize {
     unsafe {
         let mut n = 0;
         while s.add(n).read_unaligned() != 0 {
@@ -51,7 +51,7 @@ unsafe fn narrow(src: *const u16, into: &mut [u8]) -> usize {
 /// if it fits with its NUL, write it and return the length; if it
 /// does not, write nothing and return the room it would need, NUL
 /// included.
-unsafe fn answer_wide(text: &[u8], into: *mut u16, room: u32) -> u32 {
+pub(super) unsafe fn answer_wide(text: &[u8], into: *mut u16, room: u32) -> u32 {
     unsafe {
         let n = text.len() as u32;
         if into.is_null() || room <= n {
@@ -65,7 +65,7 @@ unsafe fn answer_wide(text: &[u8], into: *mut u16, room: u32) -> u32 {
     }
 }
 
-unsafe fn answer_narrow(text: &[u8], into: *mut u8, room: u32) -> u32 {
+pub(super) unsafe fn answer_narrow(text: &[u8], into: *mut u8, room: u32) -> u32 {
     unsafe {
         let n = text.len() as u32;
         if into.is_null() || room <= n {
@@ -182,15 +182,19 @@ pub unsafe extern "win64" fn GetStartupInfoW(info: *mut u8) {
     }
 }
 
+/// How long the thread has run, all of it given as user time: the kernel
+/// counts what a thread spends on a core and not which side of a system
+/// call it was on. When it began and ended is not kept, and is zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetThreadTimes(
-    _thread: Handle, creation: *mut u64, exit: *mut u64,
+    thread: Handle, creation: *mut u64, exit: *mut u64,
     kernel: *mut u64, user: *mut u64,
 ) -> i32 {
+    let Some(cycles) = wanted_by_chromium::thread_cycles(thread) else { return 0 };
     unsafe {
-        for p in [creation, exit, kernel, user] {
+        for (p, v) in [(creation, 0), (exit, 0), (kernel, 0), (user, wanted_by_chromium::filetime_units(cycles))] {
             if !p.is_null() {
-                p.write_unaligned(0);
+                p.write_unaligned(v);
             }
         }
     }
@@ -598,15 +602,15 @@ pub unsafe extern "win64" fn GetSystemWindowsDirectoryA(into: *mut u8, room: u32
 // of named entries followed by numbered ones, each entry pointing at a
 // table below or at a leaf that says where the bytes are.
 
-unsafe fn u16_at(at: *const u8, off: usize) -> u16 {
+pub(super) unsafe fn u16_at(at: *const u8, off: usize) -> u16 {
     unsafe { (at.add(off) as *const u16).read_unaligned() }
 }
 
-unsafe fn u32_at(at: *const u8, off: usize) -> u32 {
+pub(super) unsafe fn u32_at(at: *const u8, off: usize) -> u32 {
     unsafe { (at.add(off) as *const u32).read_unaligned() }
 }
 
-unsafe fn resource_root(base: *const u8) -> Option<(*const u8, u32)> {
+pub(super) unsafe fn resource_root(base: *const u8) -> Option<(*const u8, u32)> {
     unsafe {
         if base.is_null() || u16_at(base, 0) != 0x5A4D {
             return None;
@@ -690,7 +694,7 @@ unsafe fn entry(level: *const u8, root: *const u8, key: &Key) -> Option<(*const 
     }
 }
 
-unsafe fn module_base(module: Handle) -> *const u8 {
+pub(super) unsafe fn module_base(module: Handle) -> *const u8 {
     if module.is_null() {
         IMAGE_BASE.load(Ordering::Relaxed) as *const u8
     } else {

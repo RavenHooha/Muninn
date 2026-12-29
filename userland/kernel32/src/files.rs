@@ -193,7 +193,7 @@ fn read_only(path: &KernelPath) -> bool {
 /// What `SYS_FILEINFO` says about a path: attributes, flags (bit 0 a
 /// directory, bit 1 read-only volume), size, and created, written,
 /// accessed and changed times.
-fn file_info(path: &[u8]) -> Option<(u32, u32, u64, [u64; 4])> {
+pub(crate) fn file_info(path: &[u8]) -> Option<(u32, u32, u64, [u64; 4])> {
     let mut out = [0u8; 48];
     if unsafe { call_four(SYS_FILEINFO, 0, path.as_ptr() as u64, path.len() as u64, out.as_mut_ptr() as u64) } != 0 {
         return None;
@@ -1102,7 +1102,7 @@ pub unsafe extern "win64" fn MoveFileA(from: *const u8, to: *const u8) -> i32 {
 /// Writes `units` into a caller's wide buffer the Win32 way: if it fits
 /// with its NUL, write it and return the length; if not, write nothing
 /// and return the room it needs, NUL included.
-fn answer(units: &[u16], into: *mut u16, room: u32) -> u32 {
+pub(crate) fn answer(units: &[u16], into: *mut u16, room: u32) -> u32 {
     let n = units.len();
     if into.is_null() || (room as usize) < n + 1 {
         return n as u32 + 1;
@@ -1139,7 +1139,7 @@ fn answer_ansi(units: &[u16], into: *mut u8, room: u32) -> u32 {
 /// so a name is a full path" - and a program that rewrote `..` itself,
 /// or compared a full path against one it built, got a different answer
 /// from the one Windows gives.
-fn full_path(units: &[u16]) -> Result<(Scratch<u16>, usize), u32> {
+pub(crate) fn full_path(units: &[u16]) -> Result<(Scratch<u16>, usize), u32> {
     if units.is_empty() {
         return Err(ERROR_INVALID_NAME);
     }

@@ -55,6 +55,8 @@ mod context;
 mod handles;
 mod machine;
 mod io_ex;
+mod wanted_by_chromium;
+mod ntkeys;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -2480,13 +2482,7 @@ pub extern "win64" fn CreateToolhelp32Snapshot(_flags: u32, _id: u32) -> Handle 
     (-1isize) as Handle
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn ReadProcessMemory(
-    _handle: Handle, _at: *const c_void, _into: *mut c_void, _size: usize, _read: *mut usize,
-) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
-}
+// ReadProcessMemory is in wanted_by_chromium.rs, with WriteProcessMemory.
 
 /// A thread in another process is not something one program may make
 /// here; in its own process - the pseudo-handle - it is `CreateThread`.
@@ -3235,13 +3231,16 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const u64, into: *mut c_v
 }
 
 #[unsafe(no_mangle)]
+/// How long a program's threads have run, ended ones too, as
+/// `GetThreadTimes` gives one thread's.
 pub unsafe extern "win64" fn GetProcessTimes(
-    _handle: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
+    handle: Handle, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64,
 ) -> i32 {
+    let Some(cycles) = wanted_by_chromium::process_cycles(handle) else { return 0 };
     unsafe {
-        for p in [creation, exit, kernel, user] {
+        for (p, v) in [(creation, 0), (exit, 0), (kernel, 0), (user, wanted_by_chromium::filetime_units(cycles))] {
             if !p.is_null() {
-                *p = 0;
+                p.write_unaligned(v);
             }
         }
     }

@@ -429,7 +429,7 @@ impl Process {
     pub fn module_at(&self, at: u64) -> Option<Module> {
         let process = self;
         let program = Module {
-        base: crate::user::PE_BASE,
+        base: crate::user::PE_PROGRAM,
         size: process.image_size,
         functions_rva: process.functions_rva,
         functions_size: process.functions_size,
@@ -444,7 +444,7 @@ impl Process {
     /// Whether any image of this process overlaps `from..to`: what an
     /// unmap or a reprotect must count as a change to the images.
     pub fn images_overlap(&self, from: u64, to: u64) -> bool {
-        let program = (crate::user::PE_BASE, crate::user::PE_BASE + self.image_size as u64);
+        let program = (crate::user::PE_PROGRAM, crate::user::PE_PROGRAM + self.image_size as u64);
         if from < program.1 && program.0 < to {
             return true;
         }
@@ -461,7 +461,9 @@ impl Process {
     /// this process's loaded - its own thread does; a report from
     /// another borrows them first.
     pub fn image_for(&self, at: u64) -> Option<crate::unwind::Image<'static>> {
-        let m = self.module_at(at)?;
+        let Some(m) = self.module_at(at) else {
+            return self.made_code_at(at);
+        };
         if m.functions_size < 12 || m.size == 0 {
             return None;
         }
@@ -486,6 +488,85 @@ impl Process {
         let image = unsafe { core::slice::from_raw_parts(m.base as *const u8, m.size as usize) };
         let table = m.functions_rva as usize..(m.functions_rva + m.functions_size) as usize;
         Some((image, table, m.base))
+    }
+
+    /// Takes a function table for code the program made: `count` entries of
+    /// twelve bytes at `table`, their offsets from `base`, as
+    /// `RtlAddFunctionTable` is given them. A JavaScript engine registers
+    /// one for the memory it compiles into.
+    ///
+    /// The walk reads an image as one run of bytes from its base, so what
+    /// it needs - the table, and each entry's unwind description - has to
+    /// lie above the base and be readable from there up. False if it does
+    /// not, or if the entries are not in order, which the search relies on.
+    pub fn add_functions(&self, table: u64, count: u32, base: u64) -> bool {
+        const MOST_ENTRIES: u32 = 1 << 20;
+        const MOST_TABLES: usize = 4096;
+        let bytes = count as u64 * 12;
+        if count == 0 || count > MOST_ENTRIES || table % 4 != 0 || table < base
+            || !crate::user::readable(table, bytes)
+        {
+            return false;
+        }
+        let word = |i: u32, at: u64| unsafe {
+            ((table + i as u64 * 12 + at) as *const u32).read_volatile()
+        };
+        let (mut last, mut need) = (0u32, table + bytes - base);
+        for i in 0..count {
+            let (begin, end, info) = (word(i, 0), word(i, 4), word(i, 8));
+            if end <= begin || (i > 0 && begin < last) {
+                return false;
+            }
+            last = end;
+            // A header, 255 codes of two bytes, and what follows them: a
+            // handler's address or a chained entry.
+            let at = base + info as u64;
+            if !crate::user::readable(at, 4) {
+                return false;
+            }
+            let codes = unsafe { ((at + 2) as *const u8).read_volatile() } as u64;
+            need = need.max(info as u64 + 4 + (codes + 1) / 2 * 4 + 12);
+        }
+        if need > u32::MAX as u64 || !crate::user::readable(base, need) {
+            return false;
+        }
+        let made = MadeFunctions {
+            table, count, base,
+            from: base + word(0, 0) as u64,
+            to: base + last as u64,
+            need,
+        };
+        let mut tables = crate::thread::hold(&self.function_tables);
+        if tables.len() >= MOST_TABLES || tables.iter().any(|t| t.table == table) {
+            return false;
+        }
+        tables.push(made);
+        true
+    }
+
+    /// Forgets the table at this address. False if there was none.
+    pub fn drop_functions(&self, table: u64) -> bool {
+        let mut tables = crate::thread::hold(&self.function_tables);
+        let before = tables.len();
+        tables.retain(|t| t.table != table);
+        tables.len() != before
+    }
+
+    /// `image_for` for code the program made. The bytes end where the
+    /// unwind descriptions do, so a frame stopped in the middle of an
+    /// epilogue is not recognised as one: the code itself may be beyond
+    /// what is readable in one run - a region reserved whole and committed
+    /// in pieces.
+    fn made_code_at(&self, at: u64) -> Option<crate::unwind::Image<'static>> {
+        let t = *self.function_tables.try_lock()?.iter().find(|t| at >= t.from && at < t.to)?;
+        let whole = t.to - t.base;
+        let len = if whole > t.need && crate::user::readable(t.base, whole) { whole } else { t.need };
+        if !crate::user::readable(t.base, len) {
+            return None;
+        }
+        let image = unsafe { core::slice::from_raw_parts(t.base as *const u8, len as usize) };
+        let table = (t.table - t.base) as usize;
+        Some((image, table..table + t.count as usize * 12, t.base))
     }
 
     /// Ends the process: records what it ended with, unless something
@@ -559,8 +640,8 @@ impl Process {
                 .map(|(name, address)| format!(" (nearest name {} + {:#x})", name, at - address))
                 .unwrap_or_default()
         };
-        if at >= crate::user::PE_BASE && at < crate::user::PE_BASE + self.image_size as u64 {
-            return format!("{} + {:#x}", self.name(), at - crate::user::PE_BASE);
+        if at >= crate::user::PE_PROGRAM && at < crate::user::PE_PROGRAM + self.image_size as u64 {
+            return format!("{} + {:#x}", self.name(), at - crate::user::PE_PROGRAM);
         }
         if at >= crate::user::PE_SHIM && at < crate::user::HEAP {
             let hint = crate::win32::with(|shim| {
@@ -586,6 +667,20 @@ impl Process {
     }
 }
 
+/// A function table a program gave for code it made: see
+/// `Process::add_functions`. All addresses the program's.
+#[derive(Clone, Copy)]
+pub struct MadeFunctions {
+    pub table: u64,
+    pub count: u32,
+    pub base: u64,
+    /// The code the entries cover, first to last.
+    pub from: u64,
+    pub to: u64,
+    /// How many bytes from the base a walk reads.
+    pub need: u64,
+}
+
 pub struct Process {
     pub id: u64,
     /// Which system call table this program is asking for.
@@ -609,6 +704,11 @@ pub struct Process {
     /// thread block, its thread-local storage and its stack - see
     /// `user::PE_THREADS`.
     pub threads_used: AtomicU64,
+    /// Cycles spent by its threads that have ended (`thread::detach_process`).
+    pub spent: AtomicU64,
+    /// Function tables for code the program made itself, which is in no
+    /// image: see `add_functions`.
+    pub function_tables: crate::lock::Mutex<alloc::vec::Vec<MadeFunctions>>,
     /// What every thread slot has mapped and what implicit thread-local
     /// storage the process's modules ask for. Behind one lock because a
     /// library loaded at run time has to add a block to every live
@@ -867,6 +967,8 @@ impl Process {
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
+            spent: AtomicU64::new(0),
+            function_tables: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             thread_slots: crate::lock::Mutex::new(crate::user::ThreadSlots::new()),
             stack_reserve: 0,
             dll_used: AtomicU64::new(0),
@@ -1000,6 +1102,18 @@ pub fn register(p: *mut Process) {
 /// still looking at it.
 pub fn unregister(p: *mut Process) {
     crate::thread::hold(&LIVE).retain(|&q| q != p as usize);
+}
+
+/// Cycles a live process's threads have spent in it, the ended ones'
+/// included. None if it is not live.
+pub fn spent_in(p: *const Process) -> Option<u64> {
+    let ended = {
+        let held = crate::thread::hold(&LIVE);
+        let found = held.iter().find(|&&q| q as *const Process == p)?;
+        unsafe { &*(*found as *const Process) }.spent.load(Ordering::Relaxed)
+    };
+    Some(ended + crate::thread::threads_of(p).iter()
+        .filter_map(|g| crate::thread::ran(g.handle)).sum::<u64>())
 }
 
 /// Runs `f` on a live process, found by id or by name (the first word

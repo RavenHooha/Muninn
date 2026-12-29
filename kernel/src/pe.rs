@@ -326,13 +326,9 @@ pub fn parse<B: Bytes + ?Sized>(b: &B) -> Result<Image, Rejected> {
     if section_count == 0 {
         return Err(Rejected::NoSections);
     }
-    // Each kind against the room it will actually be given. A program
-    // goes in the window at the bottom of the process; a library goes in
-    // the library region, which is far larger - DXVK's d3d11.dll is seven
-    // and a half megabytes, and holding it to a program's four refused it
-    // here before anything had been asked of the loader at all.
-    let room = if is_dll { crate::user::PE_DLL_WINDOW } else { crate::user::PE_WINDOW };
-    if size_in_memory as u64 > room {
+    // Against the room it will be given, which is the same for both kinds:
+    // a program goes first in the region its libraries are in.
+    if size_in_memory as u64 > crate::user::PE_DLL_WINDOW {
         return Err(Rejected::ImageTooBig);
     }
     let stack_reserve = u64_at(b, opt + 72).unwrap_or(0);

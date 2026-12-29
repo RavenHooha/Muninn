@@ -815,21 +815,18 @@ pub fn run_image(
 
 // ---- windows ---------------------------------------------------------
 
-/// How much room a PE gets. Its own megabyte, clear of the stack and
-/// the heap above it.
-/// Four megabytes, which is what a downloaded program needs.
+/// How much room a Linux program gets at the bottom of its process.
 ///
-/// It was 512 KiB, chosen when the only programs were ones written here
-/// and the largest was three kilobytes. The first real program tried -
-/// busybox-w32, 707 KB - was refused with "larger than the window a
-/// process gets", which is at least an honest refusal and was the first
-/// thing this layout had been measured against rather than guessed at.
+/// Windows programs were here too, in four megabytes, until one came that
+/// is two hundred and twenty-six in a single file: a browser. They go
+/// where their libraries do now, first in that gigabyte and only as much
+/// of it as the image is (`PE_PROGRAM`).
 ///
-/// Everything below moved up to make room. The addresses are one table
+/// The addresses are one table
 /// on purpose: they have to be mutually non-overlapping and the only way
 /// to see that is to read them together.
 ///
-///   0x00000000  program            4 MiB
+///   0x00000000  a Linux program    4 MiB
 ///   0x00400000  kernel32 shim      1 MiB
 ///   0x00500000  heap               2 MiB
 ///   0x00700000  stack              256 KiB  (a Linux program's; see below)
@@ -837,7 +834,7 @@ pub fn run_image(
 ///   0x01000000  growable heap      64 MiB
 ///   0x06000000  window buffers     64 MiB
 ///   0x0A000000  VirtualAlloc       to 2 GiB  (vm.rs)
-///   0x80000000  loaded libraries   1 GiB
+///   0x80000000  the program, then its libraries   1 GiB
 ///  0x100000000  thread slots       64 x 32 MiB
 ///  0x180000000  VirtualAlloc       to 488 GiB (vm.rs)
 /// 0x7A00000000  card memory        16 GiB   (gpu::MEMORY_AT)
@@ -856,11 +853,9 @@ pub fn run_image(
 /// rearranging of the old space that fitted that, and the slot a
 /// process has is half a terabyte.
 pub const PE_WINDOW: u64 = 0x0040_0000;
-/// Where a PE is mapped. Not where it was linked - these images want
-/// 0x140000000, which is in the slot the kernel occupies, and the
-/// image is relocated or RIP-relative enough not to mind.
+/// Where a Linux program's window is.
 pub const PE_BASE: u64 = crate::process::USER_BASE;
-/// The kernel32 shim, just above the image.
+/// The kernel32 shim, just above it.
 pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
 
 /// The thread and process blocks every Windows program assumes.
@@ -892,6 +887,11 @@ pub const PE_SHIM: u64 = PE_BASE + PE_WINDOW;
 /// seven megabytes the program's `malloc` could no longer have.
 pub const PE_DLLS: u64 = crate::process::USER_BASE + 0x8000_0000;
 pub const PE_DLL_WINDOW: u64 = 0x4000_0000;
+/// Where a Windows program is mapped: at the start of that region, its
+/// libraries after it. Not where it was linked - these images want
+/// 0x140000000, which is in the slot the kernel occupies, and the
+/// image is relocated or RIP-relative enough not to mind.
+pub const PE_PROGRAM: u64 = PE_DLLS;
 
 /// Where the process-wide blocks are: what used to be the main thread's
 /// thread block as well, before every thread had its own (see
@@ -952,21 +952,6 @@ pub const PE_CMDLINE_W: u64 = PE_TEB + 0x5000;
 /// A page each, so a preposterous command line is truncated rather than
 /// written past the end of the block.
 pub const PE_CMDLINE_MAX: usize = 0x1000 - 2;
-
-// The layout of a process's slot, so the next thing added to it goes
-// somewhere free rather than on top of something:
-//
-//   +0x000000  image            512 KiB
-//   +0x080000  kernel32 shim     12 KiB
-//   +0x100000  loaded-program stack
-//   +0x200000  heap               2 MiB
-//   +0x400000  PE stack         256 KiB
-//   +0x500000  thread blocks     12 KiB
-//
-// Written down because the thread blocks went in at +0x300000 first,
-// which was inside the heap the moment the heap grew to two megabytes.
-// Mapping refused the overlap and the loader returned before printing
-// anything, which reads exactly like the image being rejected.
 
 /// A stack a C runtime can start on - a Linux program's.
 ///
@@ -1090,8 +1075,10 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // Read what it imports from before anything is mapped, because how
     // much of the library region to map depends on the answer and there
     // is no process yet to be careful about.
-    let libraries = gather_libraries(&image.imports);
-    let dll_span = library_span(&libraries);
+    let program_span = (image.size_in_memory as u64).next_multiple_of(crate::vad::GRANULE);
+    let libraries = gather_libraries(&image.imports, PE_PROGRAM + program_span);
+    // The program and the libraries it starts with: one run.
+    let dll_span = library_span(&libraries).max(program_span);
 
     let mut process = alloc::boxed::Box::new(crate::process::Process::new(
         crate::process::next_id(),
@@ -1125,8 +1112,8 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     .unwrap_or(0)
     .next_multiple_of(0x1000)
     .max(0x1000);
-    // Separate regions, not one run: the image, the shim above it, the
-    // heap `alloc` hands out of, the process's blocks and its libraries.
+    // Separate regions, not one run: the shim, the heap `alloc` hands out
+    // of, the process's blocks, and the program with its libraries.
     // They are far enough apart that running off the end of one lands
     // in nothing mapped, which is a fault that says where rather than
     // quiet corruption of the next. The main thread's stack and thread
@@ -1135,7 +1122,6 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     {
         let mut m = unsafe { process.space.mapper() };
         let regions = [
-            (PE_BASE, PE_WINDOW),
             (PE_SHIM, shim_pages),
             (HEAP, HEAP_SIZE),
             (PE_TEB, PE_BLOCKS),
@@ -1179,7 +1165,8 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // What a thread created with a stack size of zero gets, which on
     // Windows is whatever the program's own image says.
     process.stack_reserve = image.stack_reserve;
-    // The startup libraries have the first run of the library region;
+    // The program and its startup libraries have the first run of the
+    // region;
     // anything loaded later goes after them.
     process.dll_used.store(dll_span, core::sync::atomic::Ordering::Relaxed);
     let process = alloc::boxed::Box::into_raw(process);
@@ -1232,7 +1219,6 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // design.
     unsafe {
         for (start, len) in [
-            (PE_BASE, PE_WINDOW),
             (HEAP, HEAP_SIZE),
             (PE_TEB, PE_BLOCKS),
             (PE_SHIM, shim_pages),
@@ -1243,17 +1229,17 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
 
         // The headers, because a program is entitled to read its own,
         // and the sections, from the file into place.
-        if !crate::image::place_sections(bytes, image, PE_BASE) {
+        if !crate::image::place_sections(bytes, image, PE_PROGRAM) {
             crate::serial_println!("  the program could not be read whole into place");
         }
     }
 
     // Everything the image expects to be at its linked address, moved
     // by however far it actually landed.
-    let delta = PE_BASE.wrapping_sub(image.preferred_base);
+    let delta = PE_PROGRAM.wrapping_sub(image.preferred_base);
     let (fixed, skipped) = crate::pe::relocations(bytes, image, |rva| {
-        if (rva as u64) < PE_WINDOW {
-            let at = (PE_BASE + rva as u64) as *mut u64;
+        if rva as u64 + 8 <= program_span {
+            let at = (PE_PROGRAM + rva as u64) as *mut u64;
             unsafe { at.write_unaligned(at.read_unaligned().wrapping_add(delta)) };
         }
     });
@@ -1280,7 +1266,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         core::ptr::write_bytes(PE_TEB as *mut u8, 0, PE_BLOCKS as usize);
 
         let peb = PE_PEB as *mut u64;
-        peb.add(2).write(PE_BASE);               // 0x10 image base
+        peb.add(2).write(PE_PROGRAM);              // 0x10 image base
         peb.add(4).write(PE_PARAMS);             // 0x20 process parameters
 
         // The parameters block, sized and normalised; its strings are
@@ -1322,7 +1308,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     let mut with_storage = 0usize;
     unsafe {
         if image.tls_rva != 0
-            && add_tls_module(process, PE_BASE, image.tls_rva, frames).is_some()
+            && add_tls_module(process, PE_PROGRAM, image.tls_rva, frames).is_some()
         {
             with_storage += 1;
         }
@@ -1370,7 +1356,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // A program asking for its own module handle is asking for this,
     // and the shim has no other way to know it.
     if let Some(at) = crate::win32::with(|s| s.find("IMAGE_BASE")).flatten() {
-        unsafe { (at as *mut u64).write_unaligned(PE_BASE) };
+        unsafe { (at as *mut u64).write_unaligned(PE_PROGRAM) };
     }
 
     for imp in image.imports.iter() {
@@ -1391,7 +1377,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
 
         match from_library.or_else(|| shim_named(&imp.name)) {
             Some(address) => {
-                let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
+                let slot = (PE_PROGRAM + imp.slot_rva as u64) as *mut u64;
                 unsafe { slot.write_unaligned(address) };
                 resolved += 1;
             }
@@ -1402,7 +1388,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
                 // it is stopped with the import's name and its caller
                 // rather than jumping into the middle of nowhere.
                 if let Some(trap) = trap_for(&imp.library, &imp.label()) {
-                    let slot = (PE_BASE + imp.slot_rva as u64) as *mut u64;
+                    let slot = (PE_PROGRAM + imp.slot_rva as u64) as *mut u64;
                     unsafe { slot.write_unaligned(trap) };
                 }
                 missing.push(alloc::format!("{}!{}", imp.library, imp.label()));
@@ -1411,7 +1397,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     }
 
     crate::serial_println!("  mapped at {:#x} (linked for {:#x}), {} fixups{}",
-                           PE_BASE, image.preferred_base, fixed,
+                           PE_PROGRAM, image.preferred_base, fixed,
                            if skipped > 0 { ", some of a kind we do not apply" } else { "" });
     crate::serial_println!("  {} imports resolved against the shim", resolved);
 
@@ -1445,7 +1431,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // with no relationship to the function that was wanted.
     let mut wrong = 0usize;
     for imp in image.imports.iter() {
-        let slot = (PE_BASE + imp.slot_rva as u64) as *const u64;
+        let slot = (PE_PROGRAM + imp.slot_rva as u64) as *const u64;
         let value = unsafe { slot.read_unaligned() };
         // In the shim, or in a library that was loaded for it. The
         // second half was missing and made every correctly resolved
@@ -1454,7 +1440,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         // A check that reports working code as broken is worse than no
         // check, because it is the thing that gets believed.
         let inside = (value >= PE_SHIM && value < PE_SHIM + shim_pages)
-            || (value >= PE_DLLS && value < PE_DLLS + dll_span)
+            || (value >= PE_DLLS + program_span && value < PE_DLLS + dll_span)
             || is_trap(value);
         if !inside {
             if wrong < 6 {
@@ -1475,6 +1461,16 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // Now the permissions the image asked for.
     {
         let mut m = unsafe { (*process).space.mapper() };
+        // The headers are for reading.
+        let mut at = PE_PROGRAM;
+        while at < PE_PROGRAM + image.headers_size as u64 {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::USER_ACCESSIBLE
+                | PageTableFlags::NO_EXECUTE;
+            unsafe { m.update_flags(page, flags).ok()?.flush() };
+            at += 0x1000;
+        }
         for sec in image.sections.iter() {
             let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if sec.writable() {
@@ -1483,8 +1479,8 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
             if !sec.executable() {
                 flags |= PageTableFlags::NO_EXECUTE;
             }
-            let mut at = PE_BASE + (sec.rva as u64 & !0xFFF);
-            let end = PE_BASE + sec.rva as u64 + sec.virtual_size.max(1) as u64;
+            let mut at = PE_PROGRAM + (sec.rva as u64 & !0xFFF);
+            let end = PE_PROGRAM + sec.rva as u64 + sec.virtual_size.max(1) as u64;
             while at < end {
                 let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
                 unsafe { m.update_flags(page, flags).ok()?.flush() };
@@ -1551,7 +1547,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         // the program's first instruction. If the shim has no startup
         // function - an image built before it existed - fall back to the
         // program's own entry rather than refusing to run.
-        (*process).entry_arg = PE_BASE + image.entry_rva as u64;
+        (*process).entry_arg = PE_PROGRAM + image.entry_rva as u64;
         (*process).entry = crate::win32::with(|w| w.find("muninn_start"))
             .flatten()
             .unwrap_or((*process).entry_arg);
@@ -2316,10 +2312,11 @@ pub fn is_the_shims(lower: &str) -> bool {
         || crate::apiset::host(bare) == Some(crate::apiset::Host::Shim)
 }
 
-pub fn gather_libraries(imports: &[crate::pe::Import]) -> alloc::vec::Vec<Library> {
-    // At start, libraries go one after another in the window set aside
-    // for them, which is mapped as a whole once their total is known.
-    let mut next = PE_DLLS;
+fn gather_libraries(imports: &[crate::pe::Import], from: u64) -> alloc::vec::Vec<Library> {
+    // At start, libraries go one after another behind the program, in the
+    // window set aside for both, which is mapped as a whole once their
+    // total is known.
+    let mut next = from;
     let mut in_the_window = |span: u64| -> Option<u64> {
         if next + span > PE_DLLS + PE_DLL_WINDOW {
             return None;
@@ -2455,7 +2452,8 @@ pub fn rooted(path: &str) -> alloc::string::String {
     out
 }
 
-/// How much of the library region the gathered libraries need.
+/// How much of the library region the gathered libraries reach into,
+/// what is before them included.
 pub fn library_span(libs: &[Library]) -> u64 {
     libs.iter()
         .map(|l| l.base + (l.image.size_in_memory as u64).next_multiple_of(0x1000))

@@ -405,6 +405,15 @@ pub const SYS_FLUSH: u64 = 84;
 /// handle's access bits, its flags shifted left 8, and bit 16 if its
 /// volume cannot be written; 3 duplicates the handle.
 pub const SYS_FCTL: u64 = 85;
+/// `ran(which, of)` - cycles a program's thread has held a core since it
+/// joined the program: `which` a thread, or u64::MAX for this one. With
+/// `of` 1, all the program's threads, ended ones too. REFUSED for a thread
+/// that has gone, or one that is not a program's.
+pub const SYS_RAN: u64 = 86;
+/// `functions(table, count, base)` - a function table for code the program
+/// made, so a walk of its stack can cross it; `count` 0 forgets the one at
+/// `table`. 0, or REFUSED.
+pub const SYS_FUNCTIONS: u64 = 87;
 /// `write_at`'s and `read_at`'s offsets that are not offsets.
 pub const AT_END: u64 = u64::MAX;
 pub const AT_POSITION: u64 = u64::MAX - 1;
@@ -637,7 +646,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_WALLCLOCK => "wallclock", SYS_ADDRESS => "address",
         SYS_SUSPEND => "suspend", SYS_TERMINATE => "terminate", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
-        SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl",
+        SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl", SYS_RAN => "ran", SYS_FUNCTIONS => "functions",
         _ => "an unknown call",
     }
 }
@@ -1028,6 +1037,27 @@ fn serve(r: &mut Regs) {
             crate::user::spawn_thread(r.rdi, r.rsi, r.rdx, r.r10 & 1 != 0, core)
                 .map_or(REFUSED, |h| h.as_u64())
         },
+        SYS_FUNCTIONS => {
+            let done = crate::process::current().is_some_and(|p| match r.rsi {
+                0 => p.drop_functions(r.rdi),
+                n => u32::try_from(n).is_ok_and(|n| p.add_functions(r.rdi, n, r.rdx)),
+            });
+            if done { 0 } else { REFUSED }
+        }
+        SYS_RAN => {
+            let which = match r.rdi {
+                u64::MAX => crate::thread::current_handle(),
+                n => crate::thread::Handle::from_u64(n),
+            };
+            let whose = crate::thread::owner_of(which);
+            if whose.is_null() {
+                REFUSED
+            } else if r.rsi == 1 {
+                crate::process::spent_in(whose).unwrap_or(REFUSED)
+            } else {
+                crate::thread::ran(which).unwrap_or(REFUSED)
+            }
+        }
         SYS_SUSPEND => suspend_call(r.rdi, r.rsi != 0),
         SYS_TERMINATE => terminate_call(r.rdi, r.rsi as u32),
         SYS_CONTEXT => context_call(r.rdi, r.rsi != 0, r.rdx),
@@ -2298,7 +2328,7 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         // address that is no module's base. kernel32 puts the drive on.
         9 => {
             let Some(process) = crate::process::current() else { return 0 };
-            let path = if a == crate::user::PE_BASE {
+            let path = if a == crate::user::PE_PROGRAM {
                 process.image_path.clone()
             } else if a == crate::user::PE_SHIM {
                 alloc::string::String::from("\\KERNEL32.SHM")

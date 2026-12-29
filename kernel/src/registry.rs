@@ -81,10 +81,27 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.eq_ignore_ascii_case(b)
 }
 
+/// Whether there is such a key.
+///
+/// The roots always are, and so is every key above one that was made:
+/// `create` writes down only the key it was asked for, and a program that
+/// makes `...\Software\Maker\Program` and then opens `...\Software\Maker`
+/// finds it, as on Windows, where the parents are made on the way.
 pub fn exists(path: &str) -> bool {
+    const ROOTS: [&str; 5] = ["HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE",
+                              "HKEY_USERS", "HKEY_CURRENT_CONFIG"];
     let path = tidy(path);
+    if path.is_empty() {
+        return false;
+    }
+    if ROOTS.iter().any(|r| r.eq_ignore_ascii_case(&path)) {
+        return true;
+    }
     let tree = TREE.lock();
-    tree.iter().any(|k| same(&k.path, &path))
+    tree.iter().any(|k| {
+        let (a, b) = (k.path.as_bytes(), path.as_bytes());
+        a.len() >= b.len() && a[..b.len()].eq_ignore_ascii_case(b) && (a.len() == b.len() || a[b.len()] == b'\\')
+    })
 }
 
 /// Makes a key, and says whether it had to.
@@ -341,7 +358,7 @@ pub fn load() -> usize {
 pub fn seed() {
     const NT: &str =
         "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
-    if !exists(NT) {
+    if get(NT, "ProductName").is_none() {
         set(NT, "ProductName", REG_SZ, b"Muninn\0");
         set(NT, "CurrentVersion", REG_SZ, b"10.0\0");
         set(NT, "CurrentBuild", REG_SZ, b"1\0");
@@ -361,7 +378,7 @@ pub fn seed() {
     }
     const NAME: &str =
         "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName";
-    if !exists(NAME) {
+    if get(NAME, "ComputerName").is_none() {
         if let Some((REG_SZ, host)) = get(TCPIP, "Hostname") {
             // In capitals and at most fifteen characters, as a NetBIOS
             // name is.
@@ -373,7 +390,7 @@ pub fn seed() {
     }
     const ENVIRONMENT: &str =
         "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
-    if !exists(ENVIRONMENT) {
+    if get(ENVIRONMENT, "NUMBER_OF_PROCESSORS").is_none() {
         set(ENVIRONMENT, "NUMBER_OF_PROCESSORS", REG_SZ, b"1\0");
         set(ENVIRONMENT, "PROCESSOR_ARCHITECTURE", REG_SZ, b"AMD64\0");
     }
