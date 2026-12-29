@@ -169,12 +169,25 @@ fn main() {
         let mut servers = Command::new(python())
             .arg(root.join("tools/tlstest/serve.py"))
             .current_dir(&root)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok();
-        if servers.is_none() {
-            println!("note: the HTTPS test servers would not start - those checks will be absent");
+        // They say when they have their ports, which another worktree's
+        // suite may have first. The emulator starts after that, or the
+        // guest would meet the other's certificates.
+        let mut listening = false;
+        if let Some(said) = servers.as_mut().and_then(|s| s.stdout.take()) {
+            for line in BufReader::new(said).lines().map_while(Result::ok) {
+                if line == "listening" {
+                    listening = true;
+                    break;
+                }
+                println!("  {line}");
+            }
+        }
+        if !listening {
+            println!("note: the HTTPS test servers would not start - those checks will fail");
         }
 
         let mut child = Command::new(&qemu)

@@ -4140,3 +4140,23 @@ port is to be told. So every other event lost its packets and set its
 neighbour instead. Two people found it on one day, reading for something
 else. A number handed to programs keeps every property the real one has,
 used here yet or not.
+
+## 2026-12-29: two suites, one set of ports
+
+Three HTTPS checks failed on a change that touched only drawing. Another
+worktree's suite was running, and both had test servers on port 47443:
+SO_REUSEADDR on Windows lets a second program listen on a port the first
+still has. The guest was given the other suite's certificates, signed by
+an authority it had never heard of, and refused them, which was right. The
+servers hold their ports alone now, and the second suite waits.
+
+## 2026-12-29: what the drawing comparison did not see
+
+- The harness that held gdi32 to Windows had a stand-in for the kernel
+  whose glyphs were as tall as their cell. The kernel's leave out the gap
+  between lines, so text drew nothing on Muninn while every comparison
+  passed. A stand-in hides exactly what it assumes.
+- A link that fails leaves the old program there, and that one said "all 0
+  checks passed". A pass of nothing is not a pass.
+- gditest gave a bitmap's handle where a context belongs, for months. Every
+  handle was an address then, and any would do.
