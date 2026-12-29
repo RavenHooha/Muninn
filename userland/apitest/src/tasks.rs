@@ -41,6 +41,7 @@ unsafe extern "system" {
     fn GetSystemTimeAsFileTime(at: *mut u64);
     fn GetThreadContext(h: Handle, context: *mut u8) -> i32;
     fn GetThreadId(h: Handle) -> u32;
+    fn GetThreadPriority(h: Handle) -> i32;
     fn GetThreadTimes(h: Handle, began: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
     fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle;
@@ -48,6 +49,7 @@ unsafe extern "system" {
     fn ReadProcessMemory(h: Handle, at: *const c_void, into: *mut c_void, size: usize, read: *mut usize) -> i32;
     fn ResumeThread(h: Handle) -> u32;
     fn SetThreadContext(h: Handle, context: *const u8) -> i32;
+    fn SetThreadPriority(h: Handle, priority: i32) -> i32;
     fn Sleep(ms: u32);
     fn SuspendThread(h: Handle) -> u32;
     fn TerminateProcess(h: Handle, code: u32) -> i32;
@@ -315,7 +317,19 @@ unsafe fn rights(made: &Made) {
         let stopped = SuspendThread(h);
         let error = last_error();
         check(GetThreadId(h) == made.thread_id && stopped as u64 == FAILED && error == 5, b"a thread, the same");
+        let set = answer(SetThreadPriority(h, 1));
+        check_val(GetThreadPriority(h) == 0 && set == 1005, b"whose priority it may ask and not set", set);
         CloseHandle(h);
+        let h = OpenThread(0x400, 0, made.thread_id);
+        let set = answer(SetThreadPriority(h, -1));
+        let asked = GetThreadPriority(h);
+        check_val(set == 1 && asked == i32::MAX && last_error() == 5 && GetThreadPriority(made.thread) == -1,
+                  b"and with the right to set it, the reverse", set);
+        CloseHandle(h);
+        let asked = GetThreadPriority(made.process);
+        let error = last_error();
+        let set = answer(SetThreadPriority(null_mut(), 0));
+        check_val(asked == i32::MAX && error == 6 && set == 1006, b"what is no thread has none: ERROR_INVALID_HANDLE", set);
 
         let mut path = [0u16; 300];
         let mut own = [0u16; 300];
@@ -354,6 +368,9 @@ unsafe fn over(made: Made) {
         let ended = answer(TerminateThread(t, 78));
         GetExitCodeThread(t, &mut other);
         check_val(ended == 1 && other == 77, b"nor ended again, but that is no error", ended);
+        let kept = GetThreadPriority(t);
+        check_val(kept == -1 && SetThreadPriority(t, 2) == 1 && GetThreadPriority(t) == 2,
+                  b"its priority is what it was, and can still be set", kept as u32 as u64);
         let mut now = 0;
         GetSystemTimeAsFileTime(&mut now);
         let [mut began, mut ended, mut kernel, mut user] = [0u64; 4];

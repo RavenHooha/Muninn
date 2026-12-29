@@ -26,6 +26,7 @@ const SUSPEND: u64 = 7;
 const RESUME: u64 = 8;
 const CONTEXT: u64 = 9;
 const PAGES: u64 = 10;
+const HOW_SOON: u64 = 11;
 
 const THIS_PROCESS: isize = -1;
 const THIS_THREAD: isize = -2;
@@ -46,6 +47,11 @@ fn yes_or(answer: Result<u64, u32>) -> i32 {
         Ok(_) => 1,
         Err(code) => no(code),
     }
+}
+
+/// The kernel's operation 11: a thread's priority.
+pub fn how_soon(thread: Handle, what: u64, value: u64) -> Result<u64, u32> {
+    ask(HOW_SOON, thread as u64, what, value)
 }
 
 // ---- which it is ----------------------------------------------------------

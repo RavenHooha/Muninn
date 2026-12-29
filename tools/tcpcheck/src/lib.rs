@@ -44,11 +44,14 @@ mod tests {
         on_it: Vec<(u64, u64, Segment)>,
         count: u64,
         carried: usize,
+        /// An old machine's: nobody hears that the other end can tell of
+        /// what came past a hole.
+        old: bool,
     }
 
     impl Line {
         fn new(seed: u64, lost: u32, repeated: u32, late: u32) -> Line {
-            Line { dice: Dice(seed | 1), lost, repeated, late, on_it: Vec::new(), count: 0, carried: 0 }
+            Line { dice: Dice(seed | 1), lost, repeated, late, on_it: Vec::new(), count: 0, carried: 0, old: false }
         }
 
         fn take(&mut self, now: u64, segments: &mut Vec<Segment>) {
@@ -56,7 +59,8 @@ mod tests {
                 self.carried += s.data.len();
                 // Every one goes through its bytes, as on a wire.
                 let bytes = s.bytes();
-                let s = Segment::read(s.from.0, s.to.0, &bytes).expect("its own bytes");
+                let mut s = Segment::read(s.from.0, s.to.0, &bytes).expect("its own bytes");
+                s.sack_ok &= !self.old;
                 if self.dice.percent(self.lost) {
                     continue;
                 }
@@ -86,7 +90,7 @@ mod tests {
     }
 
     fn shape(first: u32) -> Shape {
-        Shape { first, mss: 1460, in_limit: 65_536, out_limit: 65_536 }
+        Shape { first, mss: 1460, in_limit: 65_536, out_limit: 65_536, in_most: None, out_most: None }
     }
 
     impl World {
@@ -109,8 +113,10 @@ mod tests {
                     self.b = Some(Conn::answer(&s, self.b_shape, self.now, &mut self.out));
                 }
             }
+            self.a.settle(self.now, &mut self.out);
             self.a.tick(self.now, &mut self.out);
             if let Some(b) = &mut self.b {
+                b.settle(self.now, &mut self.out);
                 b.tick(self.now, &mut self.out);
             }
             self.line.take(self.now, &mut self.out);
@@ -188,6 +194,99 @@ mod tests {
         for seed in 1..60 {
             let numbers = (seed as u32).wrapping_mul(0x9E37_79B9);
             exchange(Line::new(seed * 7919, 5, 5, 20), 200_000, shape(numbers), shape(!numbers));
+        }
+    }
+
+    #[test]
+    fn a_bad_line_to_an_old_machine() {
+        for seed in 1..30 {
+            let mut line = Line::new(seed * 7919, 5, 5, 20);
+            line.old = true;
+            exchange(line, 200_000, shape(seed as u32), shape(!seed as u32));
+        }
+    }
+
+    /// Forty segments, of which `lost` do not come the first time: how
+    /// many milliseconds until all of it is there, 20 of them the line's.
+    fn without(lost: &[usize]) -> u64 {
+        let mut w = World::new(Line::new(1, 0, 0, 0), shape(1), shape(2));
+        assert!(w.until(100, |w| w.both_made()));
+        // Enough first that the line is known and forty may go at once.
+        w.a.write(&vec![0; 60_000], w.now, &mut w.out);
+        let mut into = vec![0; 70_000];
+        assert!(w.until(1000, |w| w.b.as_ref().unwrap().waiting() == 60_000));
+        w.b.as_mut().unwrap().read(&mut into, false, w.now, &mut w.out);
+        assert!(w.until(1000, |w| !w.a.unsent() && w.line.on_it.is_empty()));
+        let text: Vec<u8> = (0..40 * 1460).map(byte).collect();
+        assert_eq!(w.a.write(&text, w.now, &mut w.out), text.len());
+        assert_eq!(w.out.len(), 40);
+        let mut at = 0;
+        w.out.retain(|_| { at += 1; !lost.contains(&(at - 1)) });
+        let from = w.now;
+        w.line.take(w.now, &mut w.out);
+        assert!(w.until(10_000, |w| w.b.as_ref().unwrap().waiting() == text.len()), "{lost:?}");
+        assert_eq!(w.b.as_mut().unwrap().read(&mut into, false, w.now, &mut w.out), text.len());
+        assert!(into[..text.len()] == text[..]);
+        w.now - from
+    }
+
+    #[test]
+    fn holes_are_filled_together() {
+        assert!(without(&[]) <= 12);
+        // One round trip more, however many there are.
+        for lost in [&[0][..], &[20], &[3, 4, 5], &[1, 5, 9, 13, 17, 21, 25], &[2, 3, 7, 8, 9, 20, 21, 30]] {
+            let took = without(lost);
+            assert!(took <= 45, "{lost:?}: {took} ms");
+        }
+    }
+
+    #[test]
+    fn the_end_is_asked_after() {
+        // Nothing comes after the last to show that it is missing. The
+        // wait for the clock is 200. One alone is given 50 more, as many
+        // machines answer for one alone only after 40; and many are filled
+        // at half the pace that lost them, in more round trips than one.
+        for (lost, most) in [(&[39][..], 125), (&[38, 39], 100), (&[30, 31, 32, 33, 34, 35, 36, 37, 38, 39], 140)] {
+            let took = without(lost);
+            assert!(took <= most, "{lost:?}: {took} ms");
+        }
+    }
+
+    #[test]
+    fn many_share_an_answer() {
+        let mut w = World::new(Line::new(1, 0, 0, 0), shape(1), shape(2));
+        assert!(w.until(100, |w| w.both_made()));
+        w.a.write(&[0; 7 * 1460], w.now, &mut w.out);
+        let b = w.b.as_mut().unwrap();
+        let mut answers = Vec::new();
+        for s in w.out.drain(..) {
+            b.arrive(s, w.now, &mut answers);
+        }
+        assert!(answers.is_empty() && b.unsettled());
+        b.settle(w.now, &mut answers);
+        assert_eq!((answers.len(), answers[0].ack), (1, 3 - 1 + 7 * 1460));
+        assert!(!b.unsettled());
+    }
+
+    #[test]
+    fn a_window_grows_for_one_who_reads() {
+        // Not where the program said how large it is to be.
+        for (most, want) in [(None, 65_536), (Some(1 << 20), 1 << 20)] {
+            let s = Shape { in_most: most, out_most: Some(1 << 20), ..shape(1) };
+            let mut w = World::new(Line::new(3, 0, 0, 0), s, s);
+            assert!(w.until(100, |w| w.both_made()));
+            let mut into = vec![0u8; 1 << 20];
+            let mut largest = 0;
+            w.until(2000, |w| {
+                while w.a.write(&[1; 10_000], w.now, &mut w.out) > 0 {}
+                let b = w.b.as_mut().unwrap();
+                largest = largest.max(b.window());
+                b.read(&mut into, false, w.now, &mut w.out);
+                let mut out = core::mem::take(&mut w.out);
+                w.line.take(w.now, &mut out);
+                false
+            });
+            assert!(largest <= want && largest >= want / 2, "{most:?}: {largest}");
         }
     }
 
@@ -387,7 +486,7 @@ mod tests {
     fn a_guessed_reset_is_not_believed() {
         let mut w = World::new(Line::new(1, 0, 0, 0), shape(1), shape(2));
         assert!(w.until(100, |w| w.both_made()));
-        let mut s = Segment { from: B, to: A, seq: 3 + 500, ack: 0, flags: RST, window: 0, mss: None, scale: None, data: vec![] };
+        let mut s = Segment { from: B, to: A, seq: 3 + 500, ack: 0, flags: RST, window: 0, mss: None, scale: None, sack_ok: false, sacks: vec![], data: vec![] };
         w.a.arrive(s.clone(), w.now, &mut w.out);
         assert_eq!(w.a.state, State::Established);
         s.seq = 3;
@@ -407,7 +506,8 @@ mod tests {
                 let mut s = Segment {
                     from: B, to: A, seq: 3u32.wrapping_add(dice.roll() % 70_000).wrapping_sub(dice.roll() % 3000),
                     ack: 2u32.wrapping_add(dice.roll() % 9000).wrapping_sub(dice.roll() % 3000),
-                    flags: dice.roll() as u8 & 0x1F, window: dice.roll() as u16, mss: None, scale: None,
+                    flags: dice.roll() as u8 & 0x1F, window: dice.roll() as u16, mss: None, scale: None, sack_ok: false,
+                    sacks: (0..dice.roll() % 5).map(|_| (2 + dice.roll() % 9000, 2 + dice.roll() % 9000)).collect(),
                     data: vec![0; (dice.roll() % 1461) as usize],
                 };
                 if dice.percent(90) {
@@ -428,6 +528,137 @@ mod tests {
             let n = dice.roll() as usize % 70;
             let b: Vec<u8> = (0..n).map(|_| dice.roll() as u8).collect();
             let _ = Segment::read([0; 4], [0; 4], &b);
+        }
+    }
+
+    const ROADS: [(&str, usize, u64, u32, u64); 6] = [
+        ("100 Mbit, 10 ms away, nothing lost", 12_500, 10, 0, 85),
+        ("100 Mbit, 40 ms away, 1 in 1000 lost", 12_500, 40, 10, 4),
+        ("500 Mbit, 25 ms away, nothing lost", 62_500, 25, 0, 230),
+        ("500 Mbit, 25 ms away, 1 in 10000 lost", 62_500, 25, 1, 50),
+        ("1 Gbit, 5 ms away, nothing lost", 125_000, 5, 0, 600),
+        ("50 Mbit, 25 ms away, 1 in 100 lost", 6_250, 25, 100, 2),
+    ];
+
+
+    /// A road of `rate` bytes a millisecond and `away` milliseconds each
+    /// way, with a queue in front of it that drops what does not fit, and
+    /// `lost` of ten thousand segments lost on the way.
+    struct Road {
+        dice: Dice,
+        rate: usize,
+        away: u64,
+        queue: usize,
+        lost: u32,
+        waiting: std::collections::VecDeque<Segment>,
+        held: usize,
+        on_it: std::collections::VecDeque<(u64, Segment)>,
+        dropped: usize,
+        carried: usize,
+    }
+
+    impl Road {
+        fn step(&mut self, now: u64, new: Vec<Segment>) -> Vec<Segment> {
+            for s in new {
+                let size = s.data.len() + 54;
+                if self.held + size > self.queue {
+                    self.dropped += 1;
+                } else {
+                    self.held += size;
+                    self.waiting.push_back(s);
+                }
+            }
+            let mut left = self.rate;
+            while let Some(s) = self.waiting.front() {
+                let size = s.data.len() + 54;
+                if size > left {
+                    break;
+                }
+                left -= size;
+                self.held -= size;
+                self.carried += 1;
+                let s = self.waiting.pop_front().unwrap();
+                if self.dice.roll() % 10_000 < self.lost {
+                    self.dropped += 1;
+                } else {
+                    self.on_it.push_back((now + self.away, Segment::read(s.from.0, s.to.0, &s.bytes()).unwrap()));
+                }
+            }
+            let n = self.on_it.iter().take_while(|x| x.0 <= now).count();
+            self.on_it.drain(..n).map(|x| x.1).collect()
+        }
+    }
+
+    /// `total` bytes down such a road and nothing else up it: how long it
+    /// took, and how many segments went each way.
+    fn download(total: usize, rate: usize, away: u64, queue: usize, lost: u32, seed: u64, sa: Shape, sb: Shape) -> (u64, usize, usize) {
+        let road = |seed| Road {
+            dice: Dice(seed * 7919 | 1), rate, away, queue, lost, waiting: Default::default(), held: 0,
+            on_it: Default::default(), dropped: 0, carried: 0,
+        };
+        let (mut down, mut up) = (road(seed), road(seed + 1000));
+        let mut out = Vec::new();
+        let mut a = Conn::connect(A, B, sa, 0, &mut out);
+        let mut b: Option<Conn> = None;
+        let (mut wrote, mut read, mut now) = (0, 0, 0);
+        let mut into = vec![0u8; 1 << 20];
+        while read < total {
+            now += 1;
+            assert!(now < 3_000_000, "read {read} of {total}, {:?} {:?}", a.state, a.ended);
+            let (mut here, mut there) = (Vec::new(), Vec::new());
+            for s in out.drain(..) {
+                if s.to == B { here.push(s) } else { there.push(s) }
+            }
+            for s in down.step(now, here) {
+                match &mut b {
+                    Some(b) => b.arrive(s, now, &mut out),
+                    None => b = Some(Conn::answer(&s, sb, now, &mut out)),
+                }
+            }
+            for s in up.step(now, there) {
+                a.arrive(s, now, &mut out);
+            }
+            a.settle(now, &mut out);
+            a.tick(now, &mut out);
+            while a.made() && wrote < total {
+                let text: Vec<u8> = (wrote..total.min(wrote + 20_000)).map(byte).collect();
+                let n = a.write(&text, now, &mut out);
+                wrote += n;
+                if n == 0 { break; }
+            }
+            if let Some(b) = &mut b {
+                b.settle(now, &mut out);
+                b.tick(now, &mut out);
+                let n = b.read(&mut into, false, now, &mut out);
+                for (k, &x) in into[..n].iter().enumerate() {
+                    assert_eq!(x, byte(read + k));
+                }
+                read += n;
+            }
+        }
+        (now, down.carried, up.carried)
+    }
+
+    fn as_shipped(first: u32) -> Shape {
+        Shape { in_limit: 256 << 10, out_limit: 256 << 10, in_most: Some(4 << 20), out_most: Some(4 << 20), ..shape(first) }
+    }
+
+    /// Roads people have, and how long each takes. The numbers of a run
+    /// are printed with `--nocapture`.
+    #[test]
+    fn roads() {
+        for (name, rate, away, lost, most) in ROADS {
+            let mut sum = 0;
+            for seed in 1..=4 {
+                let (took, down, up) = download(40_000_000, rate, away, (rate * 30).max(100_000), lost, seed, as_shipped(1), as_shipped(2));
+                sum += took;
+                if seed == 1 {
+                    println!("{name}: {down} down, {up} up");
+                }
+            }
+            let speed = 160_000 * 8 / sum;
+            println!("{name}: {speed} Mbit/s of {}", rate * 8 / 1000);
+            assert!(speed >= most, "{name}: {speed} Mbit/s");
         }
     }
 }

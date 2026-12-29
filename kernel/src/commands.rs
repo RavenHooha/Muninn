@@ -58,7 +58,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
     Command { name: "vbios", help: "vbios [save] - the graphics card's own ROM, through the method the platform provides", run: vbios_cmd },
     Command { name: "amd", help: "amd [sweep [step] | read <offset> | mem <address> | discover] - the integrated graphics, read-only", run: amd_cmd },
-    Command { name: "audio", help: "audio [play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
+    Command { name: "audio", help: "audio [mixer | volume [0-100] | play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "ps", help: "every program running and every thread on every core, and the time it has held one", run: ps_cmd },
     Command { name: "hang", help: "hang <id | name> - where every thread of a running program is: its wait, its system call, its call stack", run: hang_cmd },
@@ -940,6 +940,7 @@ pub(crate) fn poweroff(_: &[&str], ctx: &mut Ctx) {
     // account with the firmware is settled - all of it printed, so it
     // lands in the boot log written below.
     desktop_shutdown();
+    crate::sound::silence();
     // The registry, if anything changed it. Written here rather than on
     // every change: a program's startup can set a dozen values, and
     // writing the whole file a dozen times to a FAT volume costs more
@@ -1694,6 +1695,11 @@ fn nic_cmd(_: &[&str], _ctx: &mut Ctx) {
     if !crate::net::present() {
         crate::serial_println!("  no card is driven on this machine");
         return;
+    }
+    match crate::net::heard() {
+        Some((told, not)) => crate::serial_println!(
+            "  it has interrupted {} times; {} times frames were found that it had said nothing of", told, not),
+        None => crate::serial_println!("  it does not interrupt, and is asked every millisecond"),
     }
     crate::serial_println!("  before:");
     crate::net::diagnose();
@@ -2858,6 +2864,25 @@ fn show_discovery(card: &crate::amd::Card, at: u64) {
     }
 }
 
+/// `audio mixer`: what the mixer is doing and what it costs.
+fn audio_mixer() {
+    let Some(about) = crate::sound::ready() else {
+        crate::println!("  nothing to play on.");
+        return;
+    };
+    let s = crate::sound::state();
+    crate::println!("  codec {:#010x}, {} Hz, {} frames a period; {}", about.codec, about.rate, about.period,
+        if s.on { "playing" } else { "stopped" });
+    crate::println!("  {} stream(s), {} running", s.streams, s.running);
+    crate::println!("  {} interrupts{}, {} times too late, {} times the chip complained",
+        s.interrupts, if s.deaf { " (its position is looked at instead)" } else { "" }, s.late, s.trouble);
+    crate::println!("  mixes {} frames ahead, of which the chip reads {} early", s.margin + s.fifo, s.fifo);
+    if s.goes > 0 {
+        crate::println!("  {} us a period on average, {} at most",
+            crate::time::us_between(0, s.spent / s.goes), crate::time::us_between(0, s.longest));
+    }
+}
+
 /// The sound codec, and a tone through it.
 ///
 /// `audio` on its own surveys: every HD Audio controller on the
@@ -2865,7 +2890,27 @@ fn show_discovery(card: &crate::amd::Card, at: u64) {
 /// kernel would take. `audio play` takes that way out and puts a sine
 /// wave down it, which is the only part of audio a machine cannot
 /// check for itself.
+///
+/// All of those want the controller to themselves, so the mixer lets go of
+/// it first and takes it up again when a program next plays. `audio mixer`
+/// and `audio volume` are about the mixer itself.
 fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
+    match words.first().copied() {
+        Some("mixer") => return audio_mixer(),
+        Some("volume") => {
+            if let Some(percent) = words.get(1).and_then(|w| parse_u32(w)) {
+                crate::sound::set_volume(percent.min(100));
+            }
+            let (percent, muted) = crate::sound::volume();
+            crate::println!("  volume {}%{}", percent, if muted { ", muted" } else { "" });
+            return;
+        }
+        _ => {}
+    }
+    if !crate::sound::release() {
+        crate::println!("  something is playing. `audio mixer` says how much; try again when it has stopped.");
+        return;
+    }
     let all = crate::pci::scan();
     let (own, screens) = crate::audio::controllers(&all);
     if own.is_empty() && screens.is_empty() {
@@ -3076,6 +3121,8 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
             }
         }
         _ => {
+            crate::println!("  audio mixer                  what programs are playing, and what mixing it costs");
+            crate::println!("  audio volume [0-100]         how loud all of it is");
             crate::println!("  audio play [hz] [ms] [pin]   a tone, out of one pin");
             crate::println!("  audio sweep [ms]             a tone out of every output in turn");
             crate::println!("  audio gpio <pin>             drive that pin alone, trying each of the codec's wires");

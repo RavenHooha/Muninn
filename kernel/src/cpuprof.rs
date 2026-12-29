@@ -73,14 +73,15 @@ pub struct Profile {
 
 fn wait_kind(w: Wait) -> u8 {
     match w {
-        Wait::PipeData(_) | Wait::PipeRoom(_) | Wait::PipeNews(_) => 0,
+        Wait::PipeData(_) | Wait::PipeRoom(_) | Wait::PipeNews(_) | Wait::Card => 0,
         Wait::Thread(_) => 1,
         Wait::Disk(_) => 2,
         Wait::Gpu => 3,
         Wait::Address(_) => 4,
         Wait::Until(_) => 5,
         Wait::Net(_) => 6,
-        Wait::Object(_) | Wait::Any => 7,
+        Wait::Sound => 7,
+        Wait::Object(_) | Wait::Any => 8,
     }
 }
 
@@ -92,7 +93,8 @@ fn wait_name(k: u8) -> &'static str {
         3 => "the graphics card",
         4 => "a word to change (a lock, an event, a condition)",
         6 => "the network",
-        7 => "something it has a handle to, or several",
+        7 => "the sound chip",
+        8 => "something it has a handle to, or several",
         _ => "the clock",
     }
 }

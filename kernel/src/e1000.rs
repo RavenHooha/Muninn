@@ -1,4 +1,4 @@
-//! The Intel 82540EM, which is the network card the emulator provides.
+//! The Intel 82574L and 82540EM, the network cards the emulator provides.
 //!
 //! There are two cards to drive. This project's real target is a laptop
 //! with a Realtek 8125, and that one can only be tested by rebooting the
@@ -9,11 +9,17 @@
 //! That is the whole reason for a `Nic` trait with two implementations:
 //! not because two cards are interesting, but because a stack that can
 //! only be tested by rebooting is a stack that will not get written.
+//!
+//! The 82574L is the newer of the two and the one the tests use, because
+//! it interrupts the way the laptop's card does, by a message (`msi.rs`).
+//! What is used here is the same in both but for reading the address.
 
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
+
+use crate::nicring::{self, Slots, BUFFER};
 
 /// Where this card's registers are mapped. Clear of the disk's window.
 const REGS: u64 = 0x_7777_0000_0000 + 0x6_0000;
@@ -23,6 +29,7 @@ const CTRL: u64 = 0x0000;
 const STATUS: u64 = 0x0008;
 const EERD: u64 = 0x0014;
 const ICR: u64 = 0x00C0;
+const IMS: u64 = 0x00D0;
 const IMC: u64 = 0x00D8;
 const RCTL: u64 = 0x0100;
 const TCTL: u64 = 0x0400;
@@ -64,11 +71,16 @@ const TX_DONE: u8 = 1 << 0;
 
 const RX_DONE: u8 = 1 << 0;
 
-/// How many of each. Sixteen is enough to not drop a burst of replies
-/// and small enough that the rings and their buffers are a handful of
-/// pages.
-const RING: usize = 16;
-const BUFFER: usize = 2048;
+/// What to be interrupted for: the link changing, the receive ring
+/// running low or over, and frames.
+const WANTED: u32 = 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7;
+
+/// How many of each. It was sixteen, which a server answering at full
+/// speed fills in the millisecond it took to look again.
+const RING: usize = 256;
+/// Descriptors are handed back to the card this many at a time while
+/// there are more frames to take: telling it is a write to the card.
+const GIVE_BACK: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,10 +111,17 @@ pub struct E1000 {
     rx: *mut RxDesc,
     tx: *mut TxDesc,
     /// Where each ring's buffers are, so a frame can be read or written.
-    rx_buffers: [(VirtAddr, u64); RING],
-    tx_buffers: [(VirtAddr, u64); RING],
+    rx_buffers: Slots,
+    tx_buffers: Slots,
     rx_at: usize,
     tx_at: usize,
+    /// Taken and not handed back yet.
+    taken: usize,
+    /// Nothing has left the full transmit ring for as long as anybody was
+    /// ready to wait. Nobody waits again until something has.
+    stuck: bool,
+    /// The 82574L, whose address is read a little differently.
+    newer: bool,
 }
 
 // The card is reached from one place at a time, behind a lock.
@@ -126,6 +145,7 @@ impl E1000 {
     pub unsafe fn new(
         bar0: u64,
         at: crate::pci::Address,
+        newer: bool,
         mapper: &mut impl Mapper<Size4KiB>,
         frames: &mut (impl FrameAllocator<Size4KiB> + ?Sized),
     ) -> Option<Self> {
@@ -161,55 +181,28 @@ impl E1000 {
             }
         }
 
-        let Some((rx_page, rx_phys)) = crate::nvme::Nvme::scratch_frame(mapper, frames, 32)
+        let Some(((rx, rx_phys), (tx, tx_phys))) = nicring::ring(RING, mapper).zip(nicring::ring(RING, mapper))
         else {
-            crate::serial_println!("  no page for the receive ring");
+            crate::serial_println!("  no memory for the card's rings");
             return None;
         };
-        let Some((tx_page, tx_phys)) = crate::nvme::Nvme::scratch_frame(mapper, frames, 33)
-        else {
-            crate::serial_println!("  no page for the transmit ring");
+        let Some((rx_buffers, tx_buffers)) = Slots::new(RING, mapper).zip(Slots::new(RING, mapper)) else {
+            crate::serial_println!("  no memory for the card's buffers");
             return None;
         };
-        let mut rx_buffers = [(VirtAddr::new(0), 0u64); RING];
-        let mut tx_buffers = [(VirtAddr::new(0), 0u64); RING];
-        // Two 2048-byte buffers to a page, which is why there are half as
-        // many pages as descriptors.
-        // Two 2048-byte buffers to a page, so a page is asked for once
-        // and split - asking twice for the same one fails, because the
-        // second request finds it already mapped.
-        for pair in 0..RING / 2 {
-            let Some((page, phys)) =
-                crate::nvme::Nvme::scratch_frame(mapper, frames, 34 + pair as u64)
-            else {
-                crate::serial_println!("  no page for receive buffers {} and {}",
-                                       pair * 2, pair * 2 + 1);
-                return None;
-            };
-            rx_buffers[pair * 2] = (page, phys);
-            rx_buffers[pair * 2 + 1] = (page + BUFFER as u64, phys + BUFFER as u64);
-        }
-        for pair in 0..RING / 2 {
-            let Some((page, phys)) =
-                crate::nvme::Nvme::scratch_frame(mapper, frames, 42 + pair as u64)
-            else {
-                crate::serial_println!("  no page for transmit buffers {} and {}",
-                                       pair * 2, pair * 2 + 1);
-                return None;
-            };
-            tx_buffers[pair * 2] = (page, phys);
-            tx_buffers[pair * 2 + 1] = (page + BUFFER as u64, phys + BUFFER as u64);
-        }
 
         let mut card = E1000 {
             regs: VirtAddr::new(REGS),
             mac: [0; 6],
-            rx: rx_page.as_mut_ptr(),
-            tx: tx_page.as_mut_ptr(),
+            rx,
+            tx,
             rx_buffers,
             tx_buffers,
             rx_at: 0,
             tx_at: 0,
+            taken: 0,
+            stuck: false,
+            newer,
         };
 
         // Reset, then wait for it to finish. The card clears the bit
@@ -221,8 +214,8 @@ impl E1000 {
             }
             crate::time::spin_ms(1);
         }
-        // Every interrupt masked off. This card is polled - there is no
-        // handler for it and an unexpected interrupt is worse than none.
+        // Every interrupt masked off until there is somebody to have one
+        // (`listen`): an unexpected interrupt is worse than none.
         card.write(IMC, 0xFFFF_FFFF);
         let _ = card.read(ICR);
 
@@ -241,7 +234,7 @@ impl E1000 {
         unsafe {
             for i in 0..RING {
                 card.rx.add(i).write_volatile(RxDesc {
-                    address: rx_buffers[i].1,
+                    address: card.rx_buffers.phys(i),
                     length: 0,
                     checksum: 0,
                     status: 0,
@@ -249,7 +242,7 @@ impl E1000 {
                     special: 0,
                 });
                 card.tx.add(i).write_volatile(TxDesc {
-                    address: tx_buffers[i].1,
+                    address: card.tx_buffers.phys(i),
                     length: 0,
                     checksum_offset: 0,
                     command: 0,
@@ -282,6 +275,16 @@ impl E1000 {
         Some(card)
     }
 
+    /// Handing descriptors back is what lets the card fill them again. A
+    /// ring whose tail never moves receives one ringful and then goes
+    /// quiet, which looks like the network stopping.
+    fn give_back(&mut self) {
+        if self.taken > 0 {
+            self.taken = 0;
+            self.write(RDT, ((self.rx_at + RING - 1) % RING) as u32);
+        }
+    }
+
     /// The card's own address, out of its EEPROM.
     ///
     /// Read a word at a time through a register rather than from memory:
@@ -291,12 +294,13 @@ impl E1000 {
     /// machine and not the next.
     fn address(&self) -> Option<[u8; 6]> {
         let mut mac = [0u8; 6];
+        let (shift, done) = if self.newer { (2, 1 << 1) } else { (8, 1 << 4) };
         for word in 0..3usize {
-            self.write(EERD, ((word as u32) << 8) | 1);
+            self.write(EERD, ((word as u32) << shift) | 1);
             let mut got = 0u32;
             for _ in 0..1000 {
                 let v = self.read(EERD);
-                if v & (1 << 4) != 0 {
+                if v & done != 0 {
                     got = v;
                     break;
                 }
@@ -338,24 +342,14 @@ impl crate::net::Nic for E1000 {
         }
         let slot = self.tx_at;
         // The card sets DONE when it has sent what was there before.
-        // Waiting for it is what makes a ring of sixteen usable rather
-        // than one descriptor used sixteen times.
-        let mut waited = 0;
-        while unsafe { self.tx.add(slot).read_volatile().status } & TX_DONE == 0 {
-            waited += 1;
-            if waited > 1000 {
-                return false;
-            }
-            crate::time::spin_ms(1);
+        let tx = self.tx;
+        if !nicring::room(&mut self.stuck, || unsafe { tx.add(slot).read_volatile().status } & TX_DONE != 0) {
+            return false;
         }
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                self.tx_buffers[slot].0.as_mut_ptr::<u8>(),
-                frame.len(),
-            );
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), self.tx_buffers.at(slot), frame.len());
             self.tx.add(slot).write_volatile(TxDesc {
-                address: self.tx_buffers[slot].1,
+                address: self.tx_buffers.phys(slot),
                 length: frame.len() as u16,
                 checksum_offset: 0,
                 command: TX_EOP | TX_IFCS | TX_RS,
@@ -373,17 +367,14 @@ impl crate::net::Nic for E1000 {
         let slot = self.rx_at;
         let desc = unsafe { self.rx.add(slot).read_volatile() };
         if desc.status & RX_DONE == 0 {
+            self.give_back();
             return None;
         }
         let length = (desc.length as usize).min(into.len()).min(BUFFER);
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.rx_buffers[slot].0.as_ptr::<u8>(),
-                into.as_mut_ptr(),
-                length,
-            );
+            core::ptr::copy_nonoverlapping(self.rx_buffers.at(slot), into.as_mut_ptr(), length);
             self.rx.add(slot).write_volatile(RxDesc {
-                address: self.rx_buffers[slot].1,
+                address: self.rx_buffers.phys(slot),
                 length: 0,
                 checksum: 0,
                 status: 0,
@@ -392,10 +383,20 @@ impl crate::net::Nic for E1000 {
             });
         }
         self.rx_at = (slot + 1) % RING;
-        // Handing the descriptor back is what lets the card fill it
-        // again. A ring whose tail never moves receives sixteen frames
-        // and then goes quiet, which looks like the network stopping.
-        self.write(RDT, slot as u32);
+        self.taken += 1;
+        if self.taken == GIVE_BACK {
+            self.give_back();
+        }
         Some(length)
+    }
+
+    fn hush(&self) -> Option<(u64, u32)> {
+        Some((self.regs.as_u64() + IMC, 0xFFFF_FFFF))
+    }
+
+    fn listen(&mut self) {
+        // Reading what has happened is what clears it.
+        let _ = self.read(ICR);
+        self.write(IMS, WANTED);
     }
 }

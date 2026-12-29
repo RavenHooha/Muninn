@@ -160,6 +160,11 @@ compiles shaders with `D3DCompiler_47.dll`. Chrome ships that file and the
 headless shell does not. It is Microsoft's, so it goes on the stick beside
 the program and not in this repository.
 
-What it asks for, does without and says so in its log: the MMDevice sound
-enumerator, and a watch on `drivers\etc\hosts` in the system directory,
+16. **It plays** (design/SOUND.md): a page's oscillator comes out of the
+    sound chip as it should, and its clock keeps time. It asks for
+    `avrt.dll` as `%SystemRoot%\system32\avrt.dll`, so a path in there
+    means Muninn's own library now.
+
+What it asks for, does without and says so in its log: Media Foundation
+(`mf.dll`), for decoding with the card, and a watch on `drivers\etc\hosts` in the system directory,
 which is `C:\` here and has no such folder.

@@ -1,0 +1,17 @@
+[package]
+name = "mmdevapilib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "mmdevapi"
+crate-type = ["cdylib"]
+
+# For speed and not for size, unlike most libraries here: every sample a
+# program plays goes through it.
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = true
+
+[workspace]

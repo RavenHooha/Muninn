@@ -59,6 +59,7 @@ PROGRAMS = [
     # And one that opens the sound device and streams a tone into it,
     # which is the first program here to make a noise.
     ("beep", "x86_64-pc-windows-msvc", "beep.exe", "BEEP.EXE"),
+    ("playtest", "x86_64-pc-windows-msvc", "playtest.exe", "PLAYTEST.EXE"),
     # And one that reads its command line and its input.
     ("args", "x86_64-pc-windows-msvc", "args.exe", "ARGS.EXE"),
     # And one that churns the heap harder than a bump allocator
@@ -172,6 +173,8 @@ PROGRAMS = [
     # And one that asks Winsock everything a browser relies on of its
     # sockets, between two of its own over 127.0.0.1.
     ("socktest", "x86_64-pc-windows-msvc", "socktest.exe", "SOCKTEST.EXE"),
+    # And one that says how fast the network is.
+    ("netspeed", "x86_64-pc-windows-msvc", "netspeed.exe", "NETSPEED.EXE"),
     # And one that uses DirectWrite as Skia does, on a font it makes
     # itself: glyphs, measurements, outlines and pixels, each known.
     ("dwtest", "x86_64-pc-windows-msvc", "dwtest.exe", "DWTEST.EXE"),
@@ -268,6 +271,9 @@ LIBRARIES = [
     ("propsys", "x86_64-pc-windows-msvc", "propsys.dll", "PROPSYS.DLL"),
     ("oleacc", "x86_64-pc-windows-msvc", "oleacc.dll", "OLEACC.DLL"),
     ("dxcore", "x86_64-pc-windows-msvc", "dxcore.dll", "DXCORE.DLL"),
+    # Sound (2026-12-29): the devices and WASAPI, and the threads that play.
+    ("mmdevapi", "x86_64-pc-windows-msvc", "mmdevapi.dll", "MMDEVAPI.DLL"),
+    ("avrt", "x86_64-pc-windows-msvc", "avrt.dll", "AVRT.DLL"),
     ("wtsapi32", "x86_64-pc-windows-msvc", "wtsapi32.dll", "WTSAPI32.DLL"),
     ("cfgmgr32", "x86_64-pc-windows-msvc", "cfgmgr32.dll", "CFGMGR32.DLL"),
     ("urlmon", "x86_64-pc-windows-msvc", "urlmon.dll", "URLMON.DLL"),

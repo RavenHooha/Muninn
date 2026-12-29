@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod access;
 mod appmodel;
+mod audio;
 mod chromium;
 mod com;
 mod pipes;
@@ -252,6 +253,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("shared", shared::run),
     ("jobs", jobs::run),
     ("times", times::run),
+    ("audio", audio::run),
 ];
 
 /// Whether to run a group: all of them, or after `only` those named.

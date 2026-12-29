@@ -156,6 +156,9 @@ pub const SYS_REST: u64 = 33;
 /// its number has a mark. Here it has none.
 pub const SYS_SECTION: u64 = 110;
 
+/// `sound(what, a, b)` - the mixer (`sound::call`).
+pub const SYS_SOUND: u64 = 120;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SectionAsk {
@@ -489,22 +492,15 @@ pub struct RegRequest {
 /// what counting per pipe could not express.
 pub const PIPE_MARK: u64 = 0x5000_0000;
 
-/// A handle with this in its high byte is the sound device.
-///
-/// One device, one handle value, no table entry - because there is one
-/// sound card and a second opener would get a second DMA engine
-/// feeding the same converter, which is two drivers fighting over one
-/// wire. Everything that makes a handle an object rather than a number
-/// - duplication, independent closing, per-process ownership - is
-/// deliberately absent until something needs it, and naming that here
-/// is better than discovering it later.
+/// A handle with this in its high byte is a stream of samples to the
+/// mixer (`sound::file`), whose number is the rest of it.
 ///
 /// It was 0x6000_0000 - the socket mark, and exactly the handle of the
 /// first socket - so a `CloseHandle` of that socket drained and released
 /// the sound card, and a `WriteFile` to it went to the loudspeaker.
 pub const AUDIO_MARK: u64 = 0x6800_0000;
 
-/// Whether a handle names the sound device.
+/// Whether a handle is one of those.
 pub fn is_audio(handle: u64) -> bool {
     handle & 0xFF00_0000 == AUDIO_MARK
 }
@@ -663,7 +659,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_LEAVE => "leave", crate::start::SYS_CREATE => "create process", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
         SYS_APPEND => "append", SYS_ENTRY => "entry",
-        SYS_SECTION => "section", crate::handles::SYS_HANDLE => "handle",
+        SYS_SECTION => "section", crate::handles::SYS_HANDLE => "handle", SYS_SOUND => "sound",
         SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to",
         SYS_MAP => "map", SYS_WINDOW => "window",
         SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
@@ -885,14 +881,12 @@ fn serve(r: &mut Regs) {
         }
         SYS_CLOSE => {
             if is_audio(r.rdi) {
-                // Drained and then stopped, because a program that
-                // wrote a sound and closed the handle meant for the
-                // sound to be heard. Stopping on the spot would cut
-                // off up to a third of a second of it, and the program
-                // has no way to know that or to wait.
-                crate::sound::drain();
-                crate::sound::release();
-                return_zero()
+                let me = crate::process::current().map_or(0, |p| p.id);
+                if crate::sound::file::finish(me, (r.rdi & 0xFF_FFFF) as u32, true) {
+                    return_zero()
+                } else {
+                    REFUSED
+                }
             } else {
                 match crate::process::current() {
                     Some(p) if u32::try_from(r.rdi).is_ok_and(|h| crate::handles::close(p, h).is_ok()) => 0,
@@ -1077,6 +1071,7 @@ fn serve(r: &mut Regs) {
         // What a finished program exited with. Asked after `joined`
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
+        SYS_SOUND => crate::sound::call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         SYS_SECTION => section_call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         SYS_PIPE => match crate::pipe::make(r.rdi as usize) {
             Some((read_end, write_end)) => {
@@ -1374,7 +1369,7 @@ fn serve(r: &mut Regs) {
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
                          | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES
-                         | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT | crate::wait::SYS_WAIT);
+                         | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT | crate::wait::SYS_WAIT | SYS_SOUND);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }
@@ -1959,10 +1954,8 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
         if !crate::vm::copy_from_user(bytes, ptr) {
             return u64::MAX;
         }
-        // A program writing samples means to be heard: the quiet
-        // route the device came up with opens here, once.
-        crate::sound::loudspeaker();
-        return crate::sound::write(bytes) as u64;
+        let me = crate::process::current().map_or(0, |p| p.id);
+        return crate::sound::file::write(me, (handle & 0xFF_FFFF) as u32, bytes, true) as u64;
     }
     // Zero, one and two are the console, and so is anything else: a write
     // to a file goes through `append`.
@@ -2679,15 +2672,8 @@ fn open(ptr: u64, len: u64) -> u64 {
         // The sound device, before the filesystem is asked - there is
         // no file of that name and there should not have to be.
         Some(name) if names_audio(&name) => {
-            let mut mapper = unsafe {
-                crate::memory::page_table(crate::memory::phys_offset())
-            };
-            let devices = crate::pci::scan();
-            if crate::sound::acquire(&devices, &mut mapper) {
-                AUDIO_MARK
-            } else {
-                0
-            }
+            let me = crate::process::current().map_or(0, |p| p.id);
+            crate::sound::file::open(me).map_or(0, |id| AUDIO_MARK | id as u64)
         }
         Some(name) => crate::vfs::open_for_process(&name).unwrap_or(0),
         None => 0,

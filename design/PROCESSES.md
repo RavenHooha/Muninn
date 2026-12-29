@@ -173,7 +173,7 @@ Errors are `vm::FAILED | code`, as `SYS_SECTION`'s are.
 |---|---|---|
 | 111 | create process | one record: image (UTF-8 path); line, environment, directory, title, desktop (UTF-16, with lengths); lpReserved2; STARTUPINFO's numbers; three standard handles; flags; handle list, parent, job list |
 | 112 | handle | close, flags, set flags, duplicate, describe, same object, count |
-| 113 | process | open, terminate, about, read memory, write memory, open thread, list |
+| 113 | process | open, terminate, about, path, read memory, write memory, suspend, resume, registers, pages, how soon a thread is to run (from 121 when sound was merged) |
 | 114 | sync | create, open by name, signal, reset, try to take, take all, last close of a promoted slot |
 | 115 | wait | a list of words and handles, one sleep |
 | 116 | job | create, assign, limits, about, is in, terminate |

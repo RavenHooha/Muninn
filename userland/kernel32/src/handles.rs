@@ -28,7 +28,7 @@
 //!
 //! - Another process's timers and ports, or one of this process's for
 //!   another: ERROR_NOT_SUPPORTED, for those are not the kernel's.
-//! - The sound device, which is one handle by design (the kernel's
+//! - A stream to the sound device, whose end nothing counts (the kernel's
 //!   `AUDIO_MARK`): ERROR_NOT_SUPPORTED.
 //! - A directory search, a heap, a module or a window, which are not
 //!   kernel objects on Windows either: ERROR_INVALID_HANDLE.
@@ -219,7 +219,7 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
         });
     }
     match h & 0xFF00_0000 {
-        AUDIO_MARK => (h == AUDIO_MARK).then_some(Kind::Audio),
+        AUDIO_MARK => Some(Kind::Audio),
         _ if crate::sync::is_open(handle) => Some(Kind::Sync),
         _ if crate::iocp::is_open(handle) => Some(Kind::Port),
         _ => None,

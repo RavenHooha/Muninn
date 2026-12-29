@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::handles::Object;
 use crate::process::Process;
@@ -41,7 +41,10 @@ use crate::thread::{Handle, NoPreempt, Wait};
 /// 9. a thread's CONTEXT at `b`: read, or if `a` is 1 written
 ///    (`syscall::context_call`);
 /// 10. does to a process's memory what `SYS_VM` does to one's own: `a` is
-///    where a `Pages` is.
+///    where a `Pages` is;
+/// 11. how soon a thread is to run: `a` 0 answers the priority it was
+///    given, 1 gives it `b`, and 2 says by `b` whether it is one that
+///    plays (`avrt.dll`).
 pub const SYS_PROCESS: u64 = 113;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -73,7 +76,9 @@ pub mod may {
         pub const SUSPEND_RESUME: u32 = 0x2;
         pub const GET_CONTEXT: u32 = 0x8;
         pub const SET_CONTEXT: u32 = 0x10;
+        pub const SET_INFORMATION: u32 = 0x20;
         pub const QUERY_INFORMATION: u32 = 0x40;
+        pub const SET_LIMITED: u32 = 0x400;
         pub const QUERY_LIMITED: u32 = 0x800;
     }
 }
@@ -157,6 +162,10 @@ pub struct Body {
 pub struct Strand {
     /// Its number, once it has been placed: its kernel thread's plus one.
     tid: AtomicU32,
+    /// The priority a program gave it, Windows' number. Windows tells it of
+    /// one that is over too, so it is kept here. The highest makes the
+    /// thread urgent; what the others would mean, nothing does yet.
+    priority: AtomicI32,
     pub body: Arc<Body>,
     pub life: Life,
     /// The mutexes of the kernel's that it has (signals.rs), or None once
@@ -207,7 +216,7 @@ impl Body {
 impl Strand {
     pub fn new(body: Arc<Body>) -> Arc<Strand> {
         let holds = crate::lock::Mutex::new(Some(Vec::new()));
-        Arc::new(Strand { tid: AtomicU32::new(0), body, life: Life::new(), holds })
+        Arc::new(Strand { tid: AtomicU32::new(0), priority: AtomicI32::new(0), body, life: Life::new(), holds })
     }
 
     /// It is over, with this code.
@@ -370,6 +379,25 @@ fn suspend(s: &Strand, more: bool) -> Result<u64, u32> {
             Ok(was as u64)
         }
     }
+}
+
+/// Operation 11.
+fn how_soon(s: &Strand, what: u64, value: u64) -> Result<u64, u32> {
+    use crate::thread::{PRO_AUDIO, TIME_CRITICAL};
+    let (why, on) = match what {
+        0 => return Ok(s.priority.load(Ordering::Relaxed) as u32 as u64),
+        1 => {
+            let priority = value as i32;
+            s.priority.store(priority, Ordering::Relaxed);
+            (TIME_CRITICAL, priority >= 15)
+        }
+        2 => (PRO_AUDIO, value != 0),
+        _ => return Err(ERROR_INVALID_PARAMETER),
+    };
+    if let Some(thread) = s.thread() {
+        crate::thread::set_urgent(thread, why, on);
+    }
+    Ok(0)
 }
 
 /// Memory to be moved between the caller and another process.
@@ -602,6 +630,20 @@ pub fn call(op: u64, handle: u64, a: u64, b: u64) -> Result<u64, u32> {
         10 => {
             let (object, access) = either(0, 0)?;
             vm_there(&object, access, a)
+        }
+        11 => {
+            // Either of the two rights will do.
+            let (object, access) = either(0, 0)?;
+            let Object::Thread(s) = object else { return Err(ERROR_INVALID_HANDLE) };
+            let need = if a == 0 {
+                may::thread::QUERY_INFORMATION | may::thread::QUERY_LIMITED
+            } else {
+                may::thread::SET_INFORMATION | may::thread::SET_LIMITED
+            };
+            if access & need == 0 {
+                return Err(ERROR_ACCESS_DENIED);
+            }
+            how_soon(&s, a, b)
         }
         _ => Err(ERROR_INVALID_PARAMETER),
     }

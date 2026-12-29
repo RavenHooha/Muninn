@@ -342,6 +342,18 @@ unsafe extern "win64" fn context_body(thread: Handle, context: *mut u8, captured
     tasks::registers(thread, write != 0, context)
 }
 
+/// `Get`- and `SetThreadPriority`'s shared half: what the kernel has for
+/// the thread, or None with the error set.
+pub fn priority_call(thread: Handle, what: u64, value: u64) -> Option<i32> {
+    match tasks::how_soon(thread, what, value) {
+        Ok(p) => Some(p as u32 as i32),
+        Err(code) => {
+            set_error(code);
+            None
+        }
+    }
+}
+
 // ---- sizing and picking apart a CONTEXT ---------------------------------------
 
 /// How much a CONTEXT with these flags needs, aligned anywhere in the

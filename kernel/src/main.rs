@@ -104,6 +104,7 @@ pub mod msc;
 pub mod msi;
 pub mod msix;
 pub mod net;
+mod nicring;
 pub mod noise;
 pub mod nvidia;
 pub mod nvintr;
@@ -405,6 +406,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if hz > 0 {
         println!("  tsc           {}.{:03} GHz, measured against the PIT",
                  hz / 1_000_000_000, (hz / 1_000_000) % 1000);
+        match time::doubt() {
+            Some(d) => println!("                to within {} in a million, at try {}", d, time::tries()),
+            None => println!("                by its pin alone, which may be too much"),
+        }
     } else {
         // Worth saying loudly. Every device timeout and the preemption
         // window are expressed in milliseconds, so an uncalibrated clock
@@ -1589,7 +1594,7 @@ fn devices(
             a_large_window_maps(&all, mapper);
             the_card_says_what_it_is(&all, mapper);
             a_codec_answers(&all, mapper);
-            sound_is_a_device(&all, mapper);
+            sound_is_a_device();
             the_radeon_answers(&all, mapper);
             the_card_gets_its_own_addresses();
             a_program_s_card_window_is_its_own_and_comes_back();
@@ -2890,89 +2895,74 @@ fn a_stream_runs(
         "the engine walked a buffer this kernel built and the codec took the stream");
 }
 
-/// That sound is something with a name, that takes bytes and plays
-/// them at the right speed.
+/// That what several programs play comes out of the one chip added up, at
+/// the right speed, and that the chip says when a period is over.
 ///
-/// Everything before this had the kernel deciding to make a noise.
-/// This is the handover: `sound::acquire` takes the hardware,
-/// `sound::write` is handed samples by somebody else, and the engine
-/// is fed from one side while it empties from the other.
+/// Two streams of the mixer's, each a constant: the last frame mixed has to
+/// be their sum. A constant and not a tone because one frame then says all
+/// of it - and nobody hears either, since the way to the loudspeakers is
+/// only opened by a program that plays (`sound.rs`).
 ///
-/// What makes it checkable is the one property a sound device has that
-/// nothing else in this kernel does - **it consumes at a fixed rate
-/// whatever anybody wants**. 48 kHz, sixteen bits, two channels is
-/// 192,000 bytes a second and no amount of writing makes it faster. So
-/// the check offers far more than the buffer holds and watches two
-/// things: that a write is refused room once the buffer is full, which
-/// is the back pressure working, and that a hundred milliseconds later
-/// the play cursor has moved by something close to nineteen thousand
-/// bytes.
-///
-/// A device that accepted everything instantly would pass a naive
-/// test and be a `/dev/null` with a speaker attached.
-fn sound_is_a_device(
-    devices: &[pci::Device],
-    mapper: &mut x86_64::structures::paging::OffsetPageTable<'static>,
-) {
-    let (own, _) = audio::controllers(devices);
-    if own.is_empty() {
-        check::absent("sound is a device", "no sound hardware of this machine's own");
+/// The speed is the one thing a sound device has that nothing else in this
+/// kernel does: it takes 48,000 frames a second whatever anybody wants.
+/// Something that took everything at once would pass a naive test and be a
+/// `/dev/null` with a loudspeaker attached.
+fn sound_is_a_device() {
+    const NAME: &str = "sound is a device";
+    // No program has this number.
+    const ME: u64 = u64::MAX;
+    if sound::ready().is_none() {
+        check::absent(NAME, "no sound hardware of this machine's own that leads anywhere");
         return;
     }
-    if !sound::acquire(devices, mapper) {
-        check::record("sound is a device", false, "the device would not open");
+    let pair = [sound::file::open(ME), sound::file::open(ME)];
+    let [Some(one), Some(two)] = pair else {
+        sound::close_all(ME);
+        check::record(NAME, false, "the mixer would not take two streams");
         return;
-    }
-
-    // A tone, written a chunk at a time until the device stops taking
-    // it. Silence would do for the mechanics and a tone costs nothing,
-    // and a buffer of zeroes is indistinguishable from a buffer the
-    // writer never reached.
-    let mut chunk = [0u8; 2048];
-    for frame in 0..chunk.len() / 4 {
-        let v = audio::sine(frame as u32 % 100, 100, 6000).to_le_bytes();
-        chunk[frame * 4] = v[0];
-        chunk[frame * 4 + 1] = v[1];
-        chunk[frame * 4 + 2] = v[0];
-        chunk[frame * 4 + 3] = v[1];
-    }
-
-    let mut offered = 0usize;
-    let mut taken = 0usize;
-    let mut refused = 0usize;
-    // Enough attempts to fill a 64 KiB ring several times over.
-    for _ in 0..200 {
-        let put = sound::write(&chunk);
-        offered += chunk.len();
-        taken += put;
-        if put < chunk.len() {
-            refused += 1;
+    };
+    // Interrupts have to be on to see any; bring-up runs with them off.
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    let mut taken = 0;
+    for (id, v) in [(one, 1000i16), (two, 2000)] {
+        let mut chunk = [0u8; 2048];
+        for s in chunk.chunks_exact_mut(2) {
+            s.copy_from_slice(&v.to_le_bytes());
+        }
+        // Less than its ring holds, so that nothing here waits.
+        for _ in 0..15 {
+            taken += sound::file::write(ME, id, &chunk, false);
         }
     }
-
-    let before = sound::state().map(|(_, played, _, _)| played).unwrap_or(0);
+    let before = sound::state();
     time::spin_ms(100);
-    let after = sound::state().map(|(_, played, _, _)| played).unwrap_or(0);
-    let moved = after.saturating_sub(before);
-    let (written, played, underruns, running) =
-        sound::state().unwrap_or((0, 0, 0, false));
-    sound::release();
+    let after = sound::state();
+    sound::close_all(ME);
+    sound::rest();
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
 
-    serial_println!("  sound: offered {} bytes, took {}, told to wait {} times",
-        offered, taken, refused);
-    serial_println!("         written {}, played {}, {} underrun(s), engine {}",
-        written, played, underruns,
-        if running { "running" } else { "stopped" });
-    serial_println!("         played {} bytes in 100 ms, which is {} per second",
-        moved, moved * 10);
-
-    // 192,000 bytes a second, and generous either way: the clock this
-    // is timed against and the clock the codec runs on are different
-    // crystals, and a hundred milliseconds measured by one of them is
-    // not a hundred by the other.
-    let paced = moved > 9_000 && moved < 32_000;
-    check::record("sound is a device", refused > 0 && paced && underruns == 0,
-        "it took what it could, made the writer wait, and played at 48 kHz");
+    let moved = after.played - before.played;
+    let came = after.interrupts - before.interrupts;
+    let (left, right) = (after.last as i16, (after.last >> 16) as i16);
+    serial_println!("  sound: two streams, {} bytes taken; {} frames played in 100 ms, {} interrupts",
+        taken, moved, came);
+    serial_println!("         mixed to {} and {}, {} us at most in one go, {} late, reads {} frames ahead",
+        left, right, time::us_between(0, after.longest), after.late, after.fifo);
+    // Generous either way: the clock this is timed against and the clock
+    // the codec runs on are different crystals.
+    let paced = moved > 2_400 && moved < 8_000;
+    check::record(NAME, taken == 2 * 15 * 2048 && paced && (left, right) == (3000, 3000),
+        "two streams were added up and played at 48 kHz");
+    // Without it sound still works, looked after by whoever waits for it;
+    // but then its times are only as good as the scheduler's.
+    if after.deaf {
+        check::absent("the sound chip interrupts", "it has no message to send");
+    } else {
+        check::record("the sound chip interrupts", (5..=16).contains(&came), "once a period");
+    }
 }
 
 /// What the integrated graphics says about itself, and which chip is
@@ -4031,9 +4021,12 @@ fn a_large_window_maps(
 /// device willing to raise one, and is the next thing - but it does
 /// prove the layout, which is the part that is silent when wrong.
 fn plain_msi_can_be_programmed(devices: &[pci::Device]) {
-    let Some(d) = devices.iter().find(|d| d.capability(0x05).is_some()) else {
+    // One nobody is using: a device that interrupts while it is aimed
+    // elsewhere interrupts whatever is there.
+    let idle = |d: &&pci::Device| msi::Msi::open(d.at).is_some_and(|m| !m.is_enabled());
+    let Some(d) = devices.iter().find(idle) else {
         check::absent("plain msi programs and reads back",
-                      "no device on this machine has an MSI capability");
+                      "no device on this machine has an MSI capability to spare");
         return;
     };
     let Some(mut m) = msi::Msi::open(d.at) else {
@@ -5543,6 +5536,8 @@ fn panic(info: &PanicInfo) -> ! {
     // over what is about to be said, and the screen must be known.
     commands::desktop_halt();
     scanout::let_a_flip_end();
+    // Nor must the sound chip play its last 20 ms for ever.
+    sound::silence();
     // Take both locks back first. A panic raised while something held
     // one would otherwise block here, and on the laptop - which has no
     // serial port - that means a dead machine with a blank screen and
@@ -9265,7 +9260,7 @@ fn the_network_card(
     // port window first for compatibility and its registers second.
     let intel = cards
         .iter()
-        .find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F));
+        .find(|d| d.vendor == 0x8086 && matches!(d.id, 0x100E | 0x100F | 0x10D3));
     let realtek = cards
         .iter()
         .find(|d| d.vendor == 0x10EC && matches!(d.id, 0x8125 | 0x8168 | 0x8169));
@@ -9295,7 +9290,7 @@ fn the_network_card(
         unsafe { rtl8125::Rtl8125::new(bar, d.at, mapper, frames) }
             .map(|c| alloc::boxed::Box::new(c) as alloc::boxed::Box<dyn net::Nic>)
     } else {
-        unsafe { e1000::E1000::new(bar, d.at, mapper, frames) }
+        unsafe { e1000::E1000::new(bar, d.at, d.id == 0x10D3, mapper, frames) }
             .map(|c| alloc::boxed::Box::new(c) as alloc::boxed::Box<dyn net::Nic>)
     };
     let Some(card) = brought_up else {
@@ -9303,7 +9298,7 @@ fn the_network_card(
         return;
     };
     let mac = card.mac();
-    net::attach(card);
+    net::attach(card, d.at);
 
     println!("  {:04x}:{:04x}, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
              d.vendor, d.id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -9450,11 +9445,74 @@ fn both_socket_personalities() {
                       "this machine has no address");
         return;
     }
+    the_card_says_when();
+    the_quick_sum_is_the_plain_one();
     a_program_on_the_network("NETTEST.EXE", "a program talks over Winsock",
                              "WSAStartup, getaddrinfo, socket, connect, send and recv");
     a_program_on_the_network("LINUXNET.ELF", "a program talks over the Linux socket calls",
                              "socket 41, connect 42, write, read and close");
     a_program_kept_offline();
+}
+
+/// The gateway is asked something and nobody looks at the card for the
+/// answer: its interrupt has to bring its keeper, and the keeper the
+/// answer. How long that takes is what every answer over the network
+/// takes at least.
+fn the_card_says_when() {
+    const TITLE: &str = "the network card says when a frame is there";
+    if net::heard().is_none() {
+        check::absent(TITLE, "this card is asked, every millisecond");
+        return;
+    }
+    let mut best = u64::MAX;
+    let mut brought = 0;
+    for _ in 0..5 {
+        // The keeper stays up for a moment after an answer, to see if
+        // there is more, and needs no interrupt for what comes then.
+        for _ in 0..3 {
+            net::wait_a_moment();
+        }
+        let (before, _) = net::heard().unwrap_or((0, 0));
+        if let Some(cycles) = net::ping_unasked(*net::GATEWAY.lock(), 1_000) {
+            let (after, _) = net::heard().unwrap_or((0, 0));
+            brought += u32::from(after > before);
+            best = best.min(cycles);
+        }
+    }
+    let us = if best == u64::MAX { 0 } else { best / (time::hz() / 1_000_000).max(1) };
+    println!("  {} of 5 answers came by interrupt, the quickest in {} us", brought, us);
+    check::record(TITLE, brought == 5,
+                  if brought == 5 { "its interrupt woke its keeper, who had the answer" }
+                  else { "an answer came without one, or did not come" });
+}
+
+/// The checksum is made eight bytes at a time. Held to the way the
+/// standard describes it, over every length and any split into parts.
+fn the_quick_sum_is_the_plain_one() {
+    let mut bytes = [0u8; 97];
+    let mut seed = 0x9E37_79B9u32;
+    let mut wrong = 0;
+    for round in 0..2_000usize {
+        for b in bytes.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Carries are where it could go wrong: now and then all ones.
+            *b = if round % 5 == 0 { 0xFF } else { (seed >> 24) as u8 };
+        }
+        let whole = &bytes[..round % 98];
+        let (a, b) = whole.split_at((seed as usize >> 8) % (whole.len() + 1));
+        let (b, c) = b.split_at((seed as usize >> 16) % (b.len() + 1));
+        let mut plain = 0u32;
+        for pair in whole.chunks(2) {
+            plain += (pair[0] as u32) << 8 | *pair.get(1).unwrap_or(&0) as u32;
+        }
+        while plain >> 16 != 0 {
+            plain = (plain & 0xFFFF) + (plain >> 16);
+        }
+        wrong += u32::from(net::checksum(&[a, b, c]) != !(plain as u16));
+    }
+    check::record("the network checksum is right", wrong == 0,
+                  if wrong == 0 { "2000 pieces of every length up to 97, in three parts each" }
+                  else { "some differ from the sum done two bytes at a time" });
 }
 
 /// The same Winsock program, started as an AUTORUN line marked `offline`

@@ -225,6 +225,18 @@ fn main() {
                 &stick,
                 "-device",
                 "usb-storage,bus=xhci.0,drive=stick",
+                // A network card that interrupts by a message, as the
+                // laptop's does, and a network behind it with a way out.
+                "-nic",
+                "user,model=e1000e",
+                // A sound chip, whose sound goes nowhere: this runs on a
+                // PC somebody is using.
+                "-device",
+                "intel-hda",
+                "-device",
+                "hda-duplex,audiodev=snd0",
+                "-audiodev",
+                "none,id=snd0",
                 // Triple faults print a register dump instead of silently
                 // rebooting in a loop.
                 "-no-reboot",
@@ -234,6 +246,7 @@ fn main() {
             .stdout(Stdio::piped())
             .spawn()
             .expect("failed to launch qemu");
+        keep_time(&child);
 
         if let Some(out) = child.stdout.take() {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -252,6 +265,31 @@ fn main() {
         exit(status.code().unwrap_or(0));
     }
 }
+
+/// Windows 11 gives a program whose window is covered, and that is silent,
+/// timers of 15.6 ms however fine it asked for them. The emulator is both
+/// when somebody works in front of it, and the guest's sound chip then
+/// ticks when Windows lets it. This says to keep to what it asked for; it
+/// is about the one process started here.
+#[cfg(windows)]
+fn keep_time(emulator: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetProcessInformation(process: *mut core::ffi::c_void, class: i32, what: *const [u32; 3], size: u32) -> i32;
+    }
+    const POWER_THROTTLING: i32 = 4;
+    const VERSION: u32 = 1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 4;
+    // The version, what is decided here, and which of that is on: none.
+    let state = [VERSION, IGNORE_TIMER_RESOLUTION, 0];
+    if unsafe { SetProcessInformation(emulator.as_raw_handle(), POWER_THROTTLING, &state, 12) } == 0 {
+        println!("note: the emulator's timers are Windows' to slow down - checks of time may fail");
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_time(_: &std::process::Child) {}
 
 fn find_qemu() -> PathBuf {
     let name = if cfg!(windows) { "qemu-system-x86_64.exe" } else { "qemu-system-x86_64" };
@@ -350,6 +388,8 @@ fn build_programs(root: &Path) {
         ("propsys.dll", "userland/propsys"),
         ("oleacc.dll", "userland/oleacc"),
         ("dxcore.dll", "userland/dxcore"),
+        ("mmdevapi.dll", "userland/mmdevapi"),
+        ("avrt.dll", "userland/avrt"),
         ("wtsapi32.dll", "userland/wtsapi32"),
         ("cfgmgr32.dll", "userland/cfgmgr32"),
         ("urlmon.dll", "userland/urlmon"),
@@ -376,6 +416,7 @@ fn build_programs(root: &Path) {
         ("launcher.exe", "userland/launcher"),
         ("args.exe", "userland/args"),
         ("beep.exe", "userland/beep"),
+        ("playtest.exe", "userland/playtest"),
         ("heaptest.exe", "userland/heaptest"),
         ("finddir.exe", "userland/finddir"),
         ("shared.exe", "userland/shared"),
@@ -412,6 +453,7 @@ fn build_programs(root: &Path) {
         ("dlltest.exe", "userland/dlltest"),
         ("dwtest.exe", "userland/dwtest"),
         ("socktest.exe", "userland/socktest"),
+        ("netspeed.exe", "userland/netspeed"),
         ("pathtest.exe", "userland/pathtest"),
         ("apitest.exe", "userland/apitest"),
         ("filetest.exe", "userland/filetest"),
@@ -570,6 +612,8 @@ fn report_artifacts(root: &Path) {
         ("PROPSYS.DLL", root.join("userland/propsys/target/x86_64-pc-windows-msvc/release/propsys.dll")),
         ("OLEACC.DLL", root.join("userland/oleacc/target/x86_64-pc-windows-msvc/release/oleacc.dll")),
         ("DXCORE.DLL", root.join("userland/dxcore/target/x86_64-pc-windows-msvc/release/dxcore.dll")),
+        ("MMDEVAPI.DLL", root.join("userland/mmdevapi/target/x86_64-pc-windows-msvc/release/mmdevapi.dll")),
+        ("AVRT.DLL", root.join("userland/avrt/target/x86_64-pc-windows-msvc/release/avrt.dll")),
         ("WTSAPI32.DLL", root.join("userland/wtsapi32/target/x86_64-pc-windows-msvc/release/wtsapi32.dll")),
         ("CFGMGR32.DLL", root.join("userland/cfgmgr32/target/x86_64-pc-windows-msvc/release/cfgmgr32.dll")),
         ("URLMON.DLL", root.join("userland/urlmon/target/x86_64-pc-windows-msvc/release/urlmon.dll")),
@@ -598,6 +642,7 @@ fn report_artifacts(root: &Path) {
         ("LAUNCHER.EXE", root.join("userland/launcher/target/x86_64-pc-windows-msvc/release/launcher.exe")),
         ("ARGS.EXE", root.join("userland/args/target/x86_64-pc-windows-msvc/release/args.exe")),
         ("BEEP.EXE", root.join("userland/beep/target/x86_64-pc-windows-msvc/release/beep.exe")),
+        ("PLAYTEST.EXE", root.join("userland/playtest/target/x86_64-pc-windows-msvc/release/playtest.exe")),
         ("HEAPTEST.EXE", root.join("userland/heaptest/target/x86_64-pc-windows-msvc/release/heaptest.exe")),
         ("FINDDIR.EXE", root.join("userland/finddir/target/x86_64-pc-windows-msvc/release/finddir.exe")),
         ("SHARED.EXE", root.join("userland/shared/target/x86_64-pc-windows-msvc/release/shared.exe")),
@@ -635,6 +680,7 @@ fn report_artifacts(root: &Path) {
         ("DLLTEST.EXE", root.join("userland/dlltest/target/x86_64-pc-windows-msvc/release/dlltest.exe")),
         ("DWTEST.EXE", root.join("userland/dwtest/target/x86_64-pc-windows-msvc/release/dwtest.exe")),
         ("SOCKTEST.EXE", root.join("userland/socktest/target/x86_64-pc-windows-msvc/release/socktest.exe")),
+        ("NETSPEED.EXE", root.join("userland/netspeed/target/x86_64-pc-windows-msvc/release/netspeed.exe")),
         ("PATHTEST.EXE", root.join("userland/pathtest/target/x86_64-pc-windows-msvc/release/pathtest.exe")),
         ("APITEST.EXE", root.join("userland/apitest/target/x86_64-pc-windows-msvc/release/apitest.exe")),
         ("FILETEST.EXE", root.join("userland/filetest/target/x86_64-pc-windows-msvc/release/filetest.exe")),

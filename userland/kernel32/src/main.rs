@@ -2312,11 +2312,11 @@ fn is_pipe(handle: Handle) -> bool {
     (handle as usize) & 0xFF00_0000 == PIPE_MARK
 }
 
-/// The sound device's handle, matching the kernel's. It was 0x6000_0000
+/// A stream to the sound device, matching the kernel's. It was 0x6000_0000
 /// under a top-byte test, which every socket handle also passed - so a
 /// WriteFile to a socket went to the loudspeaker.
 fn is_audio(handle: Handle) -> bool {
-    handle as usize == handles::AUDIO_MARK
+    handle as usize & 0xFF00_0000 == handles::AUDIO_MARK
 }
 
 /// Whether a name asks for a device rather than a file.

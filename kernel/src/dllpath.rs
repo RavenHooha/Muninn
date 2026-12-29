@@ -9,7 +9,10 @@
 //!
 //! The order, with Windows' safe search mode (the default since XP SP2):
 //!
-//! 1. A name with a directory in it is that file and nothing else.
+//! 1. A name with a directory in it is that file and nothing else - but
+//!    `<Windows>\System32` is where programs take the system directory to
+//!    be without asking, so a path in there means Muninn's own library of
+//!    that name, if there is one.
 //! 2. A known DLL - Windows' `KnownDLLs` list - comes from the system
 //!    directory, never from beside the program. Windows does this so a
 //!    program cannot carry its own `user32.dll`; here it also keeps a
@@ -199,6 +202,18 @@ pub fn search_order(name: &str) -> Vec<String> {
     unique
 }
 
+/// Whether a path is what `%SystemRoot%\System32\<file>` comes to, the
+/// Windows directory being the root of a volume or `\Windows` on one.
+/// Chromium asks for `avrt.dll` that way. Where a Windows partition is
+/// there, that file is Microsoft's, which cannot run here.
+fn in_system32(path: &str) -> bool {
+    let dir = directory_of(path);
+    let dir = dir.split_once(':').map_or(dir, |(_, rest)| rest);
+    ["\\system32", "\\windows\\system32"].iter().any(|s| {
+        dir.len() == s.len() && dir.chars().zip(s.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || a == '/' && b == '\\')
+    })
+}
+
 /// Finds and opens a library: the open file and the path it is at. It is
 /// not read here - the loader reads its headers and sections where they
 /// lie (`image::Source`).
@@ -210,6 +225,11 @@ pub fn open_library(name: &str) -> Option<(crate::image::Source, String)> {
         .filter(|x| x.thread == thread)
         .find_map(|x| x.exact.clone().filter(|(n, _)| n.eq_ignore_ascii_case(name)));
     if let Some((_, path)) = exact {
+        if in_system32(&path) {
+            if let Some(s) = crate::image::Source::open(name) {
+                return Some((s, String::from(name)));
+            }
+        }
         return crate::image::Source::open(&path).map(|s| (s, path));
     }
     for dir in search_order(name) {
