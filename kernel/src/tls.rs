@@ -48,7 +48,7 @@ const SUITE: u16 = 0x1303;
 const GROUP: u16 = 0x001D;
 
 pub struct Session {
-    pub link: usize,
+    pub link: u32,
     client_key: [u8; 32],
     client_iv: [u8; 12],
     client_seq: u64,
@@ -76,16 +76,13 @@ fn nonce_for(iv: &[u8; 12], sequence: u64) -> [u8; 12] {
 }
 
 /// Reads until there is at least this much, or the time runs out.
-fn fill_to(link: usize, pending: &mut Vec<u8>, want: usize, until: u64) -> bool {
+fn fill_to(link: u32, pending: &mut Vec<u8>, want: usize, until: u64) -> bool {
     let mut chunk = [0u8; 2048];
     while pending.len() < want {
-        let n = crate::net::tcp_recv(link, &mut chunk);
+        let Some(n) = crate::socket::kernel_recv(link, &mut chunk) else { return false };
         if n > 0 {
             pending.extend_from_slice(&chunk[..n]);
             continue;
-        }
-        if crate::net::tcp_finished(link) {
-            return false;
         }
         if crate::time::cycles() > until {
             return false;
@@ -96,7 +93,7 @@ fn fill_to(link: usize, pending: &mut Vec<u8>, want: usize, until: u64) -> bool 
 }
 
 /// One record off the wire, header and all.
-fn take_record(link: usize, pending: &mut Vec<u8>, until: u64) -> Option<(u8, Vec<u8>)> {
+fn take_record(link: u32, pending: &mut Vec<u8>, until: u64) -> Option<(u8, Vec<u8>)> {
     if !fill_to(link, pending, 5, until) {
         return None;
     }
@@ -156,7 +153,7 @@ impl Session {
         let mut out = Vec::with_capacity(5 + buffer.len());
         out.extend_from_slice(&header);
         out.extend_from_slice(&buffer);
-        crate::net::tcp_send(self.link, &out) == out.len()
+        crate::socket::kernel_send(self.link, &out) == out.len()
     }
 
     /// Hands over application data, waiting if there is none yet.
@@ -223,8 +220,7 @@ impl Session {
         // A close alert, so the other end knows this was deliberate and
         // not the connection being cut.
         self.send_record(ALERT, &[1, 0]);
-        crate::net::tcp_close(self.link);
-        crate::net::tcp_release(self.link);
+        crate::socket::kernel_close(self.link);
         self.finished = true;
     }
 }
@@ -519,7 +515,7 @@ pub fn connect_checked(
     }
     let public = crate::x25519::public_from(&secret);
 
-    let link = crate::net::tcp_connect(address, port, ms)?;
+    let link = crate::socket::kernel_connect((address, port), ms)?;
     let until = crate::time::cycles() + crate::time::ms(ms);
 
     // The transcript: every handshake message, in order, hashed as it
@@ -533,9 +529,8 @@ pub fn connect_checked(
     record.extend_from_slice(&[HANDSHAKE, 0x03, 0x01]);
     record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
     record.extend_from_slice(&hello);
-    if crate::net::tcp_send(link, &record) != record.len() {
-        crate::net::tcp_close(link);
-        crate::net::tcp_release(link);
+    if crate::socket::kernel_send(link, &record) != record.len() {
+        crate::socket::kernel_close(link);
         return None;
     }
 

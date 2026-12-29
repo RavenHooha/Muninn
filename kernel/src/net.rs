@@ -33,43 +33,47 @@ pub trait Nic: Send {
 /// The card this machine has, once it is up.
 pub static CARD: crate::lock::Mutex<Option<alloc::boxed::Box<dyn Nic>>> = crate::lock::Mutex::new(None);
 
+/// Runs with the card. Preemption is off for as long: a system call that
+/// wants the card spins with interrupts off, and a kernel thread taken
+/// off its core while holding it would never be given it back.
+fn with_card<R>(f: impl FnOnce(&mut dyn Nic) -> R) -> Option<R> {
+    let _pinned = crate::thread::NoPreempt::new();
+    CARD.lock().as_mut().map(|c| f(c.as_mut()))
+}
+
 pub fn attach(card: alloc::boxed::Box<dyn Nic>) {
     *CARD.lock() = Some(card);
 }
 
 pub fn present() -> bool {
-    CARD.lock().is_some()
+    with_card(|_| ()).is_some()
 }
 
 /// This machine's hardware address, or zeroes if there is no card.
 pub fn mac() -> [u8; 6] {
-    CARD.lock().as_ref().map_or([0; 6], |c| c.mac())
+    with_card(|c| c.mac()).unwrap_or([0; 6])
 }
 
 pub fn link_up() -> bool {
-    CARD.lock().as_ref().is_some_and(|c| c.link_up())
+    with_card(|c| c.link_up()).unwrap_or(false)
 }
 
 pub fn send(frame: &[u8]) -> bool {
-    CARD.lock().as_mut().is_some_and(|c| c.send(frame))
+    with_card(|c| c.send(frame)).unwrap_or(false)
 }
 
 pub fn poll(into: &mut [u8]) -> Option<usize> {
-    CARD.lock().as_mut().and_then(|c| c.poll(into))
+    with_card(|c| c.poll(into)).flatten()
 }
 
 pub fn diagnose() {
-    if let Some(c) = CARD.lock().as_ref() {
-        c.diagnose(false);
-    }
+    with_card(|c| c.diagnose(false));
 }
 
 /// The same, to the log only - for a failure inside a program running
 /// in the background, whose terminal belongs to someone else by then.
 pub fn diagnose_quietly() {
-    if let Some(c) = CARD.lock().as_ref() {
-        c.diagnose(true);
-    }
+    with_card(|c| c.diagnose(true));
 }
 
 // ---- Ethernet and ARP -------------------------------------------------
@@ -136,6 +140,7 @@ fn arp_remember(ip: [u8; 4], mac: [u8; 6]) {
     if ip == [0; 4] {
         return;
     }
+    let _pinned = crate::thread::NoPreempt::new();
     let mut table = ARP.lock();
     for entry in table.iter_mut() {
         if entry.0 == ip {
@@ -155,7 +160,90 @@ fn arp_remember(ip: [u8; 4], mac: [u8; 6]) {
 }
 
 pub fn arp_known(ip: [u8; 4]) -> Option<[u8; 6]> {
+    let _pinned = crate::thread::NoPreempt::new();
     ARP.lock().iter().find(|e| e.0 == ip).map(|e| e.1)
+}
+
+/// Packets for a machine on this network whose hardware address is not
+/// known yet: the frame, laid out but for where it goes, and when it was
+/// put here.
+///
+/// Sending used to stop and wait for the answer, up to a second, in
+/// whatever thread was sending - and with whatever it held. The packet
+/// waits instead.
+struct Parked {
+    next: [u8; 4],
+    since: u64,
+    frame: alloc::vec::Vec<u8>,
+}
+
+static PARKED: crate::lock::Mutex<alloc::vec::Vec<Parked>> = crate::lock::Mutex::new(alloc::vec::Vec::new());
+/// How many, and for how long: a machine that has not answered in three
+/// seconds is not there, and what was for it is lost like any packet.
+const PARKED_MOST: usize = 256;
+const PARKED_FOR: u64 = 3_000;
+
+fn park(next: [u8; 4], frame: alloc::vec::Vec<u8>) -> bool {
+    let ask = {
+        let _pinned = crate::thread::NoPreempt::new();
+        let mut parked = PARKED.lock();
+        if parked.len() >= PARKED_MOST {
+            return false;
+        }
+        let ask = !parked.iter().any(|p| p.next == next);
+        parked.push(Parked { next, since: crate::time::cycles(), frame });
+        ask
+    };
+    if ask {
+        arp_ask(next);
+    }
+    // The answer may have come between looking and parking.
+    unpark();
+    true
+}
+
+/// Sends what waited for an address that is known now.
+fn unpark() {
+    loop {
+        let ready = {
+            let _pinned = crate::thread::NoPreempt::new();
+            let mut parked = PARKED.lock();
+            let known = parked.iter().enumerate().find_map(|(at, p)| arp_known(p.next).map(|mac| (at, mac)));
+            known.map(|(at, mac)| (parked.remove(at).frame, mac))
+        };
+        let Some((mut frame, mac)) = ready else { return };
+        frame[0..6].copy_from_slice(&mac);
+        send(&frame);
+    }
+}
+
+/// Asks again for the addresses packets still wait for, once a second,
+/// and drops those that have waited too long.
+fn parked_tick() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    if crate::time::ms_since(ASKED.load(Ordering::Relaxed)) < 1000 {
+        return;
+    }
+    ASKED.store(crate::time::cycles(), Ordering::Relaxed);
+    let mut wanted: alloc::vec::Vec<[u8; 4]> = {
+        let _pinned = crate::thread::NoPreempt::new();
+        let mut parked = PARKED.lock();
+        parked.retain(|p| crate::time::ms_since(p.since) < PARKED_FOR);
+        parked.iter().map(|p| p.next).collect()
+    };
+    wanted.sort();
+    wanted.dedup();
+    for ip in wanted {
+        arp_ask(ip);
+    }
+}
+
+fn arp_ask(ip: [u8; 4]) {
+    let mut out = [0u8; FRAME];
+    if let Some(n) = frame_into(&mut out, BROADCAST, ETHERTYPE_ARP, &arp_request(ip)) {
+        send(&out[..n]);
+    }
 }
 
 /// Lays an Ethernet header over a payload. Returns the whole frame's
@@ -209,6 +297,7 @@ fn handle_arp(body: &[u8]) {
     let sender_ip: [u8; 4] = body[14..18].try_into().unwrap_or([0; 4]);
     let target_ip: [u8; 4] = body[24..28].try_into().unwrap_or([0; 4]);
     arp_remember(sender_ip, sender_mac);
+    unpark();
 
     if operation != 1 || target_ip != ours() || ours() == [0; 4] {
         return;
@@ -265,33 +354,61 @@ pub fn wait_a_moment() {
 /// lookup of github.com came back with nothing. Five milliseconds
 /// between turns is long enough to cost nothing and short enough that
 /// the ring never fills.
+///
+/// While there are sockets it turns every millisecond, because it is
+/// what programs waiting on them wait for: nobody else need ask the card
+/// anything. And while frames keep coming it does not stop at all.
 pub extern "C" fn keeper() -> ! {
     loop {
-        pump();
-        tcp_tick();
-        let until = crate::time::cycles() + crate::time::ms(5).max(1);
+        let came = pump();
+        crate::socket::tick();
+        parked_tick();
+        if came > 0 {
+            crate::thread::yield_now();
+            continue;
+        }
+        let ms = if crate::socket::busy() { 1 } else { 5 };
+        let until = crate::time::cycles() + crate::time::ms(ms).max(1);
         crate::thread::arm(crate::thread::Wait::Until(until));
         crate::thread::sleep();
         crate::thread::disarm();
     }
 }
 
-/// Starts the keeper once, after the network has an address.
+/// Starts the keeper once: when there are threads to be one of, on a
+/// machine with a card, or when a program makes a socket, which it may on
+/// one without - there is always 127.0.0.1.
+///
+/// It used to be started when the network got its address, which is
+/// before this core has any threads: nothing was started, and it was
+/// written down as started, so no boot ever had one.
 pub fn keep_serviced() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if !STARTED.swap(true, Ordering::AcqRel) {
+    if crate::thread::ready() && !STARTED.swap(true, Ordering::AcqRel) {
         crate::thread::spawn("net keeper", keeper);
     }
 }
 
+///
+/// One thread at a time: two taking frames in turn would deliver them
+/// out of order. Whoever finds another at it leaves it to them.
 pub fn pump() -> usize {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static PUMPING: AtomicBool = AtomicBool::new(false);
+    let _pinned = crate::thread::NoPreempt::new();
+    if PUMPING.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
     let mut buffer = [0u8; FRAME];
     let mut seen = 0;
-    while let Some(n) = poll(&mut buffer) {
+    // Not for ever: this has the core to itself for as long as it runs.
+    while seen < 256 {
+        let Some(n) = poll(&mut buffer) else { break };
         seen += 1;
         deliver(&buffer[..n]);
     }
+    PUMPING.store(false, Ordering::Release);
     seen
 }
 
@@ -318,11 +435,7 @@ pub fn resolve(ip: [u8; 4], ms: u64) -> Option<[u8; 6]> {
     if let Some(known) = arp_known(ip) {
         return Some(known);
     }
-    let body = arp_request(ip);
-    let mut out = [0u8; FRAME];
-    let n = frame_into(&mut out, BROADCAST, ETHERTYPE_ARP, &body)?;
-    send(&out[..n]);
-
+    arp_ask(ip);
     let began = crate::time::cycles();
     while crate::time::ms_since(began) < ms {
         pump();
@@ -376,46 +489,86 @@ fn handle_ipv4(packet: &[u8]) {
     if header < 20 || packet.len() < header {
         return;
     }
+    if checksum(&[&packet[..header]]) != 0 {
+        return;
+    }
     let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let body = &packet[header..packet.len().min(total.max(header))];
     let protocol = packet[9];
     let from: [u8; 4] = packet[12..16].try_into().unwrap_or([0; 4]);
+    let to: [u8; 4] = packet[16..20].try_into().unwrap_or([0; 4]);
+    // Addressed to this machine, or to everybody. 127.x.x.x is nobody
+    // on a wire: a packet that says so was made up to look as if it came
+    // from in here. Without an address yet, whatever comes may be the
+    // one that brings it.
+    let ours = ours();
+    let to_all = everybody(to);
+    if to[0] == 127 || from[0] == 127 || !(to == ours || to_all || ours == [0; 4]) {
+        return;
+    }
+    // A piece of a packet. Nothing here puts them together.
+    if packet[6] & 0x3F != 0 || packet[7] != 0 {
+        return;
+    }
     match protocol {
         1 => handle_icmp(from, body),
-        6 => handle_tcp(from, body),
-        17 => handle_udp(from, body),
+        6 if !to_all && sum_over(from, to, 6, body) == 0 => {
+            if let Some(s) = crate::tcp::Segment::read(from, to, body) {
+                crate::socket::segment(s);
+            }
+        }
+        17 => handle_udp(from, to, to_all, packet, body),
         _ => {}
     }
 }
 
-/// Sends one IP packet, resolving who to hand it to on the way.
+/// Whether an address is everybody on this network at once.
+pub fn everybody(ip: [u8; 4]) -> bool {
+    let (ours, mask) = (ours(), *NETMASK.lock());
+    ip == [0xFF; 4]
+        || ours != [0; 4] && mask != [0; 4] && mask != [0xFF; 4] && (0..4).all(|i| ip[i] == ours[i] | !mask[i])
+}
+
+/// The checksum of a TCP segment or a UDP datagram, which covers the
+/// addresses it goes between as well: those are in the IP header above
+/// it, and a packet that arrives at the wrong machine is caught by it.
+/// Zero over one whose own checksum is in place and right.
+pub fn sum_over(from: [u8; 4], to: [u8; 4], protocol: u8, body: &[u8]) -> u16 {
+    let n = body.len();
+    checksum(&[&from, &to, &[0, protocol, (n >> 8) as u8, n as u8], body])
+}
+
+/// Sends one IP packet, finding who to hand it to on the way. False if
+/// it could not go; true if it did, or will when the machine it is
+/// handed to has said where it is.
 ///
 /// A host on this network is handed the packet directly; anything else
 /// goes to the gateway. That decision is what the netmask is for and is
 /// the whole of routing at this size.
-pub fn send_ipv4(to: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
+pub fn send_ipv4(from: [u8; 4], to: [u8; 4], protocol: u8, ttl: u8, payload: &[u8]) -> bool {
     let ours = ours();
     if payload.len() + 20 > MTU {
         return false;
     }
     // With no address of our own, the only thing worth sending is the
     // question that gets us one - and that goes to everybody.
-    if ours == [0; 4] && to != [0xFF; 4] {
+    let to_all = everybody(to);
+    if ours == [0; 4] && !to_all {
         return false;
     }
     let mask = *NETMASK.lock();
     let on_this_network = (0..4).all(|i| to[i] & mask[i] == ours[i] & mask[i]);
-    let next = if on_this_network || to == [0xFF; 4] {
-        to
-    } else {
-        *GATEWAY.lock()
-    };
-    let Some(hardware) = (if to == [0xFF; 4] {
+    let next = if on_this_network { to } else { *GATEWAY.lock() };
+    let hardware = if to_all {
         Some(BROADCAST)
-    } else {
-        resolve(next, 1_000)
-    }) else {
+    } else if to[0] >> 4 == 14 {
+        // A group, whose hardware address is made of its own.
+        Some([0x01, 0x00, 0x5E, to[1] & 0x7F, to[2], to[3]])
+    } else if next == [0; 4] {
+        // Off this network, and no way off it.
         return false;
+    } else {
+        arp_known(next)
     };
 
     let total = 20 + payload.len();
@@ -428,9 +581,9 @@ pub fn send_ipv4(to: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
     // Don't fragment: nothing here reassembles, so a fragmented packet
     // would be a packet lost quietly.
     header[6] = 0x40;
-    header[8] = 64;
+    header[8] = ttl;
     header[9] = protocol;
-    header[12..16].copy_from_slice(&ours);
+    header[12..16].copy_from_slice(&from);
     header[16..20].copy_from_slice(&to);
     let sum = checksum(&[&header]);
     header[10..12].copy_from_slice(&sum.to_be_bytes());
@@ -439,9 +592,12 @@ pub fn send_ipv4(to: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
     packet[..20].copy_from_slice(&header);
     packet[20..total].copy_from_slice(payload);
     let mut out = [0u8; FRAME];
-    match frame_into(&mut out, hardware, ETHERTYPE_IPV4, &packet[..total]) {
-        Some(n) => send(&out[..n]),
-        None => false,
+    let Some(n) = frame_into(&mut out, hardware.unwrap_or([0; 6]), ETHERTYPE_IPV4, &packet[..total]) else {
+        return false;
+    };
+    match hardware {
+        Some(_) => send(&out[..n]),
+        None => park(next, alloc::vec::Vec::from(&out[..n])),
     }
 }
 
@@ -471,13 +627,27 @@ fn handle_icmp(from: [u8; 4], body: &[u8]) {
             reply[3] = 0;
             let sum = checksum(&[&reply]);
             reply[2..4].copy_from_slice(&sum.to_be_bytes());
-            send_ipv4(from, 1, &reply);
+            send_ipv4(ours(), from, 1, 64, &reply);
         }
         // An echo reply, which is an answer to ours.
         0 => {
             let id = u16::from_be_bytes([body[4], body[5]]);
             let seq = u16::from_be_bytes([body[6], body[7]]);
             *ECHO.lock() = Some((id, seq));
+        }
+        // Nobody has that port, says the machine a datagram went to. The
+        // start of the datagram is in it, and says whose it was.
+        3 if body[1] == 3 && body.len() >= 8 + 20 + 8 => {
+            let packet = &body[8..];
+            let header = ((packet[0] & 0x0F) as usize) * 4;
+            if packet[9] != 17 || header < 20 || packet.len() < header + 4 {
+                return;
+            }
+            let end = |ip: usize, port: usize| {
+                ([packet[ip], packet[ip + 1], packet[ip + 2], packet[ip + 3]],
+                 u16::from_be_bytes([packet[header + port], packet[header + port + 1]]))
+            };
+            crate::socket::unreachable(end(12, 0), end(16, 2));
         }
         _ => {}
     }
@@ -499,7 +669,7 @@ pub fn ping(to: [u8; 4], ms: u64) -> Option<u64> {
 
     *ECHO.lock() = None;
     let began = crate::time::cycles();
-    if !send_ipv4(to, 1, &body) {
+    if !send_ipv4(ours(), to, 1, 64, &body) {
         return None;
     }
     while crate::time::ms_since(began) < ms {
@@ -516,117 +686,31 @@ pub fn ping(to: [u8; 4], ms: u64) -> Option<u64> {
 
 // ---- UDP --------------------------------------------------------------
 
-/// A datagram that arrived, and who sent it.
-struct Datagram {
-    from: [u8; 4],
-    from_port: u16,
-    data: alloc::vec::Vec<u8>,
-}
-
-/// What datagrams that arrived are kept in until something reads them:
-/// a queue per bound port, oldest first.
-///
-/// It was one slot, holding the most recent, which is enough for a
-/// question and its answer and loses all but the last of anything sent
-/// as a burst - which is how QUIC sends everything.
-struct Mailbox {
-    port: u16,
-    queue: alloc::collections::VecDeque<Datagram>,
-}
-
-/// One for every socket there can be, and some for the kernel's own
-/// lookups.
-const PORTS: usize = 24;
-/// How many datagrams one port keeps. When it is full the newest is
-/// dropped, as every stack does: the sender is told nothing either way,
-/// and a protocol over UDP expects it.
-const KEPT: usize = 64;
-static MAIL: crate::lock::Mutex<[Mailbox; PORTS]> = crate::lock::Mutex::new(
-    [const { Mailbox { port: 0, queue: alloc::collections::VecDeque::new() } }; PORTS],
-);
-
-/// Claims a port so datagrams for it are kept rather than dropped.
-///
-/// A port already taken is refused rather than shared. It used to say
-/// yes, on the grounds that the caller gets what it asked for - but two
-/// name lookups that picked the same port then shared one mailbox, each
-/// could take the other's answer, and whichever finished first unbound
-/// it from under the other. The symptom is a name that does not resolve
-/// for no reason, intermittently, which is the worst kind.
-pub fn bind_udp(port: u16) -> bool {
-    let mut mail = MAIL.lock();
-    if port == 0 || mail.iter().any(|m| m.port == port) {
-        return false;
-    }
-    for m in mail.iter_mut() {
-        if m.port == 0 {
-            m.port = port;
-            m.queue.clear();
-            return true;
-        }
-    }
-    false
-}
-
-pub fn unbind_udp(port: u16) {
-    let mut mail = MAIL.lock();
-    for m in mail.iter_mut() {
-        if m.port == port {
-            m.port = 0;
-            m.queue.clear();
-        }
-    }
-}
-
-/// Takes the oldest datagram that arrived for a port, if any has: who
-/// sent it, and how much of it `into` had room for.
-pub fn take_udp(port: u16, into: &mut [u8]) -> Option<([u8; 4], u16, usize)> {
-    let (from, from_port, whole) = next_udp(port, into, false)?;
-    Some((from, from_port, whole.min(into.len())))
-}
-
-/// The same with the datagram's whole length, which is more than was
-/// copied when `into` is too small for it, and leaving it in the queue
-/// when `leave` says to.
-pub fn next_udp(port: u16, into: &mut [u8], leave: bool) -> Option<([u8; 4], u16, usize)> {
-    let mut mail = MAIL.lock();
-    let m = mail.iter_mut().find(|m| m.port == port && port != 0)?;
-    let d = m.queue.front()?;
-    let n = d.data.len().min(into.len());
-    into[..n].copy_from_slice(&d.data[..n]);
-    let what = (d.from, d.from_port, d.data.len());
-    if !leave {
-        m.queue.pop_front();
-    }
-    Some(what)
-}
-
-/// How long the datagram waiting for a port is, without taking it - or
-/// None when nothing is waiting. A program asking whether a datagram
-/// socket is readable (`WSAPoll`, `FIONREAD`, a non-blocking `recv`)
-/// needs this, and before it there was no way to ask: a datagram socket
-/// always looked empty until something received from it.
-pub fn udp_waiting(port: u16) -> Option<usize> {
-    pump();
-    let mail = MAIL.lock();
-    mail.iter().find(|m| m.port == port)?.queue.front().map(|d| d.data.len())
-}
-
-fn handle_udp(from: [u8; 4], body: &[u8]) {
+fn handle_udp(from: [u8; 4], to: [u8; 4], to_all: bool, packet: &[u8], body: &[u8]) {
     if body.len() < 8 {
         return;
     }
     let from_port = u16::from_be_bytes([body[0], body[1]]);
     let to_port = u16::from_be_bytes([body[2], body[3]]);
     let length = u16::from_be_bytes([body[4], body[5]]) as usize;
-    let payload = &body[8..body.len().min(length.max(8))];
-
-    let mut mail = MAIL.lock();
-    let Some(m) = mail.iter_mut().find(|m| m.port == to_port && to_port != 0) else {
+    if length < 8 || length > body.len() {
         return;
-    };
-    if m.queue.len() < KEPT {
-        m.queue.push_back(Datagram { from, from_port, data: alloc::vec::Vec::from(payload) });
+    }
+    let body = &body[..length];
+    // A checksum of zero is a sender that did not make one.
+    if body[6..8] != [0, 0] && sum_over(from, to, 17, body) != 0 {
+        return;
+    }
+    let heard = crate::socket::datagram((from, from_port), (to, to_port), &body[8..], to_all);
+    if !heard && !to_all && ours() != [0; 4] {
+        // Nobody has that port, which the sender is told - with the start
+        // of what it sent, for it to know which.
+        let start = &packet[..packet.len().min(((packet[0] & 0x0F) as usize) * 4 + 8)];
+        let mut answer = alloc::vec![3u8, 3, 0, 0, 0, 0, 0, 0];
+        answer.extend_from_slice(start);
+        let sum = checksum(&[&answer]);
+        answer[2..4].copy_from_slice(&sum.to_be_bytes());
+        send_ipv4(ours(), from, 1, 64, &answer);
     }
 }
 
@@ -637,39 +721,22 @@ fn handle_udp(from: [u8; 4], body: &[u8]) {
 /// pseudo-header is why UDP cannot be built without knowing what it is
 /// being carried by, and why getting it wrong gives a packet that
 /// arrives and is thrown away.
-pub fn send_udp(to: [u8; 4], to_port: u16, from_port: u16, payload: &[u8]) -> bool {
-    if payload.len() > 1472 {
+pub fn send_datagram(from: crate::tcp::End, to: crate::tcp::End, ttl: u8, payload: &[u8]) -> bool {
+    let length = 8 + payload.len();
+    if length + 20 > MTU {
         return false;
     }
-    let ours = ours();
-    let length = 8 + payload.len();
     let mut datagram = alloc::vec![0u8; length];
-    datagram[0..2].copy_from_slice(&from_port.to_be_bytes());
-    datagram[2..4].copy_from_slice(&to_port.to_be_bytes());
+    datagram[0..2].copy_from_slice(&from.1.to_be_bytes());
+    datagram[2..4].copy_from_slice(&to.1.to_be_bytes());
     datagram[4..6].copy_from_slice(&(length as u16).to_be_bytes());
     datagram[8..].copy_from_slice(payload);
-
-    // To this machine itself, it goes straight in at the other end: a
-    // card does not hear what it sends, and 127.x.x.x must never reach a
-    // wire. The sender is the address it was sent to be heard on.
-    let to_self = to[0] == 127;
-    if to_self || (to == ours && ours != [0; 4]) {
-        handle_udp(if to_self { [127, 0, 0, 1] } else { ours }, &datagram);
-        return true;
-    }
-
-    let pseudo = [
-        ours[0], ours[1], ours[2], ours[3],
-        to[0], to[1], to[2], to[3],
-        0, 17,
-        (length >> 8) as u8, length as u8,
-    ];
-    let sum = checksum(&[&pseudo, &datagram]);
+    let sum = sum_over(from.0, to.0, 17, &datagram);
     // Zero means "not computed" in UDP, so a checksum that really comes
     // out zero is sent as all ones instead.
     let sum = if sum == 0 { 0xFFFF } else { sum };
     datagram[6..8].copy_from_slice(&sum.to_be_bytes());
-    send_ipv4(to, 17, &datagram)
+    send_ipv4(from.0, to.0, 17, ttl, &datagram)
 }
 
 // ---- DHCP -------------------------------------------------------------
@@ -688,13 +755,9 @@ pub fn send_udp(to: [u8; 4], to_port: u16, from_port: u16, payload: &[u8]) -> bo
 pub fn dhcp(ms: u64) -> bool {
     const CLIENT: u16 = 68;
     const SERVER: u16 = 67;
-    // Released first, because this runs once at boot and again whenever
-    // somebody asks - and a port that is already ours is now refused
-    // rather than shared, so asking twice would fail the second time.
-    unbind_udp(CLIENT);
-    if !bind_udp(CLIENT) {
+    let Some(socket) = crate::socket::kernel_datagrams(CLIENT) else {
         return false;
-    }
+    };
     let hardware = mac();
     let xid = ((hardware[4] as u32) << 8 | hardware[5] as u32) ^ 0x4D55_4E00;
 
@@ -761,7 +824,7 @@ pub fn dhcp(ms: u64) -> bool {
     let mut asked = 0u64;
     loop {
         if crate::time::ms_since(began) >= ms {
-            unbind_udp(CLIENT);
+            crate::socket::kernel_close(socket);
             return false;
         }
         if crate::time::ms_since(asked) > 400 || asked == 0 {
@@ -770,10 +833,9 @@ pub fn dhcp(ms: u64) -> bool {
                 None => build(1, None, None),
                 Some((ip, server)) => build(3, Some(ip), Some(server)),
             };
-            send_udp([0xFF; 4], SERVER, CLIENT, &message);
+            crate::socket::kernel_send_to(socket, ([0xFF; 4], SERVER), &message);
         }
-        pump();
-        if let Some((_, _, n)) = take_udp(CLIENT, &mut reply) {
+        if let Some(n) = crate::socket::kernel_recv_from(socket, &mut reply) {
             let message = &reply[..n];
             if message.len() >= 240
                 && u32::from_be_bytes([message[4], message[5], message[6], message[7]]) == xid
@@ -805,7 +867,7 @@ pub fn dhcp(ms: u64) -> bool {
                                 *RESOLVER.lock() = dns[..4].try_into().unwrap_or([0; 4]);
                             }
                         }
-                        unbind_udp(CLIENT);
+                        crate::socket::kernel_close(socket);
                         return true;
                     }
                     // A refusal. Start again rather than asking for
@@ -842,24 +904,9 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
     if server == [0; 4] || name.is_empty() || name.len() > 253 {
         return None;
     }
-    // A port of our own, high enough not to collide with anything that
-    // listens, and different each time so a late answer to an earlier
-    // question is not taken for this one's.
-    // Somewhere nothing listens, and a different one each time so a late
-    // answer to an earlier question is not taken for this one's. Tried
-    // several times, because a port in use is now refused rather than
-    // shared.
-    let mut port = 0u16;
-    for _ in 0..16 {
-        let candidate = 40_000 + (next_id() % 20_000);
-        if bind_udp(candidate) {
-            port = candidate;
-            break;
-        }
-    }
-    if port == 0 {
-        return None;
-    }
+    // A port of its own each time, and any that nobody has, so that a
+    // late answer to an earlier question is not taken for this one's.
+    let socket = crate::socket::kernel_datagrams(0)?;
 
     let id = next_id();
     let mut query = alloc::vec::Vec::with_capacity(32 + name.len());
@@ -871,7 +918,7 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
     query.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     for label in name.split('.') {
         if label.is_empty() || label.len() > 63 {
-            unbind_udp(port);
+            crate::socket::kernel_close(socket);
             return None;
         }
         query.push(label.len() as u8);
@@ -890,17 +937,16 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
         }
         if asked == 0 || crate::time::ms_since(asked) > 700 {
             asked = crate::time::cycles();
-            send_udp(server, 53, port, &query);
+            crate::socket::kernel_send_to(socket, (server, 53), &query);
         }
-        pump();
-        if let Some((_, _, n)) = take_udp(port, &mut reply) {
+        if let Some(n) = crate::socket::kernel_recv_from(socket, &mut reply) {
             if let Some(address) = read_answer(&reply[..n], id) {
                 break Some(address);
             }
         }
         wait_a_moment();
     };
-    unbind_udp(port);
+    crate::socket::kernel_close(socket);
     if let Some(address) = found {
         remember(name, address);
     } else {
@@ -1007,543 +1053,4 @@ fn read_answer(message: &[u8], id: u16) -> Option<[u8; 4]> {
         at += length;
     }
     None
-}
-
-// ---- TCP --------------------------------------------------------------
-//
-// What is here and what is not, stated plainly, because a TCP that
-// quietly does less than TCP is worse than one that says so.
-//
-// Here: the handshake both ways, in-order data with acknowledgement and
-// retransmission, the window the other end advertises, FIN in both
-// directions, and RST. A connection that is opened, used and closed
-// behaves.
-//
-// Not here: congestion control beyond sending no more than the window,
-// selective acknowledgement, timestamps, window scaling, urgent data,
-// and reassembly of segments that arrive out of order - those are
-// dropped, and the other end sends them again because they go
-// unacknowledged. That last one costs throughput on a lossy path and
-// nothing on a clean one, and it is the difference between a few hundred
-// lines and a few thousand.
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State {
-    Closed,
-    Listen,
-    SynSent,
-    SynReceived,
-    Established,
-    FinWait1,
-    FinWait2,
-    CloseWait,
-    LastAck,
-    Closing,
-    TimeWait,
-}
-
-const FIN: u8 = 0x01;
-const SYN: u8 = 0x02;
-const RST: u8 = 0x04;
-const PSH: u8 = 0x08;
-const ACK: u8 = 0x10;
-
-/// How long to wait before sending something again, and how many times.
-/// Generous, because nothing here measures the round trip.
-const RETRY_MS: u64 = 500;
-const RETRIES: u32 = 8;
-
-pub struct Connection {
-    pub used: bool,
-    pub state: State,
-    pub local_port: u16,
-    pub remote: [u8; 4],
-    pub remote_port: u16,
-    /// The oldest byte they have not acknowledged.
-    pub snd_una: u32,
-    /// The next byte to give them.
-    pub snd_nxt: u32,
-    /// The next byte we expect from them.
-    pub rcv_nxt: u32,
-    /// How much they say they can take.
-    pub window: u32,
-    /// Bytes written but not yet acknowledged, oldest first. What has
-    /// been sent of it is `snd_nxt - snd_una` bytes from the front.
-    pub out: alloc::vec::Vec<u8>,
-    /// Bytes that arrived in order and have not been read.
-    pub inbox: alloc::vec::Vec<u8>,
-    pub sent_at: u64,
-    pub tries: u32,
-    /// Whether they have said they are finished sending.
-    pub their_fin: bool,
-    /// Whether the connection was torn down under us.
-    pub reset: bool,
-    /// Whether our own FIN still needs acknowledging.
-    pub our_fin: bool,
-}
-
-impl Connection {
-    const fn empty() -> Connection {
-        Connection {
-            used: false,
-            state: State::Closed,
-            local_port: 0,
-            remote: [0; 4],
-            remote_port: 0,
-            snd_una: 0,
-            snd_nxt: 0,
-            rcv_nxt: 0,
-            window: 0,
-            out: alloc::vec::Vec::new(),
-            inbox: alloc::vec::Vec::new(),
-            sent_at: 0,
-            tries: 0,
-            their_fin: false,
-            reset: false,
-            our_fin: false,
-        }
-    }
-
-    /// How many bytes of `out` have gone out but not been acknowledged.
-    fn in_flight(&self) -> usize {
-        self.snd_nxt.wrapping_sub(self.snd_una) as usize
-    }
-}
-
-const CONNECTIONS: usize = 8;
-static TCP: crate::lock::Mutex<[Connection; CONNECTIONS]> =
-    crate::lock::Mutex::new([const { Connection::empty() }; CONNECTIONS]);
-
-/// How much we are willing to be sent before reading. Advertised to the
-/// other end, which is what stops it drowning us.
-const RECEIVE_WINDOW: u32 = 16 * 1024;
-
-/// Builds and sends one segment.
-fn tcp_out(
-    to: [u8; 4],
-    from_port: u16,
-    to_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    window: u32,
-    payload: &[u8],
-) -> bool {
-    let ours = ours();
-    let length = 20 + payload.len();
-    let mut segment = alloc::vec![0u8; length];
-    segment[0..2].copy_from_slice(&from_port.to_be_bytes());
-    segment[2..4].copy_from_slice(&to_port.to_be_bytes());
-    segment[4..8].copy_from_slice(&seq.to_be_bytes());
-    segment[8..12].copy_from_slice(&ack.to_be_bytes());
-    // Five 32-bit words of header, no options.
-    segment[12] = 5 << 4;
-    segment[13] = flags;
-    segment[14..16].copy_from_slice(&(window.min(0xFFFF) as u16).to_be_bytes());
-    segment[20..].copy_from_slice(payload);
-
-    let pseudo = [
-        ours[0], ours[1], ours[2], ours[3],
-        to[0], to[1], to[2], to[3],
-        0, 6,
-        (length >> 8) as u8, length as u8,
-    ];
-    let sum = checksum(&[&pseudo, &segment]);
-    segment[16..18].copy_from_slice(&sum.to_be_bytes());
-    send_ipv4(to, 6, &segment)
-}
-
-/// Sends whatever is waiting and not yet sent, up to the window.
-fn tcp_push(c: &mut Connection) {
-    let flight = c.in_flight();
-    if c.out.len() <= flight {
-        return;
-    }
-    let room = (c.window as usize).saturating_sub(flight).min(MTU - 40);
-    if room == 0 {
-        return;
-    }
-    let take = (c.out.len() - flight).min(room);
-    let from = flight;
-    // Copied out, because the segment has to be built while the table is
-    // locked and `tcp_out` borrows nothing of it.
-    let chunk: alloc::vec::Vec<u8> = c.out[from..from + take].to_vec();
-    if tcp_out(
-        c.remote,
-        c.local_port,
-        c.remote_port,
-        c.snd_nxt,
-        c.rcv_nxt,
-        ACK | PSH,
-        RECEIVE_WINDOW,
-        &chunk,
-    ) {
-        if c.in_flight() == 0 {
-            c.sent_at = crate::time::cycles();
-            c.tries = 0;
-        }
-        c.snd_nxt = c.snd_nxt.wrapping_add(take as u32);
-    }
-}
-
-/// Resends anything that has gone unacknowledged too long.
-fn tcp_tick() {
-    let mut table = TCP.lock();
-    for c in table.iter_mut() {
-        if !c.used || c.state == State::Closed {
-            continue;
-        }
-        let waiting = c.in_flight() > 0
-            || matches!(c.state, State::SynSent | State::FinWait1 | State::LastAck);
-        if !waiting || crate::time::ms_since(c.sent_at) < RETRY_MS {
-            continue;
-        }
-        c.tries += 1;
-        if c.tries > RETRIES {
-            // Given up on. Not a reset - the other end may be perfectly
-            // well and unreachable, which is a different thing and reads
-            // the same from here.
-            c.state = State::Closed;
-            c.reset = true;
-            continue;
-        }
-        c.sent_at = crate::time::cycles();
-        match c.state {
-            State::SynSent => {
-                tcp_out(c.remote, c.local_port, c.remote_port,
-                        c.snd_una, 0, SYN, RECEIVE_WINDOW, &[]);
-            }
-            State::FinWait1 | State::LastAck if c.out.is_empty() => {
-                tcp_out(c.remote, c.local_port, c.remote_port,
-                        c.snd_nxt.wrapping_sub(1), c.rcv_nxt, FIN | ACK,
-                        RECEIVE_WINDOW, &[]);
-            }
-            _ => {
-                // Everything unacknowledged, from the beginning again.
-                let take = c.in_flight().min(MTU - 40);
-                let chunk: alloc::vec::Vec<u8> = c.out[..take].to_vec();
-                tcp_out(c.remote, c.local_port, c.remote_port,
-                        c.snd_una, c.rcv_nxt, ACK | PSH, RECEIVE_WINDOW, &chunk);
-            }
-        }
-    }
-}
-
-fn handle_tcp(from: [u8; 4], body: &[u8]) {
-    if body.len() < 20 {
-        return;
-    }
-    let their_port = u16::from_be_bytes([body[0], body[1]]);
-    let our_port = u16::from_be_bytes([body[2], body[3]]);
-    let seq = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-    let ack = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-    let header = ((body[12] >> 4) as usize) * 4;
-    let flags = body[13];
-    let window = u16::from_be_bytes([body[14], body[15]]) as u32;
-    if header < 20 || body.len() < header {
-        return;
-    }
-    let payload = &body[header..];
-
-    let mut table = TCP.lock();
-    let Some(c) = table.iter_mut().find(|c| {
-        c.used
-            && c.local_port == our_port
-            && (c.state == State::Listen
-                || (c.remote == from && c.remote_port == their_port))
-    }) else {
-        return;
-    };
-
-    if flags & RST != 0 {
-        c.reset = true;
-        c.state = State::Closed;
-        return;
-    }
-
-    match c.state {
-        State::SynSent => {
-            if flags & SYN != 0 && flags & ACK != 0 && ack == c.snd_una.wrapping_add(1) {
-                c.snd_una = ack;
-                c.snd_nxt = ack;
-                c.rcv_nxt = seq.wrapping_add(1);
-                c.window = window;
-                c.state = State::Established;
-                tcp_out(c.remote, c.local_port, c.remote_port,
-                        c.snd_nxt, c.rcv_nxt, ACK, RECEIVE_WINDOW, &[]);
-            }
-            return;
-        }
-        State::Listen => {
-            if flags & SYN != 0 {
-                c.remote = from;
-                c.remote_port = their_port;
-                c.rcv_nxt = seq.wrapping_add(1);
-                c.window = window;
-                // A starting number that is not zero, so an old segment
-                // from a previous connection on the same ports is not
-                // mistaken for part of this one.
-                c.snd_una = crate::time::cycles() as u32 | 1;
-                c.snd_nxt = c.snd_una;
-                c.state = State::SynReceived;
-                c.sent_at = crate::time::cycles();
-                tcp_out(c.remote, c.local_port, c.remote_port,
-                        c.snd_nxt, c.rcv_nxt, SYN | ACK, RECEIVE_WINDOW, &[]);
-                c.snd_nxt = c.snd_nxt.wrapping_add(1);
-            }
-            return;
-        }
-        State::SynReceived => {
-            if flags & ACK != 0 && ack == c.snd_nxt {
-                c.snd_una = ack;
-                c.state = State::Established;
-                c.window = window;
-            }
-        }
-        _ => {}
-    }
-
-    if flags & ACK != 0 {
-        let acked = ack.wrapping_sub(c.snd_una);
-        // Only an acknowledgement of something actually outstanding.
-        // A number from the future is either a mistake or someone else's.
-        if acked > 0 && acked <= c.snd_nxt.wrapping_sub(c.snd_una) {
-            let data = (acked as usize).min(c.out.len());
-            c.out.drain(..data);
-            c.snd_una = ack;
-            c.tries = 0;
-            c.sent_at = crate::time::cycles();
-            if c.our_fin && c.snd_una == c.snd_nxt {
-                c.our_fin = false;
-                c.state = match c.state {
-                    State::FinWait1 => State::FinWait2,
-                    State::Closing => State::TimeWait,
-                    State::LastAck => State::Closed,
-                    other => other,
-                };
-            }
-        }
-        c.window = window;
-    }
-
-    // Data, but only the next data. Anything beyond the hole is dropped
-    // and will be sent again, because it will not be acknowledged.
-    if !payload.is_empty() {
-        if seq == c.rcv_nxt {
-            let room = (RECEIVE_WINDOW as usize).saturating_sub(c.inbox.len());
-            let take = payload.len().min(room);
-            c.inbox.extend_from_slice(&payload[..take]);
-            c.rcv_nxt = c.rcv_nxt.wrapping_add(take as u32);
-        }
-        // Acknowledged either way: if this was the segment after a hole,
-        // repeating where we are is what asks for the missing one.
-        tcp_out(c.remote, c.local_port, c.remote_port,
-                c.snd_nxt, c.rcv_nxt, ACK, RECEIVE_WINDOW,
-                &[]);
-    }
-
-    if flags & FIN != 0 && seq.wrapping_add(payload.len() as u32) == c.rcv_nxt {
-        c.their_fin = true;
-        c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
-        tcp_out(c.remote, c.local_port, c.remote_port,
-                c.snd_nxt, c.rcv_nxt, ACK, RECEIVE_WINDOW, &[]);
-        c.state = match c.state {
-            State::Established | State::SynReceived => State::CloseWait,
-            State::FinWait1 => State::Closing,
-            State::FinWait2 => State::TimeWait,
-            other => other,
-        };
-    }
-
-    let remote = c.remote;
-    let local_port = c.local_port;
-    let remote_port = c.remote_port;
-    let snd_nxt = c.snd_nxt;
-    let rcv_nxt = c.rcv_nxt;
-    let _ = (remote, local_port, remote_port, snd_nxt, rcv_nxt);
-    tcp_push(c);
-}
-
-/// Opens a connection and waits for it to be established.
-pub fn tcp_connect(to: [u8; 4], port: u16, ms: u64) -> Option<usize> {
-    let local = 49_152 + (next_id() % 16_000);
-    let which = {
-        let mut table = TCP.lock();
-        let slot = table.iter().position(|c| !c.used)?;
-        let c = &mut table[slot];
-        *c = Connection::empty();
-        c.used = true;
-        c.state = State::SynSent;
-        c.local_port = local;
-        c.remote = to;
-        c.remote_port = port;
-        // Not zero, and not the same twice: an old segment addressed to
-        // the same pair of ports should not look like part of this.
-        c.snd_una = crate::time::cycles() as u32 | 1;
-        c.snd_nxt = c.snd_una;
-        c.window = 1024;
-        c.sent_at = crate::time::cycles();
-        tcp_out(to, local, port, c.snd_una, 0, SYN, RECEIVE_WINDOW, &[]);
-        slot
-    };
-
-    let began = crate::time::cycles();
-    while crate::time::ms_since(began) < ms {
-        pump();
-        tcp_tick();
-        {
-            let table = TCP.lock();
-            match table[which].state {
-                State::Established => return Some(which),
-                State::Closed => break,
-                _ => {}
-            }
-        }
-        wait_a_moment();
-    }
-    tcp_close(which);
-    None
-}
-
-/// Queues bytes to send. Returns how many were taken.
-pub fn tcp_send(which: usize, data: &[u8]) -> usize {
-    let mut table = TCP.lock();
-    let Some(c) = table.get_mut(which) else { return 0 };
-    if !c.used || !matches!(c.state, State::Established | State::CloseWait) {
-        return 0;
-    }
-    // Bounded, so a program that writes faster than the network can
-    // carry is told to wait rather than being allowed to grow the kernel
-    // without limit.
-    let room = (64 * 1024usize).saturating_sub(c.out.len());
-    let take = data.len().min(room);
-    c.out.extend_from_slice(&data[..take]);
-    if c.in_flight() == 0 {
-        c.sent_at = crate::time::cycles();
-        c.tries = 0;
-    }
-    tcp_push(c);
-    take
-}
-
-/// Takes what has arrived. Zero means nothing yet, not end of stream -
-/// `tcp_finished` is how that is asked.
-pub fn tcp_recv(which: usize, into: &mut [u8]) -> usize {
-    pump();
-    tcp_tick();
-    let mut table = TCP.lock();
-    let Some(c) = table.get_mut(which) else { return 0 };
-    if !c.used {
-        return 0;
-    }
-    let take = c.inbox.len().min(into.len());
-    if take > 0 {
-        into[..take].copy_from_slice(&c.inbox[..take]);
-        c.inbox.drain(..take);
-    }
-    take
-}
-
-/// How much a connection has waiting, and whether it is established and
-/// whether the other end has finished - without taking anything. Pumps
-/// the card first, because nothing else does: a program that only ever
-/// asks "is there anything" must be what moves the bytes in.
-pub fn tcp_ready(which: usize) -> (usize, bool, bool) {
-    pump();
-    tcp_tick();
-    let table = TCP.lock();
-    match table.get(which) {
-        Some(c) if c.used => (
-            c.inbox.len(),
-            c.state == State::Established,
-            c.their_fin || c.reset || c.state == State::Closed,
-        ),
-        _ => (0, false, true),
-    }
-}
-
-/// What a connection has waiting, copied out and left in place.
-pub fn tcp_peek(which: usize, into: &mut [u8]) -> usize {
-    pump();
-    tcp_tick();
-    let table = TCP.lock();
-    let Some(c) = table.get(which) else { return 0 };
-    if !c.used {
-        return 0;
-    }
-    let take = c.inbox.len().min(into.len());
-    for (k, b) in c.inbox.iter().take(take).enumerate() {
-        into[k] = *b;
-    }
-    take
-}
-
-/// Whether the other end has finished sending and we have read it all.
-pub fn tcp_finished(which: usize) -> bool {
-    let table = TCP.lock();
-    table
-        .get(which)
-        .is_some_and(|c| c.inbox.is_empty() && (c.their_fin || c.reset || c.state == State::Closed))
-}
-
-pub fn tcp_state(which: usize) -> State {
-    TCP.lock().get(which).map_or(State::Closed, |c| c.state)
-}
-
-/// Says we are finished sending, and lets go of the slot once the other
-/// end agrees.
-pub fn tcp_close(which: usize) {
-    let mut table = TCP.lock();
-    let Some(c) = table.get_mut(which) else { return };
-    if !c.used {
-        return;
-    }
-    match c.state {
-        State::Established | State::SynReceived => {
-            c.state = State::FinWait1;
-            c.our_fin = true;
-            c.sent_at = crate::time::cycles();
-            tcp_out(c.remote, c.local_port, c.remote_port,
-                    c.snd_nxt, c.rcv_nxt, FIN | ACK, RECEIVE_WINDOW, &[]);
-            c.snd_nxt = c.snd_nxt.wrapping_add(1);
-        }
-        State::CloseWait => {
-            c.state = State::LastAck;
-            c.our_fin = true;
-            c.sent_at = crate::time::cycles();
-            tcp_out(c.remote, c.local_port, c.remote_port,
-                    c.snd_nxt, c.rcv_nxt, FIN | ACK, RECEIVE_WINDOW, &[]);
-            c.snd_nxt = c.snd_nxt.wrapping_add(1);
-        }
-        _ => {
-            *c = Connection::empty();
-        }
-    }
-}
-
-/// Gives the slot back once there is nothing left to say.
-pub fn tcp_release(which: usize) {
-    let mut table = TCP.lock();
-    if let Some(c) = table.get_mut(which) {
-        *c = Connection::empty();
-    }
-}
-
-/// Listens on a port. Returns the slot, which becomes a connection when
-/// somebody arrives.
-pub fn tcp_listen(port: u16) -> Option<usize> {
-    let mut table = TCP.lock();
-    let slot = table.iter().position(|c| !c.used)?;
-    let c = &mut table[slot];
-    *c = Connection::empty();
-    c.used = true;
-    c.state = State::Listen;
-    c.local_port = port;
-    Some(slot)
-}
-
-/// Who is at the other end of a connection.
-pub fn tcp_peer(which: usize) -> ([u8; 4], u16) {
-    let table = TCP.lock();
-    table.get(which).map_or(([0; 4], 0), |c| (c.remote, c.remote_port))
 }

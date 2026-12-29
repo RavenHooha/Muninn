@@ -1609,6 +1609,9 @@ pub enum Wait {
     /// happen to use the same virtual address costing each other a
     /// spurious wake is harmless rather than wrong.
     Address(u64),
+    /// Something to happen to a socket, by its number, or to any socket
+    /// a process watches (`socket.rs`).
+    Net(u64),
     /// A moment, as a reading of the cycle counter. The only wait that
     /// needs no waker - the scheduler compares the clock.
     Until(u64),
@@ -1632,6 +1635,7 @@ impl Wait {
             Wait::Until(_) => (5, 0),
             Wait::Gpu => (6, 0),
             Wait::Address(at) => (7, at),
+            Wait::Net(who) => (9, who),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
@@ -1651,6 +1655,7 @@ impl Wait {
             5 => Wait::Until(until),
             6 => Wait::Gpu,
             7 => Wait::Address(subject),
+            9 => Wait::Net(subject),
             _ => return None,
         })
     }

@@ -63,7 +63,7 @@ macro_rules! serial_println {
 #[path = "../../crypt32/src/mem.rs"] mod mem;
 mod cases;
 mod shims;
-use shims::{clock, net, random, roots, time};
+use shims::{clock, random, roots, socket, time};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -598,7 +598,7 @@ fn the_test_servers() {
     if let Err("refused") = page {
         // Nothing listening is not a refusal: check whether the server is
         // there before blaming the verifier.
-        if net::tcp_connect(HOST, GOOD, 3_000).map(|s| { net::tcp_close(s); }).is_none() {
+        if socket::kernel_connect((HOST, GOOD), 3_000).map(socket::kernel_close).is_none() {
             absent("HTTPS to the test servers", "nothing answers on the emulator's host");
             return;
         }

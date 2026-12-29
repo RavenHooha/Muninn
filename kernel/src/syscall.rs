@@ -226,26 +226,36 @@ pub const SYS_MODULE: u64 = 38;
 // Sockets. Deliberately not shaped like either API that will ask for
 // one: no `WSAStartup`, no `errno`, no `sockaddr`. A front end turns
 // its own vocabulary into these and nothing of it shows through.
+///
+/// Every one that takes a handle answers with why it could not as a
+/// number just under `u64::MAX - 1000` (`socket::Fault`), which no count
+/// or handle can be. "Not to wait" is a wish: a call on a socket set
+/// never to wait does not either way, and says `WouldBlock`.
 /// `socket(stream)` - one, of the kind asked for.
 pub const SYS_SOCKET: u64 = 39;
-/// `connect(handle, address, port)`. The address is four bytes in a
-/// word, most significant first, which is how it is written down.
+/// `connect(handle, address, port, how)`. The address is four bytes in a
+/// word, most significant first, which is how it is written down. `how`
+/// bit 0 does not wait for the handshake: it goes on by itself.
 pub const SYS_CONNECT: u64 = 40;
-/// `send(handle, bytes, length)`.
+/// `send(handle, bytes, length, how, ms)`. How many went, which is all
+/// of them unless `how` bit 0 says not to wait. Bit 1 with it: that
+/// there is room again later is not news. `ms` is the longest to wait
+/// for room, 0 for as long as it takes.
 pub const SYS_SEND: u64 = 41;
-/// `recv(handle, into, length)`. Waits. Zero means the other end
-/// finished, which is why it waits rather than saying zero for both.
+/// `recv(handle, into, length, how, ms)`. Zero means the other end
+/// finished. `how` bit 0 does not wait, bit 1 leaves what it read.
 pub const SYS_RECV: u64 = 42;
 /// `shut(handle)` - closes one handle on a socket: 0 when the socket
 /// closed with it, 1 when a duplicate still holds it open.
 pub const SYS_SHUT: u64 = 43;
 /// `resolve(name, length, into)` - a name to four bytes.
 pub const SYS_RESOLVE: u64 = 44;
-/// `bind(handle, port)`.
+/// `bind(handle, port, address)`, port 0 for any that is free.
 pub const SYS_BIND: u64 = 45;
-/// `listen(handle)`.
+/// `listen(handle, backlog)`.
 pub const SYS_LISTEN: u64 = 46;
-/// `accept(handle)` - waits, and hands back a socket for whoever came.
+/// `accept(handle, how, ms)` - a socket for whoever came. `how` bit 0
+/// does not wait.
 pub const SYS_ACCEPT: u64 = 47;
 /// `netinfo(which)` - this machine's address, its gateway, its mask or
 /// its resolver, its card's hardware address or the card's state, as
@@ -406,24 +416,36 @@ pub const SYS_FLUSH: u64 = 84;
 /// volume cannot be written; 3 duplicates the handle.
 pub const SYS_FCTL: u64 = 85;
 /// `sendto(handle, bytes, length, address, port)` - one datagram to an
-/// address written as `connect` takes one, or with port 0 to where the
-/// socket was connected. How many bytes went, REFUSED, or NO_NAME when
-/// there is nowhere to send it.
+/// address written as `connect` takes one, with bit 16 of `port` set; or
+/// without it to where the socket was connected. How many bytes went.
 ///
 /// `send` after a `connect` does the same for one correspondent. It
 /// cannot answer several: the connect and the send are two calls, and
 /// another thread's connect can fall between them.
 pub const SYS_SENDTO: u64 = 98;
-/// `recvfrom(handle, into, length, how, who)` - one datagram, and in the
-/// eight bytes at `who` its sender: four of address, two of port (low
-/// byte first), two of nothing. `how` bit 0 does not wait, bit 1 leaves
-/// the datagram where it is. The datagram's whole length, which is more
-/// than `length` when it did not fit; WOULD_BLOCK when nothing came, at
-/// once or in half a minute; NO_NAME for a socket with no port yet.
+/// `recvfrom(handle, into, length, how, who, ms)` - one datagram, and in
+/// the eight bytes at `who` its sender: four of address, two of port
+/// (low byte first), two of nothing. `how` as `recv`'s. The datagram's
+/// whole length, which is more than `length` when it did not fit.
 pub const SYS_RECVFROM: u64 = 99;
-/// A datagram socket lacks the address a call needs: its own to receive
-/// on, or its correspondent's to send to.
-pub const NO_NAME: u64 = u64::MAX - 2;
+/// `sockstate(handle, into)` - how it stands, in sixteen words
+/// (`socket::stands`).
+pub const SYS_SOCKSTATE: u64 = 100;
+/// `sockwait(into, room, ms)` - waits until something happens to any
+/// socket the program watches, and writes which, by the numbers
+/// `sockstate` gives them. How many; none when the time is up.
+pub const SYS_SOCKWAIT: u64 = 101;
+/// `socknews(handle, mask, how, into)` - what has happened to one, and
+/// the faults that came with it, in four words (`socket::news`).
+pub const SYS_SOCKNEWS: u64 = 102;
+/// `sockset(handle, what, value)` - a setting (`socket::set`).
+pub const SYS_SOCKSET: u64 = 103;
+/// `sockend(handle, how)` - ends receiving (bit 0), sending (bit 1), or
+/// the connection and not the socket (bit 2).
+pub const SYS_SOCKEND: u64 = 104;
+/// `acceptinto(listener, handle)` - `accept`, without waiting, into a
+/// socket made for it.
+pub const SYS_ACCEPTINTO: u64 = 105;
 /// `write_at`'s and `read_at`'s offsets that are not offsets.
 pub const AT_END: u64 = u64::MAX;
 pub const AT_POSITION: u64 = u64::MAX - 1;
@@ -658,6 +680,8 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl",
         SYS_SENDTO => "sendto", SYS_RECVFROM => "recvfrom",
+        SYS_SOCKSTATE => "sockstate", SYS_SOCKWAIT => "sockwait", SYS_SOCKNEWS => "socknews",
+        SYS_SOCKSET => "sockset", SYS_SOCKEND => "sockend", SYS_ACCEPTINTO => "acceptinto",
         _ => "an unknown call",
     }
 }
@@ -1165,7 +1189,7 @@ fn serve(r: &mut Regs) {
         SYS_MODULE => crate::process::module_at(r.rdi).map_or(0, |m| m.base),
         SYS_LIBRARY => library_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_LOG => log_line(r.rdi, r.rsi),
-        SYS_SOCKREADY => match crate::socket::slot(r.rdi).and_then(crate::socket::ready) {
+        SYS_SOCKREADY => match crate::socket::ready(r.rdi) {
             Some((waiting, connected, finished)) => {
                 1 << 63 | (connected as u64) << 62 | (finished as u64) << 61
                     | (waiting as u64 & 0xFFFF_FFFF)
@@ -1176,103 +1200,92 @@ fn serve(r: &mut Regs) {
         // A program kept off the network makes no socket, and so sends
         // and hears nothing: every other network call takes a socket.
         SYS_SOCKET if crate::process::refuse_network("socket") => REFUSED,
-        SYS_SOCKET => match crate::socket::open(r.rdi != 0) {
-            Some(which) => crate::socket::handle_of(which),
-            None => REFUSED,
-        },
-        SYS_CONNECT => match crate::socket::slot(r.rdi) {
-            Some(which) => {
-                let ip = (r.rsi as u32).to_be_bytes();
-                if crate::socket::connect(which, ip, r.rdx as u16, 10_000) {
-                    0
-                } else {
-                    REFUSED
-                }
-            }
-            None => REFUSED,
-        },
-        SYS_SEND => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::user::readable(r.rsi, r.rdx) => {
-                // Copied in first: a send waits for the window, and the
-                // buffer may not be there when it opens. Up to a
-                // megabyte a call; a short send is a legal answer.
-                let n = r.rdx.min(1 << 20) as usize;
+        SYS_SOCKET => socket_answer(crate::socket::open(r.rdi != 0)),
+        SYS_CONNECT => {
+            let to = ((r.rsi as u32).to_be_bytes(), r.rdx as u16);
+            socket_answer(crate::socket::connect(r.rdi, to, r.r10 & 1 != 0).map(|_| 0))
+        }
+        SYS_SEND if !sendable(r.rsi, r.rdx) => REFUSED,
+        SYS_SEND => {
+            // Copied in first: a send waits for room, and the buffer may
+            // not be there when there is some. A megabyte at a time, so
+            // that a large one does not take that much of the kernel.
+            let nowait = r.r10 & 1 != 0;
+            let mut done = 0u64;
+            loop {
+                let n = (r.rdx - done).min(1 << 20) as usize;
                 let mut data = alloc::vec![0u8; n];
-                if crate::vm::copy_from_user(&mut data, r.rsi) {
-                    crate::socket::send(which, &data).map_or(REFUSED, |n| n as u64)
-                } else {
-                    REFUSED
+                if !crate::vm::copy_from_user(&mut data, r.rsi + done) {
+                    break REFUSED;
                 }
-            }
-            _ => REFUSED,
-        },
-        SYS_RECV => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::user::writable(r.rsi, r.rdx) => {
-                // r10 = 1 asks not to wait: nothing there yet is
-                // WOULD_BLOCK, not a half-minute pause in a program's
-                // message loop.
-                // r10 bit 0: do not wait. Bit 1: peek - copy what is
-                // there and leave it, which is MSG_PEEK.
-                let no_wait = r.r10 & 1 != 0;
-                let peek = r.r10 & 2 != 0;
-                if no_wait && matches!(crate::socket::ready(which), Some((0, _, false))) {
-                    WOULD_BLOCK
-                } else {
-                    // Into the kernel, and out after: a receive can wait
-                    // half a minute, and the buffer with it.
-                    let mut into = alloc::vec![0u8; r.rdx.min(1 << 20) as usize];
-                    let got = if peek {
-                        crate::socket::peek(which, &mut into)
-                    } else {
-                        let wait = if no_wait { 0 } else { 30_000 };
-                        crate::socket::recv(which, &mut into, wait)
-                    };
-                    match got {
-                        Some(n) if crate::vm::copy_to_user(r.rsi, &into[..n]) => n as u64,
-                        _ => REFUSED,
-                    }
-                }
-            }
-            _ => REFUSED,
-        },
-        SYS_SENDTO => match crate::socket::slot(r.rdi) {
-            Some(which) if r.rdx <= 1472 && crate::user::readable(r.rsi, r.rdx) => {
-                let mut data = alloc::vec![0u8; r.rdx as usize];
-                let to = (r.r8 as u16 != 0).then(|| ((r.r10 as u32).to_be_bytes(), r.r8 as u16));
-                if !crate::vm::copy_from_user(&mut data, r.rsi) {
-                    REFUSED
-                } else {
-                    match crate::socket::send_to(which, to, &data) {
-                        Ok(n) => n as u64,
-                        Err(crate::socket::Refused::Unnamed) => NO_NAME,
-                        Err(_) => REFUSED,
-                    }
-                }
-            }
-            _ => REFUSED,
-        },
-        SYS_RECVFROM => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::user::writable(r.rsi, r.rdx) && crate::user::writable(r.r8, 8) => {
-                let mut into = alloc::vec![0u8; r.rdx.min(1472) as usize];
-                let wait = if r.r10 & 1 != 0 { 0 } else { 30_000 };
-                match crate::socket::recv_from(which, &mut into, r.r10 & 2 != 0, wait) {
-                    Ok((whole, from, port)) => {
-                        let port = port.to_le_bytes();
-                        let who = [from[0], from[1], from[2], from[3], port[0], port[1], 0, 0];
-                        let n = whole.min(into.len());
-                        if crate::vm::copy_to_user(r.rsi, &into[..n]) && crate::vm::copy_to_user(r.r8, &who) {
-                            whole as u64
-                        } else {
-                            REFUSED
+                match crate::socket::send(r.rdi, &data, nowait, r.r10 & 2 != 0, r.r8) {
+                    Ok(went) => {
+                        done += went as u64;
+                        if went < n || done >= r.rdx {
+                            break done;
                         }
                     }
-                    Err(crate::socket::Refused::Empty) => WOULD_BLOCK,
-                    Err(crate::socket::Refused::Unnamed) => NO_NAME,
-                    Err(crate::socket::Refused::No) => REFUSED,
+                    Err(_) if done > 0 => break done,
+                    Err(why) => break why.code(),
                 }
             }
-            _ => REFUSED,
+        }
+        SYS_RECV if !receivable(r.rsi, r.rdx) => REFUSED,
+        SYS_RECV => {
+            // Into the kernel, and out after: a receive can wait for
+            // ever, and the buffer need not.
+            let mut into = alloc::vec![0u8; r.rdx.min(1 << 20) as usize];
+            match crate::socket::recv(r.rdi, &mut into, r.r10 & 2 != 0, r.r10 & 1 != 0, r.r8) {
+                Ok(n) if crate::vm::copy_to_user(r.rsi, &into[..n.min(into.len())]) => n as u64,
+                Ok(_) => REFUSED,
+                Err(why) => why.code(),
+            }
+        }
+        SYS_SENDTO if !sendable(r.rsi, r.rdx) => REFUSED,
+        SYS_SENDTO if r.rdx as usize > crate::socket::LONGEST => crate::socket::Fault::TooLong.code(),
+        SYS_SENDTO => {
+            let mut data = alloc::vec![0u8; r.rdx as usize];
+            let to = (r.r8 >> 16 & 1 != 0).then(|| ((r.r10 as u32).to_be_bytes(), r.r8 as u16));
+            if crate::vm::copy_from_user(&mut data, r.rsi) {
+                socket_answer(crate::socket::send_to(r.rdi, to, &data).map(|n| n as u64))
+            } else {
+                REFUSED
+            }
+        }
+        SYS_RECVFROM if !receivable(r.rsi, r.rdx) || !crate::user::writable(r.r8, 8) => REFUSED,
+        SYS_RECVFROM => {
+            let mut into = alloc::vec![0u8; (r.rdx as usize).min(crate::socket::LONGEST)];
+            match crate::socket::recv_from(r.rdi, &mut into, r.r10 & 2 != 0, r.r10 & 1 != 0, r.r9) {
+                Ok((whole, (from, port))) => {
+                    let port = port.to_le_bytes();
+                    let who = [from[0], from[1], from[2], from[3], port[0], port[1], 0, 0];
+                    let n = whole.min(into.len());
+                    if crate::vm::copy_to_user(r.rsi, &into[..n]) && crate::vm::copy_to_user(r.r8, &who) {
+                        whole as u64
+                    } else {
+                        REFUSED
+                    }
+                }
+                Err(why) => why.code(),
+            }
+        }
+        SYS_SOCKSTATE => match crate::socket::state(r.rdi) {
+            Ok(words) => words_out(r.rsi, &words, 0),
+            Err(why) => why.code(),
         },
+        SYS_SOCKWAIT if !crate::user::writable(r.rdi, r.rsi.min(256) * 4) => REFUSED,
+        SYS_SOCKWAIT => {
+            let mut which = alloc::vec![0u32; r.rsi.min(256) as usize];
+            let n = crate::socket::news_for(&mut which, r.rdx);
+            words_out(r.rdi, &which[..n], n as u64)
+        }
+        SYS_SOCKNEWS => match crate::socket::news(r.rdi, r.rsi as u32, r.rdx) {
+            Ok(words) => words_out(r.r10, &words, 0),
+            Err(why) => why.code(),
+        },
+        SYS_SOCKSET => socket_answer(crate::socket::set(r.rdi, r.rsi, r.rdx).map(|_| 0)),
+        SYS_SOCKEND => socket_answer(crate::socket::shut(r.rdi, r.rsi).map(|_| 0)),
+        SYS_ACCEPTINTO => socket_answer(crate::socket::accept_into(r.rdi, r.rsi).map(|_| 0)),
         // One handle on the socket: 0 when the socket itself closed with
         // it, 1 when another handle (a duplicate) still holds it open.
         SYS_SHUT => match crate::socket::close_handle(r.rdi) {
@@ -1301,21 +1314,12 @@ fn serve(r: &mut Regs) {
                 }
             }
         }
-        SYS_BIND => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::socket::bind(which, r.rsi as u16) => 0,
-            _ => REFUSED,
-        },
-        SYS_LISTEN => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::socket::listen(which) => 0,
-            _ => REFUSED,
-        },
-        SYS_ACCEPT => match crate::socket::slot(r.rdi) {
-            Some(which) => match crate::socket::accept(which, 30_000) {
-                Some(fresh) => crate::socket::handle_of(fresh),
-                None => REFUSED,
-            },
-            None => REFUSED,
-        },
+        SYS_BIND => {
+            let at = ((r.rdx as u32).to_be_bytes(), r.rsi as u16);
+            socket_answer(crate::socket::bind(r.rdi, at).map(|_| 0))
+        }
+        SYS_LISTEN => socket_answer(crate::socket::listen(r.rdi, r.rsi as i32).map(|_| 0)),
+        SYS_ACCEPT => socket_answer(crate::socket::accept(r.rdi, r.rsi & 1 != 0, r.rdx)),
         SYS_REGISTRY => registry_call(r.rdi, r.rsi),
 
         SYS_NETINFO => crate::net::info(r.rdi),
@@ -1334,7 +1338,7 @@ fn serve(r: &mut Regs) {
                 Some(made) => PIPE_MARK | made as u64,
                 None => REFUSED,
             },
-            None if crate::socket::slot(r.rdi).is_some() => {
+            None if crate::socket::named(r.rdi).is_some() => {
                 crate::socket::duplicate(r.rdi).unwrap_or(REFUSED)
             }
             // An open file gets a second number for the same open, as
@@ -1490,8 +1494,8 @@ fn serve(r: &mut Regs) {
     // will say it for a real program too.
     let took = crate::time::ms_since(began);
     // Calls whose whole job is to wait are left out.
-    let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
-                         | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS);
+    let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT | SYS_SEND | SYS_SHUT
+                         | SYS_SOCKWAIT | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }
@@ -3079,6 +3083,28 @@ mod linux_nr {
     pub const FUTEX: u64 = 202;
 }
 
+/// A socket call's answer, as its caller reads it.
+/// Whether a program's buffer can be sent from. An empty one can be
+/// anywhere: an empty datagram is a datagram.
+fn sendable(at: u64, length: u64) -> bool {
+    length == 0 || crate::user::readable(at, length)
+}
+
+fn receivable(at: u64, length: u64) -> bool {
+    length == 0 || crate::user::writable(at, length)
+}
+
+fn socket_answer(r: Result<u64, crate::socket::Fault>) -> u64 {
+    r.unwrap_or_else(|why| why.code())
+}
+
+/// Writes words where a program asked for them. `ok`, or REFUSED when
+/// they could not go there.
+fn words_out(at: u64, words: &[u32], ok: u64) -> u64 {
+    let bytes: alloc::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    if crate::user::writable(at, bytes.len() as u64) && crate::vm::copy_to_user(at, &bytes) { ok } else { REFUSED }
+}
+
 /// Linux reports failure as a negative errno in `rax`, not as a flag.
 /// These are the handful this kernel can honestly return.
 mod errno {
@@ -3097,6 +3123,45 @@ mod errno {
     pub const EADDRINUSE: u64 = -98i64 as u64;
     pub const ECONNREFUSED: u64 = -111i64 as u64;
     pub const EAFNOSUPPORT: u64 = -97i64 as u64;
+    pub const EINTR: u64 = -4i64 as u64;
+    pub const EACCES: u64 = -13i64 as u64;
+    pub const ENFILE: u64 = -23i64 as u64;
+    pub const EMSGSIZE: u64 = -90i64 as u64;
+    pub const EOPNOTSUPP: u64 = -95i64 as u64;
+    pub const EADDRNOTAVAIL: u64 = -99i64 as u64;
+    pub const ENETUNREACH: u64 = -101i64 as u64;
+    pub const ECONNABORTED: u64 = -103i64 as u64;
+    pub const ECONNRESET: u64 = -104i64 as u64;
+    pub const EISCONN: u64 = -106i64 as u64;
+    pub const ENOTCONN: u64 = -107i64 as u64;
+    pub const ETIMEDOUT: u64 = -110i64 as u64;
+    pub const EINPROGRESS: u64 = -115i64 as u64;
+
+    /// What a socket's fault is called here.
+    pub fn of(why: crate::socket::Fault) -> u64 {
+        use crate::socket::Fault::*;
+        match why {
+            NotSocket => EBADF,
+            WouldBlock => EAGAIN,
+            Invalid => EINVAL,
+            NotConnected => ENOTCONN,
+            Refused => ECONNREFUSED,
+            TimedOut => ETIMEDOUT,
+            Reset => ECONNRESET,
+            Aborted => ECONNABORTED,
+            InUse => EADDRINUSE,
+            Access => EACCES,
+            NoAddress => EADDRNOTAVAIL,
+            NoNetwork => ENETUNREACH,
+            TooLong => EMSGSIZE,
+            Shut => EPIPE,
+            Connected => EISCONN,
+            Unsupported => EOPNOTSUPP,
+            TooMany => EMFILE,
+            Interrupted => EINTR,
+            NoRoom => ENFILE,
+        }
+    }
     pub const EPROTONOSUPPORT: u64 = -93i64 as u64;
 }
 
@@ -3116,18 +3181,29 @@ const STDIN: u64 = 0;
 const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
 
+/// `recv` and its kind in Linux's flags, and the level of the options
+/// that are the socket's own.
+const MSG_DONTWAIT: u64 = 0x40;
+const SOL_SOCKET: u64 = 1;
+
+/// What a receive says to a Linux program: a datagram that did not fit
+/// is as long as what fitted.
+fn linux_receive(r: Result<usize, crate::socket::Fault>, room: usize) -> u64 {
+    r.map_or_else(errno::of, |n| n.min(room) as u64)
+}
+
 fn linux(r: &mut Regs) -> u64 {
     use linux_nr as nr;
     match r.rax {
         nr::WRITE => {
-            if let Some(which) = crate::socket::slot(r.rdi) {
+            if crate::socket::named(r.rdi).is_some() {
                 if !crate::user::readable(r.rsi, r.rdx) {
                     return errno::EFAULT;
                 }
                 let data = unsafe {
                     core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
                 };
-                return crate::socket::send(which, data).map_or(errno::EPIPE, |n| n as u64);
+                return crate::socket::send(r.rdi, data, false, false, 0).map_or_else(errno::of, |n| n as u64);
             }
             if r.rdi == STDOUT || r.rdi == STDERR {
                 write(r.rsi, r.rdx)
@@ -3147,15 +3223,15 @@ fn linux(r: &mut Regs) -> u64 {
         }
 
         nr::READ => {
-            if let Some(which) = crate::socket::slot(r.rdi) {
+            if crate::socket::named(r.rdi).is_some() {
                 if !crate::user::writable(r.rsi, r.rdx) {
                     return errno::EFAULT;
                 }
                 let into = unsafe {
                     core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
                 };
-                return crate::socket::recv(which, into, 30_000)
-                    .map_or(errno::EAGAIN, |n| n as u64);
+                let room = into.len();
+                return linux_receive(crate::socket::recv(r.rdi, into, false, false, 0), room);
             }
             if r.rdi == STDIN {
                 unsafe { crate::user::read_console(r.rsi, r.rdx) }
@@ -3180,120 +3256,132 @@ fn linux(r: &mut Regs) -> u64 {
             if r.rdi != 2 {
                 return errno::EAFNOSUPPORT;
             }
-            let kind = r.rsi & 0xFF;
-            match kind {
-                1 | 2 => match crate::socket::open(kind == 1) {
-                    Some(which) => crate::socket::handle_of(which),
-                    None => errno::EMFILE,
-                },
-                _ => errno::EPROTONOSUPPORT,
+            const SOCK_NONBLOCK: u64 = 0o4000;
+            let made = match r.rsi & 0xFF {
+                kind @ (1 | 2) => crate::socket::open(kind == 1),
+                _ => return errno::EPROTONOSUPPORT,
+            };
+            if let (Ok(h), true) = (made, r.rsi & SOCK_NONBLOCK != 0) {
+                let _ = crate::socket::set(h, 1, 1);
             }
+            made.unwrap_or_else(errno::of)
         }
 
-        nr::CONNECT => match (crate::socket::slot(r.rdi), sockaddr_in(r.rsi, r.rdx)) {
-            (Some(which), Some((ip, port))) => {
-                if crate::socket::connect(which, ip, port, 10_000) {
-                    0
-                } else {
-                    errno::ECONNREFUSED
-                }
-            }
-            (None, _) => errno::EBADF,
-            _ => errno::EINVAL,
-        },
-
-        nr::BIND => match (crate::socket::slot(r.rdi), sockaddr_in(r.rsi, r.rdx)) {
-            (Some(which), Some((_, port))) => {
-                if crate::socket::bind(which, port) { 0 } else { errno::EADDRINUSE }
-            }
-            (None, _) => errno::EBADF,
-            _ => errno::EINVAL,
-        },
-
-        nr::LISTEN => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::socket::listen(which) => 0,
-            Some(_) => errno::EINVAL,
-            None => errno::EBADF,
-        },
-
-        nr::ACCEPT => match crate::socket::slot(r.rdi) {
-            Some(which) => match crate::socket::accept(which, 30_000) {
-                Some(fresh) => crate::socket::handle_of(fresh),
-                None => errno::EAGAIN,
+        nr::CONNECT => match sockaddr_in(r.rsi, r.rdx) {
+            Some(to) => match crate::socket::connect(r.rdi, to, false) {
+                Ok(()) => 0,
+                // Under way, which only connecting has a name of its own
+                // for.
+                Err(crate::socket::Fault::WouldBlock) => errno::EINPROGRESS,
+                Err(why) => errno::of(why),
             },
-            None => errno::EBADF,
+            None => errno::EINVAL,
         },
+
+        nr::BIND => match sockaddr_in(r.rsi, r.rdx) {
+            Some(at) => crate::socket::bind(r.rdi, at).map_or_else(errno::of, |_| 0),
+            None => errno::EINVAL,
+        },
+
+        nr::LISTEN => crate::socket::listen(r.rdi, r.rsi as i32).map_or_else(errno::of, |_| 0),
+        nr::ACCEPT => crate::socket::accept(r.rdi, false, 0).unwrap_or_else(errno::of),
 
         // `sendto` and `recvfrom` with no address are `send` and `recv`,
         // which is how a C library spells both.
-        nr::SENDTO => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::user::readable(r.rsi, r.rdx) => {
-                let data = unsafe {
-                    core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
-                };
-                if let Some((ip, port)) = sockaddr_in(r.r8, r.r9) {
-                    crate::socket::connect(which, ip, port, 10_000);
-                }
-                crate::socket::send(which, data).map_or(errno::EPIPE, |n| n as u64)
-            }
-            Some(_) => errno::EFAULT,
-            None => errno::EBADF,
-        },
+        nr::SENDTO if !sendable(r.rsi, r.rdx) => errno::EFAULT,
+        nr::SENDTO => {
+            let data = unsafe {
+                core::slice::from_raw_parts(r.rsi as *const u8, r.rdx as usize)
+            };
+            let nowait = r.r10 & MSG_DONTWAIT != 0;
+            match sockaddr_in(r.r8, r.r9) {
+                Some(to) => match crate::socket::send_to(r.rdi, Some(to), data) {
+                    // A stream has one place it goes to, whatever it is
+                    // told here.
+                    Err(crate::socket::Fault::Unsupported) => crate::socket::send(r.rdi, data, nowait, false, 0),
+                    other => other,
+                },
+                None => crate::socket::send(r.rdi, data, nowait, false, 0),
+            }.map_or_else(errno::of, |n| n as u64)
+        }
 
-        nr::RECVFROM => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::user::writable(r.rsi, r.rdx) => {
-                let into = unsafe {
-                    core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
-                };
-                match crate::socket::recv(which, into, 30_000) {
-                    Some(n) => {
-                        // Tell them who it came from, if they asked.
-                        if r.r8 != 0 && crate::user::writable(r.r8, 16) {
-                            if let Some((ip, port)) = crate::socket::peer(which) {
-                                write_sockaddr_in(r.r8, ip, port);
-                            }
-                        }
-                        n as u64
+        nr::RECVFROM if !receivable(r.rsi, r.rdx) => errno::EFAULT,
+        nr::RECVFROM => {
+            const MSG_PEEK: u64 = 2;
+            let into = unsafe {
+                core::slice::from_raw_parts_mut(r.rsi as *mut u8, r.rdx as usize)
+            };
+            let (leave, nowait) = (r.r10 & MSG_PEEK != 0, r.r10 & MSG_DONTWAIT != 0);
+            let room = into.len();
+            match crate::socket::recv_from(r.rdi, into, leave, nowait, 0) {
+                Ok((whole, (ip, port))) => {
+                    // Tell them who it came from, if they asked.
+                    if r.r8 != 0 && crate::user::writable(r.r8, 16) {
+                        write_sockaddr_in(r.r8, ip, port);
                     }
-                    None => errno::EAGAIN,
+                    whole.min(room) as u64
                 }
+                Err(crate::socket::Fault::Unsupported) => {
+                    linux_receive(crate::socket::recv(r.rdi, into, leave, nowait, 0), room)
+                }
+                Err(why) => errno::of(why),
             }
-            Some(_) => errno::EFAULT,
-            None => errno::EBADF,
+        }
+
+        nr::SHUTDOWN => match r.rsi {
+            // Theirs count from nought: receiving, sending, both.
+            how @ 0..=2 => crate::socket::shut(r.rdi, how + 1).map_or_else(errno::of, |_| 0),
+            _ => errno::EINVAL,
         },
 
-        nr::SHUTDOWN => match crate::socket::slot(r.rdi) {
-            Some(which) => {
-                crate::socket::close(which);
-                0
-            }
-            None => errno::EBADF,
-        },
-
-        nr::GETPEERNAME | nr::GETSOCKNAME => match crate::socket::slot(r.rdi) {
-            Some(which) if crate::user::writable(r.rsi, 16) => {
-                let (ip, port) = if r.rax == nr::GETPEERNAME {
-                    crate::socket::peer(which).unwrap_or(([0; 4], 0))
-                } else {
-                    (crate::net::ours(), 0)
-                };
-                write_sockaddr_in(r.rsi, ip, port);
+        nr::GETPEERNAME | nr::GETSOCKNAME if !crate::user::writable(r.rsi, 16) => errno::EFAULT,
+        nr::GETPEERNAME | nr::GETSOCKNAME => match crate::socket::state(r.rdi) {
+            Ok(w) => {
+                let peer = r.rax == nr::GETPEERNAME;
+                if peer && w[2] & crate::socket::stands::PEER == 0 {
+                    return errno::ENOTCONN;
+                }
+                let at = if peer { 10 } else { 8 };
+                write_sockaddr_in(r.rsi, w[at].to_be_bytes(), w[at + 1] as u16);
                 if crate::user::writable(r.rdx, 4) {
                     unsafe { (r.rdx as *mut u32).write_unaligned(16) };
                 }
                 0
             }
-            Some(_) => errno::EFAULT,
-            None => errno::EBADF,
+            Err(why) => errno::of(why),
         },
 
-        // Options are accepted and ignored. Every one a program sets
-        // here is a hint about performance or timeouts, and answering
-        // "no such option" makes libraries give up rather than carry on.
-        nr::SETSOCKOPT => 0,
+        // Two that change what other calls do. The rest are accepted and
+        // ignored: every one a program sets here is a hint about
+        // performance or timeouts, and answering "no such option" makes
+        // libraries give up rather than carry on.
+        nr::SETSOCKOPT => {
+            const SO_REUSEADDR: u64 = 2;
+            const SO_BROADCAST: u64 = 6;
+            if r.rsi == SOL_SOCKET && crate::user::readable(r.r10, 4) {
+                let on = unsafe { (r.r10 as *const u32).read_unaligned() } as u64;
+                let _ = match r.rdx {
+                    SO_REUSEADDR => crate::socket::set(r.rdi, 2, on),
+                    SO_BROADCAST => crate::socket::set(r.rdi, 4, on),
+                    _ => Ok(()),
+                };
+            }
+            0
+        }
         nr::GETSOCKOPT => {
-            if crate::user::writable(r.r8, 4) {
-                unsafe { (r.r8 as *mut u32).write_unaligned(0) };
+            const SO_ERROR: u64 = 4;
+            let mut value = 0;
+            if let (SOL_SOCKET, SO_ERROR, Ok(w)) = (r.rsi, r.rdx, crate::socket::state(r.rdi)) {
+                value = match w[5] as u8 {
+                    5 => errno::ECONNREFUSED,
+                    6 => errno::ETIMEDOUT,
+                    7 => errno::ECONNRESET,
+                    8 => errno::ECONNABORTED,
+                    _ => 0,
+                }.wrapping_neg() as u32;
+            }
+            if crate::user::writable(r.r10, 4) {
+                unsafe { (r.r10 as *mut u32).write_unaligned(value) };
             }
             0
         }
