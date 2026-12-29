@@ -35,6 +35,7 @@ pub mod timezone;
 static SHARED_4M: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub mod bmof;
 pub mod boost;
+mod cppc;
 pub mod cardpower;
 pub mod check;
 pub mod commands;

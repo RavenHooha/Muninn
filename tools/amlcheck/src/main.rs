@@ -32,6 +32,10 @@ mod asus;
 #[allow(dead_code)]
 mod fan;
 
+#[path = "../../../kernel/src/cppc.rs"]
+#[allow(dead_code)]
+mod cppc;
+
 #[path = "../../../kernel/src/cooling.rs"]
 #[allow(dead_code)]
 mod cooling;

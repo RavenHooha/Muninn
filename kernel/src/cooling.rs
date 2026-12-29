@@ -4,9 +4,14 @@
 //! card's temperatures and the processor's power, and each measured on
 //! this laptop under HDRPTest (2026-12-28):
 //!
-//! - At a desk the fans follow ASUS's quiet curve. Under load any curve
-//!   handed over is slower than the controller's own judgement (66 frames
-//!   a second against 83), so then it has them back.
+//! - At a desk the fans follow ASUS's quiet curve. Under load any curve of
+//!   ASUS's is slower than the controller's own judgement (66 frames a
+//!   second against 83), and that judgement is slow to come: on a cold
+//!   machine it kept the fans at 4100 turns through most of a minute of
+//!   HDRPTest with the card at 86 degrees, and reached its 8000 three
+//!   minutes later (2026-12-29). So with something hot they are told to
+//!   give all they have, and with work that heats nothing much the
+//!   controller judges.
 //! - The processor boosts until the card is hot enough to slow itself
 //!   down. From there its boost costs the card more than it gives the
 //!   program: off, 96 frames a second; on, 91 before and 87 after. A
@@ -28,35 +33,55 @@ pub struct Look {
     pub power: Option<u64>,
 }
 
-/// When a fan curve handed over gives way, and when it comes back.
+/// Who says how fast the fans turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rule {
+    /// The curve that was handed over: ASUS's quiet one, or one asked for.
+    #[default]
+    Curve,
+    /// The controller's own judgement.
+    Controller,
+    /// All they have.
+    Full,
+}
+
+/// When a fan curve handed over gives way, to what, and when it comes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fans {
-    /// Looks in a row that saw work, and that saw none.
+    /// Looks in a row that saw something hot, that saw work, and that saw
+    /// neither.
+    hot: u32,
     heavy: u32,
     light: u32,
-    /// The controller has them for now.
-    yielded: bool,
+    rule: Rule,
 }
 
 impl Fans {
-    pub fn new(yielded: bool) -> Fans {
-        Fans { yielded, ..Fans::default() }
+    pub fn new(rule: Rule) -> Fans {
+        Fans { rule, ..Fans::default() }
     }
 
-    /// Whether to follow the curve from now on, if that changes. Between
-    /// the two sets of limits is neither, so that it does not go back and
-    /// forth; coming back takes half a minute, giving way four seconds.
-    pub fn look(&mut self, l: Look) -> Option<bool> {
+    /// The rule from now on, if that changes. Between the sets of limits is
+    /// neither, so that it does not go back and forth; coming back takes
+    /// half a minute, giving way four seconds.
+    pub fn look(&mut self, l: Look) -> Option<Rule> {
         let card_over = |limit| l.card.is_some_and(|c| c >= limit);
         let power_over = |limit| l.power.is_some_and(|p| p >= limit);
-        let heavy = l.processor >= 92 || card_over(82) || power_over(200);
+        let hot = l.processor >= 92 || card_over(80);
+        let heavy = hot || power_over(200);
         let light = l.processor < 82 && !card_over(75) && !power_over(150);
+        self.hot = if hot { self.hot + 1 } else { 0 };
         self.heavy = if heavy { self.heavy + 1 } else { 0 };
         self.light = if light { self.light + 1 } else { 0 };
-        let now = if self.yielded { self.light < 15 } else { self.heavy >= 2 };
-        (now != self.yielded).then(|| {
+        let now = match self.rule {
+            _ if self.hot >= 2 => Rule::Full,
+            Rule::Curve if self.heavy >= 2 => Rule::Controller,
+            _ if self.light >= 15 => Rule::Curve,
+            as_it_is => as_it_is,
+        };
+        (now != self.rule).then(|| {
             *self = Fans::new(now);
-            !now
+            now
         })
     }
 }
@@ -118,8 +143,9 @@ mod looking {
             let say = |what: &str| crate::log_println!("  cooling: {} - processor {} C at {} W, card {} C",
                 what, l.processor, l.power.unwrap_or(0) / 10, l.card.unwrap_or(0));
             match fans.look(l) {
-                Some(true) => say("the fans are quiet"),
-                Some(false) => say("work to do, the controller has the fans"),
+                Some(Rule::Curve) => say("the fans are quiet"),
+                Some(Rule::Controller) => say("work to do, the controller has the fans"),
+                Some(Rule::Full) => say("hot, the fans give all they have"),
                 None => {}
             }
             if boost::there() && boost::by_itself() {

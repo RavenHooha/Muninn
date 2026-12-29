@@ -5,7 +5,8 @@
 //! own in it - balanced, silent, turbo - and the vendor interface
 //! (`asus.rs`) reads them and takes one to follow. Windows on this laptop
 //! runs turbo; a system that says nothing gets whatever the controller
-//! woke with. Only ASUS's own three are ever written here.
+//! woke with. Written here are ASUS's own three, and `FULL`, which is a
+//! hundred percent at any temperature.
 //!
 //! How that is asked is this firmware's bytecode: `DSTS` on a curve's id
 //! with 0, 1 or 2 calls CFCV, CSFV or CTFV, which copy sixteen bytes out
@@ -127,6 +128,9 @@ impl Curve {
     }
 }
 
+/// All a fan has, whatever the temperature.
+pub const FULL: Curve = Curve { degrees: [30, 40, 50, 60, 70, 80, 90, 100], percent: [100; 8] };
+
 /// Tell the firmware its controller can be reached: `_REG`, which an
 /// operating system owes it before anything else. Until then its methods
 /// answer for the fans' speed as if there were none. True for this
@@ -197,6 +201,9 @@ pub struct Gauges {
     pub table: u64,
     /// The byte and the bit that say it follows a curve it was handed.
     pub handed: (u64, u8),
+    /// Where it keeps those, by fan: the temperatures' eight bytes, then the
+    /// percents'.
+    pub curves: [[u64; 2]; 2],
 }
 
 /// The firmware divides this by a fan's count to have turns a minute.
@@ -210,7 +217,18 @@ pub fn gauges(space: &Namespace) -> Option<Gauges> {
         (offset != 0 && bits == wide && (wide == 1 || bit % wide == 0))
             .then_some((offset + bit as u64 / 8, (bit % 8) as u8))
     };
+    // Eight fields of a byte, one after the other.
+    let eight = |name: &str| {
+        let first = at(&format!("{name}0"), 8)?.0;
+        (1..8).all(|i| at(&format!("{name}{i}"), 8) == Some((first + i, 0))).then_some(first)
+    };
+    let mut curves = [[0; 2]; 2];
+    for (fan, to) in Fan::BOTH.into_iter().zip(&mut curves) {
+        let [degrees, percent] = fan.fields();
+        *to = [eight(degrees)?, eight(percent)?];
+    }
     Some(Gauges {
+        curves,
         degrees: at("CTMP", 8)?.0,
         turn: [at("FRS2", 16)?.0, at("FRMS", 16)?.0],
         table: at("FTBL", 8)?.0,
@@ -238,6 +256,30 @@ impl Gauges {
         if now != was {
             m.write_memory(at, 1, now as u64);
         }
+    }
+
+    /// The two curves it was last handed, as they lie there.
+    pub fn curves(&self, m: &mut impl Machine) -> [Curve; 2] {
+        self.curves.map(|[degrees, percent]| {
+            let mut eight = |at: u64| core::array::from_fn(|i| m.read_memory(at + i as u64, 1) as u8);
+            Curve { degrees: eight(degrees), percent: eight(percent) }
+        })
+    }
+
+    /// Hands it two curves the way the firmware's method does - these bytes
+    /// and the bit - without following them half written. False, and its own
+    /// judgement, when they do not read back.
+    pub fn hand_over(&self, m: &mut impl Machine, curves: &[Curve; 2]) -> bool {
+        self.follow_handed(m, false);
+        for ([degrees, percent], c) in self.curves.iter().zip(curves) {
+            for i in 0..8 {
+                m.write_memory(degrees + i as u64, 1, c.degrees[i] as u64);
+                m.write_memory(percent + i as u64, 1, c.percent[i] as u64);
+            }
+        }
+        let good = self.curves(m) == *curves;
+        self.follow_handed(m, good);
+        good
     }
 
     pub fn read(&self, m: &mut impl Machine) -> Measured {
@@ -310,6 +352,15 @@ const NOW: u64 = 1;
 #[cfg(target_os = "none")]
 const LATER: u64 = 2;
 
+/// Held by whoever writes the controller's curves, from before the last
+/// keeper is told to stop until the next is told to begin.
+#[cfg(target_os = "none")]
+static WRITING: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
+#[cfg(target_os = "none")]
+pub fn writing() -> crate::lock::MutexGuard<'static, ()> {
+    crate::thread::hold(&WRITING)
+}
+
 #[cfg(target_os = "none")]
 fn ask(what: u64) {
     use core::sync::atomic::Ordering;
@@ -349,32 +400,52 @@ pub fn quiet_when_idle(space: &mut Namespace) {
 pub struct Keeping {
     asked: u64,
     fans: crate::cooling::Fans,
+    /// The curves that all they have is in place of.
+    before: Option<[Curve; 2]>,
 }
 
 #[cfg(target_os = "none")]
 impl Keeping {
-    /// Acts on one look, and says if the curve is followed from now on or
-    /// not any more.
-    pub fn look(&mut self, l: crate::cooling::Look) -> Option<bool> {
+    /// Acts on one look, and says what the fans go by from now on if that
+    /// changes.
+    pub fn look(&mut self, l: crate::cooling::Look) -> Option<crate::cooling::Rule> {
+        use crate::cooling::{Fans, Rule};
         use core::sync::atomic::Ordering;
         let g = GAUGES.get()?;
+        let _alone = writing();
         let asked = ASKED.load(Ordering::SeqCst);
         if asked != self.asked {
-            *self = Keeping { asked, fans: crate::cooling::Fans::new(asked & 3 == LATER) };
+            let rule = if asked & 3 == LATER { Rule::Controller } else { Rule::Curve };
+            *self = Keeping { asked, fans: Fans::new(rule), before: None };
         }
         if asked & 3 == LEAVE {
             return None;
         }
-        let follow = self.fans.look(l)?;
+        let rule = self.fans.look(l)?;
         let mut m = crate::aml::Real::new(crate::memory::phys_offset());
-        g.follow_handed(&mut m, follow);
-        // Asked for something else just then: that one had cleared it, and
-        // sets it again itself, milliseconds from now, if it wants it.
-        if ASKED.load(Ordering::SeqCst) != asked {
-            g.follow_handed(&mut m, false);
+        let good = match rule {
+            Rule::Controller => {
+                g.follow_handed(&mut m, false);
+                true
+            }
+            Rule::Full => {
+                self.before = Some(g.curves(&mut m));
+                g.hand_over(&mut m, &[FULL; 2])
+            }
+            Rule::Curve => match self.before.take() {
+                Some(b) => g.hand_over(&mut m, &b),
+                None => {
+                    g.follow_handed(&mut m, true);
+                    true
+                }
+            },
+        };
+        if !good {
+            crate::log_println!("  cooling: the controller did not take the curves; it has the fans");
+            ask(LEAVE);
             return None;
         }
-        Some(follow)
+        Some(rule)
     }
 }
 

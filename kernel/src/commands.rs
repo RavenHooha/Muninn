@@ -50,7 +50,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask | on | take | core | window | same | desktop | ours]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
-    Command { name: "boost", help: "boost [auto | on | off] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot", run: boost_cmd },
+    Command { name: "boost", help: "boost [auto | on | off | cap <MHz> | sweep <seconds>] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot; sweep tries a few limits under the next program that draws", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
     Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
     Command { name: "uefi", help: "uefi [dump | set <name> <hex> | name [guid]] - the firmware's own variables", run: uefi_cmd },
@@ -930,6 +930,11 @@ pub(crate) fn poweroff(_: &[&str], ctx: &mut Ctx) {
     // what is left (2026-12-23: a stuck firmware conversation held
     // poweroff, and the log of the run that caused it was never written).
     crate::serial::save_now("poweroff begins");
+    // What was handed to the fans' controller outlives this kernel.
+    {
+        let _alone = crate::fan::writing();
+        crate::fan::hand_back();
+    }
     // The desktop next, while everything it needs still runs: the
     // compositor stops, the console takes the glass back, and the
     // account with the firmware is settled - all of it printed, so it
@@ -2499,13 +2504,28 @@ fn boost_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  {} on {} of {} cores, until you say otherwise", w, agreed, cores);
         }
         Some(&"auto") => {
+            boost::cap(None);
             boost::decide_by_itself(true);
             crate::println!("  on, but for when the card is hot enough to slow itself down");
         }
-        Some(_) => {
-            crate::println!("  boost [auto | on | off]");
+        Some(&"cap") if words.get(1).is_some_and(|w| w.parse::<u32>().is_ok()) => {
+            let mhz = words[1].parse().unwrap_or(0);
+            let (agreed, cores) = boost::cap(Some(mhz).filter(|m| *m != 0));
+            crate::println!("  {} on {} of {} cores", boost::limit_text(), agreed, cores);
+        }
+        Some(&"sweep") => {
+            let seconds = words.get(1).and_then(|w| w.parse().ok()).unwrap_or(20u32).clamp(5, 120);
+            crate::println!("  {}", if boost::sweep(seconds) { "waiting for a program to draw for twenty seconds" }
+                else { "not here, or one is under way" });
             return;
         }
+        Some(_) => {
+            crate::println!("  boost [auto | on | off | cap <MHz> | sweep <seconds>]");
+            return;
+        }
+    }
+    if let Some((s, base)) = boost::scale_here() {
+        crate::println!("  this core: {} is {} MHz, it can do {} and little as {}", s.nominal, base, s.highest, s.lowest);
     }
     let mhz = boost::mhz_here();
     crate::println!("  boost is {} here; this core flat out: {} MHz", if boost::on_here() { "on" } else { "off" },
@@ -2516,6 +2536,7 @@ fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
     use crate::fan::{self, Fan, Mode};
     let wanted = match words.first() {
         Some(&"auto") => {
+            let _alone = fan::writing();
             crate::println!("  {}", if fan::hand_back() { "the controller runs the fans by its own judgement" }
                 else { "this machine has no fan controller this kernel knows" });
             return;
@@ -2552,6 +2573,7 @@ fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
     fan::announce(&mut space, &mut machine);
     if let Some(mode) = wanted {
         // Whoever kept the last one stops before this one is written.
+        let _alone = fan::writing();
         fan::hand_back();
         match fan::follow(&mut space, &mut machine, mode) {
             Ok(curves) => {
@@ -2559,7 +2581,7 @@ fn fan_cmd(words: &[&str], _ctx: &mut Ctx) {
                     crate::println!("  {} fan on {}, read back the same: {}", f.name(), mode.name(), c.text());
                 }
                 fan::keep();
-                crate::println!("  until there is heavy work, and again half a minute after it");
+                crate::println!("  until something is hot, and again half a minute after it");
             }
             Err(why) => {
                 crate::println!("  the fans were not put on {}: {}", mode.name(), why);

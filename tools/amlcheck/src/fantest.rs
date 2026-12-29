@@ -4,7 +4,7 @@
 use crate::aml::{Machine, Namespace};
 use crate::fan::{self, Curve, Fan, Mode};
 use crate::asus;
-use crate::cooling::{Boost, Fans, Look};
+use crate::cooling::{Boost, Fans, Look, Rule};
 use std::collections::BTreeMap;
 
 /// Where the DSDT puts the controller: ERAM, and ERM2 with the curves.
@@ -145,6 +145,7 @@ fn the_gauges_are_where_the_firmware_reads_them() {
         turn: [ERAM + 0x68, ERAM + 0x66],
         table: ERAM + 6,
         handed: (ERAM + 0xCA, 2),
+        curves: [[ERM2, ERM2 + 8], [ERM2 + 16, ERM2 + 24]],
     });
     let r = g.read(&mut c);
     assert_eq!((r.degrees, r.rpm), (95, [5390, 4312]));
@@ -176,6 +177,37 @@ fn a_curve_handed_over_is_taken_back() {
     assert_eq!(c.bytes[&(ERAM + 0xCA)], 0b0101_0110);
 }
 
+/// All they have goes where the firmware puts a curve, bit for bit what its
+/// method would write, and what was there comes back.
+#[test]
+fn all_they_have_and_back() {
+    let (mut space, mut c) = laptop();
+    let g = fan::gauges(&space).unwrap();
+    let quiet = fan::follow(&mut space, &mut c, Mode::Silent).unwrap();
+    assert_eq!(g.curves(&mut c), quiet);
+    c.written.clear();
+    assert!(g.hand_over(&mut c, &[fan::FULL; 2]));
+    assert!(c.written.iter().all(|at| (ERM2..ERM2 + 0x20).contains(at) || *at == ERAM + 0xCA), "{:x?}", c.written);
+    assert!(g.read(&mut c).handed && fan::FULL.sane());
+    for f in Fan::BOTH {
+        assert_eq!(fan::held(&mut space, &mut c, f), Some(fan::FULL));
+    }
+    assert!(g.hand_over(&mut c, &quiet));
+    assert_eq!(fan::held(&mut space, &mut c, Fan::Card), Some(quiet[1]));
+}
+
+#[test]
+fn a_core_is_held_between_its_two_clocks() {
+    use crate::cppc::{hold_at, Scale};
+    let s = Scale::read(0xA6_70_2A_0D).unwrap();
+    assert_eq!(s, Scale { highest: 0xA6, nominal: 0x70, lowest: 0x0D });
+    assert_eq!((s.step(3294, 3294), s.step(1, 3294), s.step(9999, 3294)), (0x70, 0x70, 0xA6));
+    let step = s.step(4200, 3294);
+    assert!(step > 0x70 && step < 0xA6 && (4150..=4200).contains(&s.mhz(step, 3294)));
+    assert_eq!(hold_at(0x8E), 0x8E8E);
+    assert_eq!((Scale::read(0), Scale::read(0x10_20_00_05)), (None, None));
+}
+
 const fn at(processor: u32, card: Option<u32>, power: Option<u64>) -> Look {
     Look { processor, card, power }
 }
@@ -183,7 +215,7 @@ const DESK: Look = at(71, Some(65), Some(85));
 const GAME: Look = at(95, Some(86), Some(300));
 const BETWEEN: Look = at(85, Some(78), Some(170));
 
-/// Quiet at a desk, the controller's when there is work, quiet again a
+/// Quiet at a desk, all they have when something is hot, quiet again a
 /// while after, and no back and forth in between.
 #[test]
 fn a_curve_gives_way_to_work() {
@@ -193,23 +225,28 @@ fn a_curve_gives_way_to_work() {
     assert_eq!(k.look(GAME), None);
     assert_eq!(k.look(DESK), None);
     assert_eq!(k.look(GAME), None);
-    assert_eq!(k.look(GAME), Some(false));
+    assert_eq!(k.look(GAME), Some(Rule::Full));
     for _ in 0..100 { assert_eq!(k.look(GAME), None) }
     for _ in 0..100 { assert_eq!(k.look(BETWEEN), None) }
     for _ in 0..14 { assert_eq!(k.look(DESK), None) }
     assert_eq!(k.look(BETWEEN), None);
     for _ in 0..14 { assert_eq!(k.look(DESK), None) }
-    assert_eq!(k.look(DESK), Some(true));
+    assert_eq!(k.look(DESK), Some(Rule::Curve));
     for _ in 0..100 { assert_eq!(k.look(BETWEEN), None) }
     // Any one of the three is enough, and what cannot be read is no work.
-    for one in [at(92, None, None), at(50, Some(82), None), at(50, None, Some(200))] {
+    // Work that heats nothing is the controller's to judge, until it does.
+    let busy = at(50, None, Some(200));
+    for (one, rule) in [(at(92, None, None), Rule::Full), (at(50, Some(80), None), Rule::Full), (busy, Rule::Controller)] {
         let mut k = Fans::default();
-        assert_eq!((k.look(one), k.look(one)), (None, Some(false)));
+        assert_eq!((k.look(one), k.look(one)), (None, Some(rule)));
+        for _ in 0..100 { assert_eq!(k.look(one), None) }
+        assert_eq!((k.look(GAME), k.look(GAME)).1, (rule != Rule::Full).then_some(Rule::Full));
+        for _ in 0..100 { assert_eq!(k.look(busy), None) }
     }
     // At boot it begins as the controller's.
-    let mut k = Fans::new(true);
+    let mut k = Fans::new(Rule::Controller);
     for _ in 0..14 { assert_eq!(k.look(DESK), None) }
-    assert_eq!(k.look(DESK), Some(true));
+    assert_eq!(k.look(DESK), Some(Rule::Curve));
 }
 
 /// Boost goes when the card has been hot for ten seconds, whatever the

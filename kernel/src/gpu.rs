@@ -3659,8 +3659,9 @@ pub fn heat() -> alloc::string::String {
         said.push_str("; ");
         said.push_str(&rest);
     }
-    if crate::boost::is_off() {
-        said.push_str(", boost off");
+    if crate::boost::is_off() || crate::boost::capped().is_some() {
+        said.push_str(", ");
+        said.push_str(&crate::boost::limit_text());
     }
     said
 }
