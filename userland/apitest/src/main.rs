@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod appmodel;
 mod chromium;
+mod com;
 mod pipes;
 mod game;
 #[path = "../../common/com.rs"]
@@ -206,6 +207,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("libs", libs::run),
     ("security", security::run),
     ("shell", shell::run),
+    ("com", com::run),
     ("user32", user32::run),
     ("screen", screen::run),
     ("nls", nls::run),

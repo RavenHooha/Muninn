@@ -43,6 +43,10 @@
 //! (DISP_E_ARRAYISLOCKED). Arrays of records (VT_RECORD) are not made:
 //! they need IRecordInfo for every element operation, and creating one
 //! returns NULL as for any type this cannot hold.
+//!
+//! **Type libraries.** There are none: nothing here reads the format, and
+//! nothing can register one. `LoadRegTypeLib` says of every library what
+//! Windows says of one it does not have, TYPE_E_LIBNOTREGISTERED.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -54,6 +58,8 @@ unsafe extern "system" {
     fn GetProcessHeap() -> *mut c_void;
     fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
     fn HeapFree(heap: *mut c_void, flags: u32, block: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+    fn CompareStringW(locale: u32, flags: u32, a: *const u16, m: i32, b: *const u16, n: i32) -> i32;
 }
 
 const HEAP_ZERO_MEMORY: u32 = 0x8;
@@ -228,6 +234,39 @@ fn copy_bstr(text: Bstr) -> Result<Bstr, i32> {
     }
     let copy = bstr_of_bytes(text as *const u8, SysStringByteLen(text) as usize);
     if copy.is_null() { Err(E_OUTOFMEMORY) } else { Ok(copy) }
+}
+
+/// Whether one string is before, the same as or after another, by a
+/// locale's rules: VARCMP_LT, _EQ or _GT. NULL is the empty string. NULs in
+/// them are characters like the rest.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VarBstrCmp(a: *const u16, b: *const u16, locale: u32, flags: u32) -> i32 {
+    // CompareString counts from 1, and 0 is its failure.
+    const CSTR_LESS_THAN: i32 = 1;
+    const HRESULT_WIN32: u32 = 0x8007_0000;
+    let empty = [0u16];
+    unsafe {
+        let length = |s: *const u16| i32::try_from(SysStringLen(s as Bstr)).unwrap_or(i32::MAX);
+        let text = |s: *const u16| if s.is_null() { empty.as_ptr() } else { s };
+        let order = CompareStringW(locale, flags, text(a), length(a), text(b), length(b));
+        if order == 0 {
+            return (HRESULT_WIN32 | GetLastError() & 0xFFFF) as i32;
+        }
+        order - CSTR_LESS_THAN
+    }
+}
+
+/// A type library by its id and version, from the registry.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LoadRegTypeLib(
+    id: *const c_void, _major: u16, _minor: u16, _locale: u32, out: *mut *mut c_void,
+) -> i32 {
+    const TYPE_E_LIBNOTREGISTERED: i32 = 0x8002_801Du32 as i32;
+    if out.is_null() || id.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write_unaligned(core::ptr::null_mut()) };
+    TYPE_E_LIBNOTREGISTERED
 }
 
 // ---- interfaces ----------------------------------------------------

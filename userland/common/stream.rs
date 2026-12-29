@@ -51,12 +51,12 @@ pub enum Manner {
 
 /// The bytes, and everything that is about them and not about a place in
 /// them.
-struct Shared {
+pub struct Shared {
     streams: AtomicU32,
     lock: usize,
     manner: Manner,
     block: *mut c_void,
-    size: u32,
+    pub size: u32,
     /// How much the block holds; for an HGLOBAL, `size`.
     room: u32,
     /// Whether the block goes when the last stream does.
@@ -175,7 +175,7 @@ pub unsafe fn block_of(stream: *mut c_void) -> Option<*mut c_void> {
 
 impl Stream {
     /// Runs `f` on the bytes and the place in them, under their lock.
-    unsafe fn with<T>(&mut self, f: impl FnOnce(&mut Shared, &mut u32) -> T) -> T {
+    pub unsafe fn with<T>(&mut self, f: impl FnOnce(&mut Shared, &mut u32) -> T) -> T {
         unsafe {
             let shared = self.shared;
             AcquireSRWLockExclusive(&raw mut (*shared).lock);
@@ -188,7 +188,7 @@ impl Stream {
 
 impl Shared {
     /// Runs `f` on where the bytes are.
-    unsafe fn bytes(&self, f: impl FnOnce(*mut u8)) {
+    pub unsafe fn bytes(&self, f: impl FnOnce(*mut u8)) {
         unsafe {
             f(GlobalLock(self.block) as *mut u8);
             GlobalUnlock(self.block);
@@ -196,7 +196,7 @@ impl Shared {
     }
 
     /// Makes it `size` bytes, new ones zero.
-    unsafe fn resize(&mut self, size: u32) -> bool {
+    pub unsafe fn resize(&mut self, size: u32) -> bool {
         unsafe {
             // A memory stream's block nobody else sees, so it can be ahead
             // of what is written to it; an HGLOBAL's is asked its size.
