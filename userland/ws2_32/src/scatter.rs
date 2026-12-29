@@ -2,48 +2,44 @@
 //! `recv` over an array of buffers, with Winsock's overlapped completion
 //! - and `WSAGetOverlappedResult` to read one back.
 //!
-//! The buffers are gathered into one block before sending and a receive
-//! lands in one block before it is spread over them, so each call is one
-//! trip into the kernel and a datagram stays one datagram: a datagram
-//! socket's message is everything the array holds, and the next datagram
-//! is the next call, never the rest of this array.
+//! A datagram socket's message is everything the array holds, gathered
+//! into one block to be sent and received into one to be spread, so that
+//! the next datagram is the next call and never the rest of this array.
+//! A stream's buffers are sent and filled one after another.
 //!
-//! The kernel's sockets are not asynchronous: they block or say "would
-//! block". A send always finishes before it returns, and so does a
-//! receive with something there to receive, and Microsoft documents that
-//! case exactly: the call returns 0, the byte count is written, and the
-//! completion is indicated at once - the OVERLAPPED's Internal (the
-//! status, 0 for success) and InternalHigh (the bytes) filled in, a
-//! completion port told if the socket is associated with one, and then
-//! the event set, or the completion routine queued to run at the
-//! thread's next alertable wait.
+//! An overlapped operation that can be finished at once is, and
+//! Microsoft documents that case exactly: the call returns 0, the byte
+//! count is written, and the completion is indicated - the OVERLAPPED's
+//! Internal (the status, 0 for success) and InternalHigh (the bytes)
+//! filled in, a completion port told if the socket is associated with
+//! one, and then the event set, or the completion routine queued to run
+//! at the thread's next alertable wait.
 //!
-//! An overlapped receive with nothing there yet is left pending
-//! (pending.rs): the call returns WSA_IO_PENDING, whether or not the
-//! socket is non-blocking, and the same completion is indicated when
-//! something comes. It used to block, or on a non-blocking socket to
-//! fail with WSAEWOULDBLOCK - which stops a program that has one thread
-//! for all its sockets, as Chromium has, until a reply comes that may
-//! never come.
+//! One that cannot - a receive with nothing there yet, a send with more
+//! than there is room for - is left pending (pending.rs): the call
+//! returns WSA_IO_PENDING, whether or not the socket is non-blocking,
+//! and the same completion is indicated when it is finished. A send is
+//! finished when all of it has been taken, as on Windows, not when the
+//! other end has it.
 //!
 //! A call that fails, fails at once and indicates no completion at all,
 //! which is also as documented: "the overlapped operation was not
 //! successfully initiated".
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::pending;
-use crate::poll::{live, readiness};
+use crate::kernel::*;
+use crate::pending::{self, Asked, Work};
+use crate::records::settle;
+use crate::sockets::{pack, receive_for, room_for, send_datagram, send_for, sender, unpack};
 use crate::{
-    call, call_five, call_four, failed, kind, muninn_net_rearm, nonblocking, say, unpack, GetProcessHeap,
-    HeapAlloc, HeapFree, Kind, SetEvent, SockAddrIn, WaitForMultipleObjectsEx, WsaBuf, NO_NAME, REFUSED,
-    SYS_RECV, SYS_RECVFROM, SYS_SEND, SYS_SENDTO, WOULD_BLOCK, WSAEAFNOSUPPORT, WSAEFAULT, WSAEINVAL,
-    WSAENETDOWN, WSAEOPNOTSUPP, WSAEWOULDBLOCK,
+    failed, say, GetModuleHandleW, GetProcAddress, GetProcessHeap, HeapAlloc, HeapFree, SetEvent,
+    WaitForMultipleObjectsEx, WsaBuf,
 };
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn Sleep(ms: u32);
     fn GetCurrentThread() -> *mut c_void;
     fn QueueUserAPC(routine: unsafe extern "system" fn(usize), thread: *mut c_void, data: usize) -> u32;
     /// The shim's completion ports: posts the completion for an
@@ -58,49 +54,54 @@ const MSG_PEEK: u32 = 0x2;
 const MSG_WAITALL: u32 = 0x8;
 const MSG_PARTIAL: u32 = 0x8000;
 
-const WSAENOTSOCK: u32 = 10038;
-const WSAEDESTADDRREQ: u32 = 10039;
-const WSAEADDRNOTAVAIL: u32 = 10049;
-const WSAEMSGSIZE: u32 = 10040;
-const WSAENOBUFS: u32 = 10055;
-pub const WSAENOTCONN: u32 = 10057;
-pub const WSAECONNRESET: u32 = 10054;
 const WSA_IO_INCOMPLETE: u32 = 996;
 const WSA_INVALID_HANDLE: u32 = 6;
 pub const WSA_OPERATION_ABORTED: u32 = 995;
-const WSA_IO_PENDING: u32 = 997;
+pub const WSA_IO_PENDING: u32 = 997;
 
 pub const STATUS_PENDING: usize = 0x103;
-const STATUS_BUFFER_OVERFLOW: usize = 0x8000_0005;
-const STATUS_CANCELLED: usize = 0xC000_0120;
-const STATUS_CONNECTION_RESET: usize = 0xC000_020D;
-const STATUS_CONNECTION_DISCONNECTED: usize = 0xC000_020C;
-const STATUS_UNEXPECTED_NETWORK_ERROR: usize = 0xC000_00C4;
 
 /// The NTSTATUS an operation that failed after it was started ends with,
 /// and back: the OVERLAPPED and the completion port carry the one, and
 /// `WSAGetOverlappedResult` and the completion routine the other.
-const FAILURES: [(u32, usize); 5] = [
-    (WSA_OPERATION_ABORTED, STATUS_CANCELLED),
-    (WSAEMSGSIZE, STATUS_BUFFER_OVERFLOW),
-    (WSAECONNRESET, STATUS_CONNECTION_RESET),
-    (WSAENOTCONN, STATUS_CONNECTION_DISCONNECTED),
-    (WSAENETDOWN, STATUS_UNEXPECTED_NETWORK_ERROR),
+const FAILURES: [(u32, usize); 12] = [
+    (WSA_OPERATION_ABORTED, 0xC000_0120), // STATUS_CANCELLED
+    (WSAEMSGSIZE, 0x8000_0005),           // STATUS_BUFFER_OVERFLOW
+    (WSAECONNRESET, 0xC000_020D),         // STATUS_CONNECTION_RESET
+    (WSAENOTCONN, 0xC000_020C),           // STATUS_CONNECTION_DISCONNECTED
+    (WSAECONNREFUSED, 0xC000_0236),       // STATUS_CONNECTION_REFUSED
+    (WSAETIMEDOUT, 0xC000_00B5),          // STATUS_IO_TIMEOUT
+    (WSAECONNABORTED, 0xC000_0241),       // STATUS_CONNECTION_ABORTED
+    (WSAENETUNREACH, 0xC000_023C),        // STATUS_NETWORK_UNREACHABLE
+    (WSAEADDRNOTAVAIL, 0xC000_0141),      // STATUS_INVALID_ADDRESS
+    (WSAENOBUFS, 0xC000_009A),            // STATUS_INSUFFICIENT_RESOURCES
+    (WSAEINVAL, 0xC000_000D),             // STATUS_INVALID_PARAMETER
+    (WSAENETDOWN, UNEXPECTED),
 ];
+/// STATUS_UNEXPECTED_NETWORK_ERROR.
+const UNEXPECTED: usize = 0xC000_00C4;
 
 fn status_of(error: u32) -> usize {
     if error == 0 {
         return 0;
     }
-    FAILURES.iter().find(|f| f.0 == error).map_or(STATUS_UNEXPECTED_NETWORK_ERROR, |f| f.1)
+    FAILURES.iter().find(|f| f.0 == error).map_or(UNEXPECTED, |f| f.1)
 }
 
-/// The largest datagram the kernel will carry: an Ethernet frame's 1500
-/// less the IP and UDP headers. One that would not fit is WSAEMSGSIZE,
-/// which is what Winsock says for a datagram too big for the transport.
-const LARGEST_DATAGRAM: usize = 1472;
+pub fn error_of(status: usize) -> u32 {
+    if status == 0 {
+        return 0;
+    }
+    FAILURES.iter().find(|f| f.1 == status).map_or(WSAENETDOWN, |f| f.0)
+}
 
-/// The most the kernel moves in one send or receive.
+/// The largest datagram there is: 65535 less the IP and UDP headers. The
+/// kernel sends one that large to this machine itself; to another it has
+/// to fit one Ethernet frame, 1472, because nothing here is sent in
+/// fragments. WSAEMSGSIZE is what Winsock says of either.
+const LARGEST_DATAGRAM: usize = 65_507;
+
+/// The most the kernel moves in one receive.
 const ONE_CALL: usize = 1 << 20;
 
 /// WSAOVERLAPPED, which is OVERLAPPED: the status and byte count the
@@ -110,16 +111,21 @@ const ONE_CALL: usize = 1 << 20;
 pub struct Overlapped {
     pub internal: usize,
     pub internal_high: usize,
-    offset: u32,
-    offset_high: u32,
+    pub offset: u64,
     pub event: *mut c_void,
+}
+
+impl Overlapped {
+    pub fn with(event: *mut c_void) -> Overlapped {
+        Overlapped { internal: 0, internal_high: 0, offset: 0, event }
+    }
 }
 
 /// LPWSAOVERLAPPED_COMPLETION_ROUTINE: the error, the bytes moved, the
 /// OVERLAPPED, and the flags.
 pub type CompletionRoutine = unsafe extern "system" fn(u32, u32, *mut Overlapped, u32);
 
-/// A completion routine waiting to be called (LPWSAOVERLAPPED's), and what to call it with.
+/// A completion routine waiting to be called, and what to call it with.
 /// An APC carries one word, so the four arguments travel in this, made
 /// on the process heap when the APC is queued and freed by the APC.
 #[repr(C)]
@@ -143,18 +149,42 @@ unsafe extern "system" fn deliver(data: usize) {
     }
 }
 
+/// kernel32's hook for an operation that finished after its call had
+/// returned WSA_IO_PENDING. A program can ask that its port not be told
+/// of what succeeds at once; it has still to be told of what did not. An
+/// older kernel32 has only the one hook.
+fn tell_port(handle: *mut c_void, status: u32, bytes: u32, overlapped: *mut c_void, late: bool) {
+    type Hook = unsafe extern "system" fn(*mut c_void, u32, u32, *mut c_void) -> i32;
+    static LATE: AtomicUsize = AtomicUsize::new(0);
+    unsafe {
+        if !late {
+            muninn_iocp_complete(handle, status, bytes, overlapped);
+            return;
+        }
+        let mut hook = LATE.load(Ordering::Acquire);
+        if hook == 0 {
+            let name = b"kernel32.dll\0".map(|c| c as u16);
+            let found = GetProcAddress(GetModuleHandleW(name.as_ptr()), c"muninn_iocp_complete_late".as_ptr().cast());
+            hook = if found.is_null() { muninn_iocp_complete as Hook as usize } else { found as usize };
+            LATE.store(hook, Ordering::Release);
+        }
+        core::mem::transmute::<usize, Hook>(hook)(handle, status, bytes, overlapped);
+    }
+}
+
 /// Indicates a completion, in the order the documentation lays out: the
 /// OVERLAPPED first, so whoever is woken reads a finished one; then the
 /// completion port; then the event or the routine. `error` is 0 or the
-/// Winsock error the operation ended with, and `thread` the one that
-/// started it, which is where a completion routine runs.
+/// Winsock error the operation ended with, `thread` the one that started
+/// it, which is where a completion routine runs, and `late` whether the
+/// call that started it has returned.
 ///
 /// An event handle with its low bit set asks for the port not to be
 /// told - the documented way to take one operation on a port-associated
 /// handle out of the port - and is the event without that bit.
 pub unsafe fn complete(
     s: usize, overlapped: *mut Overlapped, routine: Option<CompletionRoutine>, error: u32, bytes: u32,
-    thread: *mut c_void,
+    thread: *mut c_void, late: bool,
 ) {
     unsafe {
         let status = status_of(error);
@@ -166,7 +196,7 @@ pub unsafe fn complete(
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         (&raw mut (*overlapped).internal).write_volatile(status);
         if event & 1 == 0 {
-            muninn_iocp_complete(s as *mut c_void, status as u32, bytes, overlapped as *mut c_void);
+            tell_port(s as *mut c_void, status as u32, bytes, overlapped as *mut c_void, late);
         }
         match routine {
             // With a routine the event is the caller's to use as it
@@ -195,31 +225,9 @@ pub unsafe fn complete(
     }
 }
 
-/// The reason the kernel refused a send or a receive, in Winsock's
-/// words, worked out from what the socket is now. The kernel says only
-/// "no"; the readiness word says whether the socket is there at all,
-/// whether its connection is up, and whether the other end has gone.
-fn refusal(s: usize) -> u32 {
-    let state = readiness(s);
-    if !live(state) {
-        return WSAENOTSOCK;
-    }
-    let connected = state >> 62 & 1 != 0;
-    let finished = state >> 61 & 1 != 0;
-    match kind(s) {
-        Kind::Listening => WSAENOTCONN,
-        Kind::Stream | Kind::Unknown if finished => WSAECONNRESET,
-        Kind::Stream | Kind::Unknown if !connected => WSAENOTCONN,
-        // A datagram send refused is an unconnected socket or a
-        // destination with no way to it; the kernel does not say which,
-        // and this is what `send` has always answered for both.
-        _ => WSAENETDOWN,
-    }
-}
-
 /// The total length of a buffer array, or WSAEFAULT for an array that is
 /// not there or a buffer with a length and no memory.
-unsafe fn measure(buffers: *const WsaBuf, count: u32) -> Result<usize, u32> {
+pub unsafe fn measure(buffers: *const WsaBuf, count: u32) -> Result<usize, u32> {
     if count > 0 && buffers.is_null() {
         return Err(WSAEFAULT);
     }
@@ -235,10 +243,10 @@ unsafe fn measure(buffers: *const WsaBuf, count: u32) -> Result<usize, u32> {
 }
 
 /// A block of memory on the process heap for the length of one call.
-struct Block(*mut u8);
+pub struct Block(pub *mut u8);
 
 impl Block {
-    fn new(bytes: usize) -> Option<Block> {
+    pub fn new(bytes: usize) -> Option<Block> {
         let at = unsafe { HeapAlloc(GetProcessHeap(), 0, bytes.max(1)) } as *mut u8;
         if at.is_null() { None } else { Some(Block(at)) }
     }
@@ -248,6 +256,35 @@ impl Drop for Block {
     fn drop(&mut self) {
         unsafe { HeapFree(GetProcessHeap(), 0, self.0 as *mut c_void) };
     }
+}
+
+/// The caller's array, or nothing for a null one.
+pub unsafe fn array<'a>(buffers: *const WsaBuf, count: u32) -> &'a [WsaBuf] {
+    if buffers.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(buffers, count as usize) } }
+}
+
+/// What an operation came to, as the call that made it returns it: the
+/// bytes written where they are asked for and the completion indicated
+/// if it is over, WSA_IO_PENDING if it is not.
+pub unsafe fn report(
+    s: usize, progress: Result<Progress, u32>, bytes_at: *mut u32, overlapped: *mut Overlapped,
+    routine: Option<CompletionRoutine>,
+) -> i32 {
+    let bytes = match progress {
+        Ok(Progress::Done(bytes)) => bytes,
+        Ok(Progress::Failed(e, _)) | Err(e) => return failed(e),
+        Ok(_) if overlapped.is_null() => return failed(WSAEWOULDBLOCK),
+        Ok(_) => return failed(WSA_IO_PENDING),
+    };
+    unsafe {
+        if !bytes_at.is_null() {
+            *bytes_at = bytes;
+        }
+        if !overlapped.is_null() {
+            complete(s, overlapped, routine, 0, bytes, GetCurrentThread(), false);
+        }
+    }
+    0
 }
 
 /// `WSASend`. The buffers go in order, as one message for a datagram
@@ -262,7 +299,7 @@ pub unsafe extern "win64" fn WSASend(
     s: usize, buffers: *const WsaBuf, count: u32, sent: *mut u32, flags: u32,
     overlapped: *mut Overlapped, routine: Option<CompletionRoutine>,
 ) -> i32 {
-    unsafe { transmit(s, buffers, count, sent, flags, None, WSAENOTCONN, overlapped, routine) }
+    unsafe { transmit(s, buffers, count, sent, flags, None, overlapped, routine) }
 }
 
 /// `WSASendTo`: a datagram to the address given, for this datagram only -
@@ -270,8 +307,9 @@ pub unsafe extern "win64" fn WSASend(
 /// send gives a socket that was never bound its port.
 ///
 /// With no address it goes where the socket is connected, and
-/// WSAEDESTADDRREQ says it is connected nowhere. A stream socket ignores
-/// the address, as documented, and this is then `WSASend`.
+/// WSAENOTCONN says it is connected nowhere - WSAEDESTADDRREQ, says the
+/// documentation, and Windows does not. A stream socket ignores the
+/// address, as documented, and this is then `WSASend`.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn WSASendTo(
@@ -283,27 +321,55 @@ pub unsafe extern "win64" fn WSASendTo(
         return failed(WSAEFAULT);
     }
     let mut destination = None;
-    if live(readiness(s)) && kind(s) == Kind::Datagram && !to.is_null() {
-        if (to_length as isize) < size_of::<SockAddrIn>() as isize {
-            return failed(WSAEFAULT);
-        }
-        let Some((ip, port)) = (unsafe { unpack(to, to_length) }) else {
-            return failed(WSAEAFNOSUPPORT);
+    if !to.is_null() && state(s).is_ok_and(|state| !state.stream()) {
+        destination = match unsafe { unpack(to, to_length) } {
+            Ok(to) => Some(to),
+            Err(e) => return failed(e),
         };
-        if ip == [0; 4] || port == 0 {
-            return failed(WSAEADDRNOTAVAIL);
-        }
-        destination = Some((ip, port));
     }
-    unsafe { transmit(s, buffers, count, sent, flags, destination, WSAEDESTADDRREQ, overlapped, routine) }
+    unsafe { transmit(s, buffers, count, sent, flags, destination, overlapped, routine) }
 }
 
-/// What the two sends share. `nowhere` is what a datagram with no
-/// destination is refused with, the one thing they word differently.
+/// A stream's send: what was asked, and how much of it has been taken.
+pub struct Send {
+    pub s: usize,
+    pub buffers: *const WsaBuf,
+    pub count: u32,
+    pub total: usize,
+    pub done: usize,
+}
+
+impl Send {
+    pub unsafe fn attempt(&mut self) -> Progress {
+        loop {
+            // The buffer the next byte is in, and where. An empty send
+            // goes to the kernel too: a stream that is not connected
+            // should say so.
+            let (mut from, mut length, mut skip) = (core::ptr::null(), 0, self.done);
+            for b in unsafe { array(self.buffers, self.count) } {
+                if skip < b.length as usize {
+                    (from, length) = (b.buffer.wrapping_add(skip) as *const u8, b.length as usize - skip);
+                    break;
+                }
+                skip -= b.length as usize;
+            }
+            match try_call(SYS_SEND, [self.s as u64, from as u64, length as u64, NOWAIT | QUIETLY, 0, 0]) {
+                Ok(n) => self.done += n as usize,
+                Err(WSAEWOULDBLOCK) => return Progress::NotYet,
+                Err(e) => return Progress::Failed(e, 0),
+            }
+            if self.done >= self.total {
+                return Progress::Done(self.done as u32);
+            }
+        }
+    }
+}
+
+/// What the sends share.
 #[allow(clippy::too_many_arguments)]
-unsafe fn transmit(
+pub unsafe fn transmit(
     s: usize, buffers: *const WsaBuf, count: u32, sent: *mut u32, flags: u32, to: Option<([u8; 4], u16)>,
-    nowhere: u32, overlapped: *mut Overlapped, routine: Option<CompletionRoutine>,
+    overlapped: *mut Overlapped, routine: Option<CompletionRoutine>,
 ) -> i32 {
     if flags & (MSG_OOB | MSG_PARTIAL) != 0 {
         return failed(WSAEOPNOTSUPP);
@@ -312,106 +378,50 @@ unsafe fn transmit(
         Ok(n) => n,
         Err(e) => return failed(e),
     };
-    if !live(readiness(s)) {
-        return failed(WSAENOTSOCK);
-    }
-    let datagram = kind(s) == Kind::Datagram;
-    if datagram && total > LARGEST_DATAGRAM {
-        return failed(WSAEMSGSIZE);
+    let state = match state(s) {
+        Ok(state) => state,
+        Err(e) => return failed(e),
+    };
+    if state.stream() && !overlapped.is_null() {
+        let asked = Asked { s, id: state.id(), buffers: unsafe { array(buffers, count) }, overlapped, routine };
+        let work = |buffers| Work::Send(Send { s: by_number(state.id()), buffers, count, total, done: 0 });
+        return unsafe { report(s, pending::start(asked, work), sent, overlapped, routine) };
     }
 
-    // One buffer is sent from where it is; several are gathered first.
-    // An empty send still goes to the kernel - an empty datagram is a
-    // datagram, and a stream that is not connected should say so - from
-    // an address that is somewhere, since the kernel checks it.
-    let nothing = 0u8;
+    // One buffer is sent from where it is; several are gathered first. An
+    // empty datagram is a datagram, and goes.
     let gathered;
     let from: *const u8 = if total == 0 {
-        &nothing
+        core::ptr::null()
     } else if count == 1 {
         unsafe { (*buffers).buffer }
     } else {
         let Some(block) = Block::new(total) else { return failed(WSAENOBUFS) };
         let mut at = 0;
-        for i in 0..count as usize {
-            let b = unsafe { &*buffers.add(i) };
+        for b in unsafe { array(buffers, count) } {
             unsafe { core::ptr::copy_nonoverlapping(b.buffer, block.0.add(at), b.length as usize) };
             at += b.length as usize;
         }
         gathered = block;
         gathered.0
     };
-
-    // A datagram is one call that sends all of it or none. A stream's
-    // send can come back short, and the rest is offered again until it
-    // stops taking any; what went is the answer.
-    let mut done = 0usize;
-    if datagram {
-        let (ip, port) = to.unwrap_or(([0; 4], 0));
-        let address = u32::from_be_bytes(ip) as u64;
-        match unsafe { call_five(SYS_SENDTO, s as u64, from as u64, total as u64, address, port as u64) } {
-            NO_NAME => return failed(nowhere),
-            REFUSED => return failed(refusal(s)),
-            took => done = took as usize,
-        }
-    }
-    while !datagram {
-        let piece = (total - done).min(ONE_CALL);
-        let took = unsafe { call(SYS_SEND, s as u64, from.wrapping_add(done) as u64, piece as u64) };
-        if took == REFUSED {
-            if done == 0 {
-                return failed(refusal(s));
-            }
-            break;
-        }
-        done += took as usize;
-        if done >= total || took as usize != piece {
-            break;
-        }
-    }
-
-    let bytes = done as u32;
-    unsafe {
-        if !sent.is_null() {
-            *sent = bytes;
-        }
-        if !overlapped.is_null() {
-            complete(s, overlapped, routine, 0, bytes, GetCurrentThread());
-        }
-    }
-    0
-}
-
-/// Waits until a receive would not wait - bytes there, or the end - for
-/// a receive that has to look before it takes: a peek, which the kernel
-/// answers with whatever is there even if that is nothing, and an empty
-/// receive, which has nothing to take.
-fn until_readable(s: usize) -> Result<(), u32> {
-    loop {
-        let state = readiness(s);
-        if !live(state) {
-            return Err(WSAENOTSOCK);
-        }
-        let connected = state >> 62 & 1 != 0;
-        let finished = state >> 61 & 1 != 0;
-        if state & 0xFFFF_FFFF > 0 || finished {
-            return Ok(());
-        }
-        if kind(s) != Kind::Datagram && !connected {
-            return Err(WSAENOTCONN);
-        }
-        if nonblocking(s) {
-            return Err(WSAEWOULDBLOCK);
-        }
-        unsafe { Sleep(1) };
-    }
+    // A datagram never waits: it goes, or is lost on the way like any
+    // other.
+    let went = if !state.stream() {
+        send_datagram(s, from, total, to)
+    } else if let Some(r) = unsafe { pending::send_behind(s, from, total) } {
+        r
+    } else {
+        try_call(SYS_SEND, [s as u64, from as u64, total as u64, 0, send_for(s), 0])
+    };
+    settle(s);
+    unsafe { report(s, went.map(|n| Progress::Done(n as u32)), sent, overlapped, routine) }
 }
 
 /// Copies what was received over the buffers, starting `skip` bytes into
 /// them: they fill in order, with no holes.
-unsafe fn spread(buffers: *const WsaBuf, count: u32, mut skip: usize, mut from: &[u8]) {
-    for i in 0..count as usize {
-        let b = unsafe { &*buffers.add(i) };
+unsafe fn spread(buffers: &[WsaBuf], mut skip: usize, mut from: &[u8]) {
+    for b in buffers {
         let room = b.length as usize;
         if skip >= room {
             skip -= room;
@@ -427,32 +437,35 @@ unsafe fn spread(buffers: *const WsaBuf, count: u32, mut skip: usize, mut from: 
     }
 }
 
-/// Where a datagram's sender is to be written: `lpFrom` and `lpFromlen`,
-/// or two nulls.
+/// Where what is known of a datagram besides its bytes is to be written:
+/// `lpFrom` and `lpFromlen`, and for `WSARecvMsg` its two words of
+/// flags and of control data. Null for what is not wanted.
 #[derive(Clone, Copy)]
 pub struct Sender {
     pub address: *mut c_void,
     pub length: *mut i32,
+    pub flags: *mut u32,
+    pub control: *mut u32,
 }
 
 impl Sender {
-    pub const NOBODY: Sender = Sender { address: core::ptr::null_mut(), length: core::ptr::null_mut() };
+    pub const NOBODY: Sender = Sender {
+        address: core::ptr::null_mut(),
+        length: core::ptr::null_mut(),
+        flags: core::ptr::null_mut(),
+        control: core::ptr::null_mut(),
+    };
 
-    unsafe fn write(&self, who: &[u8; 8]) {
-        if self.address.is_null() {
-            return;
-        }
-        // The kernel gives the port low byte first; the network's order
-        // is the other.
-        let from = SockAddrIn {
-            family: 2,
-            port: u16::from_le_bytes([who[4], who[5]]).to_be(),
-            address: [who[0], who[1], who[2], who[3]],
-            zero: [0; 8],
-        };
+    unsafe fn write(&self, who: &[u8; 8], cut: bool) {
+        const MSG_TRUNC: u32 = 0x100;
         unsafe {
-            (self.address as *mut SockAddrIn).write_unaligned(from);
-            self.length.write_unaligned(size_of::<SockAddrIn>() as i32);
+            pack(self.address, self.length, sender(who));
+            if !self.flags.is_null() {
+                *self.flags = if cut { MSG_TRUNC } else { 0 };
+            }
+            if !self.control.is_null() {
+                *self.control = 0;
+            }
         }
     }
 }
@@ -470,44 +483,49 @@ pub struct Receive {
     pub from: Sender,
 }
 
-/// Where a receive has got to.
+/// Where an operation has got to.
 pub enum Progress {
-    /// Nothing there, or not all that MSG_WAITALL wants.
+    /// Nothing there, no room, or not all that is wanted.
     NotYet,
     /// Finished, with this many bytes.
     Done(u32),
     /// Finished, with an error and this many bytes: only WSAEMSGSIZE
     /// comes with any.
     Failed(u32, u32),
+    /// Half done, and the rest of it is this, on that socket.
+    Becomes(u32, Work),
 }
 
 impl Receive {
-    /// Takes one datagram, waiting for it if `wait`. One longer than the
-    /// buffers fills them and is WSAEMSGSIZE, the rest of it lost, as
-    /// Winsock has it for a protocol without partial messages.
-    unsafe fn datagram(&mut self, wait: bool) -> Progress {
-        let Some(block) = Block::new(LARGEST_DATAGRAM) else { return Progress::Failed(WSAENOBUFS, 0) };
-        let mut who = [0u8; 8];
-        let how = !wait as u64 | (self.peek as u64) << 1;
-        let whole = loop {
-            let n = unsafe {
-                call_five(SYS_RECVFROM, self.s as u64, block.0 as u64, LARGEST_DATAGRAM as u64, how,
-                          &raw mut who as u64)
-            };
-            match n {
-                // The kernel gives up after half a minute; Winsock's
-                // blocking receive waits as long as it takes.
-                WOULD_BLOCK if wait => continue,
-                WOULD_BLOCK => return Progress::NotYet,
-                NO_NAME => return Progress::Failed(WSAEINVAL, 0),
-                REFUSED => return Progress::Failed(refusal(self.s), 0),
-                n => break n as usize,
+    /// Takes one datagram. One longer than the buffers fills them and is
+    /// WSAEMSGSIZE, the rest of it lost, as Winsock has it for a protocol
+    /// without partial messages.
+    unsafe fn datagram(&mut self, how: u64, ms: u64) -> Progress {
+        let buffers = unsafe { array(self.buffers, self.count) };
+        // Straight into the one buffer there usually is.
+        let block;
+        let (into, room) = match buffers {
+            [one] if one.length > 0 => (one.buffer, one.length as usize),
+            _ => {
+                let room = self.total.clamp(1, LARGEST_DATAGRAM);
+                let Some(b) = Block::new(room) else { return Progress::Failed(WSAENOBUFS, 0) };
+                block = b;
+                (block.0, room)
             }
         };
-        let took = whole.min(LARGEST_DATAGRAM).min(self.total);
+        let mut who = [0u8; 8];
+        let r = try_call(SYS_RECVFROM, [self.s as u64, into as u64, room as u64, how, &raw mut who as u64, ms]);
+        let whole = match r {
+            Ok(n) => n as usize,
+            Err(WSAEWOULDBLOCK) => return Progress::NotYet,
+            Err(e) => return Progress::Failed(e, 0),
+        };
+        let took = whole.min(room).min(self.total);
         unsafe {
-            spread(self.buffers, self.count, 0, core::slice::from_raw_parts(block.0, took));
-            self.from.write(&who);
+            if !matches!(buffers, [one] if one.length > 0) {
+                spread(buffers, 0, core::slice::from_raw_parts(into, took));
+            }
+            self.from.write(&who, whole > self.total);
         }
         self.done = took;
         if whole > self.total {
@@ -516,83 +534,48 @@ impl Receive {
         Progress::Done(took as u32)
     }
 
-    /// Takes what is there now, without waiting.
-    pub unsafe fn attempt(&mut self) -> Progress {
+    /// Takes what is there, waiting for something first if `wait` - `ms`
+    /// at the longest, 0 for as long as it takes - and the socket is one
+    /// that waits.
+    ///
+    /// An empty receive is how a program asks to be told that there is
+    /// something, without giving up a buffer to it: it finishes when
+    /// there is, and takes nothing.
+    pub unsafe fn attempt(&mut self, wait: bool, ms: u64) -> Progress {
+        let how = if wait { 0 } else { NOWAIT } | if self.peek { LEAVE } else { 0 };
         if self.datagram {
-            return unsafe { self.datagram(false) };
+            return unsafe { self.datagram(how, ms) };
         }
+        let buffers = unsafe { array(self.buffers, self.count) };
         loop {
-            let state = readiness(self.s);
-            if !live(state) {
-                return Progress::Failed(WSAENOTSOCK, 0);
-            }
-            // The connection ending is the end of what MSG_WAITALL waits
-            // for: what came before it is the answer.
-            if self.done > 0 && state & 0xFFFF_FFFF == 0 && state >> 62 & 1 == 0 {
-                return Progress::Done(self.done as u32);
-            }
-            let connected = state >> 62 & 1 != 0;
-            let finished = state >> 61 & 1 != 0;
-            if state & 0xFFFF_FFFF == 0 && !finished {
-                return if connected { Progress::NotYet } else { Progress::Failed(WSAENOTCONN, 0) };
-            }
-            // An empty receive is how a program asks to be told that
-            // there is something, without giving up a buffer to it: it
-            // finishes when there is, and takes nothing.
-            if self.total == 0 {
-                return Progress::Done(0);
-            }
             let room = (self.total - self.done).min(ONE_CALL);
-            let block = if self.count == 1 {
-                None
-            } else {
-                match Block::new(room) {
+            let block = match buffers {
+                [_] => None,
+                _ if room == 0 => None,
+                _ => match Block::new(room) {
                     Some(b) => Some(b),
                     None => return Progress::Failed(WSAENOBUFS, 0),
-                }
+                },
             };
-            let into = match &block {
-                Some(b) => b.0,
-                None => unsafe { (*self.buffers).buffer.add(self.done) },
+            let into = match (&block, buffers) {
+                (Some(b), _) => b.0,
+                (None, [one]) if room > 0 => one.buffer.wrapping_add(self.done),
+                _ => core::ptr::null_mut(),
             };
-            let how = 1 | (self.peek as u64) << 1;
-            let n = unsafe { call_four(SYS_RECV, self.s as u64, into as u64, room as u64, how) };
-            let n = match n {
-                WOULD_BLOCK => return Progress::NotYet,
-                REFUSED if self.done > 0 => 0,
-                REFUSED => return Progress::Failed(refusal(self.s), 0),
-                n => n as usize,
+            let n = match try_call(SYS_RECV, [self.s as u64, into as u64, room as u64, how, ms, 0]) {
+                Ok(n) => n as usize,
+                Err(WSAEWOULDBLOCK) => return Progress::NotYet,
+                // The connection ending is the end of what MSG_WAITALL
+                // waits for: what came before it is the answer.
+                Err(_) if self.done > 0 => 0,
+                Err(e) => return Progress::Failed(e, 0),
             };
             if let Some(b) = &block {
-                unsafe { spread(self.buffers, self.count, self.done, core::slice::from_raw_parts(b.0, n)) };
+                unsafe { spread(buffers, self.done, core::slice::from_raw_parts(b.0, n)) };
             }
             self.done += n;
             if !self.wait_all || n == 0 || self.done >= self.total {
                 return Progress::Done(self.done as u32);
-            }
-        }
-    }
-
-    /// The same for a call that is not overlapped: waits, unless the
-    /// socket is non-blocking.
-    unsafe fn now_or_wait(&mut self) -> Progress {
-        let wait = !nonblocking(self.s);
-        if self.datagram {
-            return unsafe { self.datagram(wait) };
-        }
-        loop {
-            match unsafe { self.attempt() } {
-                Progress::NotYet if wait => {
-                    // The kernel's own wait takes what comes, so the
-                    // look before it is by the readiness word.
-                    if let Err(e) = until_readable(self.s) {
-                        if self.done > 0 {
-                            return Progress::Done(self.done as u32);
-                        }
-                        return Progress::Failed(e, 0);
-                    }
-                }
-                other => return other,
             }
         }
     }
@@ -619,6 +602,9 @@ pub unsafe extern "win64" fn WSARecv(
     s: usize, buffers: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32,
     overlapped: *mut Overlapped, routine: Option<CompletionRoutine>,
 ) -> i32 {
+    if flags.is_null() {
+        return failed(WSAEFAULT);
+    }
     unsafe { receive(s, buffers, count, received, flags, Sender::NOBODY, overlapped, routine) }
 }
 
@@ -637,79 +623,56 @@ pub unsafe extern "win64" fn WSARecvFrom(
     from: *mut c_void, from_length: *mut i32,
     overlapped: *mut Overlapped, routine: Option<CompletionRoutine>,
 ) -> i32 {
-    if received.is_null() && overlapped.is_null() {
+    if flags.is_null() || received.is_null() && overlapped.is_null() {
         return failed(WSAEFAULT);
     }
     let mut sender = Sender::NOBODY;
-    if live(readiness(s)) && kind(s) == Kind::Datagram && !from.is_null() {
-        if from_length.is_null()
-            || (unsafe { from_length.read_unaligned() } as isize) < size_of::<SockAddrIn>() as isize
-        {
+    if state(s).is_ok_and(|state| !state.stream()) {
+        if !unsafe { room_for(from, from_length) } {
             return failed(WSAEFAULT);
         }
-        sender = Sender { address: from, length: from_length };
+        sender = Sender { address: from, length: from_length, ..Sender::NOBODY };
     }
     unsafe { receive(s, buffers, count, received, flags, sender, overlapped, routine) }
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn receive(
+pub unsafe fn receive(
     s: usize, buffers: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32, from: Sender,
     overlapped: *mut Overlapped, routine: Option<CompletionRoutine>,
 ) -> i32 {
-    if flags.is_null() {
-        return failed(WSAEFAULT);
-    }
     let asked = unsafe { *flags };
     let total = match unsafe { measure(buffers, count) } {
         Ok(n) => n,
         Err(e) => return failed(e),
     };
-    if !live(readiness(s)) {
-        return failed(WSAENOTSOCK);
-    }
-    let datagram = kind(s) == Kind::Datagram;
+    let state = match state(s) {
+        Ok(state) => state,
+        Err(e) => return failed(e),
+    };
+    let datagram = !state.stream();
     let peek = asked & MSG_PEEK != 0;
     let wait_all = asked & MSG_WAITALL != 0;
     if asked & MSG_OOB != 0
         || (peek && !overlapped.is_null())
-        || (wait_all && (datagram || nonblocking(s) || asked & (MSG_PEEK | MSG_PARTIAL) != 0))
+        || (wait_all && (datagram || state.is(NONBLOCKING) || asked & (MSG_PEEK | MSG_PARTIAL) != 0))
     {
         return failed(WSAEOPNOTSUPP);
     }
-    if kind(s) == Kind::Listening {
-        return failed(WSAENOTCONN);
-    }
-
-    // Having received, the program may be told about the next data, as
-    // `recv` arranges.
-    unsafe { muninn_net_rearm(s as u64) };
-
-    let mut work = Receive { s, buffers, count, total, done: 0, datagram, peek, wait_all, from };
+    let work = |buffers| Receive {
+        s: by_number(state.id()), buffers, count, total, done: 0, datagram, peek, wait_all, from,
+    };
     let progress = if overlapped.is_null() {
-        unsafe { work.now_or_wait() }
+        Ok(unsafe { work(buffers).attempt(true, receive_for(s)) })
     } else {
-        match unsafe { pending::start(work, overlapped, routine) } {
-            Ok(progress) => progress,
-            Err(e) => return failed(e),
-        }
+        let asked = Asked { s, id: state.id(), buffers: unsafe { array(buffers, count) }, overlapped, routine };
+        unsafe { pending::start(asked, |buffers| Work::Receive(work(buffers))) }
     };
-    let bytes = match progress {
-        Progress::Done(bytes) => bytes,
-        Progress::NotYet if overlapped.is_null() => return failed(WSAEWOULDBLOCK),
-        Progress::NotYet => return failed(WSA_IO_PENDING),
-        Progress::Failed(e, _) => return failed(e),
-    };
-    unsafe {
-        *flags = 0;
-        if !received.is_null() {
-            *received = bytes;
-        }
-        if !overlapped.is_null() {
-            complete(s, overlapped, routine, 0, bytes, GetCurrentThread());
-        }
+    settle(s);
+    if matches!(progress, Ok(Progress::Done(_))) {
+        unsafe { *flags = 0 };
     }
-    0
+    unsafe { report(s, progress, received, overlapped, routine) }
 }
 
 /// `WSAGetOverlappedResult`: the outcome of an overlapped operation, read
@@ -729,7 +692,7 @@ pub unsafe extern "win64" fn WSAGetOverlappedResult(
         failed(WSAEFAULT);
         return 0;
     }
-    if !live(readiness(s)) {
+    if !is_socket(s) {
         failed(WSAENOTSOCK);
         return 0;
     }
@@ -741,27 +704,19 @@ pub unsafe extern "win64" fn WSAGetOverlappedResult(
                 return 0;
             }
             let event = ((*o).event as usize & !1) as *mut c_void;
-            if event.is_null() {
-                failed(WSA_INVALID_HANDLE);
-                return 0;
-            }
-            if WaitForMultipleObjectsEx(1, &event, 0, u32::MAX, 0) != 0 {
+            if event.is_null() || WaitForMultipleObjectsEx(1, &event, 0, u32::MAX, 0) != 0 {
                 failed(WSA_INVALID_HANDLE);
                 return 0;
             }
         }
         let status = core::ptr::read_volatile(&raw const (*o).internal);
-        if status != 0 {
-            // The few statuses a socket operation ends with, in the
-            // Winsock words for them. A datagram cut short still says
-            // how much of it there is.
-            *transferred = (*o).internal_high as u32;
-            *flags = 0;
-            failed(FAILURES.iter().find(|f| f.1 == status).map_or(WSAEINVAL, |f| f.0));
-            return 0;
-        }
+        // A datagram cut short still says how much of it there is.
         *transferred = (*o).internal_high as u32;
         *flags = 0;
+        if status != 0 {
+            failed(error_of(status));
+            return 0;
+        }
     }
     1
 }

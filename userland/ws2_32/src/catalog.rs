@@ -18,8 +18,8 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::poll::{live, readiness};
-use crate::{call, failed, SYS_NETINFO, WSAEFAULT, WSAEINVAL, WSAENOTSOCK};
+use crate::failed;
+use crate::kernel::{call, is_socket, SYS_NETINFO, WSAEFAULT, WSAEINVAL, WSAENOTSOCK};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -249,7 +249,7 @@ pub unsafe extern "win64" fn WSCGetProviderPath(
 /// process it could be given names one that can take it.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn WSADuplicateSocketW(s: usize, _process: u32, info: *mut ProtocolInfo) -> i32 {
-    if !live(readiness(s)) {
+    if !is_socket(s) {
         return failed(WSAENOTSOCK);
     }
     if info.is_null() {
