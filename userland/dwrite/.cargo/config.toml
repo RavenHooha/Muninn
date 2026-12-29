@@ -1,0 +1,21 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # Nothing from a C runtime. This library imports kernel32, and from
+    # combase one function the windows crate's objects name in answering
+    # for weak references, which DirectWrite's callers do not ask for.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+    # Identical functions are not merged. The default folds them, which
+    # saves bytes and reports a crash in whichever name the linker kept -
+    # two functions that compiled to the same few instructions would be
+    # one address, and a fault would name a function nothing had called.
+    "-C", "link-arg=/OPT:NOICF",
+    # An error is its number and nothing more. By default the windows
+    # crate also files a description with oleaut32 and combase, which
+    # DirectWrite's callers never ask for and this library would then
+    # have to load.
+    "--cfg", "windows_slim_errors",
+]

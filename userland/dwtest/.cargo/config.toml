@@ -1,0 +1,14 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # No C runtime, no startup code. dwrite.dll is reached through the
+    # import table, the way Chromium reaches it.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:start",
+    "-C", "link-arg=/SUBSYSTEM:CONSOLE",
+    "-C", "link-arg=/DYNAMICBASE",
+    # An error is its number: see userland/dwrite/.cargo/config.toml.
+    "--cfg", "windows_slim_errors",
+]

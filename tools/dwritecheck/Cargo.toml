@@ -1,0 +1,14 @@
+[package]
+name = "dwritecheck"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_Globalization", "Foundation_Numerics"] }
+windows-core = "0.62.2"
+windows-numerics = "0.3.1"
