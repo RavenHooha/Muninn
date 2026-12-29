@@ -211,9 +211,9 @@ pub const ALL: u32 = (1 << GROUPS.len()) - 1;
 
 /// `gpu compress on | off`: which groups programs are offered it for, none
 /// being off. A program
-/// asks once, when it makes its device. Off until asked for, until it has
-/// run with the picture out of the way.
-static ON: AtomicU32 = AtomicU32::new(0);
+/// asks once, when it makes its device. On from the start: what keeps it from
+/// being offered too soon is `in_the_way`.
+static ON: AtomicU32 = AtomicU32::new(ALL);
 
 pub fn learned(t: Terms) {
     TERMS.store(t.page | t.plc as u32, Ordering::Release);

@@ -7990,7 +7990,7 @@ fn ask_about_compression(card: &crate::nvidia::Card, block_at: u64,
                 steps of {} KiB, colour {} post-L2 compression - {}",
                 t.page >> 10, if t.plc { "with" } else { "without" },
                 if cz::in_the_way() { "but are not: the picture on the screen is in memory the firmware keeps, \
-                    where the tags are" } else { "once `gpu compress on` says so" });
+                    where the tags are" } else { "unless `gpu compress off` says not" });
         }
         Err(why) => crate::println!("  compression: {} - render targets stay uncompressed", why),
     }
@@ -12609,7 +12609,6 @@ extern "C" fn desktop_thread() -> ! {
         // nothing will wipe it there (`let_the_desktop_draw`).
         let began = crate::time::cycles();
         while !MAY_DRAW.load(Ordering::Acquire) && crate::time::ms_since(began) < 10_000 {
-            crate::glass::strip(&rig.card, rig.sc_w as usize, rig.sc_h as usize, rig.sc_pitch as usize, 0);
             crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(2)));
             crate::thread::sleep();
             crate::thread::disarm();
@@ -12749,11 +12748,8 @@ fn the_resident_desktop(rig: &mut Rig) {
     let (mut st_polls, mut st_unreached) = (0u64, 0u64);
     let mut beat_phase = false;
     let mut beats = 0i32;
-    let mut glass_watch = crate::glass::Watch::default();
     while DESKTOP_RUN.load(Ordering::Acquire) {
         step(1);
-        glass_watch.look(&rig.card, rig.sc_w as usize, rig.sc_h as usize, rig.sc_pitch as usize,
-                         DESKTOP_FRAMES.load(Ordering::Relaxed));
         // Keys go to the focused pane's session - the compositor
         // owns stacking, so it owns focus, so it routes input. The
         // console shell stopped reading the hardware the moment

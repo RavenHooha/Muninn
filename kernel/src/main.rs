@@ -82,7 +82,6 @@ mod image;
 mod winchecks;
 pub mod gdt;
 pub mod gpuvm;
-mod glass;
 pub mod shots;
 pub mod gsp;
 pub mod hda;
@@ -3313,8 +3312,6 @@ fn a_program_s_card_window_is_its_own_and_comes_back() {
         "kept from VirtualAlloc; 2 GiB in pieces, freed, reused, churned");
     check::record("a picture of the screen is a BMP a viewer opens", shots::bmp_is_right(),
         "header, top-down rows, 32 bits a pixel");
-    check::record("a screen gone black is told from a dark one", glass::tells(),
-        "most of what was lit is dark; dark before, or lighter, is not that");
 }
 
 /// That a page table entry for the graphics card has its fields where

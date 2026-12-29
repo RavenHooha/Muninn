@@ -701,15 +701,13 @@ mod compressed {
         assert_eq!(Config::read(&a).unwrap().terms(true), Ok(Terms { page: 0x1_0000, plc: true }));
     }
 
-    /// Nothing is offered until the firmware has answered, nor then until
-    /// it is asked for; the switch gives the offer and takes it away.
+    /// Nothing is offered until the firmware has answered; from then on it
+    /// is, unless the switch takes it away or the picture is on the tags.
     #[test]
     fn the_switch() {
         assert_eq!((possible(), offered()), (None, None));
         let t = Terms { page: 0x4_0000, plc: true };
         learned(t);
-        assert_eq!((possible(), offered()), (Some(t), None));
-        set(true);
         assert_eq!((possible(), offered()), (Some(t), Some(t)));
         assert_eq!(told(), 0x4_0000 | 1 << 32 | (ALL as u64) << 33);
         // One group, and nothing that is not a group.
@@ -722,6 +720,8 @@ mod compressed {
         assert_eq!(offered(), Some(t));
         set(false);
         assert_eq!((possible(), offered(), told()), (Some(t), None, 0));
+        set(true);
+        assert_eq!(offered(), Some(t));
     }
 
     /// The laptop's picture and the regions its firmware keeps, and the

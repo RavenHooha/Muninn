@@ -511,7 +511,6 @@ fn watch(name: &str, thread: crate::thread::Handle, seconds: u64) -> Option<u64>
         // A picture of the screen a present copied, written here and not
         // in the present (shots.rs).
         crate::shots::save_pending();
-        crate::glass::save_pending();
         let ran = crate::time::ms_since(began);
         if ran >= seconds * 1000 {
             break;

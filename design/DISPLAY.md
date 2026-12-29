@@ -684,6 +684,10 @@ the display alone. Nobody is asked whether they can read the screen: a panel
 gone black with a head that counts would not be noticed, and the way out is
 that word in AUTORUN.TXT.
 
+On the laptop (844e2a0, 2026-12-28): every step went well, the desktop was on
+memory of ours 1394 ms after the first, `update 2` was taken after 4.8 ms, and
+the console followed. Nothing black between the boot's text and the desktop.
+
 ### Pure pieces, to be written with their steps
 
 Listed, not written yet:

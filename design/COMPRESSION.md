@@ -126,7 +126,8 @@ Vulkan driver (`image.rs`, `may_squeeze` and `squeeze`):
 **Off by default since the evening of the same day.** HDRPTest's sky had
 black tiles, smears and coloured streaks in every run with compression on,
 and in none with it off. VKPRESS did not see it: it has no 3D image, no
-cube and nothing written by a compute shader. `gpu compress on` turns it on.
+cube and nothing written by a compute shader. On again since 844e2a0 proved
+itself: the end of this file.
 
 - The firmware: raw mode yes, tags backed, a tag's page 64 KiB, and bug
   3046774 yes - so colour goes without post-L2 compression, kind 0x9.
@@ -267,3 +268,16 @@ only moved the black to before it: half a second of nothing between the
 boot's text and the desktop. The picture has to be off the tags before
 anything is scrubbed, so the display is taken over as the desktop starts
 (DISPLAY.md, "At boot").
+
+On the laptop (844e2a0) the same twenty pictures go from the boot's text to
+the whole desktop, 98% lit through the scrub and after it, with no black one
+between. The pictures' code is gone again; it is in that commit.
+
+## On by default (2026-12-28)
+
+Compression is offered from the start, and `in_the_way` alone holds it back:
+until the old picture has been cleared and read back as zeros, or for good
+where the display was left to the UEFI. `gpu compress off` is still there.
+
+HDRPTest on 844e2a0, compression on: 610 607 596 576 577 frames in five
+seconds, 593 on average, with 99 gaps over 9.1 ms. One run.
