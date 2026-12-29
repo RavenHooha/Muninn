@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod appmodel;
 mod chromium;
+mod pipes;
 mod game;
 mod dbghelp;
 mod handles;
@@ -190,6 +191,7 @@ pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     k32::run();
     chromium::run();
+    pipes::run();
     wwise::run();
     handles::run();
     libs::run();

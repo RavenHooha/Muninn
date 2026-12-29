@@ -73,7 +73,7 @@ pub struct Profile {
 
 fn wait_kind(w: Wait) -> u8 {
     match w {
-        Wait::PipeData(_) | Wait::PipeRoom(_) => 0,
+        Wait::PipeData(_) | Wait::PipeRoom(_) | Wait::PipeNews(_) => 0,
         Wait::Thread(_) => 1,
         Wait::Disk(_) => 2,
         Wait::Gpu => 3,

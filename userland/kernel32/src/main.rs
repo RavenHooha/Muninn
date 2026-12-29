@@ -57,6 +57,7 @@ mod machine;
 mod io_ex;
 mod wanted_by_chromium;
 mod ntkeys;
+mod pipes;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -233,29 +234,6 @@ pub extern "win64" fn GetStdHandle(which: u32) -> Handle {
         0xFFFF_FFF4 => HANDLE_STDERR as Handle,
         _ => HANDLE_STDOUT as Handle,
     }
-}
-
-/// A pipe: two handles, one to read and one to write.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreatePipe(
-    read_end: *mut Handle, write_end: *mut Handle,
-    _security: *mut c_void, _size: u32,
-) -> i32 {
-    unsafe {
-        if read_end.is_null() || write_end.is_null() {
-            set_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let both = call(SYS_PIPE, 0, 0, 0);
-        if both == REFUSED {
-            set_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-        *read_end = (both & 0xFFFF_FFFF) as usize as Handle;
-        *write_end = (both >> 32) as usize as Handle;
-        set_error(ERROR_SUCCESS);
-    }
-    1
 }
 
 #[unsafe(no_mangle)]
@@ -446,7 +424,10 @@ pub extern "win64" fn NtQueryVolumeInformationFile(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn RtlNtStatusToDosError(status: i32) -> u32 {
-    if status == 0 { ERROR_SUCCESS } else { ERROR_NOT_SUPPORTED }
+    match status {
+        0 => ERROR_SUCCESS,
+        s => pipes::error_of(s as u32).unwrap_or(ERROR_NOT_SUPPORTED),
+    }
 }
 
 // ---- text conversion -------------------------------------------------
@@ -718,6 +699,9 @@ pub extern "win64" fn ReadFile(
         _ => handle,
     };
     let ov = overlapped as *mut usize;
+    if is_pipe(handle) {
+        return unsafe { pipes::read(handle, buffer, to_read, read, ov) };
+    }
     let n = if !ov.is_null() && is_file(handle) {
         // At the offset, through the kernel's positional read, which
         // moves the handle's position past what it read unless the
@@ -879,6 +863,16 @@ fn close_handle(handle: Handle) -> i32 {
         }
         set_error(ERROR_INVALID_HANDLE);
         return 0;
+    }
+    // A pipe, before it stops being associated with a port: calls left
+    // waiting on it are reported there.
+    if is_pipe(handle) {
+        let open = pipes::close(handle);
+        iocp::forget(handle);
+        if !open {
+            set_error(ERROR_INVALID_HANDLE);
+        }
+        return open as i32;
     }
     // A completion port is closed here; anything else stops being
     // associated with one, so a later handle with the same number does
@@ -2227,7 +2221,8 @@ pub unsafe extern "win64" fn CreateProcessA(
     // 56/64/72 - a 32-bit-style layout - until 2026-12-23; nothing in
     // the repository passes a STARTUPINFO, so only a third-party program
     // asking for its handles would have seen it.)
-    let mut standard = [0u64; 3];
+    // And, behind the three, whether the pipes marked for it go too.
+    let mut standard = [0, 0, 0, (inherit_handles != 0) as u64];
     if !startup.is_null() {
         unsafe {
             const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
@@ -2376,6 +2371,9 @@ pub unsafe extern "win64" fn GetCPInfo(cp: u32, into: *mut CpInfo) -> i32 {
 /// reading is refused with ERROR_ACCESS_DENIED, as on Windows.
 #[unsafe(no_mangle)]
 pub extern "win64" fn FlushFileBuffers(handle: Handle) -> i32 {
+    if is_pipe(handle) {
+        return pipes::flush(handle);
+    }
     if !is_file(handle) {
         return 1;
     }
@@ -2397,6 +2395,7 @@ pub extern "win64" fn FlushFileBuffers(handle: Handle) -> i32 {
 
 const FILE_TYPE_CHAR: u32 = 2;
 const FILE_TYPE_DISK: u32 = 1;
+const FILE_TYPE_PIPE: u32 = 3;
 
 /// The three standard streams are a character device and everything else
 /// is a disk file. A program uses this to decide whether seeking is
@@ -2407,7 +2406,14 @@ pub extern "win64" fn GetFileType(handle: Handle) -> u32 {
     // this library numbers them (0, 1, 2), the STD_*_HANDLE values, and
     // CONIN$ and CONOUT$. Standard output said "disk" until CONOUT$ had
     // to agree with it.
-    if handles::console_of(handle).is_some() { FILE_TYPE_CHAR } else { FILE_TYPE_DISK }
+    // A socket is a pipe to this, on Windows as here.
+    if handles::console_of(handle).is_some() {
+        FILE_TYPE_CHAR
+    } else if is_pipe(handle) || handles::is_socket(handle) {
+        FILE_TYPE_PIPE
+    } else {
+        FILE_TYPE_DISK
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2438,15 +2444,6 @@ pub unsafe extern "win64" fn GetFileSizeEx(handle: Handle, into: *mut i64) -> i3
 // Each of these is a real capability this system does not have. They
 // return the documented failure, which is a different thing from
 // returning zero and leaving a program to guess.
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn PeekNamedPipe(
-    _handle: Handle, _buffer: *mut c_void, _size: u32,
-    _read: *mut u32, _available: *mut u32, _left: *mut u32,
-) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
-}
 
 // File mappings are in mem.rs.
 
@@ -2680,6 +2677,9 @@ pub unsafe extern "win64" fn WriteFile(
 ) -> i32 {
     unsafe {
         let ov = overlapped as *mut usize;
+        if is_pipe(handle) {
+            return pipes::write(handle, buffer, to_write, written, ov);
+        }
         let ok = write_file(handle, buffer, to_write, written, ov);
         // Finished before returning, like every write here: the
         // OVERLAPPED says so and its event is set.
@@ -3368,15 +3368,6 @@ pub extern "win64" fn ReadDirectoryChangesW(
 pub extern "win64" fn Process32First(_snapshot: Handle, _entry: *mut c_void) -> i32 { 0 }
 #[unsafe(no_mangle)]
 pub extern "win64" fn Process32Next(_snapshot: Handle, _entry: *mut c_void) -> i32 { 0 }
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreateNamedPipeA(
-    _name: *const u8, _open: u32, _mode: u32, _instances: u32,
-    _out: u32, _in: u32, _timeout: u32, _security: *mut c_void,
-) -> Handle {
-    set_error(ERROR_NOT_SUPPORTED);
-    HANDLE_INVALID as Handle
-}
-
 /// The process's own descriptor table, for the C runtime.
 ///
 /// Not a Windows function - there is no Windows function for this,

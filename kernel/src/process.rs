@@ -704,6 +704,9 @@ pub struct Process {
     /// thread block, its thread-local storage and its stack - see
     /// `user::PE_THREADS`.
     pub threads_used: AtomicU64,
+    /// The id the program goes by to itself and to others: its first
+    /// thread's, as `GetCurrentThreadId` says it. Zero until it runs.
+    pub main_thread: AtomicU64,
     /// Cycles spent by its threads that have ended (`thread::detach_process`).
     pub spent: AtomicU64,
     /// Function tables for code the program made itself, which is in no
@@ -967,6 +970,7 @@ impl Process {
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
             threads_used: AtomicU64::new(0),
+            main_thread: AtomicU64::new(0),
             spent: AtomicU64::new(0),
             function_tables: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             thread_slots: crate::lock::Mutex::new(crate::user::ThreadSlots::new()),
@@ -1210,17 +1214,6 @@ pub fn set_fs_base(at: u64) {
 /// What the running program last asked for, or zero.
 pub fn fs_base() -> u64 {
     current().map_or(0, |p| p.fs_base.load(core::sync::atomic::Ordering::Relaxed))
-}
-
-/// Every distinct pipe handle a descriptor table names.
-///
-/// Distinct by handle, which is now the same thing as distinct by
-/// reference: two descriptors naming one pipe end hold two handles,
-/// because `dup` duplicates the handle rather than aliasing it. The same
-/// handle under two numbers happens only when a program asks for that,
-/// and then it genuinely is one reference.
-pub fn pipe_handles(table: &[u64; MAX_DESCRIPTORS]) -> alloc::vec::Vec<u64> {
-    pipes_held(table, &[0; 3])
 }
 
 /// Every pipe handle a process holds, each once: its descriptor table's

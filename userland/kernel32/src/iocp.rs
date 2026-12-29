@@ -666,6 +666,25 @@ pub unsafe extern "win64" fn GetQueuedCompletionStatus(
     }
 }
 
+/// Reports an overlapped operation on a pipe: like `complete`, and `later`
+/// for one that was left pending, which is always told to the port - a
+/// failure too, and whatever the handle says of successes.
+pub unsafe fn report(handle: Handle, overlapped: *mut usize, status: u32, count: u32, later: bool) {
+    let (to, modes) = destination(handle);
+    unsafe {
+        let event = overlapped.add(3).read_unaligned();
+        overlapped.add(1).write_volatile(count as usize);
+        overlapped.write_volatile(status as usize);
+        if event & !1 != 0 && (later || modes & SKIP_SET_EVENT == 0) {
+            SetEvent((event & !1) as Handle);
+        }
+        if event & 1 != 0 || (!later && status == 0 && modes & SKIP_PORT_ON_SUCCESS != 0) {
+            return;
+        }
+    }
+    deliver(to, overlapped as u64, status, count);
+}
+
 /// The error a failed operation's status means, for the ones the I/O
 /// here can end with.
 pub(crate) fn dos_error(status: u32) -> u32 {

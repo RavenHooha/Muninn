@@ -1576,29 +1576,32 @@ pub extern "win64" fn SetFileAttributesW(name: *const u16, attributes: u32) -> i
 
 // ---- overlapped I/O ---------------------------------------------------------------
 //
-// Every read and write here completes before the call returns, so an
-// OVERLAPPED is never left pending: `ReadFile` fills in its status and
-// count and signals its event on the way out. Cancelling therefore has
-// nothing to find.
+// Every read and write of a file or a socket completes before the call
+// returns: `ReadFile` fills in the OVERLAPPED's status and count and
+// signals its event on the way out, and there is nothing to cancel. Only
+// a pipe's are left pending (pipes.rs).
 
-/// TRUE: everything the handle had in flight has finished, which is
-/// everything there ever was.
+/// TRUE, having ended what this thread had going on the handle.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CancelIo(file: Handle) -> i32 {
     if file.is_null() || file == INVALID_HANDLE {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
+    pipes::cancel(file, None, Some(GetCurrentThreadId()));
     1
 }
 
-/// ERROR_NOT_FOUND, the documented answer when there is no request to
-/// cancel - and there never is.
+/// One call on the handle, or every one if it does not say. ERROR_NOT_FOUND
+/// is the documented answer when there is none.
 #[unsafe(no_mangle)]
-pub extern "win64" fn CancelIoEx(file: Handle, _overlapped: *mut c_void) -> i32 {
+pub extern "win64" fn CancelIoEx(file: Handle, overlapped: *mut usize) -> i32 {
     if file.is_null() || file == INVALID_HANDLE {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
+    }
+    if pipes::cancel(file, (!overlapped.is_null()).then_some(overlapped), None) {
+        return 1;
     }
     set_error(ERROR_NOT_FOUND);
     0
@@ -1609,16 +1612,18 @@ pub(super) const STATUS_END_OF_FILE: usize = 0xC000_0011;
 const STATUS_CANCELLED: usize = 0xC000_0120;
 
 /// What an OVERLAPPED says about the operation it was given to: its
-/// status and the bytes moved. Waiting changes nothing, because nothing
-/// is ever still going.
+/// status and the bytes moved, waiting for it to finish if told to.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetOverlappedResult(
-    _file: Handle, overlapped: *mut usize, transferred: *mut u32, _wait: i32,
+    _file: Handle, overlapped: *mut usize, transferred: *mut u32, wait: i32,
 ) -> i32 {
     unsafe {
         if overlapped.is_null() || transferred.is_null() {
             set_error(ERROR_INVALID_PARAMETER);
             return 0;
+        }
+        if wait != 0 {
+            pipes::wait_for(overlapped);
         }
         let status = overlapped.read_volatile() & 0xFFFF_FFFF;
         *transferred = overlapped.add(1).read_volatile() as u32;

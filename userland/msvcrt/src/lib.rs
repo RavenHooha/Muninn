@@ -2719,6 +2719,10 @@ pub unsafe extern "C" fn fclose(f: *mut FileHandle) -> i32 {
     }
 }
 
+/// How `ReadFile` says that nobody is left to write to a pipe, which to a C
+/// program is the end of a file.
+const ERROR_BROKEN_PIPE: u32 = 109;
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fread(into: *mut u8, size: usize, count: usize, f: *mut FileHandle) -> usize {
     unsafe {
@@ -2741,6 +2745,7 @@ pub unsafe extern "C" fn fread(into: *mut u8, size: usize, count: usize, f: *mut
             &mut got,
             core::ptr::null_mut(),
         ) == 0
+            && GetLastError() != ERROR_BROKEN_PIPE
         {
             (*f).flag |= FLAG_ERROR;
             return done / size;
@@ -3321,7 +3326,9 @@ pub unsafe extern "C" fn _read(descriptor: i32, into: *mut u8, count: u32) -> i3
             return -1;
         }
         let mut got = 0u32;
-        if ReadFile(h, into, count, &mut got, core::ptr::null_mut()) == 0 {
+        if ReadFile(h, into, count, &mut got, core::ptr::null_mut()) == 0
+            && GetLastError() != ERROR_BROKEN_PIPE
+        {
             return -1;
         }
         got as i32

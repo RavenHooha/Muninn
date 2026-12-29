@@ -675,6 +675,16 @@ pub extern "win64" fn CreateFileW(
         Some(Err(code)) => return refused(code),
         None => {}
     }
+    // A pipe is joined.
+    let k = kernel_access(access, false);
+    match unsafe { crate::pipes::open(name, k & K_READ != 0, k & (K_WRITE | K_APPEND) != 0) } {
+        Some(Ok(h)) => {
+            set_error(ERROR_SUCCESS);
+            return h;
+        }
+        Some(Err(code)) => return refused(code),
+        None => {}
+    }
     // A device is opened, not created - so this comes before anything
     // that might make a file of that name.
     if let Some((narrow, n)) = device(name) {

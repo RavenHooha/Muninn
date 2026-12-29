@@ -1612,7 +1612,7 @@ impl Handle {
     }
 }
 
-/// Four reasons, which is every reason anything here waits. Deliberately
+/// Every reason anything here waits. Deliberately
 /// a closed set rather than a condition variable: a reason that can be
 /// compared for equality is a reason a waker can name, and naming it is
 /// the whole mechanism.
@@ -1622,6 +1622,9 @@ pub enum Wait {
     PipeData(usize),
     /// Room to appear in a pipe.
     PipeRoom(usize),
+    /// Something about the pipes a process is watching, by its number; or,
+    /// for zero, a named pipe with a server's end free.
+    PipeNews(u64),
     /// Another thread to finish, named by core and slot.
     Thread(Handle),
     /// A completion to appear on one of the disk's queues.
@@ -1673,6 +1676,7 @@ impl Wait {
             Wait::Until(_) => (5, 0),
             Wait::Gpu => (6, 0),
             Wait::Address(at) => (7, at),
+            Wait::PipeNews(who) => (8, who),
         };
         (tag << 56) | (subject & 0x00FF_FFFF_FFFF_FFFF)
     }
@@ -1692,6 +1696,7 @@ impl Wait {
             5 => Wait::Until(until),
             6 => Wait::Gpu,
             7 => Wait::Address(subject),
+            8 => Wait::PipeNews(subject),
             _ => return None,
         })
     }

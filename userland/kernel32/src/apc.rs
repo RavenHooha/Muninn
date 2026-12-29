@@ -288,7 +288,12 @@ pub fn unreserve() {
 /// numbers read from the OVERLAPPED when it runs, at this thread's next
 /// alertable wait.
 pub fn queue_io(routine: usize, overlapped: usize) {
-    let Some(q) = mine() else { return };
+    queue_io_to(GetCurrentThreadId(), routine, overlapped)
+}
+
+/// The same to the thread that reserved the place, from another.
+pub fn queue_io_to(id: u32, routine: usize, overlapped: usize) {
+    let Some(q) = queue_of(id) else { return };
     lock(q);
     let promised = q.reserved.load(Ordering::Relaxed);
     q.reserved.store(promised.saturating_sub(1), Ordering::Relaxed);

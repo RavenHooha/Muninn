@@ -257,6 +257,10 @@ WANTED = [
     "RegisterWaitForSingleObject", "UnregisterWaitEx", "UnregisterWait", "NtOpenKeyEx",
     "NtCreateKey", "NtDeleteKey", "NtQueryValueKey", "NtSetValueKey",
     "NtClose", "NtQueryObject", "RtlFormatCurrentUserKeyPath", "RtlGetLastNtStatus",
+    # Pipes by name (pipes.rs), 2026-12-29.
+    "CreateNamedPipeW", "DisconnectNamedPipe", "WaitNamedPipeW",
+    "GetNamedPipeInfo", "GetNamedPipeHandleStateW", "SetNamedPipeHandleState",
+    "GetNamedPipeClientProcessId", "GetNamedPipeServerProcessId", "TransactNamedPipe",
     "TzSpecificLocalTimeToSystemTime",
     # A socket's completion-port association ends with it (ws2_32's closesocket).
     "muninn_iocp_forget",

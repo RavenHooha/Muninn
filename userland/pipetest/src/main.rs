@@ -54,6 +54,7 @@ unsafe extern "system" {
         read: *mut u32, overlapped: *mut c_void,
     ) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetLastError() -> u32;
     fn CreateProcessA(
         application: *const u8, command_line: *const u8,
         process_attributes: *mut c_void, thread_attributes: *mut c_void,
@@ -190,6 +191,10 @@ pub extern "win64" fn start() -> ! {
                          (buffer.len() - total) as u32, &mut got,
                          core::ptr::null_mut())
             };
+            // The end of the stream, as Windows says it: no writer is left.
+            if ok == 0 && unsafe { GetLastError() } == 109 {
+                break;
+            }
             if ok == 0 {
                 say(out, b"  child: the read failed\n");
                 unsafe { ExitProcess(1) }

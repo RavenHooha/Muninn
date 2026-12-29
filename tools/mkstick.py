@@ -22,7 +22,13 @@ import io, os, struct, sys
 PATH = sys.argv[1] if len(sys.argv) > 1 else "target/muninn-stick.img"
 SECTOR, SPC, RESERVED, FATS = 512, 8, 32, 2
 PART_START = 2048
-VOLUME_SECTORS = 256 * 1024 * 1024 // SECTOR
+# MUNINN_ADD names a folder on this machine to put on the stick, whole and
+# under its own name: how a downloaded program too large for Muninn's own
+# volume is tried in the emulator. The volume grows by as much.
+ADD = os.environ.get("MUNINN_ADD")
+added = sum(os.path.getsize(os.path.join(d, f)) + 4096
+            for d, _, fs in os.walk(ADD) for f in fs) if ADD else 0
+VOLUME_SECTORS = (256 * 1024 * 1024 + added * 9 // 8) // SECTOR
 TOTAL = PART_START + VOLUME_SECTORS
 
 clusters = (VOLUME_SECTORS - RESERVED) // SPC
@@ -210,6 +216,49 @@ if "--no-deleted" not in sys.argv:
     deleted = short_entry("GONE", "TXT", 0, 0)
     deleted[0] = 0xE5                                    # a deleted file
     add(deleted)
+if ADD:
+    # Clusters from 7 on, each file's in one run; the directory's own once
+    # its entries are known.
+    next_cluster = 7
+
+    def claim(data):
+        """Puts bytes in clusters of their own; the first, 0 for none."""
+        global next_cluster
+        if not data:
+            return 0
+        first, n = next_cluster, -(-len(data) // (SPC * SECTOR))
+        next_cluster += n
+        put(cluster_offset(first), data)
+        links = list(range(first + 1, first + n)) + [END]
+        for fat in range(FATS):
+            put(VOL + (RESERVED + fat * fat_sectors) * SECTOR + first * 4, struct.pack(f"<{n}I", *links))
+        return first
+
+    def entries(name, number, cluster, size, attr):
+        """A long name and a short one nobody else in the folder has."""
+        short = f"ADD{number:05}"
+        return b"".join(lfn_entries(name, short + "   ")) + short_entry(short, "", cluster, size, attr)
+
+    def folder(path, parent):
+        """A folder and all in it; its first cluster."""
+        global next_cluster
+        names = sorted(os.listdir(path))
+        # Claimed first, because what is in it points back at it.
+        room = 64 + sum(32 * (2 + len(n) // 13) for n in names) + 32
+        me = claim(bytes(room))
+        out = bytearray(short_entry(".", "", me, 0, 0x10) + short_entry("..", "", parent, 0, 0x10))
+        for i, name in enumerate(names):
+            inner = os.path.join(path, name)
+            if os.path.isdir(inner):
+                out += entries(name, i, folder(inner, me), 0, 0x10)
+            else:
+                data = open(inner, "rb").read()
+                out += entries(name, i, claim(data), len(data), 0x20)
+        put(cluster_offset(me), bytes(out))
+        return me
+
+    for e in range(0, len(row := entries(os.path.basename(ADD.rstrip("/\\")), 0, folder(ADD, 0), 0, 0x10)), 32):
+        add(row[e:e + 32])
 add(bytearray(32))                                       # the terminator
 
 put(cluster_offset(2), root)

@@ -12,7 +12,7 @@
 //! OVERLAPPED when it runs: Internal holds the status, InternalHigh the
 //! bytes moved.
 //!
-//! Every operation here finishes before the call returns, so by the time
+//! Every operation on a file finishes before the call returns, so by the time
 //! `ReadFileEx` returns TRUE the OVERLAPPED already says how it went and
 //! `GetOverlappedResult` finds it done; the routine is still only run at
 //! the next alertable wait. Each rule below was read off Windows 11
@@ -34,14 +34,12 @@
 //! cancel once the call has returned, as on Windows for an operation
 //! that has completed: ERROR_NOT_FOUND, and the routine still runs.
 //!
-//! A pipe or the console has no offsets: a read there waits for bytes,
-//! as `ReadFile` does, before the call returns.
+//! A pipe's are left to finish (pipes.rs). The console's input is waited
+//! for before the call returns, as `ReadFile` does.
 
 use super::*;
 
 const STATUS_END_OF_FILE: usize = 0xC000_0011;
-const STATUS_PIPE_BROKEN: usize = 0xC000_014B;
-const ERROR_BROKEN_PIPE: u32 = 109;
 
 /// What a handle is, for the checks both calls make. None, with the
 /// error set, for one they refuse.
@@ -85,6 +83,22 @@ unsafe fn finish(overlapped: *mut usize, status: usize, bytes: u64, routine: usi
     }
 }
 
+unsafe fn on_pipe(
+    write: bool, handle: Handle, buffer: *mut u8, n: u32, overlapped: *mut usize, routine: usize,
+) -> i32 {
+    if !apc::reserve() {
+        return 0;
+    }
+    match unsafe { pipes::with_routine(write, handle, buffer, n, overlapped, routine) } {
+        Ok(()) => 1,
+        Err(code) => {
+            apc::unreserve();
+            set_error(code);
+            0
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ReadFileEx(
     handle: Handle, buffer: *mut u8, to_read: u32, overlapped: *mut usize, routine: usize,
@@ -101,6 +115,9 @@ pub unsafe extern "win64" fn ReadFileEx(
     };
     let Some(kind) = target(handle, routine, overlapped) else { return 0 };
     let queued = !matches!(kind, Target::File { overlapped: false });
+    if is_pipe(handle) {
+        return unsafe { on_pipe(false, handle, buffer, to_read, overlapped, routine) };
+    }
     // The routine's place is taken before any bytes move: a read that
     // has happened cannot be undone if the queue turns out to be full.
     if queued && !apc::reserve() {
@@ -125,21 +142,11 @@ pub unsafe extern "win64" fn ReadFileEx(
     let status = if n == 0 && to_read > 0 {
         match kind {
             Target::File { .. } => STATUS_END_OF_FILE,
-            // A pipe whose writer has gone: nothing more will come.
-            Target::Stream if is_pipe(handle) => STATUS_PIPE_BROKEN,
             Target::Stream => 0,
         }
     } else {
         0
     };
-    if status == STATUS_PIPE_BROKEN {
-        // On a pipe that is a failure of the call itself, as for ReadFile.
-        if queued {
-            apc::unreserve();
-        }
-        set_error(ERROR_BROKEN_PIPE);
-        return 0;
-    }
     unsafe { finish(overlapped, status, n, routine, queued) };
     1
 }
@@ -150,6 +157,9 @@ pub unsafe extern "win64" fn WriteFileEx(
 ) -> i32 {
     let Some(kind) = target(handle, routine, overlapped) else { return 0 };
     let queued = !matches!(kind, Target::File { overlapped: false });
+    if is_pipe(handle) {
+        return unsafe { on_pipe(true, handle, buffer as *mut u8, to_write, overlapped, routine) };
+    }
     if queued && !apc::reserve() {
         return 0;
     }

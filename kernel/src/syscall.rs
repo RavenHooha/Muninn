@@ -414,6 +414,10 @@ pub const SYS_RAN: u64 = 86;
 /// made, so a walk of its stack can cross it; `count` 0 forgets the one at
 /// `table`. 0, or REFUSED.
 pub const SYS_FUNCTIONS: u64 = 87;
+/// `pipes(op, handle, a, b, c)` - everything about pipes but making an
+/// anonymous one: see `pipe_call`. A refusal is the Win32 error under
+/// `u64::MAX`.
+pub const SYS_PIPES: u64 = 88;
 /// `write_at`'s and `read_at`'s offsets that are not offsets.
 pub const AT_END: u64 = u64::MAX;
 pub const AT_POSITION: u64 = u64::MAX - 1;
@@ -486,14 +490,6 @@ fn names_audio(name: &str) -> bool {
 /// Whether a handle is a pipe's at all.
 pub fn is_pipe(handle: u64) -> bool {
     handle & 0xFF00_0000 == PIPE_MARK
-}
-
-/// Which pipe and which end a handle names.
-pub fn pipe_end(handle: u64) -> Option<(usize, bool)> {
-    if !is_pipe(handle) {
-        return None;
-    }
-    crate::pipe::resolve((handle & 0xFFFF) as usize)
 }
 
 /// The handle entry a pipe handle refers to.
@@ -647,6 +643,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_SUSPEND => "suspend", SYS_TERMINATE => "terminate", SYS_CONTEXT => "context", SYS_FILEINFO => "fileinfo", crate::vm::SYS_VM => "vm",
         SYS_FOPEN => "fopen", SYS_WRITE_AT => "write_at", SYS_READ_AT => "read_at",
         SYS_SET_LEN => "set_len", SYS_FLUSH => "flush", SYS_FCTL => "fctl", SYS_RAN => "ran", SYS_FUNCTIONS => "functions",
+        SYS_PIPES => "pipes",
         _ => "an unknown call",
     }
 }
@@ -841,8 +838,8 @@ fn serve(r: &mut Regs) {
         // opened nothing and reads from zero is asking for what was
         // typed, which is what every other system means by it.
         SYS_READ => {
-            if let Some((index, writing)) = pipe_end(r.rdi) {
-                read_pipe(index, writing, r.rsi, r.rdx)
+            if let Some(h) = pipe_slot(r.rdi) {
+                read_pipe(h, r.rsi, r.rdx)
             } else if r.rdi == 0 {
                 unsafe { crate::user::read_console(r.rsi, r.rdx) }
             } else {
@@ -865,8 +862,7 @@ fn serve(r: &mut Regs) {
                 // handles, so dropping one says nothing about the other.
                 // This was a no-op for a while because counting per
                 // process made every honest version of it wrong.
-                crate::pipe::close_handle(h);
-                return_zero()
+                if crate::pipe::close_handle(h) { return_zero() } else { REFUSED }
             } else if crate::vfs::close_by(r.rdi) {
                 0
             } else {
@@ -909,16 +905,18 @@ fn serve(r: &mut Regs) {
                 };
                 // Three handles, if the caller gave any: there is one
                 // register left and three things to say, so they come
-                // across as a small array rather than as arguments.
-                let mut standard = [0u64; 3];
-                if r.r10 != 0 && crate::user::readable(r.r10, 24) {
+                // across as a small array rather than as arguments - and
+                // behind them, whether handles are inherited.
+                let mut given = [0u64; 4];
+                if r.r10 != 0 && crate::user::readable(r.r10, 32) {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
-                            r.r10 as *const u64, standard.as_mut_ptr(), 3);
+                            r.r10 as *const u64, given.as_mut_ptr(), 4);
                     }
                 }
+                let standard = [given[0], given[1], given[2]];
                 unsafe {
-                    crate::user::spawn_process_with(&name, &line, standard)
+                    crate::user::spawn_process_with(&name, &line, standard, given[3] != 0)
                         .map_or(REFUSED, |h| h.as_u64())
                 }
             }
@@ -1105,12 +1103,13 @@ fn serve(r: &mut Regs) {
             }
             None => REFUSED,
         },
-        SYS_PIPE => match crate::pipe::make() {
+        SYS_PIPE => match crate::pipe::make(r.rdi as usize) {
             Some((read_end, write_end)) => {
                 return_pair(PIPE_MARK | read_end as u64, PIPE_MARK | write_end as u64)
             }
             None => REFUSED,
         },
+        SYS_PIPES => pipe_call(r.rdi, r.rsi, r.rdx, r.r10, r.r8).unwrap_or_else(|e| u64::MAX - e as u64),
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_GPU => gpu_call(r.rdi, r.rsi, r.rdx),
@@ -1463,7 +1462,7 @@ fn serve(r: &mut Regs) {
     let took = crate::time::ms_since(began);
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
-                         | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS);
+                         | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }
@@ -1815,73 +1814,214 @@ fn return_zero() -> u64 {
     0
 }
 
-/// Reads from a pipe, waiting if there is nothing yet.
-///
-/// Empty and a writer still exists means "not yet"; empty and no writer
-/// means the end. Returning zero for the first would tell a reader the
-/// stream had ended while its writer was still starting up, which is how
-/// a pipeline produces nothing at all.
-fn read_pipe(index: usize, writing: bool, ptr: u64, len: u64) -> u64 {
-    // Clamped, not refused. A short read is always a legal answer and a
-    // caller loops for the rest; refusing a large one is an error it
-    // does not loop over. `busybox wc` reads standard input a page and
-    // a half at a time and was told the read had failed.
-    const MAX: u64 = 4096;
-    let len = len.min(MAX);
+/// Reads from a pipe for a caller that knows nothing of pipes: waits if
+/// there is nothing yet, and answers nothing at the end. Whatever is
+/// there is an answer, however little of what was asked.
+fn read_pipe(handle: usize, ptr: u64, len: u64) -> u64 {
     if len == 0 {
-        return u64::MAX;
+        return 0;
     }
-    if !crate::user::writable(ptr, len) {
-        return u64::MAX;
+    match pipe_read(handle, ptr, len, true) {
+        Ok((n, _)) => n as u64,
+        Err(crate::pipe::error::BROKEN_PIPE) => 0,
+        Err(_) => u64::MAX,
     }
-    if writing {
-        return u64::MAX;
-    }
-    // Read into the kernel's own buffer and copied out after: the wait
-    // below can be long, and a sibling thread can free or protect the
-    // program's buffer meanwhile. A copy that finds it gone fails the
-    // read (`vm::copy_to_user`) - it used to write there regardless, in
-    // ring 0, and a fault there halted the machine.
-    let mut bounce = [0u8; MAX as usize];
-    let into = &mut bounce[..len as usize];
-    let mut rounds = 0u32;
+}
+
+const ERROR_NOACCESS: u32 = 998;
+
+/// The one wait in `pipe_read`, `pipe_write` and the rest: `look` says how
+/// things are, or what would have to change. Said to be waited for before
+/// it is looked at again, so that a change between the two is a sleep that
+/// does not happen rather than one nobody ends.
+fn until<T>(mut look: impl FnMut() -> Result<T, Option<crate::thread::Wait>>) -> Option<T> {
+    let mut armed = false;
     loop {
-        // Armed before the pipe is looked at, so a writer that puts
-        // bytes in between the look and the sleep cancels the sleep
-        // rather than being missed. The other order loses that wake.
-        crate::thread::arm(crate::thread::Wait::PipeData(index));
-        let answer = crate::pipe::read(index, into);
-        if !matches!(answer, crate::pipe::Read::Empty) {
+        let wait = match look() {
+            Ok(done) => {
+                if armed {
+                    crate::thread::disarm();
+                }
+                return Some(done);
+            }
+            Err(w) => w?,
+        };
+        if crate::thread::leaving() {
             crate::thread::disarm();
+            return None;
         }
-        match answer {
-            crate::pipe::Read::Got(n) => {
-                return if crate::vm::copy_to_user(ptr, &into[..n]) { n as u64 } else { u64::MAX };
-            }
-            crate::pipe::Read::Done => return 0,
-            crate::pipe::Read::Gone => return u64::MAX,
-            crate::pipe::Read::Empty => {
-                crate::thread::sleep();
-                rounds += 1;
-                // Nobody left to read for: the process or the thread is
-                // ending, and its end is the end of the stream as far as
-                // it knows.
-                if crate::thread::leaving() {
-                    crate::thread::disarm();
-                    return 0;
-                }
-                // A writer that never writes and never closes. The end
-                // of the stream is the least wrong answer: a reader gets
-                // to finish rather than hanging. Each round is a real
-                // wait now, so this is thousands of seconds rather than
-                // the few milliseconds it used to be - which is why the
-                // pipe check was passing for the wrong reason.
-                if rounds > 30_000 {
-                    crate::thread::disarm();
-                    return 0;
-                }
-            }
+        if armed {
+            crate::thread::sleep_at_most(100);
         }
+        crate::thread::arm(wait);
+        armed = true;
+    }
+}
+
+/// Reads from a pipe into a program's memory: how much, and whether that
+/// is only part of a message. Without `wait`, `IO_PENDING` for nothing yet,
+/// and the program is told when to ask again (`SYS_PIPES` 9).
+fn pipe_read(handle: usize, ptr: u64, len: u64, wait: bool) -> Result<(usize, bool), u32> {
+    use crate::pipe::error::*;
+    if len > 0 && !crate::user::writable(ptr, len) {
+        return Err(ERROR_NOACCESS);
+    }
+    // Into the kernel's own memory first: the wait can be long, and a
+    // sibling thread can free or protect the program's buffer meanwhile.
+    // The copy out finds that rather than faulting.
+    let taken = until(|| match crate::pipe::read(handle, len as usize, !wait) {
+        Err((IO_PENDING, on)) if wait => Err(on),
+        other => Ok(other),
+    });
+    let taken = taken.ok_or(BROKEN_PIPE)?.map_err(|(e, _)| e)?;
+    if !taken.bytes.is_empty() && !crate::vm::copy_to_user(ptr, &taken.bytes) {
+        return Err(ERROR_NOACCESS);
+    }
+    Ok((taken.bytes.len(), taken.more))
+}
+
+/// Writes a program's bytes to a pipe: how many went in, and whether that
+/// is all there will be. With `wait` it is all of them.
+fn pipe_write(handle: usize, ptr: u64, len: u64, wait: bool) -> Result<(usize, bool), u32> {
+    use crate::pipe::error::*;
+    const PIECE: usize = 64 * 1024;
+    let len = len as usize;
+    let whole = crate::pipe::whole(handle)?;
+    if whole && len > crate::pipe::MOST_MESSAGE {
+        return Err(INVALID_PARAMETER);
+    }
+    // Taken into the kernel first: a write can wait for room, and the
+    // program's buffer may not be there when it wakes. Most are small.
+    let mut small = [0u8; 1024];
+    let mut large = alloc::vec::Vec::new();
+    let piece: &mut [u8] = if len <= small.len() {
+        &mut small[..len]
+    } else {
+        large.resize(if whole { len } else { len.min(PIECE) }, 0);
+        &mut large
+    };
+    let mut done = 0;
+    loop {
+        let n = (len - done).min(piece.len());
+        if n > 0 && !crate::vm::copy_from_user(&mut piece[..n], ptr + done as u64) {
+            return Err(ERROR_NOACCESS);
+        }
+        let mut put = 0;
+        let end = until(|| match crate::pipe::write(handle, &piece[put..n], !wait) {
+            Err(e) => Ok(Err(e)),
+            Ok((k, last, on)) => {
+                put += k;
+                if last || !wait { Ok(Ok(last)) } else { Err(on) }
+            }
+        });
+        let last = end.ok_or(NO_DATA)??;
+        done += put;
+        if !last || put < n || done == len {
+            return Ok((done, last));
+        }
+    }
+}
+
+/// `SYS_PIPES`. The handle is a pipe's except where it says otherwise.
+fn pipe_call(op: u64, handle: u64, a: u64, b: u64, c: u64) -> Result<u64, u32> {
+    use crate::pipe::{self, error::*};
+    const FLAG: u64 = 1 << 40;
+    let name = |at: u64, len: u64| -> Result<alloc::string::String, u32> {
+        let mut bytes = alloc::vec![0u8; if len <= 1024 { len as usize } else { return Err(INVALID_PARAMETER) }];
+        if !crate::vm::copy_from_user(&mut bytes, at) {
+            return Err(ERROR_NOACCESS);
+        }
+        alloc::string::String::from_utf8(bytes).map_err(|_| INVALID_PARAMETER)
+    };
+    let put = |at: u64, words: &[u32]| {
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+        if crate::vm::copy_to_user(at, bytes) { Ok(0) } else { Err(ERROR_NOACCESS) }
+    };
+    let slot = || pipe_slot(handle).ok_or(INVALID_HANDLE);
+    match op {
+        // An instance of a named pipe: name and length, and six words of
+        // what it is to be. The handle, with FLAG if there were others.
+        0 => {
+            let mut w = [0u8; 28];
+            if !crate::vm::copy_from_user(&mut w, b) {
+                return Err(ERROR_NOACCESS);
+            }
+            let word = |i: usize| u32::from_le_bytes([w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]]);
+            let (h, others) = pipe::create(pipe::Named {
+                name: name(handle, a)?,
+                inbound: word(0) & 1 != 0,
+                outbound: word(0) & 2 != 0,
+                first: word(0) & 4 != 0,
+                message: word(1) != 0,
+                mode: word(2) as u8,
+                most: word(3),
+                out_room: word(4) as usize,
+                in_room: word(5) as usize,
+                patience: word(6),
+            })?;
+            Ok(PIPE_MARK | h as u64 | if others { FLAG } else { 0 })
+        }
+        // A client's end of one by name; `b` is 1 to read, 2 to write.
+        1 => Ok(PIPE_MARK | pipe::join(&name(handle, a)?, b & 1 != 0, b & 2 != 0)? as u64),
+        // Whether a server has its client; `a` 1 to wait for it, 2 for
+        // asking again.
+        2 => {
+            let h = slot()?;
+            if a != 1 {
+                return pipe::connect(h, true, a == 2).map(|_| 0);
+            }
+            let mut again = false;
+            let on = pipe::waits_for_client(h)?;
+            until(|| match pipe::connect(h, false, core::mem::replace(&mut again, true)) {
+                Err(IO_PENDING) => Err(Some(on)),
+                other => Ok(other),
+            })
+            .ok_or(NO_DATA)?
+            .map(|_| 0)
+        }
+        3 => pipe::disconnect(slot()?).map(|_| 0),
+        4 => {
+            let about = pipe::about(slot()?)?;
+            let words = unsafe {
+                core::slice::from_raw_parts(&about as *const pipe::About as *const u32,
+                                            core::mem::size_of::<pipe::About>() / 4)
+            };
+            put(a, words)
+        }
+        // Peek: into `a`, at most `b`; `c` gets how many were copied, how
+        // many there are, and how much of the message is left.
+        5 => {
+            let (bytes, there, left) = pipe::peek(slot()?, b as usize)?;
+            if !bytes.is_empty() && !crate::vm::copy_to_user(a, &bytes) {
+                return Err(ERROR_NOACCESS);
+            }
+            put(c, &[bytes.len() as u32, there as u32, left as u32])
+        }
+        6 => pipe::set_mode(slot()?, a as u8).map(|_| 0),
+        // Read and write: `c` 1 to wait.
+        7 => pipe_read(slot()?, a, b, c == 1).map(|(n, more)| n as u64 | if more { FLAG } else { 0 }),
+        8 => pipe_write(slot()?, a, b, c == 1).map(|(n, last)| n as u64 | if last { FLAG } else { 0 }),
+        // Waits, at most `b` milliseconds, for something this process was
+        // told to wait for: how many such there have been, once not `a`.
+        9 => Ok(pipe::news(a, b)),
+        // Waits for an instance of a name to be free. `b` is how long, one
+        // past the largest number of milliseconds meaning what its maker
+        // said.
+        10 => pipe::wait_free(&name(handle, a)?, u32::try_from(b).ok()).map(|_| 0),
+        // Waits for everything written to have been read.
+        11 => {
+            let h = slot()?;
+            until(|| match pipe::drained(h) {
+                Ok(Some(on)) => Err(Some(on)),
+                Ok(None) => Ok(Ok(0)),
+                Err(e) => Ok(Err(e)),
+            })
+            .unwrap_or(Err(BROKEN_PIPE))
+        }
+        12 => pipe::set_inherit(slot()?, a != 0).map(|_| 0),
+        13 => pipe::sibling(slot()?).map(|h| PIPE_MARK | h as u64).ok_or(FILE_NOT_FOUND),
+        14 => if pipe::is_open(slot()?) { Ok(0) } else { Err(INVALID_HANDLE) },
+        _ => Err(INVALID_PARAMETER),
     }
 }
 
@@ -1895,74 +2035,28 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
     // Clamped for the same reason a read is: a short write is legal and
     // a caller loops, where a refusal is an error it does not.
     const MAX: u64 = 4096;
-    let len = len.min(MAX);
     if len == 0 {
         return u64::MAX;
     }
-    // Taken into the kernel first: a pipe write can wait for room, and
-    // the program's buffer may not be there when it wakes.
-    let mut bounce = [0u8; MAX as usize];
-    if !crate::vm::copy_from_user(&mut bounce[..len as usize], ptr) {
-        return u64::MAX;
+    if let Some(h) = pipe_slot(handle) {
+        return pipe_write(h, ptr, len, true).map_or(u64::MAX, |(n, _)| n as u64);
     }
-    let bytes = &bounce[..len as usize];
-
-    // The sound device takes what it can and says how much, which is
-    // the pipe contract and not the console one: a caller loops.
+    // The sound device takes what it can and says how much: a caller
+    // loops.
     if is_audio(handle) {
+        let mut bounce = [0u8; MAX as usize];
+        let bytes = &mut bounce[..len.min(MAX) as usize];
+        if !crate::vm::copy_from_user(bytes, ptr) {
+            return u64::MAX;
+        }
         // A program writing samples means to be heard: the quiet
         // route the device came up with opens here, once.
         crate::sound::loudspeaker();
         return crate::sound::write(bytes) as u64;
     }
-
-    let Some((index, writing)) = pipe_end(handle) else {
-        // Not a pipe. Zero, one and two are the console, and so is
-        // anything else: a write to a file goes through `append`.
-        return write(ptr, len);
-    };
-    if !writing {
-        // The read end. Refused rather than ignored - a program with
-        // its ends crossed should find out here and not by wondering
-        // where its output went.
-        return u64::MAX;
-    }
-
-    let mut put = 0usize;
-    let mut rounds = 0u32;
-    while put < bytes.len() {
-        crate::thread::arm(crate::thread::Wait::PipeRoom(index));
-        let answer = crate::pipe::write(index, &bytes[put..]);
-        if !matches!(answer, crate::pipe::Write::Full) {
-            crate::thread::disarm();
-        }
-        match answer {
-            crate::pipe::Write::Put(n) => {
-                put += n;
-                rounds = 0;
-            }
-            crate::pipe::Write::Full => {
-                crate::thread::sleep();
-                rounds += 1;
-                if crate::thread::leaving() {
-                    crate::thread::disarm();
-                    break;
-                }
-                // A reader that never reads would hold this forever.
-                // Giving up with a short write is what a real pipe does
-                // when a signal interrupts it, and the caller's loop
-                // handles it the same way.
-                if rounds > 30_000 {
-                    crate::thread::disarm();
-                    break;
-                }
-            }
-            crate::pipe::Write::Broken | crate::pipe::Write::Gone => {
-                return if put > 0 { put as u64 } else { u64::MAX };
-            }
-        }
-    }
-    put as u64
+    // Zero, one and two are the console, and so is anything else: a write
+    // to a file goes through `append`.
+    write(ptr, len.min(MAX))
 }
 
 /// The window calls, which are one system call with an operation.

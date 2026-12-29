@@ -181,8 +181,10 @@ fn wait(p: &Process, w: Wait) -> alloc::string::String {
             }
         }
         Wait::Gpu => alloc::string::String::from("the graphics card to release a semaphore"),
-        Wait::PipeData(n) => format!("bytes in pipe {}", n),
-        Wait::PipeRoom(n) => format!("room in pipe {}", n),
+        Wait::PipeData(n) => format!("bytes in pipe {} from its {}", n / 2, ["server", "client"][n % 2]),
+        Wait::PipeRoom(n) => format!("room in pipe {} for its {}", n / 2, ["server", "client"][n % 2]),
+        Wait::PipeNews(0) => alloc::string::String::from("a named pipe to be free"),
+        Wait::PipeNews(_) => alloc::string::String::from("its overlapped pipe calls to have something to do"),
         Wait::Disk(q) => format!("the disk, queue {}", q),
     }
 }

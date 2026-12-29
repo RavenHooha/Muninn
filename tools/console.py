@@ -30,6 +30,8 @@ ACCEL = os.environ.get("MUNINN_ACCEL", "whpx")
 # services: a BIOS boot leaves none behind, so that code is unreachable
 # here without it.
 UEFI = "--uefi" in sys.argv
+# Another stick than the suite's: one made with MUNINN_ADD, say.
+STICK = os.environ.get("MUNINN_STICK", f"{ROOT}/target/muninn-stick.img")
 if UEFI:
     sys.argv.remove("--uefi")
 FIRMWARE = "uefi" if UEFI else "bios"
@@ -64,7 +66,7 @@ args = [
     "-device", "nvme,serial=muninn0,drive=nvm",
     "-device", "qemu-xhci,id=xhci",
     "-device", "usb-kbd,bus=xhci.0",
-    "-drive", f"file={ROOT}/target/muninn-stick.img,if=none,id=stick,format=raw",
+    "-drive", f"file={STICK},if=none,id=stick,format=raw",
     "-device", "usb-storage,bus=xhci.0,drive=stick",
     # A network card, and a network behind it. `user` mode gives the
     # guest a gateway, a DHCP server and a way out to the real internet

@@ -196,9 +196,7 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
     match h & 0xFF00_0000 {
         THREAD_MARK => thread_entry(handle).map(|_| Kind::Thread),
         CONSOLE_MARK => console_of(handle).map(|_| Kind::Console),
-        // A pipe end's number is the kernel's, which refuses one that is
-        // not open when it is used; it is taken as what it says here.
-        PIPE_MARK => Some(Kind::Pipe),
+        PIPE_MARK => crate::pipes::is_open(handle).then_some(Kind::Pipe),
         AUDIO_MARK => (h == AUDIO_MARK).then_some(Kind::Audio),
         crate::mem::MAPPING_MARK => crate::mem::mapping_open(handle).then_some(Kind::Mapping),
         _ if h & 0xFFFF_0000 == SOCKET_MARK => {
@@ -245,7 +243,11 @@ pub fn flags_of(handle: Handle) -> u32 {
 }
 
 /// Sets a handle's flags. False if there is no room to write them down.
-fn set_flags(handle: Handle, bits: u32) -> bool {
+pub fn set_flags(handle: Handle, bits: u32) -> bool {
+    // What a child is given, the kernel decides, for the kind it gives.
+    if is_pipe(handle) {
+        crate::pipes::set_inherit(handle, bits & HANDLE_FLAG_INHERIT != 0);
+    }
     with_flags(|| {
         let at = FLAG_HANDLES.iter().position(|e| e.load(Ordering::Relaxed) == handle as u64);
         match (at, bits) {
@@ -482,8 +484,9 @@ pub unsafe extern "win64" fn DuplicateHandle(
 /// HANDLE_FLAG_PROTECT_FROM_CLOSE. ERROR_INVALID_HANDLE for anything that
 /// is not an open handle - null, a pseudo-handle, a closed one.
 ///
-/// Inheritance is kept and reported; what a child is given is still only
-/// its standard handles (CreateProcessA), whatever the flag says.
+/// A child is given the pipes marked for it, and its standard handles
+/// (CreateProcessA). For any other kind the mark is kept and reported and
+/// nothing more.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32 {
     if kind_of(handle).is_none() {

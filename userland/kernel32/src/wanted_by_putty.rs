@@ -1392,10 +1392,8 @@ pub unsafe extern "win64" fn CompareStringW(
 
 // ---- what is not here --------------------------------------------------
 //
-// Serial ports: none. Named pipes have a server side in this shim for
-// programs that create them, but no client side yet, and no overlapped
-// I/O. Each refuses with the error that says so, which PuTTY reads as
-// "no agent" or "no such port" and carries on.
+// Serial ports: none. Each refuses with the error that says so, which
+// PuTTY reads as "no such port" and carries on.
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn ClearCommBreak(_port: Handle) -> i32 { set_error(ENOTSUP); 0 }
@@ -1407,10 +1405,6 @@ pub extern "win64" fn GetCommState(_port: Handle, _dcb: *mut c_void) -> i32 { se
 pub extern "win64" fn SetCommState(_port: Handle, _dcb: *const c_void) -> i32 { set_error(ENOTSUP); 0 }
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetCommTimeouts(_port: Handle, _timeouts: *const c_void) -> i32 { set_error(ENOTSUP); 0 }
-#[unsafe(no_mangle)]
-pub extern "win64" fn ConnectNamedPipe(_pipe: Handle, _overlapped: *mut c_void) -> i32 { set_error(ENOTSUP); 0 }
-#[unsafe(no_mangle)]
-pub extern "win64" fn WaitNamedPipeA(_name: *const u8, _timeout: u32) -> i32 { set_error(ENOENT); 0 }
 
 /// No speaker path yet. The duration is kept, so a program that beeps
 /// for effect pauses for as long as it meant to.

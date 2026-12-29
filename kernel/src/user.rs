@@ -1597,6 +1597,8 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
     unsafe {
         crate::process::become_current(process);
         crate::thread::attach_process(process);
+        (*process).main_thread.store(crate::thread::current_handle().as_u64() + 1,
+                                     core::sync::atomic::Ordering::Relaxed);
         crate::gdt::set_privilege_stack(crate::thread::landing_stack_top());
         crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
         (*process).space.activate();
@@ -1791,12 +1793,7 @@ pub unsafe fn release(
     // Its files: a handle left open for writing and sharing nothing
     // would otherwise keep the file from being opened by anybody again.
     crate::vfs::close_all(process.id);
-    let standard = [process.std_in, process.std_out, process.std_err];
-    for handle in crate::process::pipes_held(&process.descriptors.lock(), &standard) {
-        if let Some(h) = crate::syscall::pipe_slot(handle) {
-            crate::pipe::close_handle(h);
-        }
-    }
+    crate::pipe::close_all(process.id);
     // Taken out of the process rather than beside it, so a process
     // that is not released is a process that is not dropped.
     // What it committed and never touched is no longer promised.
@@ -3460,7 +3457,7 @@ extern "C" fn process_runner() -> ! {
 /// # Safety
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<crate::thread::Handle> {
-    unsafe { spawn_process_with(name, command_line, [0, 0, 0]) }
+    unsafe { spawn_process_with(name, command_line, [0, 0, 0], false) }
 }
 
 /// The same, told where the child's standard input, output and error
@@ -3471,14 +3468,18 @@ pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<crate::thr
 /// means the console, which is what every child got before there was
 /// anything else for it to get.
 ///
+/// `inherit` is CreateProcess's bInheritHandles: whether the pipes marked
+/// for a child are given to this one.
+///
 /// # Safety
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn spawn_process_with(
     name: &str,
     command_line: &str,
     standard: [u64; 3],
+    inherit: bool,
 ) -> Option<crate::thread::Handle> {
-    unsafe { spawn_process_on(name, command_line, standard, crate::thread::another_core()) }
+    unsafe { spawn_process_on(name, command_line, standard, inherit, crate::thread::another_core()) }
 }
 
 /// Starts a program on this core rather than another - for the shell's
@@ -3491,7 +3492,7 @@ pub unsafe fn spawn_process_with(
 pub unsafe fn spawn_process_here(name: &str, command_line: &str)
     -> Option<crate::thread::Handle>
 {
-    unsafe { spawn_process_on(name, command_line, [0, 0, 0], None) }
+    unsafe { spawn_process_on(name, command_line, [0, 0, 0], false, None) }
 }
 
 /// The two above: on `core`, or on this one if none is named.
@@ -3499,6 +3500,7 @@ unsafe fn spawn_process_on(
     name: &str,
     command_line: &str,
     standard: [u64; 3],
+    inherit: bool,
     core: Option<usize>,
 ) -> Option<crate::thread::Handle> {
     // Opened, not read: a Windows program is read where it lies, like
@@ -3557,6 +3559,8 @@ unsafe fn spawn_process_on(
         Some(parent) => *parent.descriptors.lock(),
         None => [0u64; crate::process::MAX_DESCRIPTORS],
     };
+    let parent_id = crate::process::current().map_or(0, |p| p.id);
+    let child_id = unsafe { (*(process as *mut crate::process::Process)).id };
     // Each inherited pipe handle is one more holder of that handle, so
     // the child closing the end it does not need leaves the pipe
     // standing for whoever does. Handle values are the whole system's
@@ -3565,8 +3569,13 @@ unsafe fn spawn_process_on(
     // counting, not copying.
     for handle in crate::process::pipes_held(&descriptors, &standard) {
         if let Some(h) = crate::syscall::pipe_slot(handle) {
-            crate::pipe::inherit(h);
+            crate::pipe::inherit(h, parent_id, child_id);
         }
+    }
+    // And, when its parent asks for handles to be inherited, every other
+    // one marked for it.
+    if inherit {
+        crate::pipe::inherit_marked(parent_id, child_id);
     }
     for region in inherited.iter().filter(|r| **r != 0) {
         crate::shm::hold(*region);
