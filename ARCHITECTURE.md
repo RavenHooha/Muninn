@@ -580,6 +580,23 @@ XInput is there under all three names a game probes for -
 numbers, the guide-button calls by number only - and says what is true:
 no controller is connected.
 
+Chromium delay-loads a library for each kind of hardware and service it
+might meet, and a name missing from one ends it. For what Muninn has none
+of, each of these says so in the words Windows has for a machine
+without it: `tbs` (no TPM), `ncrypt` (no key storage provider),
+`winusb`, `cfgmgr32` (a device tree that is only its root), `pdh` (a
+query, and no object to count), `dhcpcsvc` (no option can be asked for),
+`bthprops.cpl` (no radio), and `powrprof` but for the processors' speed.
+Real are the parts that are data and not devices: Bluetooth's service
+records, `userenv`'s environment blocks and app container SIDs,
+`wtsapi32`'s one session, `urlmon`'s zones (from the address alone;
+nobody has named an intranet, so it guesses at none) and `propsys`'s
+property store and order of variants. `apitest only devices nowrite`
+asks the same of Windows.
+
+`ole32` has COM's streams, initialising with its counts and spies, and
+the ends of clipboard media, and no classes. Compound files are refused.
+
 ### Security descriptors, and no tokens (`userland/advapi32`)
 
 SIDs, access-control lists, security descriptors and SDDL are data

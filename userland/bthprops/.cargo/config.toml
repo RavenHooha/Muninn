@@ -1,0 +1,12 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # No C runtime: what one would bring is in common/bare.rs.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+    # Identical functions are not merged, so that a crash report names
+    # the function that was called.
+    "-C", "link-arg=/OPT:NOICF",
+]

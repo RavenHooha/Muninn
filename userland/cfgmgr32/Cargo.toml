@@ -1,0 +1,15 @@
+[package]
+name = "cfgmgr32lib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "cfgmgr32"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

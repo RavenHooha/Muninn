@@ -30,6 +30,7 @@ mod game;
 #[path = "../../common/com.rs"]
 mod common;
 mod dbghelp;
+mod devices;
 mod handles;
 mod k32;
 mod libs;
@@ -208,6 +209,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("security", security::run),
     ("shell", shell::run),
     ("com", com::run),
+    ("devices", devices::run),
     ("user32", user32::run),
     ("screen", screen::run),
     ("nls", nls::run),
