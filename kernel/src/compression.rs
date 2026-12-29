@@ -10,7 +10,8 @@
 //! - the firmware sets up the backing store for the tags at boot, at the
 //!   bottom of the card's memory, and reports it as a reserved region
 //!   (`memmgrCalculateHeapOffsetWithGSP_TU102`) - region 0 here, which
-//!   this kernel has always left alone;
+//!   nothing of this kernel's is put in, but which the picture the UEFI
+//!   left on the screen is in (`in_the_way`);
 //! - in "raw mode" the card finds a page's tags from its physical address
 //!   by itself: the host allocates none, and only writes the kind;
 //! - whether either is so is in the answer to one control,
@@ -134,6 +135,70 @@ pub struct Terms {
     pub plc: bool,
 }
 
+/// `NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO` (ctrl0080fb.h, 535.113.01),
+/// asked of the device: where the tags are kept. Its answer:
+///
+/// ```c
+/// NvU64 Size;                       //  0
+/// NvU64 Address;                    //  8
+/// NvU32 AddressSpace;               // 16, 2 for the card's memory
+/// NvU32 MaxCompbitLine;             // 20
+/// NvU32 comptagsPerCacheLine;       // 24
+/// NvU32 cacheLineSize;              // 28
+/// NvU32 cacheLineSizePerSlice;      // 32
+/// NvU32 cacheLineFetchAlignment;    // 36
+/// NvU64 backingStoreBase;           // 40
+/// NvU32 gobsPerComptagPerSlice;     // 48
+/// NvU32 backingStoreCbcBase;        // 52
+/// NvU32 comptaglineAllocationPolicy;// 56, 3 for raw mode
+/// NvU64 privRegionStartOffset;      // 64
+/// ```
+pub const GET_STORE_INFO: u32 = 0x80_1306;
+pub const STORE_BYTES: usize = 72;
+
+/// Where the tags are kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Store {
+    pub at: u64,
+    pub bytes: u64,
+    pub space: u32,
+    pub base: u64,
+    pub cbc_base: u32,
+    pub policy: u32,
+}
+
+impl Store {
+    pub fn read(answer: &[u8]) -> Option<Store> {
+        if answer.len() < STORE_BYTES {
+            return None;
+        }
+        let word = |at: usize| u32::from_le_bytes([answer[at], answer[at + 1], answer[at + 2], answer[at + 3]]);
+        let long = |at: usize| word(at) as u64 | (word(at + 4) as u64) << 32;
+        Some(Store { at: long(8), bytes: long(0), space: word(16), base: long(40), cbc_base: word(52),
+                     policy: word(56) })
+    }
+}
+
+/// Whether the picture being shown lies in memory the firmware keeps, as
+/// (first byte, bytes): `kept` are its reserved regions. The tags are in
+/// one of them, and it does not say which. A picture there and the tags
+/// are written over each other: black lines on the screen whatever is
+/// compressed, and a picture wrong in the program (2026-12-28).
+pub fn overlaps(picture: (u64, u64), kept: &[(u64, u64)]) -> bool {
+    kept.iter().any(|&(at, bytes)| picture.0 < at + bytes && at < picture.0 + picture.1)
+}
+
+/// Set while it does. Nothing is offered then, whatever the switch says.
+static IN_THE_WAY: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_in_the_way(yes: bool) {
+    IN_THE_WAY.store(yes as u32, Ordering::Release);
+}
+
+pub fn in_the_way() -> bool {
+    IN_THE_WAY.load(Ordering::Acquire) != 0
+}
+
 /// The terms, once the firmware has been asked and all is well: the page
 /// size, bit 0 for PLC. Zero otherwise.
 static TERMS: AtomicU32 = AtomicU32::new(0);
@@ -146,9 +211,8 @@ pub const ALL: u32 = (1 << GROUPS.len()) - 1;
 
 /// `gpu compress on | off`: which groups programs are offered it for, none
 /// being off. A program
-/// asks once, when it makes its device. Off until asked for: Unity's
-/// HDRPTest had black tiles and smears in its sky with it on, in every
-/// run, and none with it off (2026-12-28).
+/// asks once, when it makes its device. Off until asked for, until it has
+/// run with the picture out of the way.
 static ON: AtomicU32 = AtomicU32::new(0);
 
 pub fn learned(t: Terms) {
@@ -165,7 +229,7 @@ pub fn possible() -> Option<Terms> {
 
 /// What programs are offered now.
 pub fn offered() -> Option<Terms> {
-    if is_on() { possible() } else { None }
+    if is_on() && !in_the_way() { possible() } else { None }
 }
 
 /// The answer to a program: the page size, bit 32 for PLC, and from bit 33

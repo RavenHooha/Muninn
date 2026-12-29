@@ -640,7 +640,8 @@ mod table_tests {
 
 #[cfg(test)]
 mod compressed {
-    use super::compression::{answer as told, groups, learned, offered, possible, set, set_groups, Config, Terms, ALL, BYTES};
+    use super::compression::{answer as told, groups, learned, offered, overlaps, possible, set, set_groups, set_in_the_way, Config, Store,
+                             Terms, ALL, BYTES, STORE_BYTES};
     use super::nvmmu::{decode, entry, kind_allowed, kind_compressible, Aperture};
 
     /// The firmware's answer as the structure's offsets have it, every
@@ -709,8 +710,39 @@ mod compressed {
         // One group, and nothing that is not a group.
         set_groups(0b100 | 1 << 31);
         assert_eq!((groups(), told() >> 33), (0b100, 0b100));
+        // Not while the picture is on the tags, whatever the switch says.
+        set_in_the_way(true);
+        assert_eq!((possible(), offered(), told()), (Some(t), None, 0));
+        set_in_the_way(false);
+        assert_eq!(offered(), Some(t));
         set(false);
         assert_eq!((possible(), offered(), told()), (Some(t), None, 0));
+    }
+
+    /// The laptop's picture and the regions its firmware keeps, and the
+    /// edges.
+    #[test]
+    fn the_picture_on_the_tags() {
+        let kept = [(0, 0x190_0000), (0x1_716e_0000, 0x30b_0000)];
+        assert!(overlaps((0, 0x168_0000), &kept));
+        assert!(!overlaps((0x190_0000, 0x168_0000), &kept));
+        assert!(overlaps((0x18f_ffff, 1), &kept));
+        assert!(overlaps((0x1_716d_f000, 0x1001), &kept) && !overlaps((0x1_716d_f000, 0x1000), &kept));
+        assert!(!overlaps((0, 0x168_0000), &[]));
+    }
+
+    #[test]
+    fn where_the_tags_are() {
+        let mut a = [0u8; STORE_BYTES];
+        a[..8].copy_from_slice(&0x180_0000u64.to_le_bytes());
+        a[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        a[16] = 2;
+        a[40..48].copy_from_slice(&0x1_0000_0001u64.to_le_bytes());
+        a[52] = 7;
+        a[56] = 3;
+        assert_eq!(Store::read(&a), Some(Store { at: 0x10_0000, bytes: 0x180_0000, space: 2,
+                                                 base: 0x1_0000_0001, cbc_base: 7, policy: 3 }));
+        assert_eq!(Store::read(&a[..71]), None);
     }
 
     /// The tag line is in a compressible video page's entry, in no other,

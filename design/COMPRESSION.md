@@ -213,3 +213,26 @@ HDRPTest is asked instead, one group of its images at a time:
 shaders) and `drawn` (2D, only drawn into). The wrong patches of sky are
 smooth and stay where they are from frame to frame, as a few wrong cells
 of a table read with filtering would look; the tables are in `3d`.
+
+### One group at a time (2026-12-28, 268c723)
+
+HDRPTest six times. With any one of the five groups compressed: black
+lines near the top of the screen as it starts and stripes across it as
+it closes, outside the program's window as well. With none: neither. The
+sky was right in all six.
+
+So it is not a kind of image. **The tags are kept where the picture is.**
+The firmware puts the backing store at the bottom of video memory, in
+region 0, 0x0-0x18fffff; the panel still scans the UEFI's framebuffer,
+0x0-0x167ffff. "Who sets it up" above quotes the first and did not ask
+about the second. The card writes tags over the picture, and the desktop
+draws over the tags: lines on the screen with little compressed, and with
+much of it compressed, images whose tags are gone - the sky. VKPRESS's
+images are few and small enough for their tags to stay in the card's
+cache. The lines on the wallpaper on 5274ef0, blamed on the card's slow
+memory, were most likely these; compression was on in that boot.
+
+This fits all that was seen and has not been proved: `gpu compress` now
+asks the firmware for the store's address (0x801306). Until the picture
+is somewhere else nothing is offered compression, whatever the switch
+says (`compression::in_the_way`). Moving it takes a display driver.

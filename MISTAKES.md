@@ -4085,3 +4085,12 @@ the two tests of it. It is 0x30005; 0x30003 is a set of cores, of which
 kernel32 then read the third byte as a core's number. The tests passed for
 as long as they were only run here. Running one on Windows found it in a
 second.
+
+## 2026-12-28: "which this kernel has always left alone"
+
+Said of the region the firmware keeps its compression tags in, in the
+header of compression.rs, and not looked at. The picture on the screen is
+in that region: the boot log prints both addresses, sixty lines of it
+apart. It cost a day of looking for a fault in the images, and the card's
+slow speed was blamed for lines that were this. A claim that memory is
+free is checked against everything that lives in it.

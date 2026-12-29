@@ -3500,12 +3500,28 @@ fn compress_cmd(words: &[&str]) {
     }
     let state = match (cz::possible(), cz::is_on()) {
         (None, _) => alloc::string::String::from("not possible here - the boot's `compression:` lines say why"),
+        (Some(_), _) if cz::in_the_way() => alloc::string::String::from(
+            "no: the picture on the screen is in the memory the tags are kept in"),
         (Some(_), false) => alloc::string::String::from("off"),
         (Some(t), true) => alloc::format!("on for {}, in steps of {} KiB, colour {} post-L2 compression",
             cz::GROUPS.iter().enumerate().filter(|(i, _)| cz::groups() >> i & 1 != 0).map(|(_, g)| *g)
                 .collect::<Vec<_>>().join(", "), t.page >> 10, if t.plc { "with" } else { "without" }),
     };
     crate::log_println!("  gpu: compressed render targets for programs: {}", state);
+    if words.is_empty() {
+        let said = with_firmware_within(2000, |fw|
+            fw.control(crate::gsp::alloc::OUR_DEVICE, cz::GET_STORE_INFO, &[0u8; cz::STORE_BYTES]));
+        match said {
+            None => crate::log_println!("  gpu: no firmware to ask where the tags are"),
+            Some((0, answer)) => match cz::Store::read(&answer) {
+                Some(s) => crate::log_println!("  gpu: the tags are at {:#x}, {:#x} bytes, address space {}; \
+                    base {:#x}, the cache's {:#x}, policy {}", s.at, s.bytes, s.space, s.base, s.cbc_base, s.policy),
+                None => crate::log_println!("  gpu: {} bytes about where the tags are, not {}", answer.len(),
+                                            cz::STORE_BYTES),
+            },
+            Some((status, _)) => crate::log_println!("  gpu: where the tags are: {}", status_name(status)),
+        }
+    }
 }
 
 /// What the graphics card says about itself.
@@ -7615,6 +7631,8 @@ static USABLE_FROM: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static USABLE_TO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// What the firmware keeps for itself: (first byte, bytes).
+static KEPT: crate::lock::Mutex<Vec<(u64, u64)>> = crate::lock::Mutex::new(Vec::new());
 /// Whether the firmware says that region may be compressed.
 static USABLE_COMPRESSED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -7661,6 +7679,7 @@ fn where_the_memory_is(reply: &[u8]) {
 
     let mut usable = 0u64;
     let mut reserved_bytes = 0u64;
+    KEPT.lock().clear();
     for n in 0..count as usize {
         let Some(at) = fb::at(reply, n) else { break };
         let base = fb::long(reply, at + fb::BASE);
@@ -7700,6 +7719,7 @@ fn where_the_memory_is(reply: &[u8]) {
             }
         } else {
             reserved_bytes += span;
+            KEPT.lock().push((base, span));
         }
     }
 
@@ -7919,9 +7939,15 @@ fn ask_about_compression(card: &crate::nvidia::Card, block_at: u64,
     match c.terms(USABLE_COMPRESSED.load(Relaxed)) {
         Ok(t) => {
             cz::learned(t);
-            crate::println!("  compression: programs' render targets in VRAM may be compressed, in \
-                steps of {} KiB, colour {} post-L2 compression - `gpu compress off` stops it",
-                t.page >> 10, if t.plc { "with" } else { "without" });
+            // The panel scans from zero until this kernel has a display
+            // driver (`carve`'s own rule, above the instance block).
+            let (_, picture) = crate::screen::where_it_is();
+            cz::set_in_the_way(cz::overlaps((0, picture as u64), &KEPT.lock()));
+            crate::println!("  compression: programs' render targets in VRAM can be compressed, in \
+                steps of {} KiB, colour {} post-L2 compression - {}",
+                t.page >> 10, if t.plc { "with" } else { "without" },
+                if cz::in_the_way() { "but are not: the picture on the screen is in memory the firmware keeps, \
+                    where the tags are" } else { "once `gpu compress on` says so" });
         }
         Err(why) => crate::println!("  compression: {} - render targets stay uncompressed", why),
     }

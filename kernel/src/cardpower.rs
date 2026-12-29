@@ -8,14 +8,9 @@
 //! filled at 14 GB/s, was ten degrees cooler in five seconds, and was at
 //! full speed again after D1 with nothing on the panel to show for it.
 //!
-//! But D5 is where the card's memory slows as well, and with it there and
-//! the desktop drawing its whole screen anew each second the wallpaper had
-//! long lines across its top. At D4 it fills at 37 GB/s and is seven
-//! degrees warmer. With a sixteenth of the screen drawn a second instead
-//! there were no lines in twenty seconds at D5 either, so D5 it is. Why
-//! the whole screen made them is not known: the display's
-//! underflow bit as published for Kepler (0x616308, bit 4) is always set
-//! on this card, so it is not that here.
+//! At D4 it fills at 37 GB/s and is seven degrees warmer. Long lines across
+//! the top of the wallpaper were blamed on D5 for a day; they were the tags
+//! of compressed memory, written over the picture (compression.rs).
 //!
 //! So: D5 once nothing has been asked of the card for five seconds, D1 as
 //! soon as a program asks. The desktop counts too when it draws frame upon
