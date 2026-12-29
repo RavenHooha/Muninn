@@ -465,6 +465,7 @@ impl Screen {
         if WINDOWED.load(core::sync::atomic::Ordering::Acquire) {
             return;
         }
+        follow(self);
         let row = self.info.stride * self.info.bytes_per_pixel;
         let a = from * row;
         let b = (to * row).min(self.fb.len()).min(self.shadow.len());
@@ -1293,6 +1294,7 @@ pub fn windowed(on: bool) {
     WINDOWED.store(on, Ordering::Release);
     if !on {
         console(|s| {
+            follow(s);
             // The console had been reshaped to fit a pane; off the
             // desktop it owns the glass again.
             let (w, h) = s.capacity();
@@ -1515,6 +1517,27 @@ pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
 pub unsafe fn move_to(at: u64) {
     let _np = crate::thread::NoPreempt::new();
     if let Some(s) = SCREEN.lock().as_mut() {
+        NEXT.store(at, core::sync::atomic::Ordering::Release);
+        follow(s);
+    }
+}
+
+/// Where the glass will be when something is next drawn straight to it: a
+/// desktop that flips says so with every frame, and only `windowed(false)`
+/// and a panic have to know. 0: where it was.
+static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `move_to`, when it is next needed.
+///
+/// # Safety
+/// As `move_to`.
+pub unsafe fn will_be_at(at: u64) {
+    NEXT.store(at, core::sync::atomic::Ordering::Release);
+}
+
+fn follow(s: &mut Screen) {
+    let at = NEXT.swap(0, core::sync::atomic::Ordering::AcqRel);
+    if at != 0 {
         s.fb = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, s.fb.len()) };
         AT.store(at, core::sync::atomic::Ordering::Release);
     }
@@ -1541,6 +1564,10 @@ pub fn where_it_is() -> (u64, u64) {
 /// Call this only on a path that ends in `halt`.
 pub unsafe fn break_lock() {
     unsafe { SCREEN.force_unlock() };
+    // The words go where the panel looks.
+    if let Some(s) = SCREEN.try_lock().as_mut().and_then(|s| s.as_mut()) {
+        follow(s);
+    }
 }
 
 /// Once there is a heap, stop touching video memory for anything but

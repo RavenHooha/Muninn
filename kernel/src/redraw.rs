@@ -112,3 +112,49 @@ pub fn damage(last: Option<&Look>, now: &Look, copied: &[bool], screen: &Rect) -
 pub fn base(panes: &[Shown], damage: &Rect) -> Option<usize> {
     panes.iter().rposition(|p| p.opaque && p.content.covers(damage))
 }
+
+/// Two screens' worth of memory that take turns: one on the glass, the
+/// other drawn in. The one drawn in has missed what the last frame changed
+/// when that frame was shown by flipping, and nothing when it was copied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Turns {
+    front: usize,
+    behind: Rect,
+}
+
+impl Turns {
+    pub const fn new() -> Turns {
+        Turns { front: 0, behind: Rect::NONE }
+    }
+
+    /// Which is on the glass, 0 or 1.
+    pub fn front(&self) -> usize {
+        self.front
+    }
+
+    /// And which is drawn in.
+    pub fn back(&self) -> usize {
+        1 - self.front
+    }
+
+    /// What a frame that changes `damage` has to draw.
+    pub fn to_draw(&self, damage: &Rect) -> Rect {
+        damage.with(&self.behind)
+    }
+
+    /// The frame that changed `damage` is on the glass, where it was drawn.
+    pub fn flipped(&mut self, damage: &Rect) {
+        *self = Turns { front: self.back(), behind: *damage };
+    }
+
+    /// It was copied to the glass: both hold it.
+    pub fn copied(&mut self) {
+        self.behind = Rect::NONE;
+    }
+
+    /// The panel shows that one, whatever was thought. Neither is known to
+    /// hold the last frame then, so the next is drawn and shown whole.
+    pub fn found(&mut self, front: usize) {
+        *self = Turns { front: front & 1, behind: Rect::NONE };
+    }
+}

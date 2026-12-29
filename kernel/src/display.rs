@@ -407,6 +407,16 @@ pub fn flip(surface: Surface, taken: Notifier) -> Push {
     p
 }
 
+/// A push page's word that sends the channel back to its start.
+pub const JUMP: u32 = 1 << 29;
+
+/// Where `words` more go in a push page of `page` words written up to `put`:
+/// the word they begin at, and whether `JUMP` has to be written at `put`
+/// first. The page's last word is kept for that.
+pub fn room(put: u32, words: u32, page: u32) -> (u32, bool) {
+    if put + words < page { (put, false) } else { (0, true) }
+}
+
 /// What a notifier's first word says: nothing yet, on the glass, or done.
 pub fn begun(word: u32) -> bool {
     word >> 30 == 1
@@ -548,6 +558,42 @@ mod tests {
         assert!(window_whole(|a| if a == 0x444 { 1 } else { armed(a) }, surface, taken).is_none());
         assert_eq!(flip(surface, taken).0,
                    [0x0008_021c, 0xd01, 0x20, 0x0004_0260, 0x1_9000, 0x0008_0370, 0, 0, 0x0004_0200, 1]);
+    }
+
+    /// Read as the channel reads it, a page written round and round gives
+    /// back every word in order, and is never at PUT with words to come.
+    #[test]
+    fn a_push_page_goes_round() {
+        for page in [64u32, 100, 1024] {
+            let (mut mem, mut put, mut get) = (alloc::vec![0u32; page as usize], 0u32, 0u32);
+            let mut jumps = 0;
+            for n in 0..2000u32 {
+                let words = if n % 7 == 3 && page == 1024 { 72 } else { 10 };
+                let (from, jump) = room(put, words, page);
+                if jump {
+                    mem[put as usize] = JUMP;
+                    jumps += 1;
+                }
+                for i in 0..words {
+                    mem[(from + i) as usize] = n << 8 | i;
+                }
+                put = from + words;
+                assert!(put < page && put != get);
+                let mut seen = 0;
+                while get != put {
+                    let w = mem[get as usize];
+                    if w == JUMP {
+                        get = 0;
+                    } else {
+                        assert_eq!(w, n << 8 | seen);
+                        seen += 1;
+                        get += 1;
+                    }
+                }
+                assert_eq!(seen, words);
+            }
+            assert!(jumps > 10);
+        }
     }
 
     #[test]

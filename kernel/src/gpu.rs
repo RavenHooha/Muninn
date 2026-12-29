@@ -1849,7 +1849,15 @@ fn bar1_build(card: &crate::nvidia::Card) -> Result<u64, &'static str> {
     let mut checked = 0;
     for k in first..=last {
         let region = (k << PD1_COVERS).max(lo);
-        let at = if k == first { ((region + 0x20_0000) & !0xffff).max(lo) } else { (region + 0x1_0000) & !0xffff };
+        // The first begins with the desktop's two screens: past them.
+        let past = |(at, bytes): (u64, u64)| {
+            let first = at.max(region).next_multiple_of(0x1_0000);
+            (first + 0x1_0000 <= at + bytes && first >> PD1_COVERS == k).then_some(first)
+        };
+        let at = match crate::commands::vram_gaps().into_iter().find_map(past) {
+            Some(at) if k == first => at,
+            _ => (region + 0x1_0000) & !0xffff,
+        };
         if at + 0x10000 > hi {
             continue;
         }

@@ -79,6 +79,62 @@ mod tests {
                 outer: Rect { x0: c.x0 - 2, y0: c.y0 - 5, x1: c.x1 + 2, y1: c.y1 + 2 } }
     }
 
+    /// Two screens taking turns, by flips and by copies as it comes, and now
+    /// and then found the other way round: the one on the glass is always
+    /// the whole frame.
+    #[test]
+    fn whichever_is_on_the_glass_is_the_whole_frame() {
+        let mut small = 0;
+        for seed in 1..200u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut held = [vec![1u32; (W * H) as usize], vec![2u32; (W * H) as usize]];
+            let mut turns = Turns::new();
+            let mut last: Option<Look> = None;
+            let mut stamps = [0u32; 6];
+            let mut look = Look { panes: vec![pane(&mut r, 0), pane(&mut r, 3)], pointer: Rect::new(5, 5, 4, 6) };
+            let mut flips = true;
+            for _ in 0..200 {
+                let mut touched = [false; 6];
+                match r.below(12) {
+                    0 => look.panes.swap(0, 1),
+                    1 => { let s = look.panes[1].session; look.panes[1] = pane(&mut r, s); }
+                    2..=5 => look.pointer = Rect::new(r.below(W), r.below(H), 4, 6),
+                    _ => {
+                        let s = look.panes[r.below(2) as usize].session as usize;
+                        stamps[s] += 1;
+                        touched[s] = true;
+                    }
+                }
+                flips ^= r.below(20) == 0;
+                let lost = r.below(50) == 0;
+                if lost {
+                    turns.found(r.below(2) as usize);
+                }
+                let copied: Vec<bool> = look.panes.iter().map(|p| touched[p.session as usize]).collect();
+                let d = if lost { SCREEN } else { damage(last.as_ref(), &look, &copied, &SCREEN) };
+                let draw = turns.to_draw(&d);
+                compose(&mut held[turns.back()], &look, &stamps, &draw, false);
+                if flips {
+                    turns.flipped(&d);
+                } else {
+                    let from = held[turns.back()].clone();
+                    for y in d.y0..d.y1 {
+                        for x in d.x0..d.x1 {
+                            held[turns.front()][(y * W + x) as usize] = from[(y * W + x) as usize];
+                        }
+                    }
+                    turns.copied();
+                }
+                let mut want = vec![0u32; (W * H) as usize];
+                compose(&mut want, &look, &stamps, &SCREEN, true);
+                assert!(held[turns.front()] == want, "seed {seed}: {d:?} drawn as {draw:?}, flips {flips}, of {look:?}");
+                small += (draw != SCREEN) as u32;
+                last = Some(look.clone());
+            }
+        }
+        assert!(small > 10_000, "{small} partial");
+    }
+
     #[test]
     fn painting_the_damage_is_painting_the_screen() {
         let mut small = 0;

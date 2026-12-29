@@ -8358,25 +8358,42 @@ const SCANOUT_VA: u64 = 0x50_0000_0000;
 /// show, once the display is (scanout.rs).
 const GLASS_VA: u64 = SCANOUT_VA + 0x1_0000_0000;
 
-/// Where that is in the card's memory: the bottom of the pool, kept out of
-/// it from the start. 0 when it could not be mapped.
-static GLASS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Where the two screens the desktop is drawn in and shown from are in the
+/// card's memory, one after the other: the bottom of the pool, kept out of it
+/// from the start, so that the display and BAR1 reach both. The first is seen
+/// at `GLASS_VA` and the second at `BACK_VA`. 0: could not be mapped. With no
+/// second the back buffer is elsewhere, and is copied from.
+static SCREENS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+const SCREEN_VAS: [u64; 2] = [GLASS_VA, BACK_VA];
+/// Which of them is on the glass, or will be when the display is ours. The
+/// compositor's to change.
+static FRONT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn glass() -> Option<u64> {
-    let at = GLASS.load(core::sync::atomic::Ordering::Acquire);
+    use core::sync::atomic::Ordering::Acquire;
+    let at = SCREENS[FRONT.load(Acquire)].load(Acquire);
     (at != 0).then_some(at)
 }
 
-/// How far from `SCANOUT_VA` the desktop's frames are copied to: 0, or to
-/// `GLASS_VA`.
-static PRESENT_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) fn is_a_screen(at: u64) -> bool {
+    at != 0 && SCREENS.iter().any(|s| s.load(core::sync::atomic::Ordering::Acquire) == at)
+}
+
+/// Whether the desktop can be shown from where it was drawn.
+pub(crate) fn two_screens() -> bool {
+    SCREENS.iter().all(|s| s.load(core::sync::atomic::Ordering::Acquire) != 0)
+}
+
+/// Whether the desktop's frames are for the screens above, or are copied to
+/// the UEFI's picture.
+static PRESENTS_OURS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Somebody wants a frame presented whole, and how many have been.
 static WHOLE_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static WHOLE_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Where in the card's memory the desktop's frames go.
 fn presented_at() -> u64 {
-    if PRESENT_AT.load(core::sync::atomic::Ordering::Acquire) == 0 { 0 } else { glass().unwrap_or(0) }
+    if PRESENTS_OURS.load(core::sync::atomic::Ordering::Acquire) { glass().unwrap_or(0) } else { 0 }
 }
 
 /// Have the desktop draw into memory of ours, or into the UEFI's picture
@@ -8389,7 +8406,7 @@ pub(crate) fn desktop_draws_to(ours: bool) -> bool {
     }
     let before = WHOLE_DONE.load(SeqCst);
     // In this order: whoever sees the wish sees where to.
-    PRESENT_AT.store(if ours { GLASS_VA - SCANOUT_VA } else { 0 }, SeqCst);
+    PRESENTS_OURS.store(ours, SeqCst);
     WHOLE_WANTED.store(true, SeqCst);
     // At boot this is what it waits for.
     let_the_desktop_draw();
@@ -8939,15 +8956,19 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 crate::println!("    the scanout would not map; the screen \
                     stays out of reach this boot.");
             }
-            // As much again of the pool's bottom, for when the display is
+            // Twice as much of the pool's bottom, for when the display is
             // ours: taken out of the pool as soon as there is one.
-            let at = carve.floor;
-            GLASS.store(0, Ordering::Release);
-            if held && at % 0x1_0000 == 0 && carve.next > at + pages * 0x1000
-                && (0..pages).all(|page| tables.map(GLASS_VA + page * 0x1000, at + page * 0x1000,
-                                                    crate::nvmmu::Aperture::Video, true, false, &mut place)) {
-                GLASS.store(at, Ordering::Release);
-                crate::println!("    a screen of our own at {:#x}, mapped at {:#x}", at, GLASS_VA);
+            let each = (pages * 0x1000).next_multiple_of(0x1_0000);
+            FRONT.store(0, Ordering::Release);
+            for (n, (screen, va)) in SCREENS.iter().zip(SCREEN_VAS).enumerate() {
+                let at = carve.floor + n as u64 * each;
+                held = held && at % 0x1_0000 == 0 && carve.next > at + each
+                    && (0..pages).all(|page| tables.map(va + page * 0x1000, at + page * 0x1000,
+                                                        crate::nvmmu::Aperture::Video, true, false, &mut place));
+                screen.store(if held { at } else { 0 }, Ordering::Release);
+                if held {
+                    crate::println!("    a screen of our own at {:#x}, mapped at {:#x}", at, va);
+                }
             }
         }
 
@@ -9054,7 +9075,9 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         // the glass by the copy engine in one pass.
         if w != 0 && h != 0 {
             let bytes = screen as u64;
-            if let Some(at) = carve.take(bytes, 0x1000, "the back buffer") {
+            if two_screens() {
+                back = Some(BACK_VA);
+            } else if let Some(at) = carve.take(bytes, 0x1000, "the back buffer") {
                 let pages = (bytes + 0xfff) / 0x1000;
                 let mut held = true;
                 for page in 0..pages {
@@ -9424,15 +9447,16 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         // What the boot did not carve becomes a heap that gives back,
         // for everything made after boot.
         let mut heap = crate::gpuvm::Space::new(carve.floor, carve.next);
-        if let Some(at) = glass() {
-            if heap.reserve_at(at, (screen as u64 + 0xfff) & !0xfff, "the screen").is_none() {
-                GLASS.store(0, Ordering::Release);
-            }
-        }
+        let kept = SCREENS.iter().map(|s| s.load(Ordering::Acquire)).filter(|at| *at != 0)
+            .all(|at| heap.reserve_at(at, (screen as u64 + 0xfff) & !0xfff, "the screen").is_some());
         crate::println!("    {} MiB of the card's memory left for after \
             boot, {:#x}..{:#x}", (carve.next - carve.floor) >> 20,
             carve.floor, carve.next);
-        *VRAM.lock() = Some(heap);
+        if kept {
+            *VRAM.lock() = Some(heap);
+        } else {
+            crate::println!("    THE SCREENS COULD NOT BE KEPT OUT OF IT; nobody is given any");
+        }
     }
 
     // And now the step four boots went without, which cost each of
@@ -11392,6 +11416,11 @@ struct Rig {
     head: Option<u64>,
     cx: i32,
     cy: i32,
+    /// Which of the two screens is on the glass and what the other lacks;
+    /// `back_va` is where that other is seen.
+    turns: crate::redraw::Turns,
+    /// The blank that `wait_vblank_*` would see may be long over.
+    blank_is_old: bool,
     /// The part of the back buffer the streams being built may touch
     /// (x, y, width, height); None, all of it.
     clip: Option<[u32; 4]>,
@@ -11852,6 +11881,8 @@ impl Rig {
             head,
             cx: sc_w as i32 / 2,
             cy: sc_h as i32 / 2,
+            turns: crate::redraw::Turns::new(),
+            blank_is_old: false,
             clip: None,
         };
 
@@ -12283,6 +12314,38 @@ impl Rig {
         ok
     }
 
+    /// The finished back buffer on the glass, `r` of it being new: by a flip
+    /// when the display is ours, and then how long that took is `Some`, or by
+    /// a copy at the blank. `little`: a copy in any case, because so little
+    /// is new that drawing it twice costs more.
+    fn show(&mut self, r: &crate::redraw::Rect, payload: u32, little: bool) -> Result<Option<u64>, ()> {
+        use core::sync::atomic::Ordering;
+        if PRESENTS_OURS.load(Ordering::SeqCst) && !little {
+            let at = SCREENS[self.turns.back()].load(Ordering::Acquire);
+            if let crate::scanout::Flip::Shown(us) = crate::scanout::flip(&self.card, at) {
+                self.turns.flipped(r);
+                FRONT.store(self.turns.front(), Ordering::Release);
+                self.blank_is_old = true;
+                return Ok(Some(us));
+            }
+        }
+        // Stopped since this frame was begun: the glass is the console's,
+        // or a panic's.
+        if !desktop_runs() {
+            return Ok(None);
+        }
+        // Flips leave the blank's mark up: the next is waited for.
+        if let Some(h) = self.head.filter(|_| core::mem::take(&mut self.blank_is_old)) {
+            crate::gsp::regs::vblank::pulse(&self.card, h);
+        }
+        self.wait_vblank_sleeping();
+        if !self.present_rect(r, payload) {
+            return Err(());
+        }
+        self.turns.copied();
+        Ok(None)
+    }
+
     /// Copies `r` of the finished back buffer to the glass, timed: the
     /// card's clock when the copy's submission is reached and when the
     /// copy is done.
@@ -12296,7 +12359,8 @@ impl Rig {
             self.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload));
         w.extend_from_slice(&gpfifo::ce_blit_rect(
             self.ce, self.back_va + at,
-            self.sc_va + PRESENT_AT.load(core::sync::atomic::Ordering::SeqCst) + at, self.sc_pitch,
+            if PRESENTS_OURS.load(core::sync::atomic::Ordering::SeqCst) { SCREEN_VAS[self.turns.front()] }
+                else { self.sc_va } + at, self.sc_pitch,
             (r.x1 - r.x0) as u32 * 4, (r.y1 - r.y0) as u32, done, payload));
         w.extend_from_slice(&gpfifo::acquire(done, payload));
         w.extend_from_slice(&gpfifo::release_timed(self.time_va(4), 1));
@@ -12310,18 +12374,19 @@ impl Rig {
     }
 
     /// The last frame's times on the card, in nanoseconds: copying the
-    /// surfaces in, drawing, and copying to the glass. None if one has
-    /// not landed: the last is written just after the frame is said to
-    /// be done, so this is asked at the start of the next.
-    fn card_times(&self) -> Option<(u64, u64, u64)> {
+    /// surfaces in, drawing, and copying to the glass if it was `copied`.
+    /// None if one has not landed: the last is written just after the frame
+    /// is said to be done, so this is asked at the start of the next.
+    fn card_times(&self, copied: bool) -> Option<(u64, u64, u64)> {
         let t: [u64; shared_page::TIMES] = core::array::from_fn(|n| unsafe {
             core::ptr::read_volatile(self.base.add(
                 shared_page::TIMES_AT as usize + n * 16 + 8) as *const u64)
         });
+        let t = if copied { &t[..] } else { &t[..3] };
         if t[0] == 0 || t.windows(2).any(|w| w[1] < w[0]) {
             return None;
         }
-        Some((t[1] - t[0], t[2] - t[1], t[4] - t[3]))
+        Some((t[1] - t[0], t[2] - t[1], if copied { t[4] - t[3] } else { 0 }))
     }
 }
 
@@ -12746,6 +12811,10 @@ fn the_resident_desktop(rig: &mut Rig) {
     // frame stats: a pointer that froze while a program wrote files
     // shows here as a large share, which the log could not say before.
     let (mut st_polls, mut st_unreached) = (0u64, 0u64);
+    // Flips, their microseconds, the most, and those that took over a frame;
+    // and whether the last frame was one.
+    let mut st_flips = (0u64, 0u64, 0u64, 0u64);
+    let mut flipped = false;
     let mut beat_phase = false;
     let mut beats = 0i32;
     while DESKTOP_RUN.load(Ordering::Acquire) {
@@ -13178,6 +13247,15 @@ fn the_resident_desktop(rig: &mut Rig) {
         if whole {
             damage = screen;
         }
+        // A flip given up may have been taken since.
+        if let Some(at) = crate::scanout::after_a_lost_flip(&rig.card) {
+            let shown = SCREENS.iter().position(|s| s.load(Ordering::Acquire) == at);
+            if let Some(n) = shown.filter(|n| *n != rig.turns.front()) {
+                rig.turns.found(n);
+                FRONT.store(n, Ordering::Release);
+                damage = screen;
+            }
+        }
         if damage.is_empty() {
             if copied.contains(&true) {
                 // A surface with new pixels and no part of it on the
@@ -13196,11 +13274,18 @@ fn the_resident_desktop(rig: &mut Rig) {
         // Drawing starts from a window that hides everything under it,
         // when the damage is all inside one: a game's frame is then its
         // own pixels and the pointer, not the wallpaper and every pane.
+        // What is drawn is more than what is new: the screen drawn in missed
+        // the last frame, if that was shown by a flip.
+        let new = damage;
+        let damage = rig.turns.to_draw(&new);
+        if two_screens() {
+            rig.back_va = SCREEN_VAS[rig.turns.back()];
+        }
         let base = crate::redraw::base(&look.panes, &damage);
         rig.clip = Some([damage.x0 as u32, damage.y0 as u32,
                          (damage.x1 - damage.x0) as u32,
                          (damage.y1 - damage.y0) as u32]);
-        if let Some((copy, draw, glass)) = rig.card_times() {
+        if let Some((copy, draw, glass)) = rig.card_times(!flipped) {
             st_card.0 += copy;
             st_card.1 += draw;
             st_card.2 += glass;
@@ -13384,11 +13469,19 @@ fn the_resident_desktop(rig: &mut Rig) {
         drawn = Some(look);
         step(8);
         let t_vblank = crate::time::cycles();
-        rig.wait_vblank_sleeping();
         step(9);
-        if !rig.present_rect(&damage, payload) {
+        let Ok(flip) = rig.show(&new, payload, pulse && slow && !whole) else {
             desktop_frame_failed(rig, frame, "presented");
             return;
+        };
+        flipped = flip.is_some();
+        if let Some(us) = flip {
+            // Asked for before a blank and seen within a nap of it.
+            let blank = 1_000_000_000 / crate::screen::panel().2.max(1) as u64;
+            st_flips.0 += 1;
+            st_flips.1 += us;
+            st_flips.2 = st_flips.2.max(us);
+            st_flips.3 += (us > blank + 2500) as u64;
         }
         if whole {
             WHOLE_DONE.fetch_add(1, Ordering::SeqCst);
@@ -13413,6 +13506,11 @@ fn the_resident_desktop(rig: &mut Rig) {
                 copying to the glass, average of {} frames; {}% of the screen redrawn a frame",
                 st_card.0 / n / 1000, st_card.1 / n / 1000, st_card.2 / n / 1000, st_timed,
                 st_pixels * 100 / st_frames / (rig.sc_w as u64 * rig.sc_h as u64));
+            if st_flips.0 != 0 {
+                crate::log_println!("  desktop: {} of them flips, on the glass {} us after they were asked for, {} us at \
+                    most; {} missed a blank", st_flips.0, st_flips.1 / st_flips.0, st_flips.2, st_flips.3);
+            }
+            st_flips = (0, 0, 0, 0);
             (st_card, st_timed, st_pixels) = ((0, 0, 0), 0, 0);
             stat_at = crate::time::cycles();
             (st_frames, st_compose, st_compose_max, st_vblank, st_naps, st_bytes) =
@@ -13509,7 +13607,11 @@ pub fn win_pane_close(k: usize) {
 /// The panic handler's hook: stop the compositor without waiting on
 /// it. The screen's own `abandon_window` runs beside this.
 pub fn desktop_halt() {
-    DESKTOP_RUN.store(false, core::sync::atomic::Ordering::Release);
+    DESKTOP_RUN.store(false, core::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn desktop_runs() -> bool {
+    DESKTOP_RUN.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Takes the resident desktop down properly, for poweroff: stop the

@@ -638,7 +638,33 @@ firmware laid the tags out [I], and compression is allowed again. The way
 back is the same in the other order. At poweroff the panel is put back on
 the first picture before the channels are freed.
 
-**Second half, to come:** two surfaces and flips instead of the copy.
+**Second half: two screens and flips instead of the copy.** Both are the
+bottom of the pool, 0x1900000 and 0x2f80000: the back buffer used to be
+carved from the top of the card's memory, past the end of the piece the
+display's name `ALL` covers and past what BAR1 maps, and a flip to it would
+have been refused. They take turns (`redraw::Turns`):
+
+- A frame is drawn in the one that is not on the glass, then the panel is
+  pointed at it (`scanout::flip`, ten words) and the compositor sleeps until
+  the notifier says BEGUN. Then the other is free.
+- That other one missed the frame just shown, so the next frame draws its own
+  damage and the last one's. After a copy both hold the frame and nothing is
+  owed. `tools/drawcheck` paints it both ways, flips and copies mixed.
+- The push page is a ring: ten words at a time, a jump in place of the words
+  that would reach its last one. That is every hundred flips.
+- The console and a panic are told where to draw as soon as the flip is asked
+  for (`screen::will_be_at`), and go there when they next draw to the glass.
+- They begin when the console has followed at boot. `gpu display flips off`
+  goes back to copies, onto whichever screen is on the glass; `on` flips
+  again. Going back to the UEFI's picture stops them first (`still`).
+- A flip not taken within 100 ms gets `unstick`, and if that does not help
+  there are no more this boot: the panel is asked what it shows, and frames
+  are copied there.
+- A resting desktop's small signs of life are still copied: a flip would draw
+  the last one's place and everything between again.
+- A panic stops the desktop first and lets a flip under way end, 20 ms at
+  most. Before a review of this, the frame being composed on the other core
+  would have been flipped over the panic's words.
 
 **46d3cdb (2026-12-28): the switch went right, and every program after it
 lost its channel** - "Shader Program Header 11 Error" and 18, compression on

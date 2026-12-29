@@ -31,8 +31,14 @@ pub fn command(words: &[&str], ctx: &mut crate::shell::Ctx) {
         [] => { read(&card); true }
         ["ask"] => { ask(&card); true }
         ["on"] => on(&card),
+        ["flips", how @ ("on" | "off")] => {
+            if *how == "on" { may_flip(); } else { still(); }
+            crate::println!("  display: the desktop {}", if FLIPS.load(SeqCst) { "flips between two screens" }
+                else { "copies its frames to the glass" });
+            true
+        }
         [step] if *step == "ours" || STEPS.iter().any(|s| s.0 == *step) => take_step(&card, step, true),
-        _ => { crate::println!("  gpu display [ask | on | take | core | window | same | desktop | ours]"); true }
+        _ => { crate::println!("  gpu display [ask | on | flips on | flips off | take | core | window | same | desktop | ours]"); true }
     };
     BUSY.store(false, SeqCst);
     if !seen {
@@ -91,12 +97,129 @@ pub fn settle_at_boot() {
     if let Some(o) = OURS.lock().as_mut() {
         o.reached = good.then_some(STEPS.len());
     }
+    if good {
+        may_flip();
+    }
     BUSY.store(false, SeqCst);
-    crate::log_println!("  display: at boot, the console {}", if good { "followed" } else { "DID NOT FOLLOW" });
+    crate::log_println!("  display: at boot, the console {}; the desktop {}", if good { "followed" } else { "DID NOT FOLLOW" },
+        if FLIPS.load(SeqCst) { "flips" } else { "copies its frames" });
+}
+
+/// The desktop shows a frame by pointing the panel at it, and copies none.
+static FLIPS: AtomicBool = AtomicBool::new(false);
+/// The compositor is at it.
+static IN_FLIP: AtomicBool = AtomicBool::new(false);
+/// One was not taken: which screen the panel shows has to be asked, and
+/// nothing flips again this boot.
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// Flips from now on, where everything they need is there.
+fn may_flip() {
+    if SHOWS_OURS.load(SeqCst) && ON_GLASS.load(SeqCst) && !LOST.load(SeqCst) && crate::commands::two_screens() {
+        FLIPS.store(true, SeqCst);
+    }
+}
+
+/// No flip is under way after this and none comes: the window is whoever's
+/// asks. What is on the glass stays there, and frames are copied to it.
+fn still() {
+    FLIPS.store(false, SeqCst);
+    let began = crate::time::cycles();
+    while IN_FLIP.load(SeqCst) && crate::time::ms_since(began) < 3000 {
+        rest(1);
+    }
+}
+
+/// For a panic, which has stopped the desktop: a flip under way is over, or
+/// a few frames have gone by. No lock, no sleep.
+pub fn let_a_flip_end() {
+    let began = crate::time::cycles();
+    while IN_FLIP.load(SeqCst) && crate::time::us_since(began) < 20_000 {
+        ::core::hint::spin_loop();
+    }
+}
+
+pub enum Flip {
+    /// On the glass, so many microseconds after it was asked for.
+    Shown(u64),
+    /// Nothing was asked for: the frame is to be copied.
+    NotNow,
+    /// Asked for, and not taken in time.
+    Lost,
+}
+
+/// Point the panel at the card's address `at` and wait until it shows that,
+/// asleep: the blank after next at the latest. For the compositor alone.
+pub fn flip(card: &Card, at: u64) -> Flip {
+    // In this order, and `still` in the other: one of the two sees the other.
+    IN_FLIP.store(true, SeqCst);
+    let how = if FLIPS.load(SeqCst) && crate::commands::desktop_runs() { flip_now(card, at) } else { Flip::NotNow };
+    IN_FLIP.store(false, SeqCst);
+    how
+}
+
+fn flip_now(card: &Card, at: u64) -> Flip {
+    let sent = OURS.lock().as_mut().and_then(|o| {
+        let taken = o.notifier();
+        // Before it is asked for: a panic from here on is read there.
+        words_go_to(at);
+        let note = send(card, o, &flip_words(at, taken).0);
+        if note.is_none() {
+            shown_at(card).map(words_go_to);
+        }
+        Some((note?, o.put * 4))
+    });
+    let Some((note, put)) = sent else { return Flip::NotNow };
+    let (began, mut told) = (crate::time::cycles(), false);
+    loop {
+        rest(1);
+        let us = crate::time::us_since(began);
+        if begun(pramin::read(card, note).unwrap_or(0)) {
+            return Flip::Shown(us);
+        }
+        if us > 100_000 {
+            if told {
+                break;
+            }
+            told = true;
+            crate::log_println!("  display: a flip to {:#x} is not taken after {} us", at, us);
+            unstick(card, put);
+        }
+    }
+    LOST.store(true, SeqCst);
+    FLIPS.store(false, SeqCst);
+    if let Some(at) = shown_at(card) {
+        words_go_to(at);
+    }
+    crate::log_println!("  display: NO MORE FLIPS this boot; the panel shows {:x?}, the channel is at {} of {:#x}, \
+        exception {}", shown_at(card), show(card.read(0x69_0004)), put, show(card.read(0x61_102c)));
+    Flip::Lost
+}
+
+/// The console and a panic draw to that screen when they next draw to one.
+/// Nothing else is a screen: BAR1 maps nothing at the UEFI's picture's own
+/// address.
+fn words_go_to(at: u64) {
+    if let Some((_, bar, _)) = crate::nvidia::bar1().filter(|_| crate::commands::is_a_screen(at)) {
+        // The pool is mapped at its own addresses, and both screens are of it.
+        unsafe { crate::screen::will_be_at(bar + at) };
+    }
+}
+
+fn flip_words(at: u64, taken: Notifier) -> Push {
+    crate::display::flip(Surface { name: ALL, at }, taken)
+}
+
+/// Where the memory the panel shows begins, once a flip has been lost: it
+/// may still be taken later.
+pub fn after_a_lost_flip(card: &Card) -> Option<u64> {
+    let at = if LOST.load(SeqCst) { shown_at(card) } else { None };
+    at.map(words_go_to);
+    at
 }
 
 /// Where the memory the panel shows begins, as the window has it.
-pub fn shown_at(card: &Card) -> Option<u64> {
+fn shown_at(card: &Card) -> Option<u64> {
     let offset = card.read(window_armed(0, OFFSET));
     answered(offset).then_some((offset as u64) << 8)
 }
@@ -368,6 +491,13 @@ struct Ours {
     reached: Option<usize>,
 }
 
+impl Ours {
+    /// Where the card says that it has taken the next update.
+    fn notifier(&self) -> Notifier {
+        Notifier { name: NOTIFIERS, at: (self.updates % 256) * 16 }
+    }
+}
+
 /// Taken out for a step and put back after: a step waits and calls the
 /// firmware, which nobody may do holding a lock.
 static OURS: crate::lock::Mutex<Option<Ours>> = crate::lock::Mutex::new(None);
@@ -436,7 +566,11 @@ fn take_step(card: &Card, name: &str, question: bool) -> bool {
     crate::serial::save_now(&format!("after gpu display {}", name));
     let seen = !question && good || can_be_read(card, &mut o);
     NOBODY.store(!seen, SeqCst);
+    let all = o.reached == Some(STEPS.len());
     *OURS.lock() = Some(o);
+    if seen && all {
+        may_flip();
+    }
     seen
 }
 
@@ -656,36 +790,43 @@ fn same(card: &Card, o: &mut Ours) -> bool {
     show_at(card, o, 0, true) && well(card, "the same picture again")
 }
 
+/// Send the window an update that tells `o.notifier()`. The address in the
+/// card's memory of what it will write there.
+fn send(card: &Card, o: &mut Ours, words: &[u32]) -> Option<u64> {
+    let page = o.window?;
+    let note = o.instance + INSTANCE_BYTES + o.notifier().at as u64;
+    if !pramin::write(card, note, &[0; 16]) {
+        return None;
+    }
+    let (from, jump) = room(o.put, words.len() as u32, PAGE as u32 / 4);
+    let to = (crate::memory::phys_offset().as_u64() + page) as *mut u32;
+    let put = |i: u32, w: u32| unsafe { to.add(i as usize).write_volatile(w) };
+    if jump {
+        put(o.put, JUMP);
+    }
+    for (i, w) in (from..).zip(words) {
+        put(i, *w);
+    }
+    o.put = from + words.len() as u32;
+    o.updates = o.updates.wrapping_add(1);
+    unsafe { ::core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    card.write(0x69_0000, o.put * 4);
+    Some(note)
+}
+
 /// Send the window an update and wait until the card has taken it.
 /// `whole`: every word of its state, not only the address.
 fn show_at(card: &Card, o: &mut Ours, at: u64, whole: bool) -> bool {
-    let Some(page) = o.window else { return false };
-    let taken = Notifier { name: NOTIFIERS, at: (o.updates % 256) * 16 };
+    let taken = o.notifier();
     let armed = |m: u32| o.armed.iter().find(|w| w.0 == m).map_or(0, |w| w.1);
     let surface = Surface { name: ALL, at };
-    let push = if whole { window_whole(armed, surface, taken) } else { Some(flip(surface, taken)) };
+    let push = if whole { window_whole(armed, surface, taken) } else { Some(flip_words(at, taken)) };
     let Some(Push(words)) = push else {
         crate::println!("  display: the window does something this cannot say");
         return false;
     };
-    // The page is written once through, which is a hundred updates.
-    if (o.put as usize + words.len()) * 4 > PAGE as usize - 4 {
-        crate::println!("  display: the push page is full");
-        return false;
-    }
-    let note = o.instance + INSTANCE_BYTES + taken.at as u64;
-    if !pramin::write(card, note, &[0; 16]) {
-        return false;
-    }
-    let to = (crate::memory::phys_offset().as_u64() + page) as *mut u32;
-    for (i, w) in words.iter().enumerate() {
-        unsafe { to.add(o.put as usize + i).write_volatile(*w) };
-    }
-    o.put += words.len() as u32;
-    o.updates += 1;
-    unsafe { ::core::arch::asm!("sfence", options(nostack, preserves_flags)) };
     let began = crate::time::cycles();
-    card.write(0x69_0000, o.put * 4);
+    let Some(note) = send(card, o, &words) else { return false };
     let mut said = 0;
     while crate::time::us_since(began) < 100_000 {
         said = pramin::read(card, note).unwrap_or(0);
@@ -830,6 +971,7 @@ fn settle(card: &Card) -> bool {
 
 /// Back to the UEFI's picture, drawn anew if the desktop had left it.
 fn home(card: &Card, o: &mut Ours) -> bool {
+    still();
     crate::compression::set_in_the_way(true);
     let drawn = crate::commands::desktop_draws_to(false);
     SHOWS_OURS.store(false, SeqCst);
@@ -842,6 +984,7 @@ fn home(card: &Card, o: &mut Ours) -> bool {
 /// The desktop has stopped, and the console is about to be given the glass:
 /// on the UEFI's picture again, which `leave` puts there.
 pub fn stopping() {
+    still();
     if ON_GLASS.load(SeqCst) {
         unsafe { crate::screen::move_to(FIRST.load(SeqCst)) };
     }
@@ -913,8 +1056,9 @@ pub fn leave() {
         };
         if !back {
             // The panel stays where it is, and the last words go there.
-            if let (Some(at), Some((_, bar, _))) = (crate::commands::glass(), crate::nvidia::bar1()) {
-                unsafe { crate::screen::move_to(bar + at) };
+            let shown = desktop_card().and_then(|c| shown_at(&c)).filter(|at| crate::commands::is_a_screen(*at));
+            if let Some(at) = shown.or_else(crate::commands::glass) {
+                words_go_to(at);
                 crate::screen::windowed(false);
             }
         }

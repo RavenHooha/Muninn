@@ -5525,6 +5525,10 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // The compositor, on a core of its own, must not show another frame
+    // over what is about to be said, and the screen must be known.
+    commands::desktop_halt();
+    scanout::let_a_flip_end();
     // Take both locks back first. A panic raised while something held
     // one would otherwise block here, and on the laptop - which has no
     // serial port - that means a dead machine with a blank screen and
@@ -5534,10 +5538,9 @@ fn panic(info: &PanicInfo) -> ! {
         serial::break_lock();
     }
     // If the console was living in the compositor's window, give it the
-    // glass back and stop the compositor, so the message below lands
+    // glass back, so the message below lands
     // somewhere a person can read it rather than under the desktop.
     screen::abandon_window();
-    commands::desktop_halt();
     serial_raw!("muninn: PANIC");
     serial_raw!("{}", info);
     screen::_print(format_args!("\n  PANIC: {}\n", info));
