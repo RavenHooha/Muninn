@@ -246,7 +246,7 @@ fn handle_arp(body: &[u8]) {
 /// stuttered for as long as PuTTY was looking GitHub up. Before the
 /// scheduler runs there is nothing to give the core to, so the boot's
 /// own early waits still spin.
-fn wait_a_moment() {
+pub fn wait_a_moment() {
     if crate::thread::ready() {
         let until = crate::time::cycles() + crate::time::ms(1).max(1);
         crate::thread::arm(crate::thread::Wait::Until(until));
@@ -516,32 +516,33 @@ pub fn ping(to: [u8; 4], ms: u64) -> Option<u64> {
 
 // ---- UDP --------------------------------------------------------------
 
-/// What a datagram that arrived is kept in until something reads it.
-///
-/// One slot per bound port, fixed. A real stack queues; this holds the
-/// most recent, which is enough for a request-and-answer protocol and is
-/// honest about what it is.
-pub struct Mailbox {
-    pub port: u16,
-    pub from: [u8; 4],
-    pub from_port: u16,
-    pub length: usize,
-    pub ready: bool,
-    pub data: [u8; 1472],
+/// A datagram that arrived, and who sent it.
+struct Datagram {
+    from: [u8; 4],
+    from_port: u16,
+    data: alloc::vec::Vec<u8>,
 }
 
-const PORTS: usize = 8;
+/// What datagrams that arrived are kept in until something reads them:
+/// a queue per bound port, oldest first.
+///
+/// It was one slot, holding the most recent, which is enough for a
+/// question and its answer and loses all but the last of anything sent
+/// as a burst - which is how QUIC sends everything.
+struct Mailbox {
+    port: u16,
+    queue: alloc::collections::VecDeque<Datagram>,
+}
+
+/// One for every socket there can be, and some for the kernel's own
+/// lookups.
+const PORTS: usize = 24;
+/// How many datagrams one port keeps. When it is full the newest is
+/// dropped, as every stack does: the sender is told nothing either way,
+/// and a protocol over UDP expects it.
+const KEPT: usize = 64;
 static MAIL: crate::lock::Mutex<[Mailbox; PORTS]> = crate::lock::Mutex::new(
-    [const {
-        Mailbox {
-            port: 0,
-            from: [0; 4],
-            from_port: 0,
-            length: 0,
-            ready: false,
-            data: [0; 1472],
-        }
-    }; PORTS],
+    [const { Mailbox { port: 0, queue: alloc::collections::VecDeque::new() } }; PORTS],
 );
 
 /// Claims a port so datagrams for it are kept rather than dropped.
@@ -560,7 +561,7 @@ pub fn bind_udp(port: u16) -> bool {
     for m in mail.iter_mut() {
         if m.port == 0 {
             m.port = port;
-            m.ready = false;
+            m.queue.clear();
             return true;
         }
     }
@@ -572,19 +573,32 @@ pub fn unbind_udp(port: u16) {
     for m in mail.iter_mut() {
         if m.port == port {
             m.port = 0;
-            m.ready = false;
+            m.queue.clear();
         }
     }
 }
 
-/// Takes what arrived for a port, if anything has.
+/// Takes the oldest datagram that arrived for a port, if any has: who
+/// sent it, and how much of it `into` had room for.
 pub fn take_udp(port: u16, into: &mut [u8]) -> Option<([u8; 4], u16, usize)> {
+    let (from, from_port, whole) = next_udp(port, into, false)?;
+    Some((from, from_port, whole.min(into.len())))
+}
+
+/// The same with the datagram's whole length, which is more than was
+/// copied when `into` is too small for it, and leaving it in the queue
+/// when `leave` says to.
+pub fn next_udp(port: u16, into: &mut [u8], leave: bool) -> Option<([u8; 4], u16, usize)> {
     let mut mail = MAIL.lock();
-    let m = mail.iter_mut().find(|m| m.port == port && m.ready)?;
-    let n = m.length.min(into.len());
-    into[..n].copy_from_slice(&m.data[..n]);
-    m.ready = false;
-    Some((m.from, m.from_port, n))
+    let m = mail.iter_mut().find(|m| m.port == port && port != 0)?;
+    let d = m.queue.front()?;
+    let n = d.data.len().min(into.len());
+    into[..n].copy_from_slice(&d.data[..n]);
+    let what = (d.from, d.from_port, d.data.len());
+    if !leave {
+        m.queue.pop_front();
+    }
+    Some(what)
 }
 
 /// How long the datagram waiting for a port is, without taking it - or
@@ -595,7 +609,7 @@ pub fn take_udp(port: u16, into: &mut [u8]) -> Option<([u8; 4], u16, usize)> {
 pub fn udp_waiting(port: u16) -> Option<usize> {
     pump();
     let mail = MAIL.lock();
-    mail.iter().find(|m| m.port == port && m.ready).map(|m| m.length)
+    mail.iter().find(|m| m.port == port)?.queue.front().map(|d| d.data.len())
 }
 
 fn handle_udp(from: [u8; 4], body: &[u8]) {
@@ -608,15 +622,12 @@ fn handle_udp(from: [u8; 4], body: &[u8]) {
     let payload = &body[8..body.len().min(length.max(8))];
 
     let mut mail = MAIL.lock();
-    let Some(m) = mail.iter_mut().find(|m| m.port == to_port) else {
+    let Some(m) = mail.iter_mut().find(|m| m.port == to_port && to_port != 0) else {
         return;
     };
-    let n = payload.len().min(m.data.len());
-    m.data[..n].copy_from_slice(&payload[..n]);
-    m.length = n;
-    m.from = from;
-    m.from_port = from_port;
-    m.ready = true;
+    if m.queue.len() < KEPT {
+        m.queue.push_back(Datagram { from, from_port, data: alloc::vec::Vec::from(payload) });
+    }
 }
 
 /// Sends a datagram.
@@ -637,6 +648,15 @@ pub fn send_udp(to: [u8; 4], to_port: u16, from_port: u16, payload: &[u8]) -> bo
     datagram[2..4].copy_from_slice(&to_port.to_be_bytes());
     datagram[4..6].copy_from_slice(&(length as u16).to_be_bytes());
     datagram[8..].copy_from_slice(payload);
+
+    // To this machine itself, it goes straight in at the other end: a
+    // card does not hear what it sends, and 127.x.x.x must never reach a
+    // wire. The sender is the address it was sent to be heard on.
+    let to_self = to[0] == 127;
+    if to_self || (to == ours && ours != [0; 4]) {
+        handle_udp(if to_self { [127, 0, 0, 1] } else { ours }, &datagram);
+        return true;
+    }
 
     let pseudo = [
         ours[0], ours[1], ours[2], ours[3],
