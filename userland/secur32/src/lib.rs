@@ -22,9 +22,20 @@
 //!   it implements itself.
 //! - `FreeContextBuffer` succeeds; it can only be handed NULL, since no
 //!   buffer is ever returned.
-//! - Every other function - acquiring credentials, making a security
-//!   context, signing, encrypting - returns SEC_E_UNSUPPORTED_FUNCTION.
-//!   With no package there is nothing to do any of it.
+//! - `AcquireCredentialsHandleW` fails with SEC_E_SECPKG_NOT_FOUND too:
+//!   there is no package to have credentials for. So no handle is ever
+//!   given out, and a call that needs one - `InitializeSecurityContextW`,
+//!   `QueryContextAttributesW`, `FreeCredentialsHandle` - says
+//!   SEC_E_INVALID_HANDLE. `DeleteSecurityContext` does so only for no
+//!   handle and for the one that means none (both words all ones), as on
+//!   Windows: a program lets go of a context it has zeroed and never made.
+//! - Every other function - signing, encrypting, impersonating - returns
+//!   SEC_E_UNSUPPORTED_FUNCTION. With no package there is nothing to do
+//!   any of it.
+//!
+//! Chromium imports seven of these by name, for a proxy's or a server's
+//! NTLM and Negotiate logins; it asks for the package first, and does
+//! without when there is none.
 //!
 //! The table is SecurityFunctionTableW from Microsoft's sspi.h, version 4
 //! (SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION_4): the version number,
@@ -36,6 +47,7 @@
 use core::ffi::c_void;
 
 const SEC_E_OK: i32 = 0;
+const SEC_E_INVALID_HANDLE: i32 = 0x8009_0301u32 as i32;
 const SEC_E_UNSUPPORTED_FUNCTION: i32 = 0x8009_0302u32 as i32;
 const SEC_E_SECPKG_NOT_FOUND: i32 = 0x8009_0305u32 as i32;
 
@@ -56,15 +68,60 @@ extern "system" fn enumerate_packages(count: *mut u32, list: *mut *mut c_void) -
     SEC_E_OK
 }
 
-extern "system" fn query_package_info(_name: *const u16, info: *mut *mut c_void) -> i32 {
+#[unsafe(no_mangle)]
+pub extern "system" fn QuerySecurityPackageInfoW(_name: *const u16, info: *mut *mut c_void) -> i32 {
     if !info.is_null() {
         unsafe { info.write_unaligned(core::ptr::null_mut()) };
     }
     SEC_E_SECPKG_NOT_FOUND
 }
 
-extern "system" fn free_context_buffer(_buffer: *mut c_void) -> i32 {
+#[unsafe(no_mangle)]
+pub extern "system" fn FreeContextBuffer(_buffer: *mut c_void) -> i32 {
     SEC_E_OK
+}
+
+/// The credentials and the time they last are written only when there are
+/// any.
+#[unsafe(no_mangle)]
+pub extern "system" fn AcquireCredentialsHandleW(
+    _principal: *const u16, _package: *const u16, _use: u32, _logon: *const c_void, _data: *const c_void,
+    _get_key: *const c_void, _get_key_argument: *const c_void, _credentials: *mut Handle, _expiry: *mut i64,
+) -> i32 {
+    SEC_E_SECPKG_NOT_FOUND
+}
+
+/// SecHandle, which is a credentials' or a context's.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct Handle {
+    lower: usize,
+    upper: usize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn FreeCredentialsHandle(_credentials: *const Handle) -> i32 {
+    SEC_E_INVALID_HANDLE
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DeleteSecurityContext(context: *const Handle) -> i32 {
+    const NONE: Handle = Handle { lower: usize::MAX, upper: usize::MAX };
+    if context.is_null() || unsafe { context.read_unaligned() } == NONE { SEC_E_INVALID_HANDLE } else { SEC_E_OK }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn InitializeSecurityContextW(
+    _credentials: *const Handle, _context: *const Handle, _target: *const u16, _asked: u32, _reserved: u32,
+    _representation: u32, _input: *const c_void, _reserved_too: u32, _new_context: *mut Handle,
+    _output: *mut c_void, _attributes: *mut u32, _expiry: *mut i64,
+) -> i32 {
+    SEC_E_INVALID_HANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn QueryContextAttributesW(_context: *const Handle, _attribute: u32, _buffer: *mut c_void) -> i32 {
+    SEC_E_INVALID_HANDLE
 }
 
 /// Every other entry. They take different arguments, and on x64 the
@@ -91,21 +148,21 @@ static TABLE: FunctionTable = FunctionTable {
     entries: [
         enumerate_packages as *const c_void, // EnumerateSecurityPackagesW
         U,                                   // QueryCredentialsAttributesW
-        U,                                   // AcquireCredentialsHandleW
-        U,                                   // FreeCredentialsHandle
+        AcquireCredentialsHandleW as *const c_void,
+        FreeCredentialsHandle as *const c_void,
         NONE,                                // Reserved2
-        U,                                   // InitializeSecurityContextW
+        InitializeSecurityContextW as *const c_void,
         U,                                   // AcceptSecurityContext
         U,                                   // CompleteAuthToken
-        U,                                   // DeleteSecurityContext
+        DeleteSecurityContext as *const c_void,
         U,                                   // ApplyControlToken
-        U,                                   // QueryContextAttributesW
+        QueryContextAttributesW as *const c_void,
         U,                                   // ImpersonateSecurityContext
         U,                                   // RevertSecurityContext
         U,                                   // MakeSignature
         U,                                   // VerifySignature
-        free_context_buffer as *const c_void, // FreeContextBuffer
-        query_package_info as *const c_void, // QuerySecurityPackageInfoW
+        FreeContextBuffer as *const c_void,
+        QuerySecurityPackageInfoW as *const c_void,
         NONE,                                // Reserved3
         NONE,                                // Reserved4
         U,                                   // ExportSecurityContext

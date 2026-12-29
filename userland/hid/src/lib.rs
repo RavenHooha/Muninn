@@ -147,6 +147,37 @@ pub extern "system" fn HidP_MaxDataListLength(_kind: u32, _data: *mut c_void) ->
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn HidP_GetLinkCollectionNodes(
+    _nodes: *mut c_void, _length: *mut u32, _data: *mut c_void,
+) -> i32 {
+    HIDP_STATUS_INVALID_PREPARSED_DATA
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn HidP_GetUsageValue(
+    _kind: u32, _page: u16, _collection: u16, _usage: u16, _value: *mut u32,
+    _data: *mut c_void, _report: *const u8, _report_length: u32,
+) -> i32 {
+    HIDP_STATUS_INVALID_PREPARSED_DATA
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn HidP_GetScaledUsageValue(
+    _kind: u32, _page: u16, _collection: u16, _usage: u16, _value: *mut i32,
+    _data: *mut c_void, _report: *const u8, _report_length: u32,
+) -> i32 {
+    HIDP_STATUS_INVALID_PREPARSED_DATA
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn HidP_GetUsagesEx(
+    _kind: u32, _collection: u16, _usages: *mut c_void, _length: *mut u32,
+    _data: *mut c_void, _report: *const u8, _report_length: u32,
+) -> i32 {
+    HIDP_STATUS_INVALID_PREPARSED_DATA
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn HidP_SetUsageValue(
     _kind: u32, _page: u16, _collection: u16, _usage: u16, _value: u32,
     _data: *mut c_void, _report: *mut u8, _report_length: u32,
