@@ -14,6 +14,7 @@ pub unsafe fn run() {
         prng();
         overlapped();
         ports();
+        many();
         catalog();
         stores();
         certificates();
@@ -171,8 +172,8 @@ const INVALID_SOCKET: usize = usize::MAX;
 const FIONBIO: i32 = 0x8004_667Eu32 as i32;
 const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
+const WSAEMFILE: u32 = 10024;
 const WSAEWOULDBLOCK: u32 = 10035;
-const WSAEDESTADDRREQ: u32 = 10039;
 const WSAEMSGSIZE: u32 = 10040;
 const WSAEOPNOTSUPP: u32 = 10045;
 const WSAEAFNOSUPPORT: u32 = 10047;
@@ -323,12 +324,14 @@ unsafe fn overlapped() {
         let r = WSARecvFrom(c, &into, 1, &mut got, &mut flags, null_mut(), null_mut(), &mut ov, None);
         last(WSAEINVAL, r == -1, b"receiving on a socket with no port: WSAEINVAL");
         let r = WSASendTo(c, parts.as_ptr(), 2, &mut sent, 0, null(), 0, null_mut(), None);
-        last(WSAEDESTADDRREQ, r == -1, b"sending to nowhere: WSAEDESTADDRREQ");
+        last(WSAENOTCONN, r == -1, b"sending to nowhere: WSAENOTCONN");
         let r = WSASendTo(c, parts.as_ptr(), 2, &mut sent, 0, address(23, [0; 4], 5).as_ptr(), 16, null_mut(), None);
         last(WSAEAFNOSUPPORT, r == -1, b"sending to an IPv6 address: WSAEAFNOSUPPORT");
-        let big = WsaBuf { length: 2000, buffer: &raw mut STARTUP as *mut u8 };
+        // One more than the largest there is.
+        static mut LARGE: [u8; 65_508] = [0; 65_508];
+        let big = WsaBuf { length: 65_508, buffer: &raw mut LARGE as *mut u8 };
         let r = WSASendTo(c, &big, 1, &mut sent, 0, there.as_ptr(), 16, null_mut(), None);
-        last(WSAEMSGSIZE, r == -1, b"a datagram of 2000 bytes: WSAEMSGSIZE");
+        last(WSAEMSGSIZE, r == -1, b"a datagram of 65508 bytes: WSAEMSGSIZE");
         closesocket(c);
 
         // Closing the socket completes what waits on it.
@@ -408,6 +411,35 @@ unsafe fn ports() {
 
 fn word(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// How many sockets one program may have, which is a number of this
+/// system's and not of Windows': more than any program wants, and not
+/// all there are.
+#[inline(never)]
+unsafe fn many() {
+    say(b"ws2_32: as many sockets as one program may have\n");
+    unsafe {
+        static mut ALL: [usize; 5000] = [0; 5000];
+        let all = &mut *(&raw mut ALL);
+        let mut n = 0;
+        while n < all.len() {
+            all[n] = socket(2, 2 - n as i32 % 2, 0);
+            if all[n] == usize::MAX {
+                break;
+            }
+            n += 1;
+        }
+        last(WSAEMFILE, n >= 4000 && n < all.len(), b"thousands at once, and then WSAEMFILE");
+        closesocket(all[0]);
+        all[0] = socket(2, 1, 6);
+        check(all[0] != usize::MAX, b"  one closed: room for one", 0);
+        let mut closed = 0u64;
+        for &s in all[..n].iter() {
+            closed += (closesocket(s) == 0) as u64;
+        }
+        check(closed == n as u64, b"  all closed", closed);
+    }
 }
 
 #[inline(never)]

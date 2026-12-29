@@ -166,6 +166,9 @@ PROGRAMS = [
     # And one that loads each of those libraries and calls every function
     # in them, checking what comes back.
     ("dlltest", "x86_64-pc-windows-msvc", "dlltest.exe", "DLLTEST.EXE"),
+    # And one that asks Winsock everything a browser relies on of its
+    # sockets, between two of its own over 127.0.0.1.
+    ("socktest", "x86_64-pc-windows-msvc", "socktest.exe", "SOCKTEST.EXE"),
     # And one that reads the Windows drive through Win32: a large file at
     # an offset, every change refused write-protected, a library found
     # beside the program and one loaded by full path.

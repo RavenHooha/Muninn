@@ -4103,3 +4103,14 @@ said the step went well. The clearing had gone through a window address that
 nothing maps, which the same boot log says a few thousand lines earlier, and
 the next four programs all lost the card. A value that is read back is
 compared, and the step fails on it.
+
+## 2026-12-29: a thread that was started and never was
+
+The net keeper takes frames off the card while no program is asking, and
+was written for a lookup that failed minutes after the boot. It was
+started when the network got its address, which is before this core has
+any threads. `spawn` said nothing, the flag beside it said "started", and
+no boot ever had one. Every program so far waited inside a call that
+asked the card itself, so nothing showed it until one waited on a
+completion port. What cannot be done is said by whoever could not do it,
+and "done" is written down after.

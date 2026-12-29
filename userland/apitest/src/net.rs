@@ -26,6 +26,7 @@ struct PollFd {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WsaBuf {
     length: u32,
     buffer: *mut u8,
@@ -48,6 +49,7 @@ unsafe extern "system" {
     fn socket(family: i32, kind: i32, protocol: i32) -> usize;
     fn bind(s: usize, name: *const u8, length: i32) -> i32;
     fn connect(s: usize, name: *const u8, length: i32) -> i32;
+    fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, length: i32) -> i32;
     fn closesocket(s: usize) -> i32;
     fn ioctlsocket(s: usize, command: i32, argument: *mut u32) -> i32;
     fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
@@ -83,6 +85,8 @@ unsafe extern "system" {
 }
 
 const AF_INET: i32 = 2;
+const SOL_SOCKET: i32 = 0xFFFF;
+const SO_BROADCAST: i32 = 0x20;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const INVALID_SOCKET: usize = usize::MAX;
@@ -99,6 +103,7 @@ const MSG_OOB: u32 = 0x1;
 const MSG_PEEK: u32 = 0x2;
 const MSG_WAITALL: u32 = 0x8;
 
+const WSAEACCES: u32 = 10013;
 const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
 const WSAEWOULDBLOCK: u32 = 10035;
@@ -319,14 +324,9 @@ unsafe fn scatter() {
         set_last_error(0);
         check(fails_with(WSASend(u, bufs.as_ptr(), 2, &mut got, MSG_OOB, core::ptr::null_mut(), None), WSAEOPNOTSUPP),
               b"WSASend with MSG_OOB: WSAEOPNOTSUPP");
-        let mut big = [0u8; 1000];
-        let too_big = [
-            WsaBuf { length: 1000, buffer: big.as_mut_ptr() },
-            WsaBuf { length: 1000, buffer: big.as_mut_ptr() },
-        ];
         set_last_error(0);
-        check(fails_with(WSASend(u, too_big.as_ptr(), 2, &mut got, 0, core::ptr::null_mut(), None), WSAEMSGSIZE),
-              b"a 2000-byte datagram gathered from two buffers: WSAEMSGSIZE");
+        check(fails_with(too_large(u), WSAEMSGSIZE),
+              b"a 65508-byte datagram gathered from 66 buffers: WSAEMSGSIZE");
 
         let mut pending = overlapped(core::ptr::null_mut());
         pending.internal = 0x103; // STATUS_PENDING
@@ -341,6 +341,16 @@ unsafe fn scatter() {
         closesocket(u);
         closesocket(t);
     }
+}
+
+/// One byte more than the largest datagram there is, which carries 65507.
+#[inline(never)]
+unsafe fn too_large(s: usize) -> i32 {
+    let mut part = [0u8; 1000];
+    let mut bufs = [WsaBuf { length: 1000, buffer: part.as_mut_ptr() }; 66];
+    bufs[65].length = 508;
+    let mut sent = 0;
+    unsafe { WSASend(s, bufs.as_ptr(), 66, &mut sent, 0, core::ptr::null_mut(), None) }
 }
 
 /// The one send that needs a card: a datagram to the broadcast address's
@@ -361,6 +371,11 @@ unsafe fn broadcast(event: Handle) {
         };
         let g = socket(AF_INET, SOCK_DGRAM, 17);
         let everybody = sockaddr([255; 4], 9);
+        set_last_error(0);
+        check(fails_with(connect(g, everybody.as_ptr(), 16), WSAEACCES),
+              b"a datagram socket pointed at everybody without SO_BROADCAST: WSAEACCES");
+        let yes = 1u32;
+        setsockopt(g, SOL_SOCKET, SO_BROADCAST, &raw const yes as *const u8, 4);
         check(connect(g, everybody.as_ptr(), 16) == 0, b"a datagram socket pointed at 255.255.255.255, port 9");
         let bufs = [
             WsaBuf { length: FIRST.len() as u32, buffer: FIRST.as_ptr() as *mut u8 },
