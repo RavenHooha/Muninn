@@ -396,6 +396,8 @@ pub fn duplicate(from: &Process, h: u32, to: &Process, access: Option<u32>) -> R
         Place::Pipe(slot) => {
             crate::syscall::PIPE_MARK | crate::pipe::duplicate(slot, from.id, to.id, access)? as u64
         }
+        // Kept off the network is kept off everybody's sockets.
+        Place::Socket if to.offline => return Err(ERROR_ACCESS_DENIED),
         Place::Socket => crate::socket::duplicate(h as u64, from.id, to.id).map_err(|f| match f {
             crate::socket::Fault::NotSocket => ERROR_INVALID_HANDLE,
             _ => ERROR_NOT_ENOUGH_MEMORY,
@@ -419,10 +421,14 @@ fn own(p: &Process, h: u32) -> Result<Entry, u32> {
 }
 
 fn duplicate_entry(mut entry: Entry, h: u32, to: &Process, access: Option<u32>) -> Result<u32, u32> {
-    // More than the first allows is had where the object gives it, and
-    // these give anybody everything (`life::may_open`).
+    // More than the first allows is had only where the object would give
+    // it to whoever gets this one.
     if let Some(access) = access {
-        entry.access = entry.object.rights(access);
+        let access = entry.object.rights(access);
+        if access & !entry.access != 0 && !crate::life::may_open(to, &entry.object, access) {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        entry.access = access;
     }
     let (mut first, step) = entry.object.numbers();
     if let Object::Console = entry.object {
@@ -489,6 +495,7 @@ pub fn pass_on(from: &Process, to: &Process, list: Option<&[u32]>) {
                 Err(_) => false,
             },
             Place::Pipe(slot) => crate::pipe::inherit(slot, from.id, to.id),
+            Place::Socket if to.offline => false,
             Place::Socket => crate::socket::inherit(h as u64, from.id, to.id),
             Place::Here | Place::Own => {
                 let entry = match place {

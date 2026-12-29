@@ -277,18 +277,30 @@ pub fn this_strand() -> Option<Arc<Strand>> {
 
 // ---- who may open what ---------------------------------------------------------
 
-/// Whether a program may have a handle to a process, or to a thread of it,
+/// Whether a program may have a handle to a process, or to a thread,
 /// that allows this much. Everything is one user's, so it may, which is
 /// what Windows says between one user's programs. A sandbox is to say no
 /// here.
-fn may_open(_opener: &Process, _target: &Body, _access: u32) -> bool {
-    true
+///
+/// One that is kept off the network may only look at one that is not. With
+/// more it could have that one ask the network for it.
+pub fn may_open(opener: &Process, object: &Object, access: u32) -> bool {
+    use may::{process, thread, WAIT};
+    const READ_CONTROL: u32 = 0x0002_0000;
+    // The same bit is another right for each.
+    let (target, looking) = match object {
+        Object::Process(b) => (b, process::QUERY_INFORMATION | process::QUERY_LIMITED),
+        Object::Thread(s) => (&s.body, thread::QUERY_INFORMATION | thread::QUERY_LIMITED),
+        _ => return true,
+    };
+    !opener.offline || target.pid == opener.body.pid || access & !(looking | WAIT | READ_CONTROL) == 0
+        || crate::process::pin(target).is_none_or(|t| t.offline)
 }
 
-fn open(object: Object, target: &Body, access: u32, inherit: bool) -> Result<u64, u32> {
+fn open(object: Object, access: u32, inherit: bool) -> Result<u64, u32> {
     let p = crate::process::current().ok_or(ERROR_INVALID_HANDLE)?;
     let access = object.rights(access);
-    if access == 0 || !may_open(p, target, access) {
+    if access == 0 || !may_open(p, &object, access) {
         return Err(ERROR_ACCESS_DENIED);
     }
     crate::handles::add(p, object, access, inherit).map(|h| h as u64)
@@ -589,11 +601,11 @@ pub fn call(op: u64, handle: u64, a: u64, b: u64) -> Result<u64, u32> {
         0 => {
             // The low two bits of a number are ignored, as Windows does.
             let body = body(handle as u32 & !3).filter(|_| handle <= u32::MAX as u64).ok_or(ERROR_INVALID_PARAMETER)?;
-            open(Object::Process(body.clone()), &body, a as u32, b != 0)
+            open(Object::Process(body), a as u32, b != 0)
         }
         1 => {
             let strand = strand(handle as u32).filter(|_| handle <= u32::MAX as u64).ok_or(ERROR_INVALID_PARAMETER)?;
-            open(Object::Thread(strand.clone()), &strand.body, a as u32, b != 0)
+            open(Object::Thread(strand), a as u32, b != 0)
         }
         2 => {
             let object = match b {

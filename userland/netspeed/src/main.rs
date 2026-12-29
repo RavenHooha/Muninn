@@ -217,6 +217,9 @@ fn take(s: usize) -> (u64, u64, Line) {
         if n < 0 {
             give_up(b"it broke off");
         }
+        if n == 0 && all == 0 {
+            give_up(b"it closed without a word");
+        }
         if n == 0 {
             return (all, first, status);
         }

@@ -142,6 +142,14 @@ def main():
                 with open(os.path.join(to, n[:-4] + ".png"), "wb") as f:
                     f.write(png)
         print(f"runs/{os.path.basename(to)}/  ({len(shots)} picture(s))")
+    # And what programs drew into files of their own: a browser's pages.
+    drawn = sorted(n for n in os.listdir(stick) if n.upper().endswith(".PNG"))
+    if drawn:
+        to = os.path.join(RUNS, f"{stamp}-shots")
+        os.makedirs(to, exist_ok=True)
+        for n in drawn:
+            shutil.copyfile(os.path.join(stick, n), os.path.join(to, n))
+        print(f"runs/{os.path.basename(to)}/  ({', '.join(drawn)})")
     dumps = os.path.join(stick, "DUMPS")
     if os.path.isdir(dumps):
         to = os.path.join(RUNS, f"{stamp}-dumps")
