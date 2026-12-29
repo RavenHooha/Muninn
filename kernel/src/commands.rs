@@ -3669,8 +3669,10 @@ fn gpu_cmd(words: &[&str], ctx: &mut Ctx) {
         Some("reset") => gsp_reset(&card),
         Some("layout") => fb_layout(&card, d),
         Some("fwsec") => fwsec_run(&card, d, words.get(1).and_then(|w| parse_u32(w))),
-        Some("booter") => booter_run(&card, d, words.get(1).and_then(|w| parse_u32(w)),
-                                     words.contains(&"full")),
+        Some("booter") => {
+            LEAVE_THE_DISPLAY.store(words.contains(&"uefi"), core::sync::atomic::Ordering::Relaxed);
+            booter_run(&card, d, words.get(1).and_then(|w| parse_u32(w)), words.contains(&"full"))
+        }
         Some("sweep") => {
             crate::println!("  sampling one dword per 4 KiB across {} MiB...",
                 card.regs.len / (1024 * 1024));
@@ -5178,6 +5180,8 @@ fn dma_into_falcon(card: &crate::nvidia::Card, e: crate::gsp::Engine,
 /// Whether this `gpu booter` asked for the demonstrations and
 /// experiments as well as the bring-up.
 static GPU_FULL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// `gpu booter 0 uefi`: the display is left as the UEFI had it.
+static LEAVE_THE_DISPLAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn booter_run(card: &crate::nvidia::Card, d: &crate::pci::Device,
               which_signature: Option<u32>, full: bool) {
@@ -6010,7 +6014,14 @@ fn wait_for_the_firmware(card: &crate::nvidia::Card, regions_at: u64,
             and poweroff says it.");
         // The kernel's own channel, and the card's free memory scrubbed
         // with it before any program can be handed some.
+        // The panel is on memory of ours before that, if it will go.
+        let ours = !LEAVE_THE_DISPLAY.load(core::sync::atomic::Ordering::Relaxed)
+            && crate::scanout::at_boot();
         crate::gpu::vram_boot();
+        let_the_desktop_draw();
+        if ours {
+            crate::scanout::settle_at_boot();
+        }
     } else {
         // And then say goodbye, which this driver has never done.
         say_goodbye(card, block_at, &plan, &mut link, regions_at,
@@ -8380,6 +8391,8 @@ pub(crate) fn desktop_draws_to(ours: bool) -> bool {
     // In this order: whoever sees the wish sees where to.
     PRESENT_AT.store(if ours { GLASS_VA - SCANOUT_VA } else { 0 }, SeqCst);
     WHOLE_WANTED.store(true, SeqCst);
+    // At boot this is what it waits for.
+    let_the_desktop_draw();
     let began = crate::time::cycles();
     while WHOLE_DONE.load(SeqCst) == before {
         if crate::time::ms_since(began) > 2000 || !DESKTOP_RUN.load(SeqCst) {
@@ -12574,6 +12587,17 @@ fn fit_panes() {
     }
 }
 
+static MAY_DRAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The desktop's first frame may be drawn. The scrub of the card's free
+/// memory blacks out the UEFI's picture, where the compression tags of what
+/// it zeroes are kept (design/COMPRESSION.md): the frame is drawn once the
+/// panel is about to show memory of ours, which the scrub does not reach,
+/// or else once the scrub is over.
+pub(crate) fn let_the_desktop_draw() {
+    MAY_DRAW.store(true, core::sync::atomic::Ordering::Release);
+}
+
 /// The compositor thread: picks up the rig built for it, puts the
 /// console in its window, and composes until told to stop.
 extern "C" fn desktop_thread() -> ! {
@@ -12581,9 +12605,17 @@ extern "C" fn desktop_thread() -> ! {
     let rig = DESKTOP_RIG.lock().take();
     if let Some(mut rig) = rig {
         crate::screen::windowed(true);
-        let (ms, over) = crate::gpu::wait_for_vram(3000);
-        crate::log_println!("  desktop: its first frame waited {} ms for the card's memory to be scrubbed{}", ms,
-            if over { "" } else { ", which is NOT OVER" });
+        // The first frame waits until it is known where it goes, and that
+        // nothing will wipe it there (`let_the_desktop_draw`).
+        let began = crate::time::cycles();
+        while !MAY_DRAW.load(Ordering::Acquire) && crate::time::ms_since(began) < 10_000 {
+            crate::glass::strip(&rig.card, rig.sc_w as usize, rig.sc_h as usize, rig.sc_pitch as usize, 0);
+            crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(2)));
+            crate::thread::sleep();
+            crate::thread::disarm();
+        }
+        crate::log_println!("  desktop: its first frame waited {} ms{}", crate::time::ms_since(began),
+            if MAY_DRAW.load(Ordering::Acquire) { "" } else { " and was NEVER TOLD TO GO" });
         the_resident_desktop(&mut rig);
     }
     DESKTOP_STOPPED.store(true, Ordering::Release);

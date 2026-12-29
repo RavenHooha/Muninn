@@ -665,6 +665,25 @@ fault was held at boot, where the console had been drawing at offset 0 just
 the same and one was expected, nor at any time after. Either the register
 does not say it here, or the firmware takes such faults itself.
 
+**At boot** (`scanout::at_boot`, after ead8aa9). `gpu booter 0` runs the
+steps itself, between the desktop's thread starting and the scrub of the
+card's free memory, which blacks out whatever is on the tags:
+
+1. `take`, `core`, `window`, `same`, each watched for 50 ms and not 200,
+   the log saved once before them and once after. The desktop has drawn
+   nothing and the boot's text is on the panel.
+2. The desktop draws its first frame in memory of ours, and the panel is
+   pointed at it.
+3. The kernel's channel, the scrub, BAR1's tables.
+4. `settle`: the console follows, the first picture's memory is cleared, and
+   compression may be offered.
+
+A step that does not go well leaves the panel on the first picture, and the
+desktop's first frame then waits for the scrub. `gpu booter 0 uefi` leaves
+the display alone. Nobody is asked whether they can read the screen: a panel
+gone black with a head that counts would not be noticed, and the way out is
+that word in AUTORUN.TXT.
+
 ### Pure pieces, to be written with their steps
 
 Listed, not written yet:

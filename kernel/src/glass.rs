@@ -19,9 +19,9 @@ const POINTS: usize = 12;
 const PICTURES: usize = 4;
 const SCALE: usize = 8;
 
-/// The desktop's first seconds, as a sheet of small pictures: what goes
-/// wrong there is over before BAR1 reaches the glass, and is put right by
-/// the first frame drawn whole, a second in. Through PRAMIN until then.
+/// The desktop's first seconds, as a sheet of small pictures, from before it
+/// draws anything: what goes wrong there is over before BAR1 reaches the
+/// glass. Through PRAMIN, from the memory the panel is told to show.
 const CELLS: usize = 20;
 const ACROSS: usize = 5;
 const EVERY_MS: u64 = 125;
@@ -36,7 +36,6 @@ pub fn gone(before: u32, now: u32) -> bool {
     before.count_ones() >= 4 && (before & !now).count_ones() * 2 >= before.count_ones()
 }
 
-#[derive(Default)]
 struct Strip {
     began: u64,
     cells: usize,
@@ -47,6 +46,24 @@ struct Strip {
 /// Where cell `n`'s pixel (x, y) is in the sheet, in pixels.
 fn cell_at(n: usize, x: usize, y: usize, cw: usize, ch: usize) -> usize {
     (n / ACROSS * ch + y) * (cw * ACROSS) + n % ACROSS * cw + x
+}
+
+static STRIP: crate::lock::Mutex<Option<Strip>> =
+    crate::lock::Mutex::new(Some(Strip { began: 0, cells: 0, file: Vec::new() }));
+
+/// The next picture of the first seconds, if it is time for one.
+pub fn strip(card: &crate::nvidia::Card, w: usize, h: usize, pitch: usize, frames: u64) {
+    if w < 64 || h < 64 {
+        return;
+    }
+    // Taken out: a picture is ten milliseconds.
+    let Some(mut s) = STRIP.try_lock().and_then(|mut s| s.take()) else { return };
+    s.look(card, w, h, pitch, frames);
+    if s.cells < CELLS {
+        if let Some(mut held) = STRIP.try_lock() {
+            *held = Some(s);
+        }
+    }
 }
 
 impl Strip {
@@ -69,12 +86,11 @@ impl Strip {
         if ms < self.cells as u64 * EVERY_MS {
             return;
         }
-        // The first picture is at the bottom of the card's memory, and the
-        // desktop is on it until it is told to go elsewhere, long after.
+        let base = crate::scanout::shown_at(card).unwrap_or(0);
         let mut lit = 0;
         for y in 0..ch {
             for x in 0..cw {
-                let at = (y * CELL * pitch + x * CELL * 4) as u64;
+                let at = base + (y * CELL * pitch + x * CELL * 4) as u64;
                 // Red where it could not be read.
                 let v = crate::gsp::regs::pramin::read(card, at).unwrap_or(0xff_0000) | 0xff00_0000;
                 lit += (v & 0xff_ffff != 0) as usize;
@@ -82,7 +98,7 @@ impl Strip {
                 self.file[to..to + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        crate::log_println!("  glass: picture {} at {} ms, {} frame(s) drawn, {}% lit, taken in {} ms", self.cells, ms,
+        crate::log_println!("  glass: picture {} at {} ms, of {:#x}, {} frame(s) drawn, {}% lit, taken in {} ms", self.cells, ms, base,
             frames, lit * 100 / (cw * ch).max(1), crate::time::ms_since(self.began) - ms);
         self.cells += 1;
         if self.cells == CELLS {
@@ -95,7 +111,6 @@ impl Strip {
 
 #[derive(Default)]
 pub struct Watch {
-    strip: Strip,
     lit: u32,
     /// The desktop's frames at the last look.
     frames: u64,
@@ -107,9 +122,7 @@ pub struct Watch {
 impl Watch {
     /// One look, a dozen words through BAR1; and the first seconds' sheet.
     pub fn look(&mut self, card: &crate::nvidia::Card, w: usize, h: usize, pitch: usize, frames: u64) {
-        if w >= 64 && h >= 64 {
-            self.strip.look(card, w, h, pitch, frames);
-        }
+        strip(card, w, h, pitch, frames);
         if !crate::gpu::picture_ready() {
             return;
         }

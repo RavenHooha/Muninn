@@ -41,6 +41,75 @@ pub fn command(words: &[&str], ctx: &mut crate::shell::Ctx) {
     }
 }
 
+/// The desktop put on memory of ours as it starts, before it has drawn
+/// anything and while the boot's text is on the panel: the same steps as
+/// `gpu display on`, watched for a few frames each instead of a fifth of a
+/// second, and nobody asked. False, with the panel where it was, when one
+/// does not go well. `gpu booter 0 uefi` leaves it out.
+///
+/// The console follows in `settle_at_boot`, when BAR1 reaches the memory.
+pub fn at_boot() -> bool {
+    let Some(card) = desktop_card() else { return false };
+    if crate::commands::glass().is_none() || BUSY.swap(true, SeqCst) {
+        return false;
+    }
+    let began = crate::time::cycles();
+    crate::serial::save_now("before the display is taken at boot");
+    BRIEF.store(true, SeqCst);
+    let good = begin(&card).is_some_and(|mut o| {
+        // All but the last, which has the desktop on the glass already.
+        let mut good = STEPS[..ANSWERS].iter().all(|(name, step)| {
+            let good = step(&card, &mut o);
+            crate::log_println!("  display: at boot, {} {}", name, if good { "went well" } else { "DID NOT GO WELL" });
+            good
+        });
+        if good {
+            good = move_desktop(&card, &mut o);
+        } else if o.window.is_some() {
+            show_at(&card, &mut o, 0, true);
+        }
+        // The last step is over when the console has followed.
+        o.reached = good.then_some(ANSWERS);
+        *OURS.lock() = Some(o);
+        good
+    });
+    BRIEF.store(false, SeqCst);
+    BUSY.store(false, SeqCst);
+    crate::log_println!("  display: at boot, {} after {} ms", if good { "the desktop is on memory of ours" }
+        else { "LEFT AS THE UEFI HAD IT" }, crate::time::ms_since(began));
+    crate::serial::save_now("after the display was taken at boot");
+    good
+}
+
+/// The console after the desktop, and the first picture's memory cleared.
+pub fn settle_at_boot() {
+    let Some(card) = desktop_card() else { return };
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    let good = settle(&card);
+    if let Some(o) = OURS.lock().as_mut() {
+        o.reached = good.then_some(STEPS.len());
+    }
+    BUSY.store(false, SeqCst);
+    crate::log_println!("  display: at boot, the console {}", if good { "followed" } else { "DID NOT FOLLOW" });
+}
+
+/// Where the memory the panel shows begins, as the window has it.
+pub fn shown_at(card: &Card) -> Option<u64> {
+    let offset = card.read(window_armed(0, OFFSET));
+    answered(offset).then_some((offset as u64) << 8)
+}
+
+/// Looks are short, and the log is not saved between them.
+static BRIEF: AtomicBool = AtomicBool::new(false);
+
+fn save(why: &str) {
+    if !BRIEF.load(SeqCst) {
+        crate::serial::save_now(why);
+    }
+}
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The firmware may hold objects of the display's: made, or asked for with
 /// no answer.
@@ -62,7 +131,8 @@ fn rest(ms: u64) {
 /// and after anything that could change it. True when the head counts frames.
 fn witness(card: &Card, why: &str) -> bool {
     let (before, began) = (card.read(0x61_6330), crate::time::cycles());
-    wait(200);
+    // Eight frames or so, or thirty.
+    wait(if BRIEF.load(SeqCst) { 50 } else { 200 });
     let (after, us) = (card.read(0x61_6330), crate::time::us_since(began));
     let frames = frames_between(before, after);
     let alive = answered(before) && answered(after) && frames > 0;
@@ -309,7 +379,9 @@ const STEPS: [(&str, Step); 5] =
 /// test beside them.
 const ANSWERS: usize = 4;
 
-/// The panel shows the desktop from memory of ours.
+/// The panel shows memory of ours, the desktop's.
+static SHOWS_OURS: AtomicBool = AtomicBool::new(false);
+/// And what is drawn straight to the glass goes there.
 static ON_GLASS: AtomicBool = AtomicBool::new(false);
 /// Where the processor reaches the UEFI's picture: where the screen was.
 static FIRST: AtomicU64 = AtomicU64::new(0);
@@ -478,7 +550,7 @@ fn take(card: &Card, o: &mut Ours) -> bool {
     if !well(card, "before the names are given") {
         return false;
     }
-    crate::serial::save_now("before WRITE_INST_MEM");
+    save("before WRITE_INST_MEM");
     let place = params(24, &[(0, o.instance as u32), (4, (o.instance >> 32) as u32), (8, INSTANCE_BYTES as u32),
                              // In the card's memory, write-combined.
                              (16, 2), (20, 2)]);
@@ -495,7 +567,7 @@ fn take(card: &Card, o: &mut Ours) -> bool {
     if !kept && !lay(&m) {
         return false;
     }
-    crate::serial::save_now("before the display object");
+    save("before the display object");
     HELD_BY_FIRMWARE.store(true, SeqCst);
     let made = with_firmware_within(2000, |fw| {
         let common = heard(fw.make(OUR_DEVICE, OUR_COMMON, COMMON, &[]));
@@ -688,16 +760,20 @@ fn ours(card: &Card, o: &mut Ours) -> bool {
 /// panel stands still on the last one, and then the panel is pointed at it.
 /// What was under the UEFI's picture is the compression tags' again.
 fn desktop(card: &Card, o: &mut Ours) -> bool {
-    let (Some(at), Some((_, bar, _))) = (crate::commands::glass(), crate::nvidia::bar1().filter(|_| crate::gpu::bar1_ready()))
-    else {
-        crate::println!("  display: no memory for a screen of our own, or no way to it");
-        return false;
-    };
     if !crate::gpu::picture_ready() {
-        // The way back draws there, and the clearing below goes there.
+        // The way back draws there, and the clearing goes there.
         crate::println!("  display: the first picture is not mapped - the desktop stays on it");
         return false;
     }
+    move_desktop(card, o) && settle(card)
+}
+
+/// The desktop drawn in memory of ours, and the panel pointed at it.
+fn move_desktop(card: &Card, o: &mut Ours) -> bool {
+    let Some(at) = crate::commands::glass() else {
+        crate::println!("  display: no memory for a screen of our own");
+        return false;
+    };
     let began = crate::time::cycles();
     if !crate::commands::desktop_draws_to(true) {
         crate::println!("  display: the desktop did not draw into {:#x}", at);
@@ -712,6 +788,18 @@ fn desktop(card: &Card, o: &mut Ours) -> bool {
         home(card, o);
         return false;
     }
+    SHOWS_OURS.store(true, SeqCst);
+    true
+}
+
+/// What is drawn straight to the glass sent after the desktop, and the
+/// memory of the first picture given back to the tags.
+fn settle(card: &Card) -> bool {
+    let (Some(at), Some((_, bar, _))) = (crate::commands::glass(), crate::nvidia::bar1().filter(|_| crate::gpu::picture_ready()))
+    else {
+        crate::println!("  display: no way to the screen's memory");
+        return false;
+    };
     let (first, bytes) = crate::screen::where_it_is();
     FIRST.store(first, SeqCst);
     // The pool is mapped at its own addresses, and this is of the pool.
@@ -744,6 +832,7 @@ fn desktop(card: &Card, o: &mut Ours) -> bool {
 fn home(card: &Card, o: &mut Ours) -> bool {
     crate::compression::set_in_the_way(true);
     let drawn = crate::commands::desktop_draws_to(false);
+    SHOWS_OURS.store(false, SeqCst);
     if ON_GLASS.swap(false, SeqCst) {
         unsafe { crate::screen::move_to(FIRST.load(SeqCst)) };
     }
@@ -815,7 +904,8 @@ pub fn leave() {
     if !HELD_BY_FIRMWARE.swap(false, SeqCst) {
         return;
     }
-    if ON_GLASS.swap(false, SeqCst) {
+    ON_GLASS.store(false, SeqCst);
+    if SHOWS_OURS.swap(false, SeqCst) {
         let mut o = OURS.lock().take();
         let back = match (desktop_card(), o.as_mut()) {
             (Some(card), Some(o)) => show_at(&card, o, 0, false),
