@@ -71,14 +71,33 @@ pub fn plausible(hz: u64) -> bool {
 /// Returns 0 if it could not get a believable answer, which the callers
 /// treat as "no calibration" rather than as a measurement.
 pub fn calibrate() -> u64 {
-    // Interrupts are still off this early, so the only thing that can
-    // stretch a window is an SMI, and an SMI can only make it look
-    // longer. Three goes, keep the smallest believable one.
-    let mut best = 0u64;
-    for _ in 0..3 {
+    // Interrupts are still off this early, so what can stretch a window is
+    // an SMI, or under an emulator the host giving the core to something
+    // else. Either only makes it look longer. The smallest of three was
+    // taken once, and in one boot of ten in the emulator all three were
+    // stretched: a clock of 3.3 GHz went down as up to 5.3, and every wait
+    // and every measurement of that boot was wrong by as much. Two windows
+    // that were stretched seldom are by the same amount, so it goes on
+    // until the two smallest agree to a thousandth. That is three on a
+    // machine that is left alone.
+    const FEWEST: usize = 3;
+    const MOST: usize = 30;
+    let (mut best, mut next) = (0u64, 0u64);
+    for i in 0..MOST {
         let hz = measure_once();
-        if plausible(hz) && (best == 0 || hz < best) {
-            best = hz;
+        if plausible(hz) {
+            if best == 0 || hz < best {
+                next = best;
+                best = hz;
+            } else if next == 0 || hz < next {
+                next = hz;
+            }
+        } else if i + 1 >= FEWEST && best == 0 {
+            // No such counter here, and it takes long to say so.
+            break;
+        }
+        if i + 1 >= FEWEST && next != 0 && next - best <= best / 1000 {
+            break;
         }
     }
     HZ.store(best, Ordering::Relaxed);

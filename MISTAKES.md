@@ -4206,3 +4206,15 @@ tone that was to be 0.119 had begun at 0.393 in every run: the volume,
 turned down just before, slid there from the old one. The number stood in
 the output each time and the line under it said all was well. A tool that
 can tell what is wrong from what it prints has to say so.
+
+## 2026-12-29: the clock that every tenth boot had wrong
+
+A new check, that sound events come 10 ms apart, failed in the suite and
+never in a run of its own. Two causes, and neither was the sound. Windows
+gives a silent program behind other windows coarse timers, and the
+suite's emulator has a window where the other tool's has none. And in one
+boot of ten the processor's clock had been measured too fast, by up to
+60 %: the smallest of three windows is no good when all three were
+stretched. That number had been in the first lines of every log for
+months. A check of time that fails now and then is measuring something,
+and "the PC was busy" is a guess until it is shown.

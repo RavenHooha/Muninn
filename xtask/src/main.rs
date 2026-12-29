@@ -242,6 +242,7 @@ fn main() {
             .stdout(Stdio::piped())
             .spawn()
             .expect("failed to launch qemu");
+        keep_time(&child);
 
         if let Some(out) = child.stdout.take() {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -260,6 +261,31 @@ fn main() {
         exit(status.code().unwrap_or(0));
     }
 }
+
+/// Windows 11 gives a program whose window is covered, and that is silent,
+/// timers of 15.6 ms however fine it asked for them. The emulator is both
+/// when somebody works in front of it, and the guest's sound chip then
+/// ticks when Windows lets it. This says to keep to what it asked for; it
+/// is about the one process started here.
+#[cfg(windows)]
+fn keep_time(emulator: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetProcessInformation(process: *mut core::ffi::c_void, class: i32, what: *const [u32; 3], size: u32) -> i32;
+    }
+    const POWER_THROTTLING: i32 = 4;
+    const VERSION: u32 = 1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 4;
+    // The version, what is decided here, and which of that is on: none.
+    let state = [VERSION, IGNORE_TIMER_RESOLUTION, 0];
+    if unsafe { SetProcessInformation(emulator.as_raw_handle(), POWER_THROTTLING, &state, 12) } == 0 {
+        println!("note: the emulator's timers are Windows' to slow down - checks of time may fail");
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_time(_: &std::process::Child) {}
 
 fn find_qemu() -> PathBuf {
     let name = if cfg!(windows) { "qemu-system-x86_64.exe" } else { "qemu-system-x86_64" };
