@@ -1133,6 +1133,9 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
                     .ignore()
                 };
                 at += 0x1000;
+                if at % (1 << 20) == 0 {
+                    crate::thread::give_way();
+                }
             }
         }
     }
@@ -1224,7 +1227,10 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
             (PE_SHIM, shim_pages),
             (PE_DLLS, dll_span),
         ] {
-            core::ptr::write_bytes(start as *mut u8, 0, len as usize);
+            for at in (start..start + len).step_by(1 << 20) {
+                core::ptr::write_bytes(at as *mut u8, 0, (start + len - at).min(1 << 20) as usize);
+                crate::thread::give_way();
+            }
         }
 
         // The headers, because a program is entitled to read its own,
@@ -1463,6 +1469,9 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
                 let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
                 unsafe { m.update_flags(page, flags).ok()?.flush() };
                 at += 0x1000;
+                if at % (1 << 20) == 0 {
+                    crate::thread::give_way();
+                }
             }
         }
         // The shim keeps state - the last error, the fibre-local
@@ -4102,6 +4111,13 @@ pub unsafe fn report_unhandled(record: u64, context: u64) {
 
     let Some(process) = crate::process::current() else { return };
     let start = unsafe { frame_of_context(context) };
+    // What a check that failed had found is often still in one of them.
+    const NAMES: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                               "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    for (names, values) in NAMES.chunks(4).zip(start.reg.chunks(4)) {
+        crate::serial_println!("  {:>3} {:016x}  {:>3} {:016x}  {:>3} {:016x}  {:>3} {:016x}",
+                               names[0], values[0], names[1], values[1], names[2], values[2], names[3], values[3]);
+    }
     crate::serial_println!("  call stack");
     let depth = crate::interrupts::print_stack(process, start, 32);
     crate::interrupts::LAST_DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);

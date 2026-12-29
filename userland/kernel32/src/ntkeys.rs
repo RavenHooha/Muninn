@@ -87,7 +87,7 @@ fn slot(key: Handle) -> Option<&'static AtomicUsize> {
     OPEN.get((h & 0x00FF_FFFF) >> 2)
 }
 
-fn path_of(key: Handle) -> Option<Path> {
+pub fn path_of(key: Handle) -> Option<Path> {
     let block = slot(key)?.load(Ordering::Acquire);
     if block == 0 {
         return None;
@@ -336,33 +336,6 @@ pub extern "win64" fn NtClose(handle: Handle) -> i32 {
     // An Nt call leaves the thread's error alone.
     set_error(before);
     if closed { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
-}
-
-/// A handle's two flags (class 4). What the kernel object behind it is
-/// called, and how many handles it has, are not kept.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn NtQueryObject(
-    handle: Handle, class: u32, into: *mut u8, room: u32, needed: *mut u32,
-) -> i32 {
-    const HANDLE_FLAGS: u32 = 4;
-    if class != HANDLE_FLAGS {
-        return STATUS_INVALID_INFO_CLASS;
-    }
-    if handles::kind_of(handle).is_none() && path_of(handle).is_none() {
-        return STATUS_INVALID_HANDLE;
-    }
-    unsafe {
-        if !needed.is_null() {
-            needed.write_unaligned(2);
-        }
-        if into.is_null() || room != 2 {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        let flags = handles::flags_of(handle);
-        into.write((flags & handles::HANDLE_FLAG_INHERIT != 0) as u8);
-        into.add(1).write((flags & handles::HANDLE_FLAG_PROTECT_FROM_CLOSE != 0) as u8);
-    }
-    STATUS_SUCCESS
 }
 
 /// `\Registry\User\<this user>`, in a buffer `RtlFreeUnicodeString` frees.

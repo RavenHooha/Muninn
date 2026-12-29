@@ -66,6 +66,7 @@ mod machine;
 mod io_ex;
 mod wanted_by_chromium;
 mod ntkeys;
+mod objects;
 mod pipes;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};

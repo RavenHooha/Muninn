@@ -206,7 +206,7 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
     let h = handle as usize;
     if is_kernels(handle) {
         // The kinds by the kernel's numbers for them.
-        return Some(match kernel(OP_ABOUT, h as u64, 0).ok()? as u32 {
+        return Some(match kernel(OP_ABOUT, h as u64, 0).ok()? as u32 & 0xFF {
             1 => Kind::File,
             2 => Kind::Mapping,
             3 => Kind::Pipe,
@@ -224,6 +224,22 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
         _ if crate::iocp::is_open(handle) => Some(Kind::Port),
         _ => None,
     }
+}
+
+/// Of an event and what is like it: which it is, in sync.rs's kinds, and
+/// what the handle allows. None for any other.
+pub fn sync_kind(handle: Handle) -> Option<(u32, u32)> {
+    if !is_kernels(handle) {
+        return crate::sync::about(handle);
+    }
+    let about = kernel(OP_ABOUT, handle as u64, 0).ok()?;
+    let sort = about as u32 >> 8 & 0xFF;
+    (sort != 0).then_some((sort, (about >> 32) as u32))
+}
+
+/// What a handle of the kernel's allows, in its own kind's terms.
+pub fn access_of(handle: Handle) -> Option<u32> {
+    kernel(OP_ABOUT, handle as u64, 0).ok().map(|about| (about >> 32) as u32)
 }
 
 // ---- the flags -------------------------------------------------------
@@ -244,7 +260,7 @@ static FLAG_LOCK: AtomicU32 = AtomicU32::new(0);
 static FLAG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn with_flags<T>(f: impl FnOnce() -> T) -> T {
-    crate::sync::mutex_lock(&FLAG_LOCK, None);
+    crate::sync::mutex_lock(&FLAG_LOCK, u64::MAX);
     let r = f();
     crate::sync::mutex_unlock(&FLAG_LOCK);
     r

@@ -35,7 +35,8 @@ use crate::thread::NoPreempt;
 /// 2. sets those of them that `b` has in its high half to what it has in
 ///    its low;
 /// 3. another handle on what one names: `a` is where a `Duplicate` is;
-/// 4. what `a` is: its `Kind`, and above bit 32 what it allows;
+/// 4. what `a` is: its `Kind`, above bit 8 which sort of `Kind::Signal`
+///    (`signals::What`), and above bit 32 what it allows;
 /// 5. a new handle on the console: `a` is `CONSOLE_INPUT` or _OUTPUT;
 /// 6. 1 if `a` and `b` are on one thing, and else 0.
 pub const SYS_HANDLE: u64 = 112;
@@ -262,6 +263,15 @@ pub fn about(p: &Process, h: u32) -> Option<(Kind, u32)> {
         Place::Here => with(p, |t| t.entries.get(&h).map(|e| (e.object.kind(), e.access)))?,
         Place::Own => (Kind::Signal, p.signals.allows(h)?),
     })
+}
+
+/// Whether what a handle of `Kind::Signal` is on is an event, or which else.
+fn sort(p: &Process, h: u32) -> Option<crate::signals::What> {
+    match with(p, |t| t.entries.get(&h).map(|e| e.object.clone())) {
+        Some(Object::Signal(s)) => Some(s.what),
+        Some(_) => None,
+        None => p.signals.sort(h),
+    }
 }
 
 /// A new handle of a process's.
@@ -604,7 +614,15 @@ pub fn call(op: u64, a: u64, b: u64) -> Result<u64, u32> {
             Ok(flags(p, h) as u64)
         }
         3 => duplicate_call(a),
-        4 => about(p, number(a)?).map(|(kind, access)| kind as u64 | (access as u64) << 32).ok_or(ERROR_INVALID_HANDLE),
+        4 => {
+            let h = number(a)?;
+            let (kind, access) = about(p, h).ok_or(ERROR_INVALID_HANDLE)?;
+            let sort = match kind {
+                Kind::Signal => sort(p, h).ok_or(ERROR_INVALID_HANDLE)? as u64,
+                _ => 0,
+            };
+            Ok(kind as u64 | sort << 8 | (access as u64) << 32)
+        }
         5 => {
             if !matches!(a, CONSOLE_INPUT | CONSOLE_OUTPUT) {
                 return Err(ERROR_INVALID_PARAMETER);

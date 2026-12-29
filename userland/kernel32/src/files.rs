@@ -587,6 +587,10 @@ pub fn kernel_access(access: u32, read_only: bool) -> u32 {
     k
 }
 
+/// And what Windows says a file's handle allows for each of them, from the
+/// lowest. What every handle on one allows goes with them.
+pub const ACCESS_SAID: [u32; 4] = [0x12_0089, 0x12_0116, 0x12_0114, 0x11_0080];
+
 /// A name that asks for a device rather than a file, as written - the
 /// spelling `\\.\audio` is not a path and must not be rewritten as one.
 fn device(name: *const u16) -> Option<([u8; 16], usize)> {

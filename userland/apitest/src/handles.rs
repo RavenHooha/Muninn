@@ -139,12 +139,85 @@ pub fn run() {
     flags();
     refusals();
     numbers();
+    types();
     module_names();
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn RtlNtStatusToDosError(status: u32) -> u32;
+    fn NtQueryObject(h: Handle, class: u32, into: *mut u8, room: u32, needed: *mut u32) -> u32;
+}
+
+/// What a handle is on, as `NtQueryObject` says it: the type by name, the
+/// most it can allow, and what this one does.
+fn types() {
+    const BASIC: u32 = 0;
+    const TYPE: u32 = 2;
+    #[repr(align(8))]
+    struct Room([u8; 256]);
+    let mut room = Room([0xCC; 256]);
+    let at = room.0.as_mut_ptr();
+    let word = |i: usize| unsafe { (at.add(i) as *const u32).read() };
+    unsafe {
+        let own = CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null());
+        let named = CreateMutexW(core::ptr::null_mut(), 0, w!("apitestTypes.m").as_ptr());
+        let sem = CreateSemaphoreW(core::ptr::null_mut(), 0, 1, w!("apitestTypes.s").as_ptr());
+        let timer = CreateWaitableTimerW(core::ptr::null_mut(), 0, core::ptr::null());
+        let port = CreateIoCompletionPort(-1isize as Handle, core::ptr::null_mut(), 0, 0);
+        let map = CreateFileMappingW(-1isize as Handle, core::ptr::null_mut(), 4, 0, 4096, core::ptr::null());
+        let me = OpenProcess(0x1000, 0, GetCurrentProcessId());
+        let mut thread = core::ptr::null_mut();
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut thread, 0x10_0800, 0, 0);
+        let mut looks = core::ptr::null_mut();
+        DuplicateHandle(GetCurrentProcess(), map, GetCurrentProcess(), &mut looks, 4, 0, 0);
+        let (mut reads, mut writes) = (core::ptr::null_mut(), core::ptr::null_mut());
+        CreatePipe(&mut reads, &mut writes, core::ptr::null_mut(), 0);
+        let mut path = [0u16; 260];
+        GetModuleFileNameW(core::ptr::null_mut(), path.as_mut_ptr(), 260);
+        let file = CreateFileW(path.as_ptr(), 0x8000_0000, 3, core::ptr::null_mut(), 3, 0, core::ptr::null_mut());
+        let console = CreateFileW(w!("CONOUT$").as_ptr(), 0xC000_0000, 3, core::ptr::null_mut(), 3, 0, core::ptr::null_mut());
+        for (h, name, size, valid, access) in [
+            (own, "Event", 120, 0x1F_0003, 0x1F_0003),
+            (named, "Mutant", 120, 0x1F_0001, 0x1F_0001),
+            (sem, "Semaphore", 128, 0x1F_0003, 0x1F_0003),
+            (timer, "Timer", 120, 0x1F_0003, 0x1F_0003),
+            (port, "IoCompletion", 136, 0x1F_0003, 0x1F_0003),
+            (map, "Section", 120, 0x1F_001F, 0xF_0007),
+            (looks, "Section", 120, 0x1F_001F, 4),
+            (me, "Process", 120, 0x1F_FFFF, 0x1000),
+            (GetCurrentProcess(), "Process", 120, 0x1F_FFFF, 0x1F_FFFF),
+            (thread, "Thread", 120, 0x1F_FFFF, 0x10_0800),
+            (reads, "File", 120, 0x1F_01FF, 0x12_0189),
+            (writes, "File", 120, 0x1F_01FF, 0x12_0196),
+            (file, "File", 120, 0x1F_01FF, 0x12_0089),
+            (console, "File", 120, 0x1F_01FF, 0x12_019F),
+        ] {
+            let mut needed = 0;
+            let status = NtQueryObject(h, TYPE, at, 256, &mut needed);
+            let text = (at.add(8) as *const u64).read() as *const u16;
+            let same = status == 0 && needed == size && word(0) == (2 * name.len() as u32) | (2 * name.len() as u32 + 2) << 16
+                && text == at.add(104) as *const u16
+                && name.bytes().enumerate().all(|(i, b)| text.add(i).read() == b as u16) && text.add(name.len()).read() == 0;
+            check_val(same && word(84) == valid, b"NtQueryObject: the type by name", (status as u64) << 32 | word(84) as u64);
+            let status = NtQueryObject(h, BASIC, at, 56, core::ptr::null_mut());
+            check_val(status == 0 && word(0) == 0 && word(4) == access, b"and what the handle allows", (status as u64) << 32 | word(4) as u64);
+        }
+        SetHandleInformation(map, 1, 1);
+        NtQueryObject(map, BASIC, at, 56, core::ptr::null_mut());
+        check_val(word(0) == 2, b"marked for a child, in its attributes", word(0) as u64);
+        let mut needed = 7;
+        let small = NtQueryObject(own, TYPE, at, 119, &mut needed);
+        check_val(small == 0xC000_0004 && needed == 120, b"too small: STATUS_INFO_LENGTH_MISMATCH, and how much", small as u64);
+        needed = 7;
+        let small = NtQueryObject(own, BASIC, at, 57, &mut needed);
+        check_val(small == 0xC000_0004 && needed == 7, b"not the size it has: the same, and nothing more", needed as u64);
+        for h in [own, named, sem, timer, port, map, looks, me, thread, reads, writes, file, console] {
+            CloseHandle(h);
+        }
+        let gone = NtQueryObject(own, TYPE, at, 256, core::ptr::null_mut());
+        check_val(gone == 0xC000_0008, b"no handle: STATUS_INVALID_HANDLE", gone as u64);
+    }
 }
 
 /// Handles count in fours, because programs use the bits below: the

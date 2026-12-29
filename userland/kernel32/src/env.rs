@@ -139,7 +139,7 @@ static LOCK: AtomicU32 = AtomicU32::new(0);
 static mut BLOCK: Env = Env { at: core::ptr::null_mut(), used: 0, room: 0 };
 
 fn with<R>(f: impl FnOnce(&mut Env) -> R) -> R {
-    mutex_lock(&LOCK, None);
+    mutex_lock(&LOCK, u64::MAX);
     let env = unsafe { &mut *(&raw mut BLOCK) };
     if env.at.is_null() {
         env.begin();
@@ -644,7 +644,7 @@ pub fn narrow_array() -> *mut *mut u8 {
     static ARRAY: AtomicUsize = AtomicUsize::new(0);
     static MAKING: AtomicU32 = AtomicU32::new(0);
     static mut NONE: [*mut u8; 1] = [core::ptr::null_mut()];
-    mutex_lock(&MAKING, None);
+    mutex_lock(&MAKING, u64::MAX);
     let mut at = ARRAY.load(Ordering::Acquire);
     if at == 0 {
         at = make_array().map_or(&raw mut NONE as usize, |a| a as usize);

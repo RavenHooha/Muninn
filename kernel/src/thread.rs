@@ -2157,6 +2157,24 @@ pub fn start_idle_thread() {
     spawn("idle", idle_thread);
 }
 
+/// For the middle of a long piece of work inside a system call, where
+/// interrupts are off and nothing is locked: lets whatever has waited a
+/// millisecond have the core. Laying out a program of two hundred megabytes
+/// took more than a second, and kept the timer, the sound and every other
+/// core's shootdowns waiting for all of it.
+///
+/// Costs a look at the clock, so it may be called often. Where interrupts
+/// are on it does nothing: the timer does this.
+pub fn give_way() {
+    if x86_64::instructions::interrupts::are_enabled() || !can_wait() {
+        return;
+    }
+    let shut_for = crate::time::cycles().saturating_sub(unsafe { threads().let_in });
+    if shut_for > crate::time::ms(1) {
+        yield_now();
+    }
+}
+
 pub fn yield_now() {
     let was_on = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();

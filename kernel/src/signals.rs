@@ -457,6 +457,10 @@ impl Tables {
         Some((word >> 32) as u32)
     }
 
+    pub fn sort(&self, h: u32) -> Option<What> {
+        What::from(self.own(h)?.2.what.load(Ordering::Acquire))
+    }
+
     pub fn flags(&self, h: u32) -> u8 {
         self.own(h).map_or(0, |(word, _, _)| ((word >> 16) & 3) as u8)
     }

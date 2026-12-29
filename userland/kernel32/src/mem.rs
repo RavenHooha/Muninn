@@ -116,7 +116,7 @@ pub mod heap_os {
     }
 
     pub fn lock(word: &AtomicU32) {
-        crate::sync::mutex_lock(word, None);
+        crate::sync::mutex_lock(word, u64::MAX);
     }
 
     pub fn unlock(word: &AtomicU32) {
@@ -529,7 +529,7 @@ static mut MAPPINGS: [Mapping; MAX_MAPPINGS] = [NO_MAPPING; MAX_MAPPINGS];
 static MAPPINGS_LOCK: AtomicU32 = AtomicU32::new(0);
 
 fn with_mappings<T>(f: impl FnOnce(&mut [Mapping; MAX_MAPPINGS]) -> T) -> T {
-    crate::sync::mutex_lock(&MAPPINGS_LOCK, None);
+    crate::sync::mutex_lock(&MAPPINGS_LOCK, u64::MAX);
     let r = f(unsafe { &mut *(&raw mut MAPPINGS) });
     crate::sync::mutex_unlock(&MAPPINGS_LOCK);
     r
@@ -873,7 +873,7 @@ static mut VIEWS: [View; MAX_VIEWS] = [NO_VIEW; MAX_VIEWS];
 static VIEWS_LOCK: AtomicU32 = AtomicU32::new(0);
 
 fn with_views<T>(f: impl FnOnce(&mut [View; MAX_VIEWS]) -> T) -> T {
-    crate::sync::mutex_lock(&VIEWS_LOCK, None);
+    crate::sync::mutex_lock(&VIEWS_LOCK, u64::MAX);
     let r = f(unsafe { &mut *(&raw mut VIEWS) });
     crate::sync::mutex_unlock(&VIEWS_LOCK);
     r

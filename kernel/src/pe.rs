@@ -564,6 +564,7 @@ pub fn relocations<B: Bytes + ?Sized>(src: &B, image: &Image, mut f: impl FnMut(
             }
         }
         at += size as usize;
+        crate::thread::give_way();
     }
     (applied, skipped)
 }

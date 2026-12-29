@@ -1,11 +1,16 @@
 # Chromium on Muninn: what it asks for (2026-12-29)
 
-Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
-process, no sandbox, no card) runs in QEMU from start to end:
+Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, in
+several processes, no sandbox, no card) runs in QEMU from start to end:
 `--dump-dom about:blank` prints `<html><head></head><body></body></html>`
 and it exits with 0, as it does on Windows. `--screenshot` of a page with
 text, script, gradients, shadows and SVG gives the picture Windows gives,
-but for the fonts, which are Muninn's. What it took to get there is under "What running it has found".
+but for the fonts, which are Muninn's, and a page over https is drawn too.
+It starts five children for one page: for the card, the network, storage
+and the pages. Everything it hands them goes over as on Windows
+(`PROCESSES.md`), and all of them end with 0. JavaScript is compiled; with
+`--single-process` that crashes, here and on Windows, and needs
+`--js-flags=--jitless`. What it took to get there is under "What running it has found".
 
 The survey below came first: the import tables of a Chrome 159 for
 Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB) were read with
@@ -53,7 +58,7 @@ only when used: Bluetooth, printing, USB, smart cards. The 185 **[seen]**:
    site, joined by named pipes and shared sections, with handles passed
    between them. `--single-process --no-sandbox` puts it all in one for a
    first run; the real thing needs `CreateNamedPipeW`, handles duplicated
-   into another process, and job objects. **[inferred]**
+   into another process, and job objects. **[seen]** Done.
 3. **Room.** A program image has a four-megabyte window (`PE_WINDOW`) and
    the headless shell is one large executable, so it has to be placed
    elsewhere. Libraries have a gigabyte (`PE_DLL_WINDOW`), enough. **[seen]**
@@ -72,8 +77,8 @@ only when used: Bluetooth, printing, USB, smart cards. The 185 **[seen]**:
 2. The same with `--screenshot`: text and pictures drawn, which needs
    DirectWrite. Done, drawn by the processor
    (`--disable-software-rasterizer --disable-gpu-compositing`).
-3. A page over https.
-4. Several processes.
+3. A page over https. Done.
+4. Several processes. Done.
 5. The window, the keyboard and mouse, the card.
 6. Video, and its sound.
 
@@ -136,6 +141,16 @@ In the order it was met, by the headless shell in QEMU (2026-12-29):
 14. **Vulkan offered a card where there was none**, and every start of it
    failed. The driver asks the kernel first and lists no device.
 15. **A push onto a lock-free list never ended**: MISTAKES.md has it.
+16. **It asks what type of thing a handle is** (`NtQueryObject`) before a
+   child maps the memory its command line names, and stops if the answer is
+   not "Section" (exe+0x5545b3). It was the last thing between the plan in
+   `PROCESSES.md` and a page.
+17. **Laying the program out took 1.2 s with interrupts off**, five times:
+   the timer, the sound and other cores' shootdowns waited for all of it.
+   The kernel lets others have the core each millisecond now
+   (`thread::give_way`). It still takes 1.2 s in QEMU, half of it for
+   clearing 230 MB that the file then covers, and each child has a copy of
+   its own of what all of them only read.
 
 Its copies of a read-only section's handle are refused with access denied,
 and should be: it asks for writing to learn that it cannot have it.

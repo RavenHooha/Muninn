@@ -9,7 +9,8 @@ beside itself. This is the plan for doing that as Windows does.
 Lines are of main at 3e2b4ad. What Windows itself does was asked first and
 is at the end.
 
-Done so far (2026-12-29): stages 0 to 5, and most of 6.
+Done (2026-12-29): all six stages. Chromium's headless shell runs as several
+programs and draws a page, which was the test of it (`CHROMIUM.md`).
 
 - A program finds what it was started with where Windows puts it
   (`kernel/src/start.rs`), and kernel32's env.rs and process.rs read and
@@ -28,7 +29,9 @@ Done so far (2026-12-29): stages 0 to 5, and most of 6.
   its last thread, not its first. apitest's `tasks` group.
 - One sleep waits for any number of the kernel's handles and of words of
   the program's own at once (`kernel/src/wait.rs`, `SYS_WAIT`), which is
-  most of stage 6. A wait satisfied at once makes no call for an event, a
+  stage 6. Locks, `WaitOnAddress` and the thread pool sleep by it too, for
+  as long as there is nothing to do: each woke a thousand times a second to
+  look before. A wait satisfied at once makes no call for an event, a
   semaphore, a mutex or a timer, and one for a process or a thread.
 - `DuplicateHandle` works between processes, both ways, for everything
   the kernel keeps. The other process does not take part, so it may be

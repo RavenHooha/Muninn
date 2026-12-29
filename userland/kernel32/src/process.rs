@@ -111,7 +111,7 @@ impl Once {
         if at != 0 {
             return at;
         }
-        mutex_lock(&self.making, None);
+        mutex_lock(&self.making, u64::MAX);
         let mut at = self.at.load(Ordering::Acquire);
         if at == 0 {
             at = make();
@@ -331,7 +331,7 @@ pub const DIRECTORY_BYTES: usize = MOST * 3;
 
 /// The current directory as the block has it, `C:\Games\MnM\`.
 fn directory_units(into: &mut [u16; MOST]) -> usize {
-    mutex_lock(&PLACE, None);
+    mutex_lock(&PLACE, u64::MAX);
     let here = units(DIRECTORY);
     let n = here.len().min(MOST);
     into[..n].copy_from_slice(&here[..n]);
@@ -421,7 +421,7 @@ fn set_directory(name: &[u16]) -> i32 {
             let mut kernels = [0u8; DIRECTORY_BYTES];
             let k = winpath::utf8_from_utf16(&path.get()[2..n - 1], &mut kernels).unwrap_or(0);
             let held = files::hold_directory(&kernels[..k]);
-            mutex_lock(&PLACE, None);
+            mutex_lock(&PLACE, u64::MAX);
             let (at, _) = string(DIRECTORY);
             unsafe {
                 core::ptr::copy_nonoverlapping(path.get().as_ptr(), at, n);

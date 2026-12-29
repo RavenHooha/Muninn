@@ -221,6 +221,7 @@ impl AddressSpace {
                 }
                 unsafe { self.free_below(entry.frame().ok(), level - 1, frames) };
             }
+            crate::thread::give_way();
         }
         unsafe { frames.deallocate_frame(frame) };
     }

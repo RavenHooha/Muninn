@@ -83,6 +83,7 @@ pub fn place<B: crate::pe::Bytes + ?Sized>(src: &B, from: usize, to: u64, len: u
             return false;
         }
         done += n;
+        crate::thread::give_way();
     }
     true
 }

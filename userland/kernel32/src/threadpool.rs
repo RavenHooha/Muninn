@@ -65,9 +65,10 @@ fn wake(word: &AtomicU32) {
     unsafe { call(SYS_ADDRESS, 0, word.as_ptr() as u64, 0) };
 }
 
-/// Sleeps while a word holds `seen`, for at most about a millisecond.
-fn nap(word: &AtomicU32, seen: u32) {
-    unsafe { call(SYS_ADDRESS, 4, word.as_ptr() as u64, seen as u64) };
+/// Sleeps while a word holds `seen`, for at most so many milliseconds. It
+/// may end before either.
+fn nap(word: &AtomicU32, seen: u32, ms: u32) {
+    crate::sync::sleep_while(word.as_ptr() as u64, 4, seen as u64, crate::sync::moment(ms));
 }
 
 fn alloc<T>() -> *mut T {
@@ -271,7 +272,9 @@ unsafe extern "win64" fn worker(parameter: *mut c_void) -> u32 {
             continue;
         }
         pool.idle.fetch_add(1, Ordering::AcqRel);
-        nap(&pool.queued, seen);
+        // Now and then besides: that the pool was closed, or that this
+        // thread is one too many, is looked at here and not told.
+        nap(&pool.queued, seen, 100);
         pool.idle.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -516,7 +519,7 @@ fn wait_callbacks(o: *mut Object, cancel: bool) {
         if obj.pending.load(Ordering::Acquire) == 0 && obj.running.load(Ordering::Acquire) == 0 {
             return;
         }
-        nap(&obj.quiet, seen);
+        nap(&obj.quiet, seen, u32::MAX);
     }
 }
 
@@ -998,13 +1001,18 @@ fn ensure_watcher() {
     }
 }
 
+/// How many handles go in one sleep beside the word.
+const MOST_WAITS: usize = 63;
+
 unsafe extern "win64" fn watcher(_: *mut c_void) -> u32 {
     let mut due_now: [u64; 64] = [0; 64];
     loop {
         let seen = WATCH_CHANGED.load(Ordering::Acquire);
         let now = now_ms();
         let mut next = u64::MAX;
-        let mut waits = false;
+        // Those waited for, which end the sleep below as well.
+        let mut waits = [core::ptr::null_mut(); MOST_WAITS];
+        let mut waiting = 0;
         let mut fired = 0usize;
         take(&WATCH_LOCK);
         let mut k = 0usize;
@@ -1032,7 +1040,6 @@ unsafe extern "win64" fn watcher(_: *mut c_void) -> u32 {
                     next = next.min(due);
                 }
             } else if obj.kind == KIND_WAIT {
-                waits = true;
                 let h = obj.handle.load(Ordering::Relaxed) as Handle;
                 if WaitForSingleObject(h, 0) == WAIT_OBJECT_0 {
                     fire = Some(WAIT_OBJECT_0);
@@ -1040,8 +1047,12 @@ unsafe extern "win64" fn watcher(_: *mut c_void) -> u32 {
                     let deadline = obj.due.load(Ordering::Relaxed);
                     if deadline <= now {
                         fire = Some(WAIT_TIMEOUT);
-                    } else if deadline != u64::MAX {
+                    } else {
                         next = next.min(deadline);
+                        if waiting < MOST_WAITS {
+                            waits[waiting] = h;
+                        }
+                        waiting += 1;
                     }
                 }
             }
@@ -1066,17 +1077,18 @@ unsafe extern "win64" fn watcher(_: *mut c_void) -> u32 {
         for &o in &due_now[..fired] {
             release(o as *mut Object);
         }
-        // Until the next timer, or a change; with waits to look at, a
-        // millisecond at most (the kernel's backstop).
+        // Until the next timer, one of the handles, or a change. More of
+        // them than go in one sleep are looked at each millisecond.
         if WATCH_CHANGED.load(Ordering::Acquire) != seen {
             continue;
         }
-        if waits || next <= now_ms().saturating_add(1) {
-            nap(&WATCH_CHANGED, seen);
-        } else {
-            while WATCH_CHANGED.load(Ordering::Acquire) == seen && now_ms() < next {
-                nap(&WATCH_CHANGED, seen);
-            }
+        if waiting > MOST_WAITS {
+            next = next.min(now + 1);
+        }
+        let mut sleep = crate::sync::Sleep::until(crate::sync::moment_of(next));
+        sleep.word(&WATCH_CHANGED, seen);
+        if waits[..waiting.min(MOST_WAITS)].iter().all(|&h| sleep.look(h)) {
+            sleep.now();
         }
     }
 }

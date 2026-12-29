@@ -51,43 +51,39 @@ const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 // ---- the primitive ---------------------------------------------------
 
-/// Milliseconds since boot, in sixty-four bits so a deadline computed
-/// from it cannot wrap. `GetTickCount` wraps after 49 days and a wait
-/// that straddles the wrap would end at once.
-fn now_ms() -> u64 {
-    (unsafe { call(SYS_UPTIME, 0, 0, 0) }) / (clock_hz() / 1000).max(1)
+/// Sleeps while the word of `size` bytes at `at` holds `seen`, or until a
+/// `moment`. It may come back before either, so whoever calls looks again.
+///
+/// One sleep for as long as it takes: the kernel has the moment. It used to
+/// be a millisecond at a time, and a program with sixty threads that waited
+/// for nothing woke sixty thousand times a second to find it.
+pub fn sleep_while(at: u64, size: usize, seen: u64, until: u64) {
+    let item = Item { what: size as u64, at, seen };
+    let r = unsafe { call(SYS_WAIT, &raw const item as u64, 1, until) };
+    if r & FAILED == FAILED {
+        // Refused - unaligned or unmapped, either of which is the
+        // caller's bug. Yield rather than spin, so the loop still
+        // terminates when the word changes.
+        unsafe { call(SYS_YIELD, 0, 0, 0) };
+    }
 }
 
-/// When a wait of `ms` milliseconds begun now ends, or `None` for ever.
-fn deadline(ms: u32) -> Option<u64> {
-    if ms == INFINITE { None } else { Some(now_ms() + ms as u64) }
-}
-
-fn expired(deadline: Option<u64>) -> bool {
-    matches!(deadline, Some(d) if now_ms() >= d)
+/// Whether a `moment` has passed.
+fn past(until: u64) -> bool {
+    until != u64::MAX && cycles_now() >= until
 }
 
 /// Sleeps while the 32-bit word at `at` holds `seen`, until it changes or
-/// the deadline passes. Returns false only for the deadline.
-///
-/// One kernel call can come back without anything having changed - the
-/// scheduler's backstop wakes every sleeper within a millisecond - so
-/// this loops, and the deadline is kept here rather than in the kernel.
-fn wait_while(at: *const u32, seen: u32, deadline: Option<u64>) -> bool {
+/// the moment comes. Returns false only for the moment.
+fn wait_while(at: *const u32, seen: u32, until: u64) -> bool {
     loop {
         if unsafe { (*(at as *const AtomicU32)).load(Ordering::Acquire) } != seen {
             return true;
         }
-        if expired(deadline) {
+        if past(until) {
             return false;
         }
-        let r = unsafe { call(SYS_ADDRESS, 4, at as u64, seen as u64) };
-        if r == u64::MAX {
-            // Refused - unaligned or unmapped, either of which is the
-            // caller's bug. Yield rather than spin, so the loop still
-            // terminates when the word changes.
-            unsafe { call(SYS_YIELD, 0, 0, 0) };
-        }
+        sleep_while(at as u64, 4, seen as u64, until);
     }
 }
 
@@ -104,9 +100,9 @@ fn wake(at: *const c_void) {
 ///
 /// This polled: it yielded and looked again, which was correct and kept
 /// the core busy for as long as anything waited. It now sleeps in the
-/// kernel until somebody calls `WakeByAddress*` on the address - or for
-/// at most a millisecond, after which it looks again, so a program that
-/// changes the value and never calls wake is still noticed.
+/// kernel until somebody calls `WakeByAddress*` on the address. The kernel
+/// looks again every tenth of a second, so a program that changes the value
+/// and never calls wake is still noticed.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WaitOnAddress(
     address: *mut c_void,
@@ -130,20 +126,16 @@ pub extern "win64" fn WaitOnAddress(
         }
     };
     let want = read(compare);
-    let until = deadline(ms);
+    let until = moment(ms);
     loop {
         if read(address) != want {
             return 1;
         }
-        if expired(until) {
+        if past(until) {
             set_error(ERROR_TIMEOUT);
             return 0;
         }
-        if unsafe { call(SYS_ADDRESS, size as u64, address as u64, want) } == u64::MAX {
-            // Unaligned: the kernel will not sleep on a word that
-            // straddles two, so fall back to looking again after a yield.
-            unsafe { call(SYS_YIELD, 0, 0, 0) };
-        }
+        sleep_while(address as u64, size, want, until);
     }
 }
 
@@ -172,8 +164,8 @@ fn mutex_try(word: &AtomicU32) -> bool {
     word.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
 }
 
-/// Takes the mutex, or gives up at the deadline. True if it was taken.
-pub(crate) fn mutex_lock(word: &AtomicU32, until: Option<u64>) -> bool {
+/// Takes the mutex, or gives up at a `moment`. True if it was taken.
+pub(crate) fn mutex_lock(word: &AtomicU32, until: u64) -> bool {
     if mutex_try(word) {
         return true;
     }
@@ -277,7 +269,7 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
             cs_depth(cs).fetch_add(1, Ordering::Relaxed);
             return;
         }
-        mutex_lock(cs_word(cs), None);
+        mutex_lock(cs_word(cs), u64::MAX);
         cs_owner(cs).store(me, Ordering::Relaxed);
         cs_depth(cs).store(1, Ordering::Relaxed);
     }
@@ -363,7 +355,7 @@ fn srw_sleep(word: &AtomicU32, seen: u32) {
         // It moved while we looked; look again rather than sleep.
         return;
     }
-    wait_while(word.as_ptr(), marked, None);
+    wait_while(word.as_ptr(), marked, u64::MAX);
 }
 
 #[unsafe(no_mangle)]
@@ -516,7 +508,7 @@ pub unsafe extern "win64" fn InitializeConditionVariable(cv: *mut u64) {
 unsafe fn cv_sleep(cv: *mut u64, ms: u32, release: impl FnOnce(), retake: impl FnOnce()) -> i32 {
     const RECHECK_MS: u32 = 100;
     let word = unsafe { cv_word(cv) };
-    let until = deadline(if ms == INFINITE { RECHECK_MS } else { ms });
+    let until = moment(if ms == INFINITE { RECHECK_MS } else { ms });
     let seen = word.fetch_add(CV_SLEEPER, Ordering::SeqCst) as u32;
     release();
     let woken = wait_while(cv as *const u32, seen, until);
@@ -633,11 +625,12 @@ const SYNC_MARK: usize = 0x5900_0000;
 /// The kernel's own, which this library knows only by the number.
 const SHARED_MARK: usize = 0x5A00_0000;
 
+/// The first four as the kernel numbers them too (`signals::What`).
 const KIND_FREE: u32 = 0;
-const KIND_EVENT_MANUAL: u32 = 1;
-const KIND_EVENT_AUTO: u32 = 2;
-const KIND_SEMAPHORE: u32 = 3;
-const KIND_MUTEX: u32 = 4;
+pub const KIND_EVENT_MANUAL: u32 = 1;
+pub const KIND_EVENT_AUTO: u32 = 2;
+pub const KIND_SEMAPHORE: u32 = 3;
+pub const KIND_MUTEX: u32 = 4;
 /// Claimed and not yet filled in: no other creator can take it, and no
 /// waiter treats it as an object yet.
 const KIND_CLAIMED: u32 = 5;
@@ -772,6 +765,12 @@ pub fn is_open(handle: Handle) -> bool {
 /// Whether it is a timer's, which stays with this program.
 pub fn is_timers(handle: Handle) -> bool {
     object(handle).is_some_and(|o| is_timer(o.kind.load(Ordering::Relaxed)))
+}
+
+/// What one of the program's own is, and what the handle allows.
+pub fn about(handle: Handle) -> Option<(u32, u32)> {
+    let kind = object(handle)?.kind.load(Ordering::Relaxed);
+    Some((kind, (own(handle)?.0 >> 32) as u32))
 }
 
 /// Whether two of the program's own are on one thing; None if either is not
@@ -1119,6 +1118,11 @@ impl Sleep {
         if kind == KIND_MUTEX { seen >> 32 != 0 } else { seen == 0 }
     }
 
+    /// A handle, only looked at. False where it is ready by now.
+    pub fn look(&mut self, handle: Handle) -> bool {
+        self.handle(handle, LOOK)
+    }
+
     /// Sleeps. Afterwards it is worth looking again, whatever ended it.
     pub fn now(self) {
         self.sleep();
@@ -1147,6 +1151,11 @@ impl Sleep {
 
 fn cycles_now() -> u64 {
     unsafe { call(SYS_UPTIME, 0, 0, 0) }
+}
+
+/// The moment the clock shows so many milliseconds; `u64::MAX` for never.
+pub fn moment_of(ms: u64) -> u64 {
+    ms.checked_mul((clock_hz() / 1000).max(1)).unwrap_or(u64::MAX)
 }
 
 /// When a wait of `ms` milliseconds begun now is over, by the clock the

@@ -483,7 +483,7 @@ static LOCK: AtomicU32 = AtomicU32::new(0);
 static WAITING: AtomicU32 = AtomicU32::new(0);
 
 fn locked<T>(f: impl FnOnce() -> T) -> T {
-    sync::mutex_lock(&LOCK, None);
+    sync::mutex_lock(&LOCK, u64::MAX);
     let r = f();
     sync::mutex_unlock(&LOCK);
     r
@@ -681,7 +681,7 @@ pub fn close(handle: Handle) -> bool {
 pub unsafe fn wait_for(overlapped: *mut usize) {
     unsafe {
         while overlapped.read_volatile() as u32 as usize == STATUS_PENDING {
-            call(SYS_ADDRESS, 4, overlapped as u64, STATUS_PENDING as u64);
+            crate::sync::sleep_while(overlapped as u64, 4, STATUS_PENDING as u64, u64::MAX);
         }
     }
 }
