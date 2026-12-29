@@ -24,8 +24,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod appmodel;
 mod chromium;
+mod com;
 mod pipes;
 mod game;
+#[path = "../../common/com.rs"]
+mod common;
 mod dbghelp;
 mod desk;
 mod text;
@@ -35,6 +38,8 @@ mod libs;
 mod net;
 mod nls;
 mod screen;
+mod security;
+mod shell;
 mod traps;
 mod user32;
 mod windows;
@@ -51,6 +56,8 @@ unsafe extern "system" {
         written: *mut u32, reserved: *mut c_void,
     ) -> i32;
     pub fn ExitProcess(code: u32) -> !;
+    fn WriteFile(handle: Handle, buffer: *const u8, to_write: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+    fn GetCommandLineA() -> *const i8;
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
 }
@@ -63,8 +70,12 @@ static FAILED: AtomicU32 = AtomicU32::new(0);
 pub fn say(text: &[u8]) {
     let mut written: u32 = 0;
     unsafe {
-        WriteConsoleA(GetStdHandle(STD_OUTPUT_HANDLE), text.as_ptr(), text.len() as u32,
-                      &mut written, core::ptr::null_mut());
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if WriteConsoleA(out, text.as_ptr(), text.len() as u32, &mut written, core::ptr::null_mut()) == 0 {
+            // On Windows, with the output going to a file or another
+            // program.
+            WriteFile(out, text.as_ptr(), text.len() as u32, &mut written, core::ptr::null_mut());
+        }
     }
 }
 
@@ -190,28 +201,56 @@ macro_rules! w {
     }};
 }
 
+/// The groups of checks, and their names on the command line.
+const GROUPS: &[(&str, fn())] = &[
+    ("k32", k32::run),
+    ("traps", traps::run),
+    ("chromium", chromium::run),
+    ("pipes", pipes::run),
+    ("wwise", wwise::run),
+    ("handles", handles::run),
+    ("libs", libs::run),
+    ("security", security::run),
+    ("shell", shell::run),
+    ("com", com::run),
+    ("user32", user32::run),
+    ("windows", windows::run),
+    ("desk", desk::run),
+    ("text", text::run),
+    ("screen", screen::run),
+    ("nls", nls::run),
+    ("appmodel", appmodel::run),
+    ("winsock_db", winsock_db::run),
+    ("game", game::run),
+    ("dbghelp", dbghelp::run),
+    ("net", net::run),
+];
+
+/// Whether to run a group: all of them, or after `only` those named.
+/// `apitest only security nowrite` runs on Windows too, where most of the
+/// other groups are about what is Muninn's own.
+fn asked_for(name: &str) -> bool {
+    let line = unsafe {
+        let line = GetCommandLineA() as *const u8;
+        let mut n = 0;
+        while line.add(n).read_volatile() != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(line, n)
+    };
+    let mut named = line.split(|&b| b == b' ').skip_while(|&word| word != b"only").skip(1).peekable();
+    named.peek().is_none_or(|&word| word == b"nowrite") || named.any(|word| word == name.as_bytes())
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     traps::child();
-    k32::run();
-    traps::run();
-    chromium::run();
-    pipes::run();
-    wwise::run();
-    handles::run();
-    libs::run();
-    user32::run();
-    windows::run();
-    desk::run();
-    text::run();
-    screen::run();
-    nls::run();
-    appmodel::run();
-    winsock_db::run();
-    game::run();
-    dbghelp::run();
-    net::run();
+    for &(name, run) in GROUPS {
+        if asked_for(name) {
+            run();
+        }
+    }
     let passed = PASSED.load(Ordering::Relaxed);
     let failed = FAILED.load(Ordering::Relaxed);
     if failed == 0 {

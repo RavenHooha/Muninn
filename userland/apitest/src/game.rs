@@ -67,12 +67,6 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn LoadLibraryA(name: *const u8) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
-    fn ApiSetQueryApiSetPresence(name: *const u8, present: *mut u8) -> i32;
-    fn ApiSetQueryApiSetPresenceEx(name: *const u8, in_schema: *mut u8, present: *mut u8) -> i32;
-
-    fn RtlInitAnsiString(dest: *mut u8, source: *const u8);
-    fn RtlAnsiStringToUnicodeString(dest: *mut u8, source: *const u8, allocate: u8) -> i32;
-    fn RtlFreeUnicodeString(s: *mut u8);
 
     fn K32GetModuleInformation(process: Handle, module: Handle, info: *mut u8, size: u32) -> i32;
     fn K32GetModuleBaseNameW(process: Handle, module: Handle, into: *mut u16, room: u32) -> u32;
@@ -87,6 +81,16 @@ unsafe extern "system" {
     fn LocalReAlloc(mem: *mut u8, bytes: usize, flags: u32) -> *mut u8;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
     fn GetEnvironmentVariableW(name: *const u16, into: *mut u16, room: u32) -> u32;
+}
+
+// Not kernel32: Windows' has none of these.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn ApiSetQueryApiSetPresence(name: *const u8, present: *mut u8) -> i32;
+    fn ApiSetQueryApiSetPresenceEx(name: *const u8, in_schema: *mut u8, present: *mut u8) -> i32;
+    fn RtlInitAnsiString(dest: *mut u8, source: *const u8);
+    fn RtlAnsiStringToUnicodeString(dest: *mut u8, source: *const u8, allocate: u8) -> i32;
+    fn RtlFreeUnicodeString(s: *mut u8);
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]

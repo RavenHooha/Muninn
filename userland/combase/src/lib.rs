@@ -29,9 +29,8 @@
 //! **RoInitialize** keeps each thread's apartment as COM does: the first
 //! call on a thread is S_OK, a later one of the same kind S_FALSE, one of
 //! the other kind RPC_E_CHANGED_MODE; each successful call needs an
-//! `RoUninitialize`. This is this library's own bookkeeping - Muninn's
-//! ole32 does not keep apartments (`CoInitializeEx` there accepts every
-//! model on every thread), so the two do not see each other's calls.
+//! `RoUninitialize`. It is `CoInitializeEx`'s count, kept in ole32, so
+//! that a thread initialised through either is initialised for both.
 //!
 //! **Activation** fails cleanly. Nothing here implements a Windows
 //! Runtime class - not `Windows.Gaming.Input`, which Unity asks for at
@@ -49,16 +48,13 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetProcessHeap() -> *mut c_void;
     fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
     fn HeapFree(heap: *mut c_void, flags: u32, block: *mut c_void) -> i32;
-    fn TlsAlloc() -> u32;
-    fn TlsGetValue(slot: u32) -> *mut c_void;
-    fn TlsSetValue(slot: u32, value: *mut c_void) -> i32;
 }
 
 const S_OK: i32 = 0;
@@ -66,19 +62,10 @@ const S_FALSE: i32 = 1;
 const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const E_POINTER: i32 = 0x8000_4003u32 as i32;
-const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
-const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 
-const DLL_PROCESS_ATTACH: u32 = 1;
-
-static APARTMENT_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
-
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
-    if reason == DLL_PROCESS_ATTACH {
-        APARTMENT_SLOT.store(unsafe { TlsAlloc() }, Ordering::Relaxed);
-    }
+pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *mut c_void) -> i32 {
     1
 }
 
@@ -274,52 +261,30 @@ pub unsafe extern "system" fn WindowsCompareStringOrdinal(a: Hstring, b: Hstring
 }
 
 // ---- RoInitialize --------------------------------------------------
-//
-// Each thread's state in one TLS slot: the low bits how many successful
-// initialisations are outstanding, bit 31 which kind (set for
-// single-threaded). Zero is "not initialised".
 
-const RO_INIT_SINGLETHREADED: u32 = 0;
-const RO_INIT_MULTITHREADED: u32 = 1;
-const SINGLE: usize = 1 << 31;
-const COUNT: usize = SINGLE - 1;
-
-fn apartment() -> Option<(u32, usize)> {
-    let slot = APARTMENT_SLOT.load(Ordering::Relaxed);
-    if slot == u32::MAX {
-        return None;
-    }
-    Some((slot, unsafe { TlsGetValue(slot) } as usize))
+#[link(name = "ole32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
+    fn CoUninitialize();
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn RoInitialize(kind: u32) -> i32 {
-    if kind != RO_INIT_SINGLETHREADED && kind != RO_INIT_MULTITHREADED {
-        return E_INVALIDARG;
-    }
-    let Some((slot, state)) = apartment() else { return E_UNEXPECTED };
-    let single = if kind == RO_INIT_SINGLETHREADED { SINGLE } else { 0 };
-    let count = state & COUNT;
-    if count != 0 && state & SINGLE != single {
-        return RPC_E_CHANGED_MODE;
-    }
-    if count == COUNT {
-        return E_UNEXPECTED;
-    }
-    unsafe { TlsSetValue(slot, (single | (count + 1)) as *mut c_void) };
-    if count == 0 { S_OK } else { S_FALSE }
+    const RO_INIT_SINGLETHREADED: u32 = 0;
+    const RO_INIT_MULTITHREADED: u32 = 1;
+    const COINIT_MULTITHREADED: u32 = 0;
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+    let model = match kind {
+        RO_INIT_SINGLETHREADED => COINIT_APARTMENTTHREADED,
+        RO_INIT_MULTITHREADED => COINIT_MULTITHREADED,
+        _ => return E_INVALIDARG,
+    };
+    unsafe { CoInitializeEx(core::ptr::null_mut(), model) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn RoUninitialize() {
-    let Some((slot, state)) = apartment() else { return };
-    let count = state & COUNT;
-    if count == 0 {
-        return;
-    }
-    let left = count - 1;
-    let value = if left == 0 { 0 } else { (state & SINGLE) | left };
-    unsafe { TlsSetValue(slot, value as *mut c_void) };
+    unsafe { CoUninitialize() }
 }
 
 // ---- activation: no classes ----------------------------------------

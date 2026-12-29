@@ -3,10 +3,9 @@
 //!
 //! A program calls `CoInitialize` near the top of `main` whether or not
 //! it will ever make an object, because a library it links might. So
-//! the initialise calls succeed - there is nothing to set up and
-//! nothing to fail - and the one call that would actually hand back an
-//! object refuses with a real COM error rather than a null a program
-//! might dereference.
+//! the initialise calls work and count as Windows' do (`init.rs`), and
+//! the one call that would actually hand back an object refuses with a
+//! real COM error rather than a null a program might dereference.
 //!
 //! `REGDB_E_CLASSNOTREG` is the honest refusal: the class is not
 //! registered on this machine, which is true, and is an error every
@@ -20,12 +19,33 @@
 //! that are about objects - a proxy's security, an agile reference, the
 //! free-threaded marshaler - answer as one apartment with no proxies in
 //! it would.
+//!
+//! What is made of memory is real too: a stream and a byte array on an
+//! HGLOBAL (`common/stream.rs`, `lockbytes.rs`), a copy of a clipboard
+//! handle and the end of a storage medium (`medium.rs`), and an object
+//! handed to another thread by way of a stream (`marshal.rs`). A compound
+//! file is not: `StgCreateDocfileOnILockBytes` is E_NOTIMPL.
 
 #![no_std]
 #![allow(non_snake_case)]
 
+extern crate alloc;
+
+#[path = "../../common/com.rs"]
+mod com;
+#[path = "../../common/heap.rs"]
+mod heap;
+mod init;
+mod lockbytes;
+mod marshal;
+mod medium;
+#[path = "../../common/stream.rs"]
+mod stream;
+
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use com::*;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -35,6 +55,7 @@ unsafe extern "system" {
     fn HeapFree(heap: *mut c_void, flags: u32, mem: *mut c_void) -> i32;
     fn LoadLibraryA(name: *const u8) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GlobalSize(block: *mut c_void) -> usize;
 }
 
 #[panic_handler]
@@ -44,59 +65,18 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     }
 }
 
-const S_OK: i32 = 0;
-const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
-const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
-const E_POINTER: i32 = 0x8000_4003u32 as i32;
-const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
-const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
 const CO_E_NOT_SUPPORTED: i32 = 0x8000_4021u32 as i32;
 const STG_E_INVALIDPARAMETER: i32 = 0x8003_0057u32 as i32;
 const DISP_E_BADVARTYPE: i32 = 0x8002_0008u32 as i32;
 
-/// A GUID as it sits in memory: one 32-bit and two 16-bit numbers in
-/// the machine's order, then eight bytes as written.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-pub struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
-    Guid { data1, data2, data3, data4 }
-}
-
-const IID_IUNKNOWN: Guid = guid(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
-const IID_ICLIENTSECURITY: Guid = guid(0x0000_013D, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ICLIENTSECURITY: Guid = ole(0x13D);
 const IID_IAGILEREFERENCE: Guid =
     guid(0xC03F_6A43, 0x65A4, 0x9818, [0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2]);
-const IID_IAGILEOBJECT: Guid =
-    guid(0x94EA_2B94, 0xE9CC, 0x49E0, [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90]);
 const IID_INOMARSHAL: Guid =
     guid(0xECC8_691B, 0xC1DB, 0x4DC0, [0x85, 0x5E, 0x65, 0xF6, 0xC5, 0x51, 0xAF, 0x49]);
 
-// ---- initialising, and making objects ----------------------------------
-
-/// S_OK, and nothing happened.
-#[unsafe(no_mangle)]
-pub extern "win64" fn CoInitialize(_reserved: *mut c_void) -> i32 {
-    0
-}
-
-/// The threading model is accepted and ignored: there is one
-/// apartment here and every thread is in it.
-#[unsafe(no_mangle)]
-pub extern "win64" fn CoInitializeEx(
-    _reserved: *mut c_void, _model: u32,
-) -> i32 {
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CoUninitialize() {}
+// ---- apartments, and making objects -------------------------------------
 
 /// Which kind of apartment the calling thread is in: the multithreaded
 /// one, with no qualifier, because the one apartment here is shared by
@@ -259,39 +239,149 @@ pub unsafe extern "win64" fn StringFromGUID2(id: *const Guid, into: *mut u16, ro
     39
 }
 
-// ---- interfaces, by hand ---------------------------------------------------
-//
-// Every COM interface starts with the same three slots - QueryInterface,
-// AddRef, Release - so an interface pointer is a pointer to a pointer to
-// a table whose first three entries are those.
-
-type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
-type RefFn = unsafe extern "system" fn(*mut c_void) -> u32;
-
-unsafe fn slot(object: *mut c_void, n: usize) -> usize {
-    unsafe { (*(object as *const *const usize)).add(n).read() }
-}
-
-unsafe fn query(object: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
-    unsafe {
-        let f: QueryInterfaceFn = core::mem::transmute(slot(object, 0));
-        f(object, iid, out)
+/// A digit's worth, or 0xFF.
+fn hex_digit(c: u16) -> u8 {
+    match c as u8 {
+        d @ b'0'..=b'9' if c < 128 => d - b'0',
+        d @ b'a'..=b'f' if c < 128 => d - b'a' + 10,
+        d @ b'A'..=b'F' if c < 128 => d - b'A' + 10,
+        _ => 0xFF,
     }
 }
 
-unsafe fn add_ref(object: *mut c_void) {
+/// `{8-4-4-4-12}`, and nothing after it.
+unsafe fn parse_guid(text: *const u16) -> Option<Guid> {
+    const SHAPE: &[u8; 38] = b"{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}";
+    let mut digits = 0u128;
+    for (i, &shape) in SHAPE.iter().enumerate() {
+        // One that ends early stops here, at its NUL.
+        let c = unsafe { text.add(i).read_unaligned() };
+        if shape == b'x' {
+            let digit = hex_digit(c);
+            if digit == 0xFF {
+                return None;
+            }
+            digits = digits << 4 | digit as u128;
+        } else if c != shape as u16 {
+            return None;
+        }
+    }
+    if unsafe { text.add(SHAPE.len()).read_unaligned() } != 0 {
+        return None;
+    }
+    Some(guid((digits >> 96) as u32, (digits >> 80) as u16, (digits >> 64) as u16, (digits as u64).to_be_bytes()))
+}
+
+/// The class a program id stands for: the `CLSID` key under its own in
+/// HKEY_CLASSES_ROOT. advapi32 is asked only when there is a name to
+/// look up.
+unsafe fn registered(name: *const u16) -> Option<Guid> {
+    type Open = unsafe extern "system" fn(usize, *const u16, u32, u32, *mut usize) -> i32;
+    type Query = unsafe extern "system" fn(usize, *const u16, *mut u32, *mut u32, *mut u16, *mut u32) -> i32;
+    type Close = unsafe extern "system" fn(usize) -> i32;
+    const HKEY_CLASSES_ROOT: usize = 0x8000_0000u32 as i32 as usize;
+    const KEY_READ: u32 = 0x2_0019;
+    const REG_SZ: u32 = 1;
     unsafe {
-        let f: RefFn = core::mem::transmute(slot(object, 1));
-        f(object);
+        let library = LoadLibraryA(c"advapi32.dll".as_ptr() as *const u8);
+        if library.is_null() {
+            return None;
+        }
+        let open = GetProcAddress(library, c"RegOpenKeyExW".as_ptr() as *const u8);
+        let value = GetProcAddress(library, c"RegQueryValueExW".as_ptr() as *const u8);
+        let close = GetProcAddress(library, c"RegCloseKey".as_ptr() as *const u8);
+        if open.is_null() || value.is_null() || close.is_null() {
+            return None;
+        }
+        let open: Open = core::mem::transmute(open);
+        let value: Query = core::mem::transmute(value);
+        let close: Close = core::mem::transmute(close);
+        let (mut key, mut class) = (0, 0);
+        if open(HKEY_CLASSES_ROOT, name, 0, KEY_READ, &mut key) != 0 {
+            return None;
+        }
+        let clsid = "CLSID\0".encode_utf16().collect::<alloc::vec::Vec<u16>>();
+        let found = open(key, clsid.as_ptr(), 0, KEY_READ, &mut class) == 0;
+        close(key);
+        if !found {
+            return None;
+        }
+        let mut text = [0u16; 40];
+        let (mut kind, mut bytes) = (0, 78);
+        let read = value(class, core::ptr::null(), core::ptr::null_mut(), &mut kind, text.as_mut_ptr(), &mut bytes);
+        close(class);
+        if read == 0 && kind == REG_SZ { parse_guid(text.as_ptr()) } else { None }
     }
 }
 
-unsafe fn release(object: *mut c_void) {
+/// A class id as text, or a program id. NULL is the null class.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CLSIDFromString(text: *const u16, out: *mut Guid) -> i32 {
     unsafe {
-        let f: RefFn = core::mem::transmute(slot(object, 2));
-        f(object);
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        out.write_unaligned(guid(0, 0, 0, [0; 8]));
+        if text.is_null() {
+            return S_OK;
+        }
+        let found = match text.read_unaligned() {
+            0 => None,
+            c if c == b'{' as u16 => parse_guid(text),
+            _ => registered(text),
+        };
+        match found {
+            Some(id) => {
+                out.write_unaligned(id);
+                S_OK
+            }
+            None => CO_E_CLASSSTRING,
+        }
     }
 }
+
+// ---- streams ---------------------------------------------------------------
+
+/// How much an HGLOBAL holds, as a stream can count it.
+unsafe fn block_size(block: *mut c_void) -> Option<u32> {
+    if block.is_null() { Some(0) } else { u32::try_from(unsafe { GlobalSize(block) }).ok() }
+}
+
+/// A stream on the block, or on a new one. The block's size is what
+/// `GlobalSize` says, which may be more than was asked for.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateStreamOnHGlobal(block: *mut c_void, delete: i32, out: *mut *mut c_void) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        out.write_unaligned(core::ptr::null_mut());
+        let Some(size) = block_size(block) else { return E_INVALIDARG };
+        let new = stream::on(stream::Manner::Global, block, size, delete != 0);
+        out.write_unaligned(new);
+        if new.is_null() { E_OUTOFMEMORY } else { S_OK }
+    }
+}
+
+/// The block behind such a stream. Growing the stream can move it, so an
+/// answer holds until the next write.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetHGlobalFromStream(stream: *mut c_void, out: *mut *mut c_void) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        match stream::block_of(stream) {
+            Some(block) => {
+                out.write_unaligned(block);
+                S_OK
+            }
+            None => E_INVALIDARG,
+        }
+    }
+}
+
+// ---- marshalling -------------------------------------------------------------
 
 /// Sets the security a proxy uses for calls through it. The real thing
 /// asks the proxy for `IClientSecurity` and calls its `SetBlanket`, and

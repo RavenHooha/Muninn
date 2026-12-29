@@ -40,10 +40,13 @@ const PINNED: &[(&str, u16)] = &[
     ("SafeArrayGetVartype", 77),
     ("SysStringByteLen", 149),
     ("SysAllocStringByteLen", 150),
+    // A registered type library, which Chromium's accessibility asks for.
+    ("LoadRegTypeLib", 162),
     // The thread's error object, which DirectStorage's runtime imports
     // by number (checked against the same export table, 2026-12-23).
     ("GetErrorInfo", 200),
     ("SetErrorInfo", 201),
+    ("VarBstrCmp", 314),
     ("SafeArrayCreateVector", 411),
 ];
 

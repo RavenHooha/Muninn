@@ -1,22 +1,30 @@
-//! `advapi32.dll`: security tokens, access checks, and randomness.
+//! `advapi32.dll`: the registry, randomness, digests, and security.
 //!
-//! Almost all of it is refused, and the refusals are the point. This is
-//! the library a program asks "who am I and what am I allowed to do",
-//! and Muninn has no answer: there are no users, no tokens, and no
+//! This is the library a program asks "who am I and what am I allowed to
+//! do", and Muninn has no answer: there are no users, no tokens, and no
 //! permissions. A program told that it cannot find out takes the path it
 //! takes on a machine where the call failed, which is a path its author
 //! wrote. A program told it is an administrator, because that was the
 //! convenient constant to return, takes a path nobody tested.
 //!
-//! The exceptions are what the machine can actually do: randomness,
-//! the registry, and the digests a program uses as fingerprints.
+//! What those things are written down in - security identifiers, access
+//! lists, descriptors - is only data, and all of it is here
+//! (`security/`), along with what the machine can actually do:
+//! randomness, the registry, and the digests a program uses as
+//! fingerprints.
 
 #![no_std]
 #![allow(non_snake_case)]
 
-mod hash;
+extern crate alloc;
+
 mod etw;
+mod hash;
+#[path = "../../common/heap.rs"]
+mod heap;
+mod keys;
 mod more;
+mod security;
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -36,28 +44,6 @@ fn refuse() -> i32 {
     0
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn OpenProcessToken(_process: *mut c_void, _access: u32, _token: *mut *mut c_void) -> i32 { refuse() }
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetTokenInformation(_token: *mut c_void, _class: u32, _info: *mut c_void, _len: u32, _needed: *mut u32) -> i32 { refuse() }
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetTokenInformation(_token: *mut c_void, _class: u32, _info: *mut c_void, _len: u32) -> i32 { refuse() }
-#[unsafe(no_mangle)]
-pub extern "win64" fn DuplicateToken(_token: *mut c_void, _level: u32, _new: *mut *mut c_void) -> i32 { refuse() }
-#[unsafe(no_mangle)]
-pub extern "win64" fn CheckTokenMembership(_token: *mut c_void, _sid: *mut c_void, _member: *mut i32) -> i32 { refuse() }
-#[unsafe(no_mangle)]
-pub extern "win64" fn AccessCheck(
-    _descriptor: *mut c_void, _token: *mut c_void, _desired: u32, _mapping: *mut c_void,
-    _set: *mut c_void, _set_size: *mut u32, _granted: *mut u32, _status: *mut i32,
-) -> i32 { refuse() }
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetSecurityInfo(
-    _handle: *mut c_void, _kind: u32, _info: u32, _owner: *mut c_void, _group: *mut c_void,
-    _dacl: *mut c_void, _sacl: *mut c_void, _descriptor: *mut c_void,
-) -> u32 { ERROR_NOT_SUPPORTED }
-#[unsafe(no_mangle)]
-pub extern "win64" fn EqualSid(_a: *mut c_void, _b: *mut c_void) -> i32 { 0 }
 #[unsafe(no_mangle)]
 pub extern "win64" fn SaferCreateLevel(_scope: u32, _level: u32, _open: u32, _handle: *mut *mut c_void, _reserved: *mut c_void) -> i32 { refuse() }
 #[unsafe(no_mangle)]
@@ -181,12 +167,9 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 //
 // The tree is the kernel's: one for the machine, kept across reboots.
 // What is here is the vocabulary - an `HKEY` is a handle this library
-// owns, holding the full path of the key it names, and every call turns
-// that back into a path for the kernel, which knows nothing of `HKEY`.
-//
-// No heap on this side, so the open keys live in a fixed table. Thirty-
-// two at once, which is more than any program has been seen to hold, and
-// a thirty-third is refused rather than quietly reusing one.
+// owns, holding the full path of the key it names (keys.rs), and every
+// call turns that back into a path for the kernel, which knows nothing of
+// `HKEY`.
 
 const SYS_REGISTRY: u64 = 49;
 const REFUSED: u64 = u64::MAX;
@@ -196,7 +179,7 @@ const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_INVALID_HANDLE: i32 = 6;
 const ERROR_MORE_DATA: i32 = 234;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
-const ERROR_TOO_MANY_OPEN_FILES: i32 = 4;
+const ERROR_NOT_ENOUGH_MEMORY: i32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -242,10 +225,7 @@ unsafe fn call(n: u64, a: u64, b: u64, c: u64) -> u64 {
     out
 }
 
-const PATHS: usize = 32;
 const PATH_MAX: usize = 512;
-static mut OPEN: [[u8; PATH_MAX]; PATHS] = [[0; PATH_MAX]; PATHS];
-static mut TAKEN: [bool; PATHS] = [false; PATHS];
 
 /// The roots, which are not opened and cannot be closed.
 fn root_of(key: usize) -> Option<&'static [u8]> {
@@ -277,24 +257,19 @@ unsafe fn length_of(text: *const u8, most: usize) -> usize {
 /// path - a truncated registry path names a different key, which is
 /// worse than an error.
 unsafe fn joined(key: usize, subkey: *const u8, into: &mut [u8; PATH_MAX]) -> Option<usize> {
-    let base: &[u8] = if let Some(root) = root_of(key) {
-        root
-    } else {
-        let which = key.wrapping_sub(0x100);
-        if which >= PATHS || !unsafe { TAKEN[which] } {
-            return None;
-        }
-        let held = unsafe { &OPEN[which] };
-        let n = unsafe { length_of(held.as_ptr(), PATH_MAX) };
-        &held[..n]
+    let mut start = |base: &[u8]| {
+        into[..base.len()].copy_from_slice(base);
+        base.len()
+    };
+    let mut at = match root_of(key) {
+        Some(root) => start(root),
+        None => keys::path(key, start)?,
     };
     let extra = unsafe { length_of(subkey, PATH_MAX) };
     // One for the separator and one for the terminator.
-    if base.len() + extra + 2 > PATH_MAX {
+    if at + extra + 2 > PATH_MAX {
         return None;
     }
-    into[..base.len()].copy_from_slice(base);
-    let mut at = base.len();
     if extra > 0 {
         into[at] = b'\\';
         at += 1;
@@ -309,16 +284,8 @@ unsafe fn joined(key: usize, subkey: *const u8, into: &mut [u8; PATH_MAX]) -> Op
 
 /// Remembers a path and hands back a handle for it.
 fn remember(path: &[u8; PATH_MAX]) -> Option<usize> {
-    unsafe {
-        for i in 0..PATHS {
-            if !TAKEN[i] {
-                OPEN[i] = *path;
-                TAKEN[i] = true;
-                return Some(0x100 + i);
-            }
-        }
-    }
-    None
+    let n = path.iter().position(|&b| b == 0).unwrap_or(PATH_MAX);
+    keys::open(&path[..n])
 }
 
 /// Turns a UTF-16 string into bytes, for the wide half of the API.
@@ -387,7 +354,7 @@ pub unsafe extern "win64" fn RegOpenKeyExA(
             unsafe { *out = handle };
             ERROR_SUCCESS
         }
-        None => ERROR_TOO_MANY_OPEN_FILES,
+        None => ERROR_NOT_ENOUGH_MEMORY,
     }
 }
 
@@ -436,7 +403,7 @@ pub unsafe extern "win64" fn RegCreateKeyExA(
             unsafe { *out = handle };
             ERROR_SUCCESS
         }
-        None => ERROR_TOO_MANY_OPEN_FILES,
+        None => ERROR_NOT_ENOUGH_MEMORY,
     }
 }
 
@@ -464,12 +431,7 @@ pub extern "win64" fn RegCloseKey(key: usize) -> i32 {
         // should not get an error for being tidy.
         return ERROR_SUCCESS;
     }
-    let which = key.wrapping_sub(0x100);
-    if which >= PATHS {
-        return ERROR_INVALID_HANDLE;
-    }
-    unsafe { TAKEN[which] = false };
-    ERROR_SUCCESS
+    if keys::close(key) { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
 }
 
 #[unsafe(no_mangle)]
@@ -694,6 +656,14 @@ pub extern "win64" fn RegFlushKey(_key: usize) -> i32 {
     ERROR_SUCCESS
 }
 
+/// Asks that HKEY_CURRENT_USER stop being the user this process started
+/// as. It is not remembered here in the first place: every use of it
+/// looks the key up again, for the one user there is.
+#[unsafe(no_mangle)]
+pub extern "win64" fn RegDisablePredefinedCache() -> i32 {
+    ERROR_SUCCESS
+}
+
 /// A request to be told when a key changes.
 ///
 /// The tree is the machine's, so a key can change under a program: the
@@ -718,11 +688,8 @@ pub extern "win64" fn RegNotifyChangeKeyValue(
     key: usize, _subtree: i32, _filter: u32, event: *mut c_void, asynchronous: i32,
 ) -> i32 {
     const ERROR_INVALID_PARAMETER: i32 = 87;
-    if root_of(key).is_none() {
-        let which = key.wrapping_sub(0x100);
-        if which >= PATHS || !unsafe { TAKEN[which] } {
-            return ERROR_INVALID_HANDLE;
-        }
+    if !keys::is_key(key) {
+        return ERROR_INVALID_HANDLE;
     }
     if asynchronous == 0 {
         return ERROR_NOT_SUPPORTED as i32;
@@ -816,157 +783,6 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     0
 }
 
-// ---- security identifiers and descriptors ----------------------------
-//
-// There is one user here and nothing checks who owns what, so a SID is
-// a record with the shape Windows gives it and a descriptor is a struct
-// whose fields are filled in as asked. Programs build these to hand to
-// CreateNamedPipe or SetSecurityInfo, which here accept anything; the
-// building has to work so that the program reaches the call.
-
-/// A SID: revision, sub-authority count, a six-byte authority, then
-/// the sub-authorities. Eight bytes plus four per sub-authority.
-fn sid_length(sub_count: u8) -> u32 {
-    8 + 4 * sub_count as u32
-}
-
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "win64" fn AllocateAndInitializeSid(
-    authority: *const [u8; 6], count: u8,
-    s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32,
-    out: *mut *mut c_void,
-) -> i32 {
-    unsafe {
-        if authority.is_null() || out.is_null() || count > 8 {
-            SetLastError(87);
-            return 0;
-        }
-        let bytes = sid_length(count) as usize;
-        let sid = HeapAlloc(GetProcessHeap(), 0x08, bytes) as *mut u8;
-        if sid.is_null() {
-            SetLastError(8);
-            return 0;
-        }
-        sid.write(1);
-        sid.add(1).write(count);
-        core::ptr::copy_nonoverlapping(authority as *const u8, sid.add(2), 6);
-        let subs = [s0, s1, s2, s3, s4, s5, s6, s7];
-        for (n, v) in subs.iter().take(count as usize).enumerate() {
-            (sid.add(8 + 4 * n) as *mut u32).write_unaligned(*v);
-        }
-        out.write(sid as *mut c_void);
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetLengthSid(sid: *const u8) -> u32 {
-    unsafe {
-        if sid.is_null() {
-            return 0;
-        }
-        sid_length(sid.add(1).read())
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CopySid(room: u32, into: *mut u8, sid: *const u8) -> i32 {
-    unsafe {
-        if sid.is_null() || into.is_null() {
-            SetLastError(87);
-            return 0;
-        }
-        let n = GetLengthSid(sid);
-        if n > room {
-            SetLastError(122);
-            return 0;
-        }
-        core::ptr::copy_nonoverlapping(sid, into, n as usize);
-        1
-    }
-}
-
-/// SECURITY_DESCRIPTOR in its absolute form: revision, a spare byte,
-/// control flags, then owner, group, SACL and DACL pointers.
-#[repr(C)]
-struct SecurityDescriptor {
-    revision: u8,
-    sbz1: u8,
-    control: u16,
-    owner: *mut c_void,
-    group: *mut c_void,
-    sacl: *mut c_void,
-    dacl: *mut c_void,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn InitializeSecurityDescriptor(
-    sd: *mut SecurityDescriptor, revision: u32,
-) -> i32 {
-    unsafe {
-        if sd.is_null() || revision != 1 {
-            SetLastError(87);
-            return 0;
-        }
-        sd.write(SecurityDescriptor {
-            revision: 1,
-            sbz1: 0,
-            control: 0,
-            owner: core::ptr::null_mut(),
-            group: core::ptr::null_mut(),
-            sacl: core::ptr::null_mut(),
-            dacl: core::ptr::null_mut(),
-        });
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetSecurityDescriptorDacl(
-    sd: *mut SecurityDescriptor, present: i32, dacl: *mut c_void, defaulted: i32,
-) -> i32 {
-    unsafe {
-        if sd.is_null() {
-            SetLastError(87);
-            return 0;
-        }
-        const SE_DACL_PRESENT: u16 = 0x0004;
-        const SE_DACL_DEFAULTED: u16 = 0x0008;
-        (*sd).control &= !(SE_DACL_PRESENT | SE_DACL_DEFAULTED);
-        if present != 0 {
-            (*sd).control |= SE_DACL_PRESENT;
-            (*sd).dacl = dacl;
-            if defaulted != 0 {
-                (*sd).control |= SE_DACL_DEFAULTED;
-            }
-        } else {
-            (*sd).dacl = core::ptr::null_mut();
-        }
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetSecurityDescriptorOwner(
-    sd: *mut SecurityDescriptor, owner: *mut c_void, defaulted: i32,
-) -> i32 {
-    unsafe {
-        if sd.is_null() {
-            SetLastError(87);
-            return 0;
-        }
-        const SE_OWNER_DEFAULTED: u16 = 0x0001;
-        (*sd).owner = owner;
-        if defaulted != 0 {
-            (*sd).control |= SE_OWNER_DEFAULTED;
-        } else {
-            (*sd).control &= !SE_OWNER_DEFAULTED;
-        }
-        1
-    }
-}
-
 /// The older form of key enumeration: the name and its room, nothing
 /// else. The same walk as RegEnumKeyExA with the rest left out.
 #[unsafe(no_mangle)]
@@ -1020,45 +836,6 @@ pub unsafe extern "win64" fn RegCreateKeyW(
         return ERROR_FILE_NOT_FOUND;
     };
     unsafe { RegCreateKeyA(key, narrow.as_ptr(), out) }
-}
-
-// ---- inside a SID --------------------------------------------------------
-
-const ERROR_INVALID_SID: u32 = 1337;
-
-/// Whether a SID has the shape every one has: revision 1 and no more
-/// sub-authorities than the format allows.
-unsafe fn plausible_sid(sid: *const u8) -> bool {
-    !sid.is_null() && unsafe { sid.read() == 1 && sid.add(1).read() <= 15 }
-}
-
-/// Where the count of sub-authorities is: the second byte.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetSidSubAuthorityCount(sid: *mut u8) -> *mut u8 {
-    unsafe {
-        if !plausible_sid(sid) {
-            SetLastError(ERROR_INVALID_SID);
-            return core::ptr::null_mut();
-        }
-        SetLastError(0);
-        sid.add(1)
-    }
-}
-
-/// Where sub-authority `n` is, after the eight-byte header. Windows
-/// calls the answer undefined for a SID that is not one or an index past
-/// its count; here it is null with ERROR_INVALID_SID, which is at least
-/// an answer a program can test rather than an address past the record.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetSidSubAuthority(sid: *mut u8, n: u32) -> *mut u32 {
-    unsafe {
-        if !plausible_sid(sid) || n >= sid.add(1).read() as u32 {
-            SetLastError(ERROR_INVALID_SID);
-            return core::ptr::null_mut();
-        }
-        SetLastError(0);
-        sid.add(8 + 4 * n as usize) as *mut u32
-    }
 }
 
 // ---- digests ------------------------------------------------------------
