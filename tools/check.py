@@ -67,7 +67,7 @@ def checks():
         out.append(Check(d, d, ["cargo", "+nightly", "build", "--release", "-q"], d))
     for d in ("userland/shader", "userland/nvpush"):
         out.append(Check(d + " tests", d, ["cargo", "test", "-q"], d))
-    for t in ("amlcheck", "drawcheck", "fatcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "unwindcheck"):
+    for t in ("amlcheck", "drawcheck", "fatcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "tcpcheck", "unwindcheck"):
         out.append(Check(f"tools/{t} tests", f"tools/{t}", ["cargo", "test", "-q", "-p", t], "workspace"))
     out.append(Check("tools/intrcheck", "tools/intrcheck", ["cargo", "run", "-q", "-p", "intrcheck"], "workspace"))
     out.append(Check("xtask", "xtask", ["cargo", "build", "-q", "-p", "xtask"], "workspace"))
