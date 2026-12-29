@@ -2,12 +2,14 @@
 
 Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
 process, no sandbox, no card) loads, starts OLE, its network service and
-its sound, and runs 25 threads before one of them asks for a
-library that is not here (WTSAPI32). What it took to get there is under
-"What running it has found". The survey below came
-first: the import tables of a Chrome 159 for Windows (`chrome_elf.dll`,
-and `chrome.dll`, 304 MiB) were read with `tools/importgaps.py`; nothing
-in them was changed.
+its sound, reads kernel32's version, and stops where it makes its fonts:
+`GetDC(NULL)`, a drawing context for the whole screen, gives nothing.
+gdi32 with real contexts is being written. What it took to get there is
+under "What running it has found".
+
+The survey below came first: the import tables of a Chrome 159 for
+Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB) were read with
+`tools/importgaps.py`; nothing in them was changed.
 
 **[seen]** is read from a file. **[inferred]** is what is known of
 Chromium's design, to be settled by running it.
@@ -113,6 +115,10 @@ In the order it was met, by the headless shell in QEMU (2026-12-29):
    (`SYS_SECTION`), and holds every view to them, so this will still be
    true between processes. `NtQuerySection` gives it a region's size; it
    calls that without looking whether it was found.
+10. **It reads kernel32.dll's version from its file**, and stops if there
+   is none. version.dll said it could not read any. It reads version
+   resources now, held to Windows' own reader over 5,954 files, and
+   Muninn's libraries have one (`tools/stamp.py`).
 
 What it asks for, does without and says so in its log: the MMDevice sound
 enumerator, and a watch on `drivers\etc\hosts` in the system directory,
