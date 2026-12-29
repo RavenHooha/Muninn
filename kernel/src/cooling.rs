@@ -17,6 +17,12 @@
 //!   program: off, 96 frames a second; on, 91 before and 87 after. A
 //!   program that waits for the processor leaves the card cooler than
 //!   that, and keeps it.
+//!   Asked again with the fans at 8000 (e85fa50, 2026-12-29), four minutes
+//!   of it, twenty seconds at each limit, there and back: hot, 109 frames a
+//!   second at 3.3 GHz and 16.5 W, as many at 3.7, 107 to 110 at 4.2 and
+//!   25 W, and 102 and falling with no limit and 35 W. The clocks between
+//!   are worth nothing here, so it stays on or off. What looks like boost
+//!   being worth more, in the first half minute, is a card still warming.
 //!
 //! The deciding is plain arithmetic, held to account on the build machine
 //! by tools/amlcheck; the thread at the bottom is what looks and does.

@@ -1,0 +1,66 @@
+# Chromium on Muninn: what it asks for (2026-12-29)
+
+Status: a survey. Nothing of Chromium has run here yet. The import tables
+of a Chrome 159 for Windows (`chrome_elf.dll`, and `chrome.dll`, 304 MiB)
+were read with `tools/importgaps.py`; nothing in them was changed.
+
+**[seen]** is read from a file. **[inferred]** is what is known of
+Chromium's design, to be settled by running it.
+
+## Why
+
+A browser is the program people need most, and it leans on the parts of
+Windows a game does not: processes that talk to each other, text, and a
+great many files. Monsters & Memories stays the main goal. Its startup
+imports are all answered already (`importgaps.py` on `mnm.exe`,
+`UnityPlayer.dll`, `GameAssembly.dll`, `baselib.dll`, `dstorage.dll`: only
+three Direct3D 12 names, loaded on demand) **[seen]**.
+
+## What is missing before the first instruction
+
+680 names are missing in all, and all but 185 are in libraries loaded
+only when used: Bluetooth, printing, USB, smart cards. The 185 **[seen]**:
+
+| Library | Missing | What they are |
+|---|---|---|
+| kernel32 (chrome_elf) | 25 | nearly all also wanted by chrome.dll |
+| ntdll (chrome_elf) | 7 | registry calls by their Nt names |
+| kernel32 (chrome.dll) | 93 | job objects, named pipes, priorities, process lists, power requests, language |
+| crypt32 | 21 | certificate stores, CryptProtectData |
+| winmm | 20 | MIDI, all but two |
+| ws2_32 | 11 | WSARecvFrom, WSASendTo, protocol lists |
+| ntdll (chrome.dll) | 7 | as above, and NtQueryObject |
+| DWrite.dll | 1 | DWriteCreateFactory: a library of its own, see below |
+
+## What is more than a missing name
+
+1. **DirectWrite.** Chromium on Windows finds its fonts through it: one
+   export, with a family of COM interfaces behind it (factory, font
+   collection, family, font, face, file loaders, glyph outlines). It has
+   to be written here. This is the largest new piece. **[inferred]**
+2. **Processes.** Chromium runs a browser, a card process and one per
+   site, joined by named pipes and shared sections, with handles passed
+   between them. `--single-process --no-sandbox` puts it all in one for a
+   first run; the real thing needs `CreateNamedPipeW`, handles duplicated
+   into another process, and job objects. **[inferred]**
+3. **Room.** A program image has a four-megabyte window (`PE_WINDOW`) and
+   the headless shell is one large executable, so it has to be placed
+   elsewhere. Libraries have a gigabyte (`PE_DLL_WINDOW`), enough. **[seen]**
+4. **Threads.** Sixty-four at once (`PE_MAX_THREADS`, a mask in one
+   word) **[seen]**. One process holding all of Chromium comes near it.
+   **[inferred]**
+5. **The sandbox.** Its launcher patches ntdll in the child it starts.
+   `--no-sandbox` until Muninn's own isolation stands in for it, and no
+   browsing of strangers' pages as an everyday thing before then.
+   **[inferred]**
+
+## The order
+
+1. The headless shell (Chromium's engine with no window), one process, no
+   sandbox, no card: `--dump-dom` of a local file.
+2. The same with `--screenshot`: text and pictures drawn, which needs
+   DirectWrite.
+3. A page over https.
+4. Several processes.
+5. The window, the keyboard and mouse, the card.
+6. Video, and its sound.
