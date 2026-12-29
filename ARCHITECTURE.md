@@ -614,7 +614,8 @@ back from the program it was given to. `ShellExecuteEx` starts programs
 and says ERROR_NO_ASSOCIATION for everything else; no call here opens a
 window. `oleacc` has the standard accessible object for a window - its
 frame parts, which no window here has, are invisible - and hands an
-object of a window's own to whoever asks, inside one process.
+object of a window's own to whoever asks, inside one process. `dxcore`
+lists adapters with a Direct3D 12 or compute driver, and there are none.
 
 `ole32` has COM's streams, initialising with its counts and spies, and
 the ends of clipboard media, and no classes. A new compound file
