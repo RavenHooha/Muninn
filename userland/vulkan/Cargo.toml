@@ -3,10 +3,10 @@ name = "vulkan"
 version = "0.1.0"
 edition = "2021"
 
-# VULKAN-1.DLL on the volume: the name every Vulkan program loads, and
-# DXVK through it.
+# WINEVULKAN.DLL on the volume: the driver, under the name DXVK looks for
+# one by. Programs load VULKAN-1.DLL, which is userland/vulkan1.
 [lib]
-name = "vulkan_1"
+name = "winevulkan"
 crate-type = ["cdylib"]
 
 [dependencies]

@@ -9,6 +9,12 @@ beside itself. This is the plan for doing that as Windows does.
 Lines are of main at 3e2b4ad. What Windows itself does was asked first and
 is at the end.
 
+Done so far (2026-12-29): stage 0, and of stage 1 (a) but for a program
+made suspended, and (c). A program finds what it was started with where
+Windows puts it (`kernel/src/start.rs`), and kernel32's env.rs and
+process.rs read and change it there. apitest's `start` group holds them to
+Windows.
+
 ## What there is, and what is wrong with it
 
 - `CreateProcessW` narrows its line to the ANSI page, which the kernel
@@ -94,7 +100,7 @@ Errors are `vm::FAILED | code`, as `SYS_SECTION`'s are.
 
 | No. | Call | What |
 |---|---|---|
-| 111 | create process | one record: image (UTF-8 path); line, environment, directory (UTF-16, with lengths); flags; three standard handles; handle list; parent; job list; title and lpReserved2; answers |
+| 111 | create process | one record: image (UTF-8 path); line, environment, directory, title, desktop (UTF-16, with lengths); lpReserved2; STARTUPINFO's numbers; three standard handles; flags. To come: handle list, parent, job list |
 | 112 | handle | close, flags, set flags, duplicate, describe, same object, count |
 | 113 | process | open, terminate, about, read memory, write memory, open thread, list |
 | 114 | sync | create, open by name, signal, reset, try to take, last close of a promoted slot |
@@ -102,7 +108,7 @@ Errors are `vm::FAILED | code`, as `SYS_SECTION`'s are.
 | 116 | job | create, assign, limits, about, is in, terminate |
 
 112 takes over `SYS_UNSHARE`, `SYS_CLONE`, op 3 of `SYS_FCTL`, op 2 of
-`SYS_SECTION` and op 12 of `SYS_PIPES`; 111 takes over `SYS_RUN`, and
+`SYS_SECTION` and op 12 of `SYS_PIPES`; 111 took over `SYS_RUN`, and
 `SYS_DESCRIPTOR` goes when msvcrt uses lpReserved2.
 
 ## The order
@@ -161,6 +167,24 @@ was given.
   is a pipe is not passed on by `CreateProcessW` to a child with a new
   console of its own (CREATE_NO_WINDOW). One that shares the parent's
   console was not asked about.
+
+**Standard handles, where STARTUPINFO gives none.**
+- A child on the same console, bInheritHandles FALSE: the parent's three
+  are duplicated into it, marked or not, under new numbers. TRUE: the
+  parent's numbers, good only where they are marked.
+- CREATE_NO_WINDOW or a new console: that console's. DETACHED_PROCESS:
+  NULL.
+- `GetStdHandle` with a number that is none of the three: -1 and error 6.
+  Setting one to NULL and asking for it gives NULL.
+
+**The rest of the record.**
+- No STARTUPINFO, or no place for the answer: error 87. What `cb` says is
+  not looked at.
+- The child's title is the path of its file where none is given, its
+  desktop `Winsta0\Default`.
+- dwX to wShowWindow, and lpReserved2, go over as they are, whatever
+  dwFlags says. `GetStartupInfo` gives the handles only where dwFlags has
+  STARTF_USESTDHANDLES.
 
 **The line.**
 - 32,766 characters and the zero is the most; one more is error 206.

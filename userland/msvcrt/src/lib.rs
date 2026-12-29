@@ -4125,10 +4125,12 @@ pub unsafe extern "C" fn _spawnve(
             process_id: 0,
             thread_id: 0,
         };
+        // A STARTUPINFO with nothing chosen but its size.
+        let mut startup = [104u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         if CreateProcessA(
             path, line.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut(),
             0, 0, core::ptr::null_mut(), core::ptr::null(),
-            core::ptr::null_mut(), &mut info,
+            startup.as_mut_ptr() as *mut c_void, &mut info,
         ) == 0
         {
             return -1;

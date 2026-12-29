@@ -1,10 +1,9 @@
 # Chromium on Muninn: what it asks for (2026-12-29)
 
 Status: the headless shell (`chrome-headless-shell.exe`, 216 MiB, one
-process, no sandbox, no card) loads, starts OLE, its network service and
-its sound, reads kernel32's version, and stops where it makes its fonts:
-`GetDC(NULL)`, a drawing context for the whole screen, gives nothing.
-gdi32 with real contexts is being written. What it took to get there is
+process, no sandbox, no card) runs in QEMU from start to end:
+`--dump-dom about:blank` prints `<html><head></head><body></body></html>`
+and it exits with 0, as it does on Windows. What it took to get there is
 under "What running it has found".
 
 The survey below came first: the import tables of a Chrome 159 for
@@ -119,6 +118,19 @@ In the order it was met, by the headless shell in QEMU (2026-12-29):
    is none. version.dll said it could not read any. It reads version
    resources now, held to Windows' own reader over 5,954 files, and
    Muninn's libraries have one (`tools/stamp.py`).
+
+11. **It asks the screen how large its letters are** (`GetDC(NULL)`),
+   which had no drawing context. gdi32 draws into bitmaps of its own now,
+   compared with Windows' pixel by pixel.
+12. **V8 describes the code it makes to the unwinder** in a table that
+   grows (`RtlAddGrowableFunctionTable`), one for each region of code.
+13. **It brings its own `vulkan-1.dll`**, Khronos' loader, which was found
+   before Muninn's. DXVK, which is `dxgi.dll` here, took that one, and it
+   asks `dxgi.dll` which cards there are: the page was printed, and then
+   the program waited for itself. The driver is `winevulkan.dll` now,
+   which DXVK looks for first for this very reason, and Muninn's
+   `vulkan-1.dll` forwards to it. The loader read forwarded exports and
+   never followed one; it does now, at load and in `GetProcAddress`.
 
 What it asks for, does without and says so in its log: the MMDevice sound
 enumerator, and a watch on `drivers\etc\hosts` in the system directory,

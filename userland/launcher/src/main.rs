@@ -77,6 +77,9 @@ pub extern "win64" fn start() -> ! {
             process_id: 0,
             thread_id: 0,
         };
+        // A STARTUPINFO with nothing chosen but its size: without one
+        // Windows starts nothing.
+        let mut startup = [104u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let ok = CreateProcessA(
             b"WINHELLO.EXE\0".as_ptr(),
             core::ptr::null(),
@@ -86,7 +89,7 @@ pub extern "win64" fn start() -> ! {
             0,
             core::ptr::null_mut(),
             core::ptr::null(),
-            core::ptr::null_mut(),
+            startup.as_mut_ptr() as *mut c_void,
             &mut info,
         );
         if ok == 0 {
@@ -114,7 +117,7 @@ pub extern "win64" fn start() -> ! {
             0, 0,
             core::ptr::null_mut(),
             core::ptr::null(),
-            core::ptr::null_mut(),
+            startup.as_mut_ptr() as *mut c_void,
             &mut nothing,
         ) != 0 {
             say(out, b"  WRONG - it claimed to start a file that does not exist\n");

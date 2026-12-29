@@ -1,0 +1,16 @@
+[package]
+name = "forwards"
+version = "0.1.0"
+edition = "2024"
+
+# FORWARDS.DLL on the volume, for dlltest.
+[lib]
+name = "forwards"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

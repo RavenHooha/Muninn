@@ -264,6 +264,17 @@ pub(crate) unsafe fn start_pending() -> Option<u64> {
     }
 }
 
+/// Starts what a call that is not `LoadLibrary` brought in:
+/// `GetProcAddress` for a function its library says is another's. False if
+/// one of them refused.
+pub(crate) fn settle() -> bool {
+    if STARTED.load(Ordering::Relaxed) >= placed() {
+        return true;
+    }
+    let _held = hold();
+    unsafe { start_pending() }.is_none()
+}
+
 /// Everything that has to happen before the program's first instruction.
 ///
 /// Every library the program was linked against, started; then the

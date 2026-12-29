@@ -29,7 +29,7 @@ mod tests {
     fn kernel(s: &str, rules: Rules) -> Result<String, u32> {
         let w = wide(s);
         let mut out = vec![0u8; room_for(w.len())];
-        let n = to_kernel(&w, rules, &mut out)?;
+        let n = to_kernel(&w, b"", rules, &mut out)?;
         Ok(String::from_utf8(out[..n].to_vec()).expect("UTF-8"))
     }
 
@@ -55,6 +55,25 @@ mod tests {
         assert_eq!(open("a\\...\\b").unwrap(), "\\a\\b");
         assert_eq!(open("Monsters and Memories_Data\\il2cpp_data\\Metadata\\global-metadata.dat").unwrap(),
                    "\\Monsters and Memories_Data\\il2cpp_data\\Metadata\\global-metadata.dat");
+    }
+
+    /// What Windows 11 made of each in `C:\\w\\d`, asked on 2026-12-29.
+    #[test]
+    fn from_a_directory() {
+        let at = |s: &str| {
+            let w = wide(s);
+            let mut out = vec![0u8; room_for(w.len()) + 4];
+            let n = to_kernel(&w, b"\\w\\d", OPEN, &mut out).unwrap();
+            String::from_utf8(out[..n].to_vec()).unwrap()
+        };
+        for (name, is) in [
+            ("x", "\\w\\d\\x"), ("C:x", "\\w\\d\\x"), ("C:", "\\w\\d"), ("c:.", "\\w\\d"),
+            ("\\x", "\\x"), ("/x", "\\x"), ("C:\\x", "\\x"), (".", "\\w\\d"), ("..", "\\w"),
+            (".\\sub\\..\\y", "\\w\\d\\y"), ("D:x", "\\x"), ("..\\..\\..\\z", "\\z"), ("x.", "\\w\\d\\x"),
+            ("..\\..", "\\"), ("\\\\?\\C:\\x", "\\x"),
+        ] {
+            assert_eq!(at(name), is, "{name}");
+        }
     }
 
     #[test]
@@ -129,7 +148,7 @@ mod tests {
         let mut lone = wide("x");
         lone.push(0xD800);
         let mut out = vec![0u8; room_for(lone.len())];
-        assert_eq!(to_kernel(&lone, OPEN, &mut out), Err(ERROR_INVALID_NAME));
+        assert_eq!(to_kernel(&lone, b"", OPEN, &mut out), Err(ERROR_INVALID_NAME));
     }
 
     #[test]
@@ -138,14 +157,14 @@ mod tests {
         let worst: String = "\\".to_string() + &"€".repeat(255);
         let w = wide(&worst);
         let mut out = vec![0u8; room_for(w.len())];
-        let n = to_kernel(&w, OPEN, &mut out).unwrap();
+        let n = to_kernel(&w, b"", OPEN, &mut out).unwrap();
         assert_eq!(n, 1 + 255 * 3);
         let short = wide("a");
         let mut out = vec![0u8; room_for(short.len())];
-        assert_eq!(to_kernel(&short, OPEN, &mut out).unwrap(), 2);
+        assert_eq!(to_kernel(&short, b"", OPEN, &mut out).unwrap(), 2);
         let empty: [u16; 0] = [];
         let mut out = vec![0u8; room_for(0)];
-        assert_eq!(to_kernel(&empty, OPEN, &mut out).unwrap(), 1);
+        assert_eq!(to_kernel(&empty, b"", OPEN, &mut out).unwrap(), 1);
     }
 
     #[test]

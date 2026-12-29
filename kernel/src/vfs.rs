@@ -70,8 +70,9 @@ pub struct File {
     /// The path it was opened by, or renamed to since. Used to find it
     /// again after something else changed its volume by name.
     name: Mutex<String>,
-    /// Where its record is, for a FAT file; None for a directory and for
-    /// the Windows volume's files, which nothing here can change.
+    /// Where its record is, for a FAT file or directory; None for a root,
+    /// which has none, and for the Windows volume's files, which nothing
+    /// here can change.
     place: Mutex<Option<crate::fat::Place>>,
     inner: Mutex<FileInner>,
     /// Deleted while open, with every handle sharing delete: it goes when
@@ -996,8 +997,8 @@ fn compatible(a_access: u32, a_share: u32, b_access: u32, b_share: u32) -> bool 
     !refused(a_access, b_share) && !refused(b_access, a_share)
 }
 
-/// A FAT file or directory found by name: which volume, its record, and
-/// for a file where the record is and the runs its chain makes.
+/// A FAT file or directory found by name: which volume, its record, where
+/// that is, and for a file the runs its chain makes.
 struct Found {
     volume: usize,
     entry: crate::fat::Entry,
@@ -1010,7 +1011,8 @@ fn find_fat(name: &str) -> Option<Found> {
     for (i, m) in mounts.iter().enumerate() {
         let Some(entry) = with_disk(m.disk, |b| m.fs.walk(b, name)).flatten() else { continue };
         if entry.directory {
-            return Some(Found { volume: i, entry, place: None, body: Default::default() });
+            let place = with_disk(m.disk, |b| m.fs.locate(b, name)).flatten().map(|(p, _)| p);
+            return Some(Found { volume: i, entry, place, body: Default::default() });
         }
         let (place, body) = with_disk(m.disk, |b| {
             let place = m.fs.locate(b, name).map(|(p, _)| p);
@@ -1724,6 +1726,10 @@ pub fn remove_ex(path: &str) -> Result<String, Error> {
             if held_open(&file) {
                 if !all_share_delete(&file) {
                     return Err(Error::Sharing);
+                }
+                // The filesystem says this of one nobody has open.
+                if found.entry.directory && entry(path, 0).is_some() {
+                    return Err(Error::Denied);
                 }
                 file.delete_pending.store(true, Ordering::Release);
                 let mounts = crate::thread::hold(&MOUNTS);

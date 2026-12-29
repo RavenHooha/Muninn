@@ -51,6 +51,8 @@ PROGRAMS = [
     # makes two modules with an index each.
     ("tlsdll", "x86_64-pc-windows-msvc", "tlsdll.dll", "TLSDLL.DLL"),
     ("tlsdll", "x86_64-pc-windows-msvc", "tlsdll.dll", "TLSLATE.DLL"),
+    # And a library of nothing but forwards to others, for dlltest.
+    ("forwards", "x86_64-pc-windows-msvc", "forwards.dll", "FORWARDS.DLL"),
     ("tlstest", "x86_64-pc-windows-msvc", "tlstest.exe", "TLSTEST.EXE"),
     # And one that starts another program.
     ("launcher", "x86_64-pc-windows-msvc", "launcher.exe", "LAUNCHER.EXE"),
@@ -127,9 +129,10 @@ PROGRAMS = [
     # And one the card draws a window for directly, every frame, at the
     # panel's rate.
     ("gpuspin", "x86_64-pc-windows-msvc", "gpuspin.exe", "GPUSPIN.EXE"),
-    # Muninn's Vulkan driver, under the name every Vulkan program loads,
-    # and a Vulkan program that knows nothing else.
-    ("vulkan", "x86_64-pc-windows-msvc", "vulkan_1.dll", "VULKAN-1.DLL"),
+    # Muninn's Vulkan driver, the name every Vulkan program loads it
+    # through, and a Vulkan program that knows nothing else.
+    ("vulkan", "x86_64-pc-windows-msvc", "winevulkan.dll", "WINEVULKAN.DLL"),
+    ("vulkan1", "x86_64-pc-windows-msvc", "vulkan_1.dll", "VULKAN-1.DLL"),
     ("vktri", "x86_64-pc-windows-msvc", "vktri.exe", "VKTRI.EXE"),
     ("vkquad", "x86_64-pc-windows-msvc", "vkquad.exe", "VKQUAD.EXE"),
     ("vkspin", "x86_64-pc-windows-msvc", "vkspin.exe", "VKSPIN.EXE"),
@@ -204,7 +207,7 @@ C_PROGRAMS = [
     ("ehtest", "ehtest.exe", "EHTEST.EXE"),
     ("ehtest", "ehdll.dll", "EHDLL.DLL"),
     # Direct3D 11 through DXVK (tools/dxvk/fetch.py puts DXVK's
-    # D3D11.DLL and DXGI.DLL beside it) onto VULKAN-1.DLL.
+    # D3D11.DLL and DXGI.DLL beside it) onto WINEVULKAN.DLL.
     ("d3dtest", "d3dtest.exe", "D3DTEST.EXE"),
 ]
 

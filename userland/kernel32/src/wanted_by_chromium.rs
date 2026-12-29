@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::files::{self, Scratch};
-use wanted_by_putty::{u16_at, u32_at, wide_len, Civil};
+use wanted_by_putty::{u16_at, u32_at, wide_len};
 use wanted_by_unity::{give_wide, wlen};
 
 const ERROR_INVALID_FUNCTION: u32 = 1;
@@ -613,12 +613,41 @@ const SYS_FUNCTIONS: u64 = 87;
 /// be in order, and they and their descriptions above the base.
 #[unsafe(no_mangle)]
 pub extern "win64" fn RtlAddFunctionTable(table: *const c_void, count: u32, base: u64) -> u8 {
-    (count != 0 && unsafe { call(SYS_FUNCTIONS, table as u64, count as u64, base) } != REFUSED) as u8
+    (count != 0 && unsafe { call_five(SYS_FUNCTIONS, table as u64, count as u64, base, 0, 0) } != REFUSED) as u8
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn RtlDeleteFunctionTable(table: *const c_void) -> u8 {
-    (unsafe { call(SYS_FUNCTIONS, table as u64, 0, 0) } != REFUSED) as u8
+    (unsafe { call_five(SYS_FUNCTIONS, table as u64, 0, 0, 0, 0) } != REFUSED) as u8
+}
+
+/// The same for a table that will be filled in as the code is made:
+/// `count` entries now and `most` in the end, for the code from `base` to
+/// `end`. What stands for it is `*out`, here the table's own address.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RtlAddGrowableFunctionTable(
+    out: *mut *const c_void, table: *const c_void, count: u32, most: u32, base: u64, end: u64,
+) -> i32 {
+    const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+    const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018_u32 as i32;
+    if out.is_null() || table.is_null() || count > most || end <= base || end == u64::MAX {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let made = unsafe { call_five(SYS_FUNCTIONS, table as u64, count as u64, base, end, most as u64) } != REFUSED;
+    unsafe { out.write_unaligned(if made { table } else { core::ptr::null() }) };
+    if made { 0 } else { STATUS_CONFLICTING_ADDRESSES }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlGrowFunctionTable(table: *const c_void, count: u32) {
+    unsafe { call_five(SYS_FUNCTIONS, table as u64, count as u64, 0, u64::MAX, 0) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn RtlDeleteGrowableFunctionTable(table: *const c_void) {
+    if !table.is_null() {
+        RtlDeleteFunctionTable(table);
+    }
 }
 
 // ---- the machine ---------------------------------------------------------------

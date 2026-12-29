@@ -1,0 +1,16 @@
+[package]
+name = "vulkan1"
+version = "0.1.0"
+edition = "2024"
+
+# VULKAN-1.DLL on the volume: the name every Vulkan program loads.
+[lib]
+name = "vulkan_1"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

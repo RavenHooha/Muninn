@@ -12,7 +12,6 @@ use super::*;
 const EINVAL: u32 = 87;
 const ENOTSUP: u32 = 50;
 const EBUFFER: u32 = 122;
-const ENOENV: u32 = 203;
 const ENOMEM: u32 = 8;
 const ENOENT: u32 = 2;
 
@@ -165,23 +164,6 @@ fn processor_feature(feature: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "win64" fn EncodePointer(p: *mut c_void) -> *mut c_void { p }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetStartupInfoW(info: *mut u8) {
-    unsafe {
-        if info.is_null() {
-            return;
-        }
-        // STARTUPINFOW is 104 bytes: cb first, the standard handles at
-        // 80, 88 and 96, and nothing between them that applies to a
-        // program started from this shell.
-        core::ptr::write_bytes(info, 0, 104);
-        (info as *mut u32).write_unaligned(104);
-        (info.add(80) as *mut Handle).write_unaligned(GetStdHandle(0xFFFF_FFF6));
-        (info.add(88) as *mut Handle).write_unaligned(GetStdHandle(0xFFFF_FFF5));
-        (info.add(96) as *mut Handle).write_unaligned(GetStdHandle(0xFFFF_FFF4));
-    }
-}
-
 /// How long the thread has run, all of it given as user time: the kernel
 /// counts what a thread spends on a core and not which side of a system
 /// call it was on. When it began and ended is not kept, and is zero.
@@ -243,14 +225,6 @@ pub unsafe extern "win64" fn ReadConsoleW(
         }
         1
     }
-}
-
-/// The standard handles are the process's as the kernel handed them
-/// over, and cannot yet be re-pointed from inside it.
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetStdHandle(_which: u32, _handle: Handle) -> i32 {
-    set_error(ENOTSUP);
-    0
 }
 
 // ---- exceptions, the parts the CRT's startup links against --------
@@ -478,63 +452,6 @@ pub extern "win64" fn GlobalUnlock(_mem: Handle) -> i32 { 1 }
 // One drive, rooted at `\` and called C:. There is no per-process
 // current directory: every path is resolved from the root, so the
 // current directory is the root and cannot be anything else yet.
-
-/// The root, spelled in full: `C:\`, the drive `GetLogicalDrives`
-/// reports and `GetFullPathName` puts in front of every path. Windows
-/// never answers a current directory without its drive, and code that
-/// takes one apart relies on that: Mono's `Path.GetFullPath` reads the
-/// second character of it to see whether it is a drive letter, and on
-/// `\`, one character long, threw IndexOutOfRangeException - out of
-/// `File.Exists`, which System.Console's static constructor calls.
-pub const CURRENT_DIRECTORY: &[u8] = b"C:\\";
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetCurrentDirectoryA(room: u32, into: *mut u8) -> u32 {
-    unsafe { answer_narrow(CURRENT_DIRECTORY, into, room) }
-}
-
-unsafe fn is_root_narrow(path: *const u8) -> bool {
-    unsafe {
-        if path.is_null() {
-            return false;
-        }
-        let a = path.read();
-        let b = if a != 0 { path.add(1).read() } else { 0 };
-        let c = if b != 0 { path.add(2).read() } else { 0 };
-        let d = if c != 0 { path.add(3).read() } else { 0 };
-        matches!((a, b), (b'\\', 0) | (b'/', 0))
-            || (b == b':' && matches!(c, b'\\' | b'/') && d == 0)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetCurrentDirectoryA(path: *const u8) -> i32 {
-    unsafe {
-        if is_root_narrow(path) {
-            return 1;
-        }
-        set_error(ENOTSUP);
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
-    // Through the same rewriting every other name gets, so `C:\`, `\`,
-    // `C:\.` and `\\?\C:\` are all the root. It was narrowed into 16
-    // bytes, which only happened to work because the root is short.
-    match crate::files::from_wide(path, crate::winpath::OPEN) {
-        Ok(p) if p.bytes() == b"\\" => 1,
-        Ok(_) => {
-            set_error(ENOTSUP);
-            0
-        }
-        Err(e) => {
-            set_error(e);
-            0
-        }
-    }
-}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetTempPathA(room: u32, into: *mut u8) -> u32 {
@@ -772,215 +689,6 @@ pub unsafe extern "win64" fn SizeofResource(_module: Handle, resource: Handle) -
         u32_at(resource as *const u8, 4)
     }
 }
-
-// ---- the environment, as a block and by name ----------------------
-//
-// Wide, because that is how PuTTY asks. A handful of entries with a
-// few defaults a program expects to find, settable and removable.
-
-const ENV_ENTRIES: usize = 48;
-const ENV_ENTRY: usize = 256;
-static mut ENV: [[u16; ENV_ENTRY]; ENV_ENTRIES] = [[0; ENV_ENTRY]; ENV_ENTRIES];
-static mut ENV_BLOCK: [u16; ENV_ENTRIES * ENV_ENTRY + 2] = [0; ENV_ENTRIES * ENV_ENTRY + 2];
-static ENV_SEEDED: AtomicUsize = AtomicUsize::new(0);
-
-unsafe fn env_entry(i: usize) -> *mut u16 {
-    unsafe { (&raw mut ENV as *mut [u16; ENV_ENTRY]).add(i) as *mut u16 }
-}
-
-unsafe fn put_env_ascii(i: usize, text: &[u8]) {
-    unsafe {
-        let e = env_entry(i);
-        for (k, &b) in text.iter().enumerate().take(ENV_ENTRY - 1) {
-            e.add(k).write(b as u16);
-        }
-        e.add(text.len().min(ENV_ENTRY - 1)).write(0);
-    }
-}
-
-/// The variables a Windows process starts with, saying what is true
-/// here and spelling every place the way the calls that name it do:
-/// with its drive, as `GetCurrentDirectory`, `GetTempPath`,
-/// `GetWindowsDirectory` and `GetSystemDirectory` do.
-///
-/// The user's profile is the root of drive C: (shell32's folders.rs says
-/// why), so `USERPROFILE` is `C:\`, `HOMEDRIVE` and `HOMEPATH` add up to
-/// it, and `LOCALAPPDATA` and `APPDATA` are the folders
-/// `SHGetKnownFolderPath` gives for FOLDERID_LocalAppData and
-/// FOLDERID_RoamingAppData - shell32 reads the profile from here, so the
-/// two cannot disagree. The temporary directory and the system directory
-/// are the root as well, where Muninn's own system libraries are;
-/// `SystemRoot` and `windir` are the Windows directory (`windows_dir`). `COMPUTERNAME`, and `USERDOMAIN` on a machine in no
-/// domain, are the NetBIOS name, made from the one host name the
-/// registry keeps (machine.rs). USERNAME is the name advapi32's
-/// GetUserName gives: the one user there is.
-unsafe fn seed_env() {
-    unsafe {
-        if ENV_SEEDED.swap(1, Ordering::Relaxed) != 0 {
-            return;
-        }
-        // The Windows directory is named once (`windows_dir`) and the
-        // two variables are made from it.
-        let windir = windows_dir();
-        let mut root = [0u8; 32];
-        let mut win = [0u8; 32];
-        root[..11].copy_from_slice(b"SystemRoot=");
-        root[11..11 + windir.len()].copy_from_slice(windir);
-        win[..7].copy_from_slice(b"windir=");
-        win[7..7 + windir.len()].copy_from_slice(windir);
-        let defaults: [&[u8]; 15] = [
-            &root[..11 + windir.len()], &win[..7 + windir.len()],
-            b"SystemDrive=C:", b"TEMP=C:\\", b"TMP=C:\\",
-            b"USERPROFILE=C:\\", b"HOMEDRIVE=C:", b"HOMEPATH=\\", b"PATH=C:\\",
-            b"LOCALAPPDATA=C:\\AppData\\Local", b"APPDATA=C:\\AppData\\Roaming",
-            b"ProgramData=C:\\ProgramData", b"ALLUSERSPROFILE=C:\\ProgramData",
-            b"ProgramFiles=C:\\Program Files",
-            b"USERNAME=muninn",
-        ];
-        let mut i = 0;
-        for text in defaults.iter() {
-            put_env_ascii(i, text);
-            i += 1;
-        }
-        let mut name = [0u8; 64];
-        if let Some(n) = crate::machine::netbios_name(&mut name) {
-            for head in [&b"COMPUTERNAME="[..], &b"USERDOMAIN="[..]] {
-                let mut line = [0u8; 96];
-                line[..head.len()].copy_from_slice(head);
-                line[head.len()..head.len() + n].copy_from_slice(&name[..n]);
-                put_env_ascii(i, &line[..head.len() + n]);
-                i += 1;
-            }
-        }
-    }
-}
-
-/// Case-insensitive name match against an entry's `NAME=` head;
-/// returns where the value starts.
-unsafe fn env_matches(entry: *const u16, name: *const u16) -> Option<usize> {
-    unsafe {
-        let mut i = 0;
-        loop {
-            let a = entry.add(i).read();
-            let b = name.add(i).read_unaligned();
-            if b == 0 {
-                return if a == b'=' as u16 { Some(i + 1) } else { None };
-            }
-            if a == 0 || a == b'=' as u16 || a > 0xFF || b > 0xFF
-                || (a as u8).to_ascii_lowercase() != (b as u8).to_ascii_lowercase()
-            {
-                return None;
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn env_find(name: *const u16) -> Option<(usize, usize)> {
-    unsafe {
-        seed_env();
-        for i in 0..ENV_ENTRIES {
-            let e = env_entry(i);
-            if e.read() == 0 {
-                continue;
-            }
-            if let Some(at) = env_matches(e, name) {
-                return Some((i, at));
-            }
-        }
-        None
-    }
-}
-
-pub(super) unsafe fn env_get(name: *const u16, into: *mut u16, room: u32) -> u32 {
-    unsafe {
-        if name.is_null() {
-            set_error(EINVAL);
-            return 0;
-        }
-        let Some((i, at)) = env_find(name) else {
-            set_error(ENOENV);
-            return 0;
-        };
-        let value = env_entry(i).add(at);
-        let n = wide_len(value) as u32;
-        if into.is_null() || room <= n {
-            return n + 1;
-        }
-        core::ptr::copy_nonoverlapping(value, into, n as usize + 1);
-        n
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32 {
-    unsafe {
-        if name.is_null() || name.read_unaligned() == 0 {
-            set_error(EINVAL);
-            return 0;
-        }
-        let found = env_find(name);
-        if value.is_null() {
-            // Removing.
-            return match found {
-                Some((i, _)) => {
-                    env_entry(i).write(0);
-                    1
-                }
-                None => {
-                    set_error(ENOENV);
-                    0
-                }
-            };
-        }
-        let slot = match found {
-            Some((i, _)) => Some(i),
-            None => (0..ENV_ENTRIES).find(|&i| env_entry(i).read() == 0),
-        };
-        let Some(i) = slot else {
-            set_error(ENOMEM);
-            return 0;
-        };
-        let e = env_entry(i);
-        let nl = wide_len(name);
-        let vl = wide_len(value);
-        if nl + 1 + vl + 1 > ENV_ENTRY {
-            set_error(EBUFFER);
-            return 0;
-        }
-        core::ptr::copy_nonoverlapping(name, e, nl);
-        e.add(nl).write(b'=' as u16);
-        core::ptr::copy_nonoverlapping(value, e.add(nl + 1), vl + 1);
-        1
-    }
-}
-
-/// Every entry, one after another, each NUL-terminated, the whole
-/// ended by a second NUL - built fresh each time it is asked for, so
-/// it says what is set now.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
-    unsafe {
-        seed_env();
-        let block = &raw mut ENV_BLOCK as *mut u16;
-        let mut at = 0;
-        for i in 0..ENV_ENTRIES {
-            let e = env_entry(i);
-            let n = wide_len(e);
-            if n == 0 {
-                continue;
-            }
-            core::ptr::copy_nonoverlapping(e, block.add(at), n + 1);
-            at += n + 1;
-        }
-        block.add(at).write(0);
-        block.add(at + 1).write(0);
-        block
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn FreeEnvironmentStringsW(_block: *mut u16) -> i32 { 1 }
 
 // ---- time ------------------------------------------------------------
 
@@ -1507,6 +1215,12 @@ unsafe fn shim_export(name: *const u8) -> *mut c_void {
     }
 }
 
+/// A function's address, once the library it turned out to be in has been
+/// started; null if that would not start.
+fn settled(address: u64) -> *mut c_void {
+    if loader::settle() { address as *mut c_void } else { core::ptr::null_mut() }
+}
+
 pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_void {
     unsafe {
         if name.is_null() {
@@ -1525,7 +1239,7 @@ pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_voi
             {
                 core::ptr::null_mut()
             } else {
-                call_four(SYS_LIBRARY, 3, module as u64, ordinal, 0) as *mut c_void
+                settled(call_four(SYS_LIBRARY, 3, module as u64, ordinal, 0))
             };
             if found.is_null() {
                 // The number, in decimal, written from the right.
@@ -1550,7 +1264,7 @@ pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_voi
         } else if module as usize == IMAGE_BASE.load(Ordering::Relaxed) {
             core::ptr::null_mut()
         } else {
-            call_four(SYS_LIBRARY, 2, module as u64, name as u64, narrow_len(name) as u64) as *mut c_void
+            settled(call_four(SYS_LIBRARY, 2, module as u64, name as u64, narrow_len(name) as u64))
         };
         if found.is_null() {
             // Said aloud, because a program treats a missing function as

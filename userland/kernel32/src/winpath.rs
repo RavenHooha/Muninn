@@ -86,12 +86,35 @@ pub fn verbatim(path: &[u16]) -> bool {
     starts_with(path, b"\\\\?\\") || starts_with(path, b"\\??\\")
 }
 
+/// The drive a path begins with, as a capital, if it begins with one.
+fn drive(path: &[u16]) -> Option<u8> {
+    match path {
+        [letter, colon, ..] if *colon == b':' as u16 && *letter < 0x80 && (*letter as u8).is_ascii_alphabetic() => {
+            Some((*letter as u8).to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a path starts from the current directory: `a`, `..\a`, and
+/// `C:a`, but not `\a` or `C:\a`. Another drive's current directory is its
+/// root.
+pub fn relative(path: &[u16]) -> bool {
+    let rest = match drive(path) {
+        Some(b'C') => &path[2..],
+        Some(_) => return false,
+        None => path,
+    };
+    !verbatim(path) && !rest.first().is_some_and(|&c| is_separator(c))
+}
+
 /// The kernel's spelling of `path` (which has no NUL), written into
 /// `into`; how many bytes that took, or the Windows error the call
-/// should fail with.
+/// should fail with. `from` is where a relative one starts, as the kernel
+/// spells it; nothing is the root.
 ///
-/// `into` must hold `room_for(path.len())` bytes.
-pub fn to_kernel(path: &[u16], rules: Rules, into: &mut [u8]) -> Result<usize, u32> {
+/// `into` must hold `room_for(path.len())` bytes, and `from`'s.
+pub fn to_kernel(path: &[u16], from: &[u8], rules: Rules, into: &mut [u8]) -> Result<usize, u32> {
     let literal = verbatim(path);
     let mut rest = path;
     if literal {
@@ -109,16 +132,17 @@ pub fn to_kernel(path: &[u16], rules: Rules, into: &mut [u8]) -> Result<usize, u
         // not recognise. There is no network filesystem here.
         return Err(ERROR_BAD_NETPATH);
     }
-    // One drive, so its letter says nothing. `C:name`, relative to the
-    // drive's current directory, is relative to the root - which is the
-    // only current directory there is.
-    if rest.len() >= 2 && rest[1] == b':' as u16 && (rest[0] as u8 as u16 == rest[0])
-        && (rest[0] as u8).is_ascii_alphabetic()
-    {
+    // One drive, so its letter says nothing more than where a relative
+    // name starts.
+    if drive(rest).is_some() {
         rest = &rest[2..];
     }
 
     let mut n = 0usize;
+    if relative(path) {
+        n = from.len();
+        into[..n].copy_from_slice(from);
+    }
     let mut parts = rest.split(|&u| if literal { u == b'\\' as u16 } else { is_separator(u) }).peekable();
     while let Some(part) = parts.next() {
         let last = parts.peek().is_none();

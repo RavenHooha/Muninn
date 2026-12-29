@@ -295,6 +295,8 @@ pub struct Loaded {
     pub path: alloc::string::String,
     pub base: u64,
     pub exports: alloc::vec::Vec<crate::pe::Export>,
+    /// Those of its exports that are another library's functions.
+    pub forwarders: alloc::vec::Vec<crate::pe::Forwarder>,
 }
 
 impl Module {
@@ -524,44 +526,55 @@ impl Process {
     /// lie above the base and be readable from there up. False if it does
     /// not, or if the entries are not in order, which the search relies on.
     pub fn add_functions(&self, table: u64, count: u32, base: u64) -> bool {
-        const MOST_ENTRIES: u32 = 1 << 20;
-        const MOST_TABLES: usize = 4096;
-        let bytes = count as u64 * 12;
-        if count == 0 || count > MOST_ENTRIES || table % 4 != 0 || table < base
-            || !crate::user::readable(table, bytes)
-        {
+        let Some((from, to, need)) = described(table, 0..count, base, 0) else { return false };
+        count != 0 && self.keep_functions(MadeFunctions { table, count, most: count, grows: false, base, from, to, need })
+    }
+
+    /// The same for a table that is not full yet: `count` entries now and
+    /// `most` in the end, for code from `base` to `end`
+    /// (`RtlAddGrowableFunctionTable`). An address in that range that no
+    /// entry covers is a function that saves nothing, as on Windows.
+    pub fn add_growable(&self, table: u64, count: u32, most: u32, base: u64, end: u64) -> bool {
+        if count > most || end <= base {
             return false;
         }
-        let word = |i: u32, at: u64| unsafe {
-            ((table + i as u64 * 12 + at) as *const u32).read_volatile()
+        let Some((_, _, need)) = described(table, 0..count, base, 0) else { return false };
+        self.keep_functions(MadeFunctions { table, count, most, grows: true, base, from: base, to: end, need })
+    }
+
+    /// More entries of a growable table are filled in: `count` in all.
+    /// Fewer than before changes nothing.
+    pub fn grow_functions(&self, table: u64, count: u32) -> bool {
+        let find = |t: &MadeFunctions| t.grows && t.table == table;
+        let Some(old) = crate::thread::hold(&self.function_tables).iter().find(|t| find(t)).copied() else {
+            return false;
         };
-        let (mut last, mut need) = (0u32, table + bytes - base);
-        for i in 0..count {
-            let (begin, end, info) = (word(i, 0), word(i, 4), word(i, 8));
-            if end <= begin || (i > 0 && begin < last) {
-                return false;
-            }
-            last = end;
-            // A header, 255 codes of two bytes, and what follows them: a
-            // handler's address or a chained entry.
-            let at = base + info as u64;
-            if !crate::user::readable(at, 4) {
-                return false;
-            }
-            let codes = unsafe { ((at + 2) as *const u8).read_volatile() } as u64;
-            need = need.max(info as u64 + 4 + (codes + 1) / 2 * 4 + 12);
-        }
-        if need > u32::MAX as u64 || !crate::user::readable(base, need) {
+        if count > old.most {
             return false;
         }
-        let made = MadeFunctions {
-            table, count, base,
-            from: base + word(0, 0) as u64,
-            to: base + last as u64,
-            need,
-        };
+        if count <= old.count {
+            return true;
+        }
+        // The program's memory is read with the lock let go. Another
+        // thread growing the same table meanwhile is the larger count's.
+        let Some((_, _, need)) = described(table, old.count..count, old.base, old.need) else { return false };
         let mut tables = crate::thread::hold(&self.function_tables);
-        if tables.len() >= MOST_TABLES || tables.iter().any(|t| t.table == table) {
+        let Some(t) = tables.iter_mut().find(|t| find(t)) else { return false };
+        t.count = t.count.max(count);
+        t.need = t.need.max(need);
+        true
+    }
+
+    /// Two tables that grow cannot be for the same code. Others can. Which
+    /// of them speaks for it is not settled on Windows, where it depends on
+    /// what was looked up before; here it is the newest, and a full one
+    /// before one that grows.
+    fn keep_functions(&self, made: MadeFunctions) -> bool {
+        const MOST_TABLES: usize = 4096;
+        let mut tables = crate::thread::hold(&self.function_tables);
+        if tables.len() >= MOST_TABLES
+            || (made.grows && tables.iter().any(|t| t.grows && made.from < t.to && t.from < made.to))
+        {
             return false;
         }
         tables.push(made);
@@ -571,9 +584,12 @@ impl Process {
     /// Forgets the table at this address. False if there was none.
     pub fn drop_functions(&self, table: u64) -> bool {
         let mut tables = crate::thread::hold(&self.function_tables);
-        let before = tables.len();
-        tables.retain(|t| t.table != table);
-        tables.len() != before
+        // The newest, if it was given more than once.
+        let found = tables.iter().rposition(|t| t.table == table);
+        if let Some(i) = found {
+            tables.remove(i);
+        }
+        found.is_some()
     }
 
     /// `image_for` for code the program made. The bytes end where the
@@ -582,7 +598,10 @@ impl Process {
     /// what is readable in one run - a region reserved whole and committed
     /// in pieces.
     fn made_code_at(&self, at: u64) -> Option<crate::unwind::Image<'static>> {
-        let t = *self.function_tables.try_lock()?.iter().find(|t| at >= t.from && at < t.to)?;
+        let tables = self.function_tables.try_lock()?;
+        let covers = |grows: bool| tables.iter().rfind(|t| t.grows == grows && at >= t.from && at < t.to);
+        let t = *covers(false).or_else(|| covers(true))?;
+        drop(tables);
         let whole = t.to - t.base;
         let len = if whole > t.need && crate::user::readable(t.base, whole) { whole } else { t.need };
         if !crate::user::readable(t.base, len) {
@@ -691,14 +710,52 @@ impl Process {
     }
 }
 
+/// What the entries `which` of a function table at `table` cover, from the
+/// first's start to the last's end, and how many bytes from `base` a walk
+/// reads to use them - at least `need`. None if they are not in order, or
+/// something they name is not readable from the base up.
+fn described(table: u64, which: core::ops::Range<u32>, base: u64, need: u64) -> Option<(u64, u64, u64)> {
+    const MOST_ENTRIES: u32 = 1 << 20;
+    let bytes = which.end as u64 * 12;
+    if which.end > MOST_ENTRIES || table % 4 != 0 || table < base || !crate::user::readable(table, bytes.max(1)) {
+        return None;
+    }
+    let word = |i: u32, at: u64| unsafe { ((table + i as u64 * 12 + at) as *const u32).read_volatile() };
+    let mut need = need.max(table + bytes - base);
+    let mut last = if which.start > 0 { word(which.start - 1, 4) } else { 0 };
+    let first = if which.is_empty() { 0 } else { word(which.start, 0) };
+    for i in which {
+        let (begin, end, info) = (word(i, 0), word(i, 4), word(i, 8));
+        if end <= begin || begin < last {
+            return None;
+        }
+        last = end;
+        // A header, 255 codes of two bytes, and what follows them: a
+        // handler's address or a chained entry.
+        let at = base + info as u64;
+        if !crate::user::readable(at, 4) {
+            return None;
+        }
+        let codes = unsafe { ((at + 2) as *const u8).read_volatile() } as u64;
+        need = need.max(info as u64 + 4 + (codes + 1) / 2 * 4 + 12);
+    }
+    if need > u32::MAX as u64 || !crate::user::readable(base, need) {
+        return None;
+    }
+    Some((base + first as u64, base + last as u64, need))
+}
+
 /// A function table a program gave for code it made: see
 /// `Process::add_functions`. All addresses the program's.
 #[derive(Clone, Copy)]
 pub struct MadeFunctions {
     pub table: u64,
     pub count: u32,
+    /// How many there may come to be, if it `grows`.
+    pub most: u32,
+    pub grows: bool,
     pub base: u64,
-    /// The code the entries cover, first to last.
+    /// The code the entries cover, first to last - or are going to.
     pub from: u64,
     pub to: u64,
     /// How many bytes from the base a walk reads.
@@ -712,6 +769,12 @@ pub struct Process {
     /// What it was started with, written into its own memory once its
     /// tables are active. Empty for a program the kernel started itself.
     pub command_line: alloc::string::String,
+    /// The same as the program is told it, and all else it is started
+    /// with: see `start.rs`. Its line is empty until it is started, for a
+    /// program that is only given `command_line`.
+    pub start: crate::start::Start,
+    /// How many bytes at `user::PE_START` are mapped for that.
+    pub start_room: usize,
     /// The file its image was read from, as a rooted kernel path - what
     /// `GetModuleFileName(NULL)` reports, with the drive in front. Not
     /// the command line's first word, which is whatever the parent said
@@ -989,6 +1052,8 @@ impl Process {
             space,
             abi: Abi::Native,
             command_line: alloc::string::String::new(),
+            start: crate::start::Start::default(),
+            start_room: 0,
             image_path: alloc::string::String::new(),
             fs_base: AtomicU64::new(0),
             entry_arg: 0,

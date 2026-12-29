@@ -126,9 +126,10 @@ pub struct Image {
     /// gets it wrong for any library that has been renamed.
     pub export_name: Option<alloc::string::String>,
     /// Exports that are really redirections to another library, as
-    /// `OTHERDLL.FunctionName`. Counted and kept separately because
-    /// resolving one means loading something else first, and a loader
-    /// that treats the forwarding string as an address jumps into text.
+    /// `OTHERDLL.FunctionName`. Kept separately because resolving one
+    /// means loading something else first (`user::function_for`), and a
+    /// loader that treats the forwarding string as an address jumps into
+    /// text.
     pub forwarders: Vec<Forwarder>,
 }
 

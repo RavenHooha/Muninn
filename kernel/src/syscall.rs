@@ -73,8 +73,6 @@ pub const SYS_SPAWN: u64 = 10;
 pub const SYS_JOINED: u64 = 11;
 /// `leave()` - this thread is done; the process is not.
 pub const SYS_LEAVE: u64 = 12;
-/// `run(name, len)` - start another program, or REFUSED.
-pub const SYS_RUN: u64 = 13;
 /// `stat(name, len)` - 1 for a directory, 0 for a file, REFUSED if
 /// there is nothing of that name. A program uses this to test existence
 /// and to tell the two apart, and answering "file" for everything makes
@@ -498,9 +496,12 @@ pub const SYS_FCTL: u64 = 85;
 /// `of` 1, all the program's threads, ended ones too. REFUSED for a thread
 /// that has gone, or one that is not a program's.
 pub const SYS_RAN: u64 = 86;
-/// `functions(table, count, base)` - a function table for code the program
-/// made, so a walk of its stack can cross it; `count` 0 forgets the one at
-/// `table`. 0, or REFUSED.
+/// `functions(table, count, base, end, most)` - a function table for code
+/// the program made, so a walk of its stack can cross it. `end` 0: a full
+/// one, and `count` 0 forgets the one at `table`. Otherwise one that can
+/// grow to `most` entries, for the code from `base` to `end`; and `end`
+/// u64::MAX says that the one at `table` has `count` entries now. 0, or
+/// REFUSED.
 pub const SYS_FUNCTIONS: u64 = 87;
 /// `pipes(op, handle, a, b, c)` - everything about pipes but making an
 /// anonymous one: see `pipe_call`. A refusal is the Win32 error under
@@ -744,7 +745,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_ALLOC => "alloc", SYS_UPTIME => "uptime", SYS_OPEN => "open",
         SYS_READ => "read", SYS_CLOSE => "close", SYS_SIZE => "size",
         SYS_SEEK => "seek", SYS_SPAWN => "spawn", SYS_JOINED => "joined",
-        SYS_LEAVE => "leave", SYS_RUN => "run", SYS_STAT => "stat",
+        SYS_LEAVE => "leave", crate::start::SYS_CREATE => "create process", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
         SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_STATUS => "status",
         SYS_SECTION => "section", SYS_UNSHARE => "unshare",
@@ -1013,35 +1014,10 @@ fn serve(r: &mut Regs) {
             3 => crate::vfs::duplicate(r.rdi).unwrap_or_else(|| file_error(crate::vfs::Error::BadHandle)),
             _ => file_error(crate::vfs::Error::Invalid),
         },
-        // `run(name, len, line)` - the third argument is the command
-        // line, which is a separate string from the file to load because
-        // Windows treats them separately: a program can be told it was
-        // invoked as something other than its own filename.
-        SYS_RUN => match name_from_user(r.rdi, r.rsi) {
-            Some(name) => {
-                let line = if r.rdx == 0 {
-                    name.clone()
-                } else {
-                    name_from_user(r.rdx, name_length(r.rdx)).unwrap_or_else(|| name.clone())
-                };
-                // Three handles, if the caller gave any: there is one
-                // register left and three things to say, so they come
-                // across as a small array rather than as arguments - and
-                // behind them, whether handles are inherited.
-                let mut given = [0u64; 4];
-                if r.r10 != 0 && crate::user::readable(r.r10, 32) {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            r.r10 as *const u64, given.as_mut_ptr(), 4);
-                    }
-                }
-                let standard = [given[0], given[1], given[2]];
-                unsafe {
-                    crate::user::spawn_process_with(&name, &line, standard, given[3] != 0)
-                        .map_or(REFUSED, |h| h.as_u64())
-                }
-            }
-            None => REFUSED,
+        // One program starts another (start.rs).
+        crate::start::SYS_CREATE => match unsafe { crate::start::create(r.rdi, r.rsi) } {
+            Ok(thread) => thread.as_u64(),
+            Err(code) => crate::vm::FAILED | code as u64,
         },
         // The third argument, if not zero, is where to write the size:
         // `GetFileAttributesEx` reports it, and opening a file to learn it
@@ -1157,9 +1133,14 @@ fn serve(r: &mut Regs) {
                 .map_or(REFUSED, |h| h.as_u64())
         },
         SYS_FUNCTIONS => {
-            let done = crate::process::current().is_some_and(|p| match r.rsi {
-                0 => p.drop_functions(r.rdi),
-                n => u32::try_from(n).is_ok_and(|n| p.add_functions(r.rdi, n, r.rdx)),
+            let done = crate::process::current().is_some_and(|p| {
+                let (Ok(count), Ok(most)) = (u32::try_from(r.rsi), u32::try_from(r.r8)) else { return false };
+                match r.r10 {
+                    0 if count == 0 => p.drop_functions(r.rdi),
+                    0 => p.add_functions(r.rdi, count, r.rdx),
+                    u64::MAX => p.grow_functions(r.rdi, count),
+                    end => p.add_growable(r.rdi, count, most, r.rdx, end),
+                }
             });
             if done { 0 } else { REFUSED }
         }
@@ -2478,12 +2459,12 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             None => 0,
         },
         2 => match user_text(b, c) {
-            Some(name) => crate::user::export_address(a, &name).unwrap_or(0),
+            Some(name) => crate::user::export_address(a, &name, None).unwrap_or(0),
             None => 0,
         },
         // By ordinal: `GetProcAddress` handed a number where the name
         // would be.
-        3 => crate::user::export_by_ordinal(a, b as u32).unwrap_or(0),
+        3 => crate::user::export_address(a, "", Some(b as u32)).unwrap_or(0),
         // `SetDllDirectoryW`: a kernel path, or nothing (b = 0) for none.
         5 => {
             if b == 0 {

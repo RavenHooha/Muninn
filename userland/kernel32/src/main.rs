@@ -16,8 +16,8 @@
 //!
 //! - Real implementations. `memcpy`, `_initterm`, `MultiByteToWideChar`.
 //!   These do the thing.
-//! - Honest answers. `GetEnvironmentVariableW` returns zero because
-//!   there is no environment, not because it failed.
+//! - Honest answers. `IsDebuggerPresent` returns zero because nothing is
+//!   debugging, not because it failed to look.
 //! - Stubs that are only correct while nothing exercises them. The
 //!   structured-exception functions are here so the runtime can take
 //!   their addresses during startup; if anything ever throws, they
@@ -36,6 +36,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 // ---- the system calls underneath ------------------------------------
 
+mod env;
+mod process;
 mod wanted_by_putty;
 mod loader;
 mod sync;
@@ -68,10 +70,10 @@ use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
 use files::*;
 use convert::{MultiByteToWideChar, WideCharToMultiByte};
+use process::GetCommandLineW;
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
-const SYS_ALLOC: u64 = 3;
 const SYS_UPTIME: u64 = 4;
 const SYS_CLOCK_HZ: u64 = 55;
 const SYS_WALLCLOCK: u64 = 56;
@@ -106,7 +108,6 @@ const SYS_SUSPEND: u64 = 61;
 const SYS_TERMINATE: u64 = 93;
 const SYS_JOINED: u64 = 11;
 const SYS_LEAVE: u64 = 12;
-const SYS_RUN: u64 = 13;
 const SYS_STAT: u64 = 14;
 const SYS_REMOVE: u64 = 15;
 const SYS_MKDIR: u64 = 16;
@@ -202,9 +203,7 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_SUPPORTED: u32 = 50;
-const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_INVALID_HANDLE: u32 = 6;
-const GENERIC_WRITE: u32 = 0x4000_0000;
 
 /// Per thread, in the thread's own block, where Windows keeps it.
 fn set_error(code: u32) {
@@ -216,31 +215,6 @@ fn say(text: &[u8]) {
 }
 
 // ---- console --------------------------------------------------------
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetStdHandle(which: u32) -> Handle {
-    // What the parent chose, if it chose anything.
-    //
-    // This used to answer from a two-case match, which was right while
-    // the console was the only place output could go. A shell pipeline
-    // makes one program's output another's input, and the program at
-    // each end asks this and writes to whatever it gets - it is not told
-    // that its output is a pipe, which is the whole point.
-    let slot = match which {
-        0xFFFF_FFF6 => 0u64, // STD_INPUT_HANDLE
-        0xFFFF_FFF4 => 2,    // STD_ERROR_HANDLE
-        _ => 1,              // STD_OUTPUT_HANDLE
-    };
-    let given = unsafe { call(SYS_STD, slot, 0, 0) };
-    if given != 0 {
-        return given as Handle;
-    }
-    match which {
-        0xFFFF_FFF6 => HANDLE_STDIN as Handle,
-        0xFFFF_FFF4 => HANDLE_STDERR as Handle,
-        _ => HANDLE_STDOUT as Handle,
-    }
-}
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn WriteConsoleA(
@@ -1061,6 +1035,7 @@ pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
     // `DllMain`, and then the program's own TLS callbacks. Windows
     // refuses to start a program whose library said no, and so does
     // this; that happens in there.
+    process::begin();
     unsafe { loader::start_process() };
 
     let entry: unsafe extern "win64" fn() -> ! =
@@ -1201,80 +1176,7 @@ pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> Handle {
 
 // ---- environment and the command line --------------------------------
 
-/// Where the kernel writes this program's command line, in both
-/// encodings, inside the program's own memory.
-///
-/// These must match PE_CMDLINE and PE_CMDLINE_W in kernel/src/user.rs.
-/// Two places know this number and there is no third to check them
-/// against - the same arrangement as the executable magic, and worth the
-/// same wariness.
-const CMDLINE: *const u8 = 0x8_0000_804000 as *const u8;
-const CMDLINE_W: *const u16 = 0x8_0000_805000 as *const u16;
-
-/// What to say when the kernel wrote nothing - a program started by the
-/// kernel's own startup rather than by another program.
-static ARGV0: [u16; 7] = [
-    b'm' as u16, b'u' as u16, b'n' as u16, b'i' as u16, b'n' as u16, b'n' as u16, 0,
-];
-static ARGV0_NARROW: [u8; 7] = *b"muninn\0";
-static ARGC: i32 = 1;
-static mut ARGV_PTRS: [*const u8; 2] = [core::ptr::null(), core::ptr::null()];
-/// An environment block is a run of NUL-terminated strings ending in
-/// an empty one. This is the empty one.
-static EMPTY_ENVIRONMENT: [u8; 2] = [0, 0];
-
-/// Windows hands a program one string, not an argument array - splitting
-/// it is the runtime's job, which is why this exists at all and why two
-/// programs can disagree about how to parse the same line.
-///
-/// An empty first byte means the kernel wrote nothing, which happens for
-/// a program its own startup began rather than one a program asked for.
-/// Falling back to the name is better than handing back an empty string
-/// that a runtime will treat as "invoked with nothing, not even argv[0]"
-/// and refuse to start on.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetCommandLineA() -> *const u8 {
-    if unsafe { *CMDLINE } == 0 {
-        return ARGV0_NARROW.as_ptr();
-    }
-    CMDLINE
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetCommandLineW() -> *const u16 {
-    if unsafe { *CMDLINE_W } == 0 {
-        return ARGV0.as_ptr();
-    }
-    CMDLINE_W
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetEnvironmentVariableW(
-    name: *const u16,
-    buffer: *mut u16,
-    size: u32,
-) -> u32 {
-    unsafe { wanted_by_putty::env_get(name, buffer, size) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetCurrentDirectoryW(size: u32, buffer: *mut u16) -> u32 {
-    // The root, which is the only current directory there is, with its
-    // drive - see GetCurrentDirectoryA. It said `\` alone, which no
-    // Windows says.
-    let text = wanted_by_putty::CURRENT_DIRECTORY;
-    let n = text.len() as u32;
-    unsafe {
-        if buffer.is_null() || size <= n {
-            return n + 1;
-        }
-        for (i, &b) in text.iter().enumerate() {
-            buffer.add(i).write_unaligned(b as u16);
-        }
-        buffer.add(n as usize).write_unaligned(0);
-        n
-    }
-}
+// They are in env.rs and process.rs.
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn FormatMessageW(
@@ -1292,12 +1194,26 @@ pub extern "win64" fn FormatMessageW(
     0
 }
 
+/// `argc` and `argv`, as the C runtime makes them from the line. Which
+/// kind is asked for - with wildcards expanded or not - makes no
+/// difference: none are.
+static mut ARGC: i32 = 0;
+/// `__argv`, the variable: what `__p___argv` hands out the address of.
+static mut ARGV: *mut *const u8 = core::ptr::null_mut();
+
+fn set_arguments() {
+    unsafe {
+        if ARGV.is_null() {
+            let (n, array) = process::arguments();
+            ARGC = n;
+            ARGV = array;
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn _configure_narrow_argv(_mode: u32) -> i32 {
-    unsafe {
-        ARGV_PTRS[0] = ARGV0_NARROW.as_ptr();
-        ARGV_PTRS[1] = core::ptr::null();
-    }
+    set_arguments();
     0
 }
 
@@ -1306,18 +1222,17 @@ pub extern "win64" fn _initialize_narrow_environment() -> i32 {
     0
 }
 
+/// What `main`'s third argument is: `environ`.
 #[unsafe(no_mangle)]
-pub extern "win64" fn _get_initial_narrow_environment() -> *const u8 {
-    EMPTY_ENVIRONMENT.as_ptr()
+pub extern "win64" fn _get_initial_narrow_environment() -> *mut *mut u8 {
+    env::narrow_array()
 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn __p___argc() -> *const i32 {
-    &ARGC
+    set_arguments();
+    &raw const ARGC
 }
-
-/// `__argv`, the variable: what `__p___argv` hands out the address of.
-static mut ARGV: *mut *const u8 = core::ptr::null_mut();
 
 /// The address of `__argv` - a pointer to the variable holding the
 /// array, one level more than the array itself.
@@ -1329,12 +1244,8 @@ static mut ARGV: *mut *const u8 = core::ptr::null_mut();
 /// before `main`, and its `strlen` of `argv[0]` faulted.
 #[unsafe(no_mangle)]
 pub extern "win64" fn __p___argv() -> *mut *mut *const u8 {
-    unsafe {
-        if ARGV.is_null() {
-            ARGV = core::ptr::addr_of_mut!(ARGV_PTRS) as *mut *const u8;
-        }
-        &raw mut ARGV
-    }
+    set_arguments();
+    &raw mut ARGV
 }
 
 /// Mutable, because what a getter hands out is a place to write:
@@ -1358,17 +1269,14 @@ pub extern "win64" fn __p__fmode() -> *mut i32 {
 
 /// `environ` reached through a getter, which is how MinGW's startup
 /// code finds it: the address of a variable holding an array of
-/// `NAME=VALUE` pointers that ends in a null. There are no variables, so
-/// the array is the null alone. Filled in on the call rather than in the
-/// initialiser, so nothing depends on this library being relocated.
-static mut NO_VARIABLES: [*mut u8; 1] = [core::ptr::null_mut()];
+/// `NAME=VALUE` pointers that ends in a null.
 static mut ENVIRON: *mut *mut u8 = core::ptr::null_mut();
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn __p__environ() -> *mut *mut *mut u8 {
     unsafe {
         if ENVIRON.is_null() {
-            ENVIRON = (&raw mut NO_VARIABLES) as *mut *mut u8;
+            ENVIRON = env::narrow_array();
         }
         &raw mut ENVIRON
     }
@@ -1958,160 +1866,7 @@ pub unsafe extern "win64" fn TerminateThread(thread: Handle, code: u32) -> i32 {
 
 // ---- starting another program ----------------------------------------
 
-/// What `CreateProcess` fills in about what it started.
-#[repr(C)]
-pub struct ProcessInformation {
-    pub process: Handle,
-    pub thread: Handle,
-    pub process_id: u32,
-    pub thread_id: u32,
-}
-
-/// How long a NUL-terminated string from a program is, bounded.
-fn name_len(at: *const u8) -> usize {
-    if at.is_null() {
-        return 0;
-    }
-    let mut n = 0usize;
-    unsafe {
-        while n < 255 && *at.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-/// `CreateProcessA`.
-///
-/// Ten arguments, of which this honours two: what to run, and where to
-/// report what was started. The rest - security descriptors, handle
-/// inheritance, an environment block, a working directory - describe
-/// things Muninn does not have yet, and a function that accepted them
-/// silently would be claiming to have applied them.
-///
-/// The name is taken from the application argument, or from the command
-/// line when that is null, which is the order Windows uses. Arguments
-/// within the command line are not passed on: there is nowhere to put
-/// them yet, since a program here is started with no argument vector at
-/// all.
-///
-/// Both handles in the result are the same value, because there is one
-/// thread in a new process and waiting for it is waiting for the
-/// program. Windows distinguishes them; nothing here can tell them
-/// apart yet, and pretending otherwise would mean handing back a handle
-/// that nothing understands.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreateProcessA(
-    application: *const u8,
-    command_line: *const u8,
-    _process_attributes: *mut c_void,
-    _thread_attributes: *mut c_void,
-    inherit_handles: i32,
-    _flags: u32,
-    _environment: *mut c_void,
-    _directory: *const u8,
-    startup: *mut c_void,
-    info: *mut ProcessInformation,
-) -> i32 {
-    let name = if !application.is_null() { application } else { command_line };
-    let len = name_len(name);
-    if len == 0 {
-        return 0;
-    }
-    // The program, as the kernel spells a path: the application name
-    // whole, or the first word of the command line - quoted, or up to
-    // the first space - and then through the same conversion every file
-    // call uses, so `C:\BUSYBOX6.EXE` (which is what GetModuleFileName
-    // says, and what a program re-launching itself passes) names the
-    // same file `BUSYBOX6.EXE` does. Handed over raw, the drive letter
-    // reached the kernel, which takes none, and busybox could not start
-    // its own shell.
-    let word: &[u8] = unsafe {
-        let all = core::slice::from_raw_parts(name, len);
-        if !application.is_null() {
-            all
-        } else if all[0] == b'"' {
-            let end = all[1..].iter().position(|&c| c == b'"').map_or(all.len(), |p| p + 1);
-            &all[1..end]
-        } else {
-            let end = all.iter().position(|&c| c == b' ' || c == b'\t').unwrap_or(all.len());
-            &all[..end]
-        }
-    };
-    let mut wide = [0u16; 256];
-    for (w, &b) in wide.iter_mut().zip(word) {
-        *w = codepage::wide_from_ansi(b);
-    }
-    let mut program = [0u8; 1024];
-    let program_len = match winpath::to_kernel(&wide[..word.len()], winpath::OPEN, &mut program) {
-        Ok(n) => n,
-        Err(code) => {
-            set_error(code);
-            return 0;
-        }
-    };
-    // The command line goes across as well as the name, because they are
-    // different things: a program can be told it was invoked as
-    // something other than the file it was loaded from, and a runtime
-    // reads argv[0] from the line rather than from the image.
-    let line = if !command_line.is_null() { command_line } else { name };
-
-    // What the child's standard input, output and error should be, out
-    // of the startup record - which this used to ignore entirely, so
-    // every child wrote to the console no matter what its parent had
-    // arranged. A shell pipeline is exactly this record: the first
-    // program's output set to a pipe the second reads.
-    //
-    // STARTUPINFOA on x64: cb at 0 (padded to 8), three pointers at 8, 16
-    // and 24, seven DWORDs from 32 (dwX .. dwFillAttribute), dwFlags at
-    // 60, two WORDs at 64 and 66, lpReserved2 at 72, then the three
-    // handles at 80, 88 and 96 - 104 bytes, the layout GetStartupInfoW
-    // writes. The flag says whether the handles mean anything; without it
-    // they are whatever the caller left on its stack. (This read 44 and
-    // 56/64/72 - a 32-bit-style layout - until 2026-12-23; nothing in
-    // the repository passes a STARTUPINFO, so only a third-party program
-    // asking for its handles would have seen it.)
-    // And, behind the three, whether the pipes marked for it go too.
-    let mut standard = [0, 0, 0, (inherit_handles != 0) as u64];
-    if !startup.is_null() {
-        unsafe {
-            const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-            let flags = (startup as *const u8).add(60) as *const u32;
-            if flags.read_unaligned() & STARTF_USESTDHANDLES != 0 {
-                for (i, at) in [80usize, 88, 96].into_iter().enumerate() {
-                    let h = ((startup as *const u8).add(at) as *const u64).read_unaligned();
-                    // A pipe travels. So does an open file when handles
-                    // are inherited: the kernel gives the child an entry
-                    // of its own at the same number, for the same open,
-                    // so the number means the same file there.
-                    if (h as usize) & 0xFF00_0000 == PIPE_MARK || (inherit_handles != 0 && is_file(h as Handle)) {
-                        standard[i] = h;
-                    }
-                }
-            }
-        }
-    }
-
-    let which = unsafe {
-        call_five(SYS_RUN, program.as_ptr() as u64, program_len as u64, line as u64,
-                  standard.as_ptr() as u64, startup as u64)
-    };
-    if which == REFUSED {
-        return 0;
-    }
-    if !info.is_null() {
-        unsafe {
-            // Two handles, closed separately, as Windows gives: a program
-            // closes the thread's at once and keeps the process's to
-            // wait on.
-            (*info).process = process_handle(which);
-            (*info).thread = thread_handle(which);
-            (*info).process_id = which as u32 + 1;
-            (*info).thread_id = which as u32 + 1;
-        }
-    }
-    1
-}
+// Starting one is in process.rs.
 
 // ---- standard input --------------------------------------------------
 
@@ -2625,23 +2380,6 @@ fn write_all(handle: Handle, buffer: *const u8, len: u64, at: u64) -> u64 {
 
 const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetEnvironmentVariableA(
-    _name: *const u8,
-    buffer: *mut u8,
-    size: u32,
-) -> u32 {
-    // Zero with an error set is "there is no such variable", which is
-    // true of every variable: there is no environment.
-    unsafe {
-        if !buffer.is_null() && size > 0 {
-            *buffer = 0;
-        }
-    }
-    set_error(ERROR_ENVVAR_NOT_FOUND);
-    0
-}
-
 // ---- enumerating a directory -----------------------------------------
 
 const SYS_ENTRY: u64 = 19;
@@ -2649,9 +2387,7 @@ const SYS_STATUS: u64 = 20;
 const SYS_UNSHARE: u64 = 23;
 const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
-const SYS_STD: u64 = 26;
 const SYS_DESCRIPTOR: u64 = 27;
-const SYS_MAP: u64 = 28;
 const SYS_WINDOW: u64 = 29;
 const SYS_GPU: u64 = 54;
 const SYS_KEY: u64 = 30;
@@ -2672,7 +2408,6 @@ const SYS_MODULE: u64 = 38;
 /// a handle here is a number rather than an entry in a table and the
 /// kind has to travel in the number.
 const PIPE_MARK: usize = 0x5000_0000;
-const PIPE_WRITER: usize = 0x0080_0000;
 
 fn is_pipe(handle: Handle) -> bool {
     (handle as usize) & 0xFF00_0000 == PIPE_MARK
@@ -3163,12 +2898,6 @@ pub extern "win64" fn UnlockFile(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetSystemTime(_time: *const c_void) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetEnvironmentVariableA(_name: *const u8, _value: *const u8) -> i32 {
     set_error(ERROR_NOT_SUPPORTED);
     0
 }

@@ -135,13 +135,16 @@ pub fn from_wide(name: *const u16, rules: Rules) -> Result<KernelPath, u32> {
     from_units(unsafe { core::slice::from_raw_parts(name, n) }, rules)
 }
 
-fn from_units(units: &[u16], rules: Rules) -> Result<KernelPath, u32> {
+pub fn from_units(units: &[u16], rules: Rules) -> Result<KernelPath, u32> {
     // An empty name names nothing, and Windows says so this way.
     if units.is_empty() {
         return Err(ERROR_PATH_NOT_FOUND);
     }
-    let mut buf = Scratch::new(winpath::room_for(units.len()) + 1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
-    let len = winpath::to_kernel(units, rules, buf.get_mut())?;
+    // Where a relative name starts from. Most are not.
+    let mut here = [0u8; crate::process::DIRECTORY_BYTES];
+    let n = if winpath::relative(units) { crate::process::directory(&mut here) } else { 0 };
+    let mut buf = Scratch::new(n + winpath::room_for(units.len()) + 1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    let len = winpath::to_kernel(units, &here[..n], rules, buf.get_mut())?;
     buf.get_mut()[len] = 0;
     Ok(KernelPath { buf, len })
 }
@@ -174,7 +177,7 @@ pub fn from_ansi(name: *const u8, rules: Rules) -> Result<KernelPath, u32> {
 }
 
 /// What is there: a directory or not, and its size.
-fn stat(path: &[u8]) -> Option<(bool, u64)> {
+pub fn stat(path: &[u8]) -> Option<(bool, u64)> {
     let mut size = 0u64;
     match unsafe { call(SYS_STAT, path.as_ptr() as u64, path.len() as u64, &mut size as *mut u64 as u64) } {
         REFUSED => None,
@@ -297,7 +300,11 @@ impl Line {
             return;
         }
         let n = wide_len(name, 400);
-        let units = unsafe { core::slice::from_raw_parts(name, n) };
+        self.units(unsafe { core::slice::from_raw_parts(name, n) });
+    }
+
+    pub fn units(&mut self, units: &[u16]) {
+        use core::fmt::Write;
         let _ = self.write_char('"');
         for c in char::decode_utf16(units.iter().copied()) {
             let _ = self.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER));
@@ -703,6 +710,18 @@ pub extern "win64" fn CreateFileW(
         },
         Err(e) => refused(e),
     }
+}
+
+/// Holds a directory open the way Windows holds a program's current one:
+/// for no access, and letting nobody delete it. Zero if it will not open,
+/// or is a root, which nobody can.
+pub fn hold_directory(path: &[u8]) -> u64 {
+    if path.is_empty() || path == b"\\" {
+        return 0;
+    }
+    let args = [0u32, 3, OPEN_EXISTING, 0];
+    let answer = unsafe { call(SYS_FOPEN, path.as_ptr() as u64, path.len() as u64, args.as_ptr() as u64) };
+    if refusal(answer).is_some() { 0 } else { answer & 0xFF_FFFF_FFFF }
 }
 
 /// `CreateFileW` once the name is a path: the kernel opens it, with the

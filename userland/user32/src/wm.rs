@@ -872,7 +872,7 @@ pub(crate) fn glass_made(h: Handle) -> Option<usize> {
     Some(g)
 }
 
-/// For vulkan-1.dll, which draws on a window: the kernel's number for a
+/// For the Vulkan driver, which draws on a window: the kernel's number for a
 /// window handle, or `u64::MAX`.
 #[unsafe(no_mangle)]
 pub extern "win64" fn muninn_glass(window: Handle) -> u64 {

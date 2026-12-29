@@ -998,6 +998,32 @@ unsafe fn secur32() {
     }
 }
 
+/// FORWARDS.DLL's exports, each another library's function
+/// (userland/forwards/build.rs).
+#[inline(never)]
+unsafe fn forwarded() {
+    say(b"exports that are another library's\n");
+    unsafe {
+        let own = LoadLibraryA(b"forwards.dll\0".as_ptr());
+        let direct = GetProcAddress(GetModuleHandleA(b"kernel32.dll\0".as_ptr()), b"GetTickCount64\0".as_ptr());
+        let of = |name: &[u8]| GetProcAddress(own, name.as_ptr());
+        let got = of(b"ForwardedTick\0");
+        check(!direct.is_null() && got == direct, b"GetProcAddress of one kernel32 has", got as u64);
+        let got = of(b"ForwardedTwice\0");
+        check(got == direct, b"of one that is passed on twice", got as u64);
+        let got = of(b"ForwardedNumber\0");
+        let by_number = GetProcAddress(GetModuleHandleA(b"oleaut32.dll\0".as_ptr()), 2 as *const u8);
+        check(!got.is_null() && got == by_number, b"of one that is passed on by number", got as u64);
+        let before = GetModuleHandleA(b"winusb.dll\0".as_ptr());
+        let got = of(b"ForwardedLate\0");
+        let after = GetModuleHandleA(b"winusb.dll\0".as_ptr());
+        check(before.is_null() && !after.is_null() && !got.is_null()
+              && got == GetProcAddress(after, b"WinUsb_Free\0".as_ptr()), b"one that is not loaded yet is, then", got as u64);
+        let got = of(b"ForwardedNowhere\0");
+        check(got.is_null() && GetLastError() == 127, b"one that is nowhere: ERROR_PROC_NOT_FOUND", GetLastError() as u64);
+    }
+}
+
 #[inline(never)]
 unsafe fn combase() {
     say(b"combase (as the WinRT API sets)\n");
@@ -1106,6 +1132,7 @@ pub extern "win64" fn start() -> ! {
         secur32();
         combase();
         chromium::run();
+        forwarded();
         let checks = CHECKS;
         if FIRST_FAILED == 0 {
             say(b"dlltest: all ");

@@ -520,8 +520,8 @@ Three things about it are not obvious:
   every function just reads whatever was in the registers it happened to
   look at.
 - Three kinds of function live there and the difference matters: real
-  implementations, honest answers (`GetEnvironmentVariableW` returns zero
-  because there is no environment, not because it failed), and stubs that
+  implementations, honest answers (`IsDebuggerPresent` returns zero
+  because nothing is debugging, not because it did not look), and stubs that
   are only correct while nothing exercises them. Each says which it is.
 - **Exceptions are Windows' x64 model, done in ring 3.** The kernel
   turns a fault into an `EXCEPTION_RECORD` and `CONTEXT` on the
@@ -750,24 +750,28 @@ the kernel takes: UTF-8, rooted, `\` between the parts, nothing left to
 interpret. A `\\?\` path is taken as written and may run to 32 767
 UTF-16 units; any other is rewritten the way Windows rewrites it (`/`,
 `.`, `..`, the drive letter, trailing dots and spaces) and held to
-MAX_PATH. The current directory is the root, said as `C:\`, the
-drive `GetLogicalDrives` reports: Windows never names one without its
-drive, and code that takes it apart (Mono's `Path`) relies on that.
+MAX_PATH. A program's current directory is its own, given by whoever
+started it and kept where Windows keeps it, in the process parameters the
+PEB points at (`kernel/src/start.rs`), with the command line, the
+environment and the rest of a STARTUPINFO. It is said with its drive,
+`C:`, the one `GetLogicalDrives` reports: code that takes it apart (Mono's
+`Path`) relies on that.
 Names run to 255 units, in any script, stored by the FAT
 driver as the UTF-16 a long-name record holds. The narrow calls widen
-through code page 437, which is what `GetACP` says, and are then the
+through code page 1252, which is what `GetACP` says, and are then the
 wide ones. A change to the Windows drive fails `ERROR_WRITE_PROTECT`.
 Libraries are searched in Windows' order (`dllpath.rs`): a path names one
 file; a known DLL comes from the system directory; then the program's
 own directory, the directory of a library loaded by full path,
-`SetDllDirectoryW`'s, and the system directory - the volume roots. Where
+`SetDllDirectoryW`'s, and the system directory - the volume roots. An
+export that is another library's function (`OTHER.Function`) is followed,
+and brings that library in only when somebody asks for it. Where
 Windows' answer to a bad name was in doubt,
 `userland/pathtest` was run on Windows 11 and its answers are the ones
 given; `tools/pathcheck` tests the rules on the host as built.
 
 Every place the shim names is spelled with its drive, as Windows
-spells them: the current directory, `GetTempPath` and
-`GetSystemDirectory` are `C:\`. The **Windows directory** is the
+spells them: `GetTempPath` and `GetSystemDirectory` are `C:\`. The **Windows directory** is the
 laptop's own `C:\Windows` when its Windows partition is visible (a
 `\Windows` directory on the read-only volume), and `C:\` otherwise;
 `%windir%`, `%SystemRoot%`, `GetSystemWindowsDirectory`,

@@ -156,11 +156,14 @@ pub extern "win64" fn start() -> ! {
         process: core::ptr::null_mut(), thread: core::ptr::null_mut(),
         process_id: 0, thread_id: 0,
     };
+    // A STARTUPINFO with nothing chosen but its size: without one
+    // Windows starts nothing.
+    let mut startup = [104u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let started = unsafe {
         CreateProcessA(b"SHARED.EXE\0".as_ptr(), b"SHARED.EXE child\0".as_ptr(),
                        core::ptr::null_mut(), core::ptr::null_mut(), 0, 0,
                        core::ptr::null_mut(), core::ptr::null(),
-                       core::ptr::null_mut(), &mut info)
+                       startup.as_mut_ptr() as *mut c_void, &mut info)
     };
     if started == 0 {
         say(out, b"  parent: the child would not start\n");

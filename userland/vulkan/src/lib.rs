@@ -1,8 +1,9 @@
-//! Muninn's Vulkan driver: VULKAN-1.DLL.
+//! Muninn's Vulkan driver: WINEVULKAN.DLL.
 //!
-//! The name every Vulkan program loads - and DXVK, which turns Direct3D
-//! into Vulkan, through it. No loader sits between: with one card, the
-//! driver is the library, which is a little faster and a lot simpler.
+//! DXVK, which turns Direct3D into Vulkan, asks for it by that name. The
+//! name Vulkan programs load, VULKAN-1.DLL, has the same functions and
+//! says that they are this library's (userland/vulkan1). Nothing sits
+//! between: with one card, a call goes straight to the driver.
 //! `vkGetInstanceProcAddr` hands out everything for the programs that
 //! ask that way, DXVK among them - and for every function DXVK names that
 //! the driver does not do, a stub that says so in the log and stops the

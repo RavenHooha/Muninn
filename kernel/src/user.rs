@@ -899,15 +899,17 @@ pub const PE_PROGRAM: u64 = PE_DLLS;
 /// thread-local block, `TLS_BLOCK` below.
 pub const PE_TEB: u64 = crate::process::USER_BASE + 0x0080_0000;
 pub const PE_PEB: u64 = PE_TEB + 0x1000;
-/// RTL_USER_PROCESS_PARAMETERS, which the PEB points at from 0x20: the
-/// command line and image path as UNICODE_STRINGs, the standard
-/// handles, the current directory. A C runtime reads it on the way out
-/// - PuTTY's faulted reading its Flags through a null pointer when this
-/// page did not exist.
-pub const PE_PARAMS: u64 = PE_TEB + 0x3000;
-/// Room for the process block, the parameters and the command line -
-/// and, for a Linux program, its thread-local block in the first page.
+/// Room for the process block - and, for a Linux program, its thread-local
+/// block in the first page.
 pub const PE_BLOCKS: u64 = 0x8000;
+/// RTL_USER_PROCESS_PARAMETERS, which the PEB points at from 0x20, and the
+/// strings it names: the command line, the environment and the rest of
+/// what a program is started with (`start.rs`). As much is mapped as they
+/// take. A C runtime reads it on the way out as well - PuTTY's faulted
+/// reading its Flags through a null pointer when it did not exist.
+pub const PE_START: u64 = PE_TEB + 0x1_0000;
+/// What there is room for, below the heap.
+pub const PE_START_MOST: u64 = PE_GROW - PE_START;
 
 /// The heap a program grows into, mapped a piece at a time.
 ///
@@ -938,20 +940,6 @@ pub const PE_VIEW_SPAN: u64 = 64 * 1024 * 1024;
 
 pub const PE_GROW: u64 = crate::process::USER_BASE + 0x0100_0000;
 pub const PE_GROW_MAX: u64 = 64 * 1024 * 1024;
-
-/// Where a program's command line lives, in its own memory.
-///
-/// It has to be somewhere the program can read, which means inside its
-/// address space rather than in a kernel string it is handed a pointer
-/// to - a pointer into kernel memory is a pointer ring 3 faults on, and
-/// handing one out would be the kernel offering a program its own death.
-/// Both halves live here: the bytes, and the UTF-16 copy that a Windows
-/// program's wide entry point expects.
-pub const PE_CMDLINE: u64 = PE_TEB + 0x4000;
-pub const PE_CMDLINE_W: u64 = PE_TEB + 0x5000;
-/// A page each, so a preposterous command line is truncated rather than
-/// written past the end of the block.
-pub const PE_CMDLINE_MAX: usize = 0x1000 - 2;
 
 /// A stack a C runtime can start on - a Linux program's.
 ///
@@ -1267,20 +1255,9 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
 
         let peb = PE_PEB as *mut u64;
         peb.add(2).write(PE_PROGRAM);              // 0x10 image base
-        peb.add(4).write(PE_PARAMS);             // 0x20 process parameters
-
-        // The parameters block, sized and normalised; its strings are
-        // filled in when the command line is written.
-        let params = PE_PARAMS as *mut u8;
-        (params as *mut u32).write(0x400);               // MaximumLength
-        (params.add(4) as *mut u32).write(0x400);        // Length
-        (params.add(8) as *mut u32).write(1);            // Flags: normalised
-        // The current directory is the root, as GetCurrentDirectory says.
-        let cwd = PE_PARAMS + 0x200;
-        for (i, c) in "C:\\".encode_utf16().enumerate() {
-            ((cwd as *mut u16).add(i)).write(c);
-        }
-        unicode_string(PE_PARAMS + 0x38, cwd, 3);        // CurrentDirectory
+        // 0x20, the process parameters, which are written when the
+        // program is run (`write_start`).
+        peb.add(4).write(PE_START);
     }
 
     // The order the libraries have to be started in: each after the
@@ -1364,18 +1341,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         // The shim only answers for kernel32, and asking it for a name
         // that belongs to another library would find the wrong function
         // whenever two libraries happen to export the same one.
-        // Matched on the name that was actually loaded, which for a
-        // modern binary's C runtime is not the name it asked for - it
-        // wants `ucrtbase` or one of the `api-ms-win-crt-*` pieces, and
-        // what answers is `msvcrt`.
-        let asked = imp.library.to_ascii_lowercase();
-        let wanted = stand_in_for(&asked).unwrap_or(imp.library.clone());
-        let from_library = libraries
-            .iter()
-            .find(|l| l.name.eq_ignore_ascii_case(&wanted))
-            .and_then(|l| l.lookup(&imp.name, imp.ordinal.map(u32::from)));
-
-        match from_library.or_else(|| shim_named(&imp.name)) {
+        match function_for(&libraries, false, imp) {
             Some(address) => {
                 let slot = (PE_PROGRAM + imp.slot_rva as u64) as *mut u64;
                 unsafe { slot.write_unaligned(address) };
@@ -1603,14 +1569,24 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
         crate::percpu::set_syscall_stack(crate::thread::landing_stack_top());
         (*process).space.activate();
 
-        // The command line, now that the program's memory is reachable.
-        // Written here rather than during layout because this is the
+        // The command line and the rest of what it is started with, now
+        // that the program's memory is reachable. Written here rather than during layout because this is the
         // first moment the destination exists as an address rather than
         // as a page table entry, and because a program started twice
         // should get the line it was started with each time.
-        write_command_line(&(*process).command_line);
-
         if (*process).teb != 0 {
+            // Mapped already for a program another started, which is told
+            // when there is no memory for it.
+            if !map_start(process) {
+                crate::serial_println!("  no memory for what process {} is started with", (*process).id);
+                crate::process::become_current(core::ptr::null_mut());
+                crate::thread::detach_process();
+                if let Some(kernel) = crate::process::kernel_loaded() {
+                    AddressSpace::restore(kernel);
+                }
+                return None;
+            }
+            write_start(process);
             // Which thread this is, in the block, as the same number
             // `GetCurrentThreadId` asks the kernel for. Only known now:
             // the thread that runs a program is not the one that laid
@@ -2222,20 +2198,73 @@ pub struct Library {
 }
 
 impl Library {
-    /// Where one of its exports ends up once it is placed.
-    pub fn lookup(&self, name: &str, ordinal: Option<u32>) -> Option<u64> {
-        if !name.is_empty() {
-            if let Some(e) = self.image.exports.iter().find(|e| e.name == name) {
-                return Some(self.base + e.rva as u64);
-            }
-        }
-        if let Some(n) = ordinal {
-            if let Some(e) = self.image.exports.iter().find(|e| e.ordinal == n) {
-                return Some(self.base + e.rva as u64);
-            }
-        }
-        None
+    /// One of its exports, once it is placed.
+    fn lookup(&self, name: &str, ordinal: Option<u32>) -> Option<Exported> {
+        exported(self.base, &self.image.exports, &self.image.forwarders, name, ordinal)
     }
+}
+
+/// What a library has under a name: a function of its own, or word that
+/// it is another library's, as `OTHER.Function` or `OTHER.#12`.
+enum Exported {
+    At(u64),
+    Elsewhere(alloc::string::String),
+}
+
+fn exported(
+    base: u64, exports: &[crate::pe::Export], forwarders: &[crate::pe::Forwarder], name: &str, ordinal: Option<u32>,
+) -> Option<Exported> {
+    let wanted = |n: &str, o: u32| if name.is_empty() { ordinal == Some(o) } else { n == name };
+    if let Some(e) = exports.iter().find(|e| wanted(&e.name, e.ordinal)) {
+        return Some(Exported::At(base + e.rva as u64));
+    }
+    forwarders.iter().find(|f| wanted(&f.name, f.ordinal)).map(|f| Exported::Elsewhere(f.target.clone()))
+}
+
+/// How many libraries may each say a function is the next one's.
+const MOST_FORWARDS: usize = 8;
+
+/// The import a forwarded export amounts to. The library's name is all
+/// before the last dot, and has no `.dll`.
+fn forwarded(target: &str) -> Option<crate::pe::Import> {
+    let (library, function) = target.rsplit_once('.')?;
+    let ordinal = match function.strip_prefix('#') {
+        Some(digits) => Some(digits.parse::<u16>().ok()?),
+        None => None,
+    };
+    Some(crate::pe::Import {
+        library: alloc::format!("{}.dll", library),
+        name: alloc::string::String::from(if ordinal.is_some() { "" } else { function }),
+        ordinal,
+        slot_rva: 0,
+    })
+}
+
+/// The function an import means, however many libraries pass it on: from
+/// `libs`, then from what the running process has if `held`, then from
+/// the shim.
+fn function_for(libs: &[Library], held: bool, imp: &crate::pe::Import) -> Option<u64> {
+    let mut wanted = imp.clone();
+    for _ in 0..MOST_FORWARDS {
+        // Matched on the name of what was loaded, which for a modern
+        // binary's C runtime is not the name it asked for - it wants
+        // `ucrtbase` or one of the `api-ms-win-crt-*` pieces, and what
+        // answers is `msvcrt`.
+        let lower = wanted.library.to_ascii_lowercase();
+        let from = stand_in_for(&lower).unwrap_or_else(|| wanted.library.clone());
+        let ordinal = wanted.ordinal.map(u32::from);
+        let found = libs
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case(&from))
+            .and_then(|l| l.lookup(&wanted.name, ordinal))
+            .or_else(|| if held { held_export(&from, &wanted.name, ordinal) } else { None });
+        match found {
+            Some(Exported::At(address)) => return Some(address),
+            Some(Exported::Elsewhere(target)) => wanted = forwarded(&target)?,
+            None => return shim_named(&wanted.name),
+        }
+    }
+    None
 }
 
 /// Reads the libraries a program imports from and decides where each
@@ -2345,6 +2374,8 @@ pub fn gather_libraries_with(
     // follows the program's own list stops one level too early.
     let mut wanted_by: alloc::vec::Vec<crate::pe::Import> = imports.to_vec();
     let mut at = 0usize;
+    let mut forwards = 0usize;
+    const MOST_FORWARDED: usize = 4096;
     while at < wanted_by.len() {
         let imp = wanted_by[at].clone();
         at += 1;
@@ -2366,10 +2397,25 @@ pub fn gather_libraries_with(
         // Which file to actually open, which is not always the name the
         // program asked for.
         let wanted = stand_in_for(&lower).unwrap_or(imp.library.clone());
-        if out.iter().any(|l| l.name.eq_ignore_ascii_case(&wanted))
-            || already.iter().any(|n| n.eq_ignore_ascii_case(&wanted))
-            || missing_libraries.iter().any(|n| n.eq_ignore_ascii_case(&wanted))
-        {
+        // One that is here already, and says that this function is
+        // another library's: that one is wanted too, and only then, as on
+        // Windows - most of what a library forwards nobody asks it for.
+        let here = out.iter().find(|l| l.name.eq_ignore_ascii_case(&wanted));
+        let is_already = already.iter().any(|n| n.eq_ignore_ascii_case(&wanted));
+        let ordinal = imp.ordinal.map(u32::from);
+        let passed_on = match here {
+            Some(l) => l.lookup(&imp.name, ordinal),
+            None if is_already => held_export(&wanted, &imp.name, ordinal),
+            None => None,
+        };
+        if let Some(Exported::Elsewhere(target)) = passed_on {
+            forwards += 1;
+            // Two libraries that each say it is the other's have no end.
+            if forwards <= MOST_FORWARDED {
+                wanted_by.extend(forwarded(&target));
+            }
+        }
+        if here.is_some() || is_already || missing_libraries.iter().any(|n| n.eq_ignore_ascii_case(&wanted)) {
             continue;
         }
         let imp = &crate::pe::Import { library: wanted, ..imp.clone() };
@@ -2417,6 +2463,11 @@ pub fn gather_libraries_with(
             image,
             base,
         });
+        // Once more, now that it can be asked whether it has the function
+        // or passes it on.
+        if !out[out.len() - 1].image.forwarders.is_empty() {
+            wanted_by.push(imp.clone());
+        }
     }
     if !missing_libraries.is_empty() {
         crate::log_println!("  it wants {} librar{} that are not here:",
@@ -2495,6 +2546,7 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                     ordinal: e.ordinal,
                     rva: e.rva,
                 }).collect(),
+                forwarders: lib.image.forwarders.clone(),
             });
         }
     }
@@ -2532,17 +2584,7 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                 // import from a library - `user32` calls into `gdi32`
                 // for the one thing that is GDI work behind a user32
                 // name - and asking the shim for that found nothing.
-                let asked = imp.library.to_ascii_lowercase();
-                let from = stand_in_for(&asked).unwrap_or(imp.library.clone());
-                let ordinal = imp.ordinal.map(u32::from);
-                let from_library = libs
-                    .iter()
-                    .find(|l| l.name.eq_ignore_ascii_case(&from))
-                    .and_then(|l| l.lookup(&imp.name, ordinal));
-                match from_library
-                    .or_else(|| export_in_library(&from, &imp.name, ordinal))
-                    .or_else(|| shim_named(&imp.name))
-                {
+                match function_for(libs, true, imp) {
                     Some(address) => {
                         let slot = (lib.base + imp.slot_rva as u64) as *mut u64;
                         slot.write_unaligned(address);
@@ -2581,16 +2623,11 @@ pub unsafe fn place_libraries(libs: &[Library]) {
 
 /// A function by name in a library this process already has, by the
 /// library's name - how a library placed later finds one placed before.
-fn export_in_library(library: &str, name: &str, ordinal: Option<u32>) -> Option<u64> {
+fn held_export(library: &str, name: &str, ordinal: Option<u32>) -> Option<Exported> {
     let process = crate::process::current()?;
     let held = process.libraries.lock();
     let lib = held.iter().find(|l| l.name.eq_ignore_ascii_case(library))?;
-    let e = if !name.is_empty() {
-        lib.exports.iter().find(|e| e.name == name)
-    } else {
-        ordinal.and_then(|n| lib.exports.iter().find(|e| e.ordinal == n))
-    }?;
-    Some(lib.base + e.rva as u64)
+    exported(lib.base, &lib.exports, &lib.forwarders, name, ordinal)
 }
 
 /// A function the shim provides, by name. The shim is kernel32 and
@@ -2798,21 +2835,32 @@ unsafe fn tell_the_shim(libs: &[Library], order: &[usize]) -> usize {
     with_entry
 }
 
-/// A function by name in a library this process has, by its base.
-pub fn export_address(base: u64, name: &str) -> Option<u64> {
+/// `GetProcAddress`: a function in the library based at `base`, by name,
+/// or by number where the name is empty. One that is another library's
+/// loads that library, if it is not here; the shim starts it.
+pub fn export_address(base: u64, name: &str, ordinal: Option<u32>) -> Option<u64> {
     let process = crate::process::current()?;
-    let held = process.libraries.lock();
-    let lib = held.iter().find(|l| l.base == base)?;
-    lib.exports.iter().find(|e| e.name == name).map(|e| lib.base + e.rva as u64)
-}
-
-/// `GetProcAddress` with an ordinal where the name would be: the export
-/// with that number in the library based at `base`.
-pub fn export_by_ordinal(base: u64, ordinal: u32) -> Option<u64> {
-    let process = crate::process::current()?;
-    let held = process.libraries.lock();
-    let lib = held.iter().find(|l| l.base == base)?;
-    lib.exports.iter().find(|e| e.ordinal == ordinal).map(|e| lib.base + e.rva as u64)
+    let found = {
+        let held = process.libraries.lock();
+        let lib = held.iter().find(|l| l.base == base)?;
+        exported(lib.base, &lib.exports, &lib.forwarders, name, ordinal)?
+    };
+    let mut target = match found {
+        Exported::At(address) => return Some(address),
+        Exported::Elsewhere(target) => target,
+    };
+    for _ in 0..MOST_FORWARDS {
+        let wanted = forwarded(&target)?;
+        if is_the_shims(&wanted.library.to_ascii_lowercase()) {
+            return shim_named(&wanted.name);
+        }
+        load_library_now(&wanted.library)?;
+        match held_export(&library_file_name(&wanted.library), &wanted.name, wanted.ordinal.map(u32::from))? {
+            Exported::At(address) => return Some(address),
+            Exported::Elsewhere(next) => target = next,
+        }
+    }
+    None
 }
 
 // ---- threads a program creates ---------------------------------------
@@ -3457,29 +3505,8 @@ extern "C" fn process_runner() -> ! {
 /// # Safety
 /// Called from a system call, with the caller's tables active.
 pub unsafe fn spawn_process(name: &str, command_line: &str) -> Option<crate::thread::Handle> {
-    unsafe { spawn_process_with(name, command_line, [0, 0, 0], false) }
-}
-
-/// The same, told where the child's standard input, output and error
-/// should go.
-///
-/// Three handles rather than none, because a shell pipeline is exactly
-/// this: the first program's output is a pipe the second reads. Zero
-/// means the console, which is what every child got before there was
-/// anything else for it to get.
-///
-/// `inherit` is CreateProcess's bInheritHandles: whether the pipes marked
-/// for a child are given to this one.
-///
-/// # Safety
-/// Called from a system call, with the caller's tables active.
-pub unsafe fn spawn_process_with(
-    name: &str,
-    command_line: &str,
-    standard: [u64; 3],
-    inherit: bool,
-) -> Option<crate::thread::Handle> {
-    unsafe { spawn_process_on(name, command_line, standard, inherit, crate::thread::another_core()) }
+    let start = crate::start::Start::with_line(command_line);
+    unsafe { spawn_process_on(name, start, [0, 0, 0], false, crate::thread::another_core()) }.ok()
 }
 
 /// Starts a program on this core rather than another - for the shell's
@@ -3492,21 +3519,42 @@ pub unsafe fn spawn_process_with(
 pub unsafe fn spawn_process_here(name: &str, command_line: &str)
     -> Option<crate::thread::Handle>
 {
-    unsafe { spawn_process_on(name, command_line, [0, 0, 0], false, None) }
+    let start = crate::start::Start::with_line(command_line);
+    unsafe { spawn_process_on(name, start, [0, 0, 0], false, None) }.ok()
 }
 
-/// The two above: on `core`, or on this one if none is named.
-unsafe fn spawn_process_on(
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+
+/// The two above, and `start::create`: on `core`, or on this one if none
+/// is named. What was wrong, as Windows numbers it, when it cannot.
+///
+/// `standard` is where the child's input, output and error go. Three
+/// handles rather than none, because a shell pipeline is exactly this:
+/// the first program's output is a pipe the second reads. Zero means the
+/// console, which is what every child got before there was anything else
+/// for it to get.
+///
+/// `inherit` is CreateProcess's bInheritHandles: whether the pipes marked
+/// for a child are given to this one.
+///
+/// # Safety
+/// As `spawn_process`.
+pub unsafe fn spawn_process_on(
     name: &str,
-    command_line: &str,
+    start: crate::start::Start,
     standard: [u64; 3],
     inherit: bool,
     core: Option<usize>,
-) -> Option<crate::thread::Handle> {
+) -> Result<crate::thread::Handle, u32> {
     // Opened, not read: a Windows program is read where it lies, like
     // its libraries. Only an ELF program, which comes from Muninn's own
     // volume and is small, is still read whole.
-    let source = crate::image::Source::open(name)?;
+    let source = crate::image::Source::open(name).ok_or_else(|| {
+        // A directory is there, and is not a program.
+        if crate::vfs::stat(name) == Some(true) { ERROR_ACCESS_DENIED } else { ERROR_FILE_NOT_FOUND }
+    })?;
     // Its libraries are looked for beside it first.
     let _search = crate::dllpath::laying_out(name);
 
@@ -3517,31 +3565,44 @@ unsafe fn spawn_process_on(
     let elf = crate::pe::Bytes::read(&source, 0, &mut magic) && crate::elf::looks_like_elf(&magic);
     let process = if elf {
         drop(source);
-        let bytes = crate::vfs::read(name)?;
-        let image = crate::elf::parse(&bytes).ok()?;
+        let bytes = crate::vfs::read(name).ok_or(ERROR_FILE_NOT_FOUND)?;
+        let image = crate::elf::parse(&bytes).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
         prepare_elf(
             crate::memory::phys_offset(),
             &mut crate::memory::GlobalFrames,
             &image,
             &bytes,
-        )?
+        )
+        .ok_or(crate::start::NO_MEMORY)?
     } else {
         if !crate::win32::load() {
             crate::serial_println!("  no shim loaded - a PE cannot be started");
-            return None;
+            return Err(ERROR_FILE_NOT_FOUND);
         }
-        let image = crate::pe::parse(&source).ok()?;
+        let image = crate::pe::parse(&source).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
         if image.is_dll {
             crate::serial_println!("  {} is a library, not a program", name);
-            return None;
+            return Err(ERROR_BAD_EXE_FORMAT);
         }
         prepare_pe(
             crate::memory::phys_offset(),
             &mut crate::memory::GlobalFrames,
             &image,
             &source,
-        )?
+        )
+        .ok_or(crate::start::NO_MEMORY)?
     };
+    unsafe {
+        let p = process as *mut crate::process::Process;
+        (*p).image_path = rooted(name);
+        (*p).command_line = alloc::string::String::from_utf16_lossy(&start.line);
+        (*p).start = start;
+        if (*p).teb != 0 && !map_start(p) {
+            crate::serial_println!("  no memory for what {} is started with", name);
+            release(process, &mut crate::memory::GlobalFrames);
+            return Err(crate::start::NO_MEMORY);
+        }
+    }
 
     // Whatever the parent holds, the child holds too - one more holder
     // each, so the parent closing its own leaves the region standing.
@@ -3592,8 +3653,6 @@ unsafe fn spawn_process_on(
     unsafe {
         let p = process as *mut crate::process::Process;
         crate::dllpath::adopt((*p).id, name);
-        (*p).image_path = rooted(name);
-        (*p).command_line = alloc::string::String::from(command_line);
         (*p).std_in = standard[0];
         (*p).std_out = standard[1];
         (*p).std_err = standard[2];
@@ -3622,80 +3681,70 @@ unsafe fn spawn_process_on(
         // finished at once with nothing to say.
         crate::serial_println!("  no room for a thread to run {} on", name);
         unsafe { release(process, &mut crate::memory::GlobalFrames) };
-        return None;
+        return Err(crate::start::NO_MEMORY);
     }
     crate::serial_println!("  started {} as thread {}", name, which);
-    Some(which)
+    Ok(which)
 }
 
-/// Copies a command line into the running process, narrow and wide.
-///
-/// Windows hands a program one string, not an argument array - splitting
-/// it is the C runtime's job, which is why `GetCommandLineA` exists at
-/// all and why two programs can disagree about how to parse the same
-/// line. Both encodings are written because a program may ask for
-/// either, and converting on demand would need somewhere to put the
-/// result.
+/// The path of a process's image as Windows spells it: `C:` and the
+/// kernel's.
+fn image_as_named(process: &crate::process::Process) -> alloc::vec::Vec<u16> {
+    let path = if process.image_path.is_empty() {
+        rooted(process.name())
+    } else {
+        process.image_path.clone()
+    };
+    "C:".encode_utf16().chain(path.encode_utf16()).collect()
+}
+
+/// Maps the memory a program finds what it was started with in, if it is
+/// not mapped yet. False if there is not enough.
 ///
 /// # Safety
-/// The process's tables must be active and its block region mapped.
-unsafe fn write_command_line(line: &str) {
+/// `process` is a live process of ours that is not running.
+unsafe fn map_start(process: *mut crate::process::Process) -> bool {
     unsafe {
-        let bytes = line.as_bytes();
-        let n = bytes.len().min(PE_CMDLINE_MAX);
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), PE_CMDLINE as *mut u8, n);
-        (PE_CMDLINE as *mut u8).add(n).write(0);
-
-        // UTF-16, from the characters rather than the bytes. It was one
-        // unit per byte - "nothing outside ASCII survives the font
-        // anyway" - which turned a program's path with an `é` in it into
-        // two characters that are not an `é`, and that is the path
-        // `GetModuleFileNameW` hands back to be opened. And it was up to
-        // as many units as there were bytes, which past 2 047 is past the
-        // end of its page: the units are two bytes each and the page was
-        // measured in one.
-        let wide = PE_CMDLINE_W as *mut u16;
-        let room = PE_CMDLINE_MAX / 2;
-        let mut units = 0usize;
-        let mut first = None;
-        // The narrow copy may have been cut through a character; the
-        // wide one stops before it.
-        let text = match core::str::from_utf8(&bytes[..n]) {
-            Ok(t) => t,
-            Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
-        };
-        for c in text.chars() {
-            let mut pair = [0u16; 2];
-            let piece = c.encode_utf16(&mut pair);
-            if units + piece.len() > room {
-                break;
-            }
-            if c == ' ' && first.is_none() {
-                first = Some(units);
-            }
-            for &u in piece.iter() {
-                wide.add(units).write(u);
-                units += 1;
-            }
+        if (*process).start.line.is_empty() {
+            let line = crate::start::Start::with_line(&(*process).command_line).line;
+            (*process).start.line = line;
         }
-        wide.add(units).write(0);
-
-        // The same line in the parameters block, and the image path as
-        // its first word - the program's own name, as it was typed.
-        let first = first.unwrap_or(units);
-        unicode_string(PE_PARAMS + 0x70, PE_CMDLINE_W, units);   // CommandLine
-        unicode_string(PE_PARAMS + 0x60, PE_CMDLINE_W, first);   // ImagePathName
+        // What Windows says where nobody chose: the image's path for a
+        // window's title, and the one desktop anybody sees.
+        if (*process).start.title.is_empty() {
+            let title = image_as_named(&*process);
+            (*process).start.title = title;
+        }
+        if (*process).start.desktop.is_empty() {
+            (*process).start.desktop = "Winsta0\\Default".encode_utf16().collect();
+        }
+        let size = (*process).start.size(&image_as_named(&*process));
+        if size <= (*process).start_room {
+            return true;
+        }
+        if size as u64 > PE_START_MOST
+            || !map_fresh(process, PE_START, PE_START + size as u64, data_flags(), &mut crate::memory::GlobalFrames)
+        {
+            return false;
+        }
+        (*process).start_room = size.next_multiple_of(0x1000);
+        true
     }
 }
 
-/// A UNICODE_STRING at `at`: its length and room in bytes, then where
-/// the characters are.
-unsafe fn unicode_string(at: u64, buffer: u64, chars: usize) {
+/// Writes it there.
+///
+/// Windows hands a program one string, not an argument array - splitting
+/// it is the C runtime's job, which is why `GetCommandLineW` exists at all
+/// and why two programs can disagree about how to parse the same line.
+///
+/// # Safety
+/// `map_start` said yes, and the process's tables are active.
+unsafe fn write_start(process: *mut crate::process::Process) {
     unsafe {
-        let p = at as *mut u8;
-        (p as *mut u16).write((chars * 2) as u16);
-        (p.add(2) as *mut u16).write((chars * 2 + 2) as u16);
-        (p.add(8) as *mut u64).write(buffer);
+        let p = &*process;
+        core::ptr::write_bytes(PE_START as *mut u8, 0, p.start_room);
+        p.start.write(PE_START, &image_as_named(p), [p.std_in, p.std_out, p.std_err]);
     }
 }
 

@@ -14,6 +14,15 @@ struct Time {
     year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, millis: u16,
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlAddGrowableFunctionTable(
+        out: *mut *mut c_void, table: *const c_void, count: u32, most: u32, base: u64, end: u64,
+    ) -> i32;
+    fn RtlGrowFunctionTable(table: *mut c_void, count: u32);
+    fn RtlDeleteGrowableFunctionTable(table: *mut c_void);
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
@@ -97,6 +106,7 @@ pub fn run() {
         process();
         memory();
         made_code();
+        growing_code();
         files();
         zones();
         text();
@@ -317,6 +327,59 @@ unsafe fn made_code() {
                   b"RtlVirtualUnwind takes its frame off", at(0xF8));
         check(RtlDeleteFunctionTable(base as *const c_void) == 1
               && RtlLookupFunctionEntry(pc, &mut found, null_mut()).is_null(), b"RtlDeleteFunctionTable forgets it");
+        VirtualFree(base as *mut c_void, 0, 0x8000);
+    }
+}
+
+/// The table that is filled in as the code is made.
+unsafe fn growing_code() {
+    section(b"a function table that grows");
+    unsafe {
+        let base = VirtualAlloc(null_mut(), 0x10000, 0x3000, RW) as *mut u8;
+        let table = base.add(0x40) as *mut u32;
+        for (i, (from, to)) in [(0x1000, 0x1010), (0x1010, 0x1040), (0x1100, 0x1200)].into_iter().enumerate() {
+            table.add(3 * i).write(from);
+            table.add(3 * i + 1).write(to);
+            table.add(3 * i + 2).write(0x100);
+        }
+        base.add(0x100).write(1);
+        // Which entry an address has: 0 for none, or its number from 1.
+        let entry = |at: u64| {
+            let mut found = 0;
+            let e = RtlLookupFunctionEntry(base as u64 + at, &mut found, null_mut()) as u64;
+            if e == 0 { 0 } else { (e - table as u64) / 12 + 1 }
+        };
+        let all = |a: u64, b: u64, c: u64, d: u64| [entry(a), entry(b), entry(c), entry(d)];
+        let (b, end) = (base as u64, base as u64 + 0x10000);
+        let (mut it, mut other) = (null_mut(), null_mut());
+        check(RtlAddGrowableFunctionTable(&mut it, table as *const c_void, 1, 3, b, end) == 0 && !it.is_null(),
+              b"RtlAddGrowableFunctionTable: one entry of three");
+        check(all(0x1000, 0x100F, 0x1010, 0x1100) == [1, 1, 0, 0], b"and only that one is found");
+        check(RtlAddGrowableFunctionTable(&mut other, table as *const c_void, 3, 3, b, end) as u32 == 0xC000_0018,
+              b"another for the same code: STATUS_CONFLICTING_ADDRESSES");
+        RtlGrowFunctionTable(it, 2);
+        check(all(0x1000, 0x1010, 0x103F, 0x1100) == [1, 2, 2, 0], b"RtlGrowFunctionTable: the second as well");
+        RtlGrowFunctionTable(it, 3);
+        check(all(0x1010, 0x1040, 0x11FF, 0x1200) == [2, 0, 3, 0], b"all three, and nothing between or after them");
+        RtlDeleteGrowableFunctionTable(it);
+        check(all(0x1000, 0x1010, 0x103F, 0x1100) == [0; 4], b"RtlDeleteGrowableFunctionTable forgets them");
+        check(RtlAddGrowableFunctionTable(&mut it, table as *const c_void, 0, 3, b, b + 0x1020) == 0
+              && entry(0x1000) == 0, b"one with nothing in it yet");
+        RtlGrowFunctionTable(it, 3);
+        check(all(0x1000, 0x101F, 0x1020, 0x1100) == [1, 2, 0, 0], b"and its range ends where it was said to");
+        // Full tables may be for the same code as well. Which is found then
+        // is not settled on Windows, only that one is.
+        let second = base.add(0x80) as *mut u32;
+        for i in 0..3 {
+            second.add(i).write_volatile(table.add(i).read_volatile());
+        }
+        check(RtlAddFunctionTable(table as *const c_void, 1, b) == 1 && RtlAddFunctionTable(second as *const c_void, 1, b) == 1
+              && entry(0x1000) != 0, b"full tables for code that has one are taken");
+        check(RtlDeleteFunctionTable(second as *const c_void) == 1 && entry(0x1000) != 0
+              && RtlDeleteFunctionTable(table as *const c_void) == 1 && entry(0x1000) != 0
+              && RtlDeleteFunctionTable(second as *const c_void) == 0, b"and taken away one by one");
+        RtlDeleteGrowableFunctionTable(it);
+        check(entry(0x1000) == 0, b"until none is left");
         VirtualFree(base as *mut c_void, 0, 0x8000);
     }
 }

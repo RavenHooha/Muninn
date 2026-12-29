@@ -23,7 +23,6 @@ use super::*;
 
 const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_HANDLE_EOF: u32 = 38;
-const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_BAD_ARGUMENTS: u32 = 160;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_IO_INCOMPLETE: u32 = 996;
@@ -1008,70 +1007,6 @@ pub unsafe extern "win64" fn GetSystemWindowsDirectoryW(into: *mut u16, room: u3
     unsafe { GetWindowsDirectoryW(into, room) }
 }
 
-/// `%NAME%` replaced by the variable's value, a name that is not set
-/// left as it was written, as Windows leaves it. Returns the characters
-/// the whole result needs, terminator included, whether or not they
-/// fitted.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, room: u32) -> u32 {
-    unsafe {
-        if src.is_null() {
-            set_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let n = wlen(src, 32767);
-        let mut out = 0usize;
-        let put = |c: u16, out: &mut usize| {
-            if !dst.is_null() && (*out as u32) < room {
-                dst.add(*out).write_unaligned(c);
-            }
-            *out += 1;
-        };
-        let mut i = 0;
-        while i < n {
-            let c = src.add(i).read_unaligned();
-            if c == b'%' as u16 {
-                if let Some(end) = (i + 1..n).find(|&j| src.add(j).read_unaligned() == b'%' as u16) {
-                    let mut name = [0u16; 256];
-                    let len = end - i - 1;
-                    if len > 0 && len < name.len() {
-                        for k in 0..len {
-                            name[k] = src.add(i + 1 + k).read_unaligned();
-                        }
-                        let mut value = [0u16; 1024];
-                        let got = GetEnvironmentVariableW(name.as_ptr(), value.as_mut_ptr(), value.len() as u32);
-                        if got > 0 && (got as usize) < value.len() {
-                            for &v in &value[..got as usize] {
-                                put(v, &mut out);
-                            }
-                            i = end + 1;
-                            continue;
-                        }
-                    }
-                    // Not set (or empty): kept, percent signs and all.
-                    for k in i..end {
-                        put(src.add(k).read_unaligned(), &mut out);
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-            put(c, &mut out);
-            i += 1;
-        }
-        put(0, &mut out);
-        if !dst.is_null() && out as u32 > room {
-            // Too small: nothing usable was written, and the count says
-            // how much room it takes.
-            if room > 0 {
-                dst.write_unaligned(0);
-            }
-        }
-        set_error(ERROR_SUCCESS);
-        out as u32
-    }
-}
-
 // ---- the machine ------------------------------------------------------------
 
 // GetComputerNameW is in machine.rs, with the rest of the machine's names.
@@ -1365,13 +1300,6 @@ pub extern "win64" fn GetErrorMode() -> u32 {
     ERROR_MODE.load(Ordering::Relaxed)
 }
 
-/// The narrow record: the same fields as the wide one, and no strings
-/// in either, so the same bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetStartupInfoA(info: *mut u8) {
-    unsafe { wanted_by_putty::GetStartupInfoW(info) }
-}
-
 /// Libraries are not unloaded here (`FreeLibrary` keeps them), so this
 /// is the thread's end.
 #[unsafe(no_mangle)]
@@ -1442,68 +1370,6 @@ pub unsafe extern "win64" fn UpdateProcThreadAttribute(
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn DeleteProcThreadAttributeList(_list: *mut u8) {}
-
-/// A wide string as the ANSI code page, NUL-terminated, into a buffer.
-unsafe fn narrow(wide: *const u16, into: &mut [u8]) -> Option<usize> {
-    let n = unsafe { wlen(wide, 32767) };
-    let wrote = WideCharToMultiByte(0, 0, wide, n as i32, into.as_mut_ptr(), into.len() as i32 - 1,
-                                    core::ptr::null(), core::ptr::null_mut());
-    if wrote < 0 || (wrote == 0 && n != 0) {
-        return None;
-    }
-    into[wrote as usize] = 0;
-    Some(wrote as usize)
-}
-
-/// `CreateProcessA` with the strings narrowed. With no application name
-/// the program is the first word of the command line - quoted, or up to
-/// the first space - as Windows takes it.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn CreateProcessW(
-    application: *const u16, command_line: *const u16, process_attributes: *mut c_void,
-    thread_attributes: *mut c_void, inherit: i32, flags: u32, environment: *mut c_void,
-    directory: *const u16, startup: *mut c_void, info: *mut ProcessInformation,
-) -> i32 {
-    static mut APP: [u8; 1024] = [0; 1024];
-    static mut LINE: [u8; 4096] = [0; 4096];
-    unsafe {
-        let app = &mut *core::ptr::addr_of_mut!(APP);
-        let line = &mut *core::ptr::addr_of_mut!(LINE);
-        let have_line = !command_line.is_null() && narrow(command_line, line).is_some();
-        let have_app = if !application.is_null() {
-            narrow(application, app).is_some()
-        } else if have_line {
-            // The first word of the line.
-            let (start, stop) = if line[0] == b'"' {
-                (1, line[1..].iter().position(|&c| c == b'"' || c == 0).map_or(1, |p| p + 1))
-            } else {
-                (0, line.iter().position(|&c| c == b' ' || c == b'\t' || c == 0).unwrap_or(0))
-            };
-            let n = (stop - start).min(app.len() - 1);
-            app[..n].copy_from_slice(&line[start..start + n]);
-            app[n] = 0;
-            n > 0
-        } else {
-            false
-        };
-        if !have_app {
-            set_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        set_error(0);
-        let ok = CreateProcessA(
-            app.as_ptr(),
-            if have_line { line.as_ptr() } else { core::ptr::null() },
-            process_attributes, thread_attributes, inherit, flags, environment,
-            core::ptr::null(), startup, info,
-        );
-        let _ = directory;
-        if ok == 0 && GetLastError() == 0 {
-            set_error(ERROR_FILE_NOT_FOUND);
-        }
-        ok
-    }
-}
 
 // ---- files --------------------------------------------------------------------
 

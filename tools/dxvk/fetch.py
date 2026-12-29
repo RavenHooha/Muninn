@@ -1,7 +1,7 @@
 """Fetch DXVK's Direct3D 11 DLLs for Muninn's image.
 
 DXVK (github.com/doitsujin/dxvk, zlib licence) turns Direct3D 9/10/11
-into Vulkan; on Muninn its d3d11.dll and dxgi.dll run over VULKAN-1.DLL.
+into Vulkan; on Muninn its d3d11.dll and dxgi.dll run over WINEVULKAN.DLL.
 The release tarball is downloaded once into cache/ (not committed - 13
 MB of someone else's binaries), checked against the SHA-256 pinned here,
 and the two x64 DLLs and the licence unpacked beside it - and copied

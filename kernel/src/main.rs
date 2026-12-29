@@ -127,6 +127,7 @@ pub mod sha512;
 pub mod shaders;
 pub mod shell;
 pub mod shm;
+pub mod start;
 pub mod sound;
 pub mod socket;
 pub mod smp;

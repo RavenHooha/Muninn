@@ -22,8 +22,8 @@
 //! 5. The directory `SetDllDirectoryW` named, if any.
 //! 6. The system directory: the root of each volume, as before.
 //!
-//! The current directory and `PATH` are not searched: there is no
-//! current directory yet, and no `PATH` worth the name.
+//! The current directory and `PATH` are not searched yet, which Windows
+//! does last. Both are the program's, in its own memory.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;

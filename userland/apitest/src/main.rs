@@ -46,6 +46,7 @@ mod screen;
 mod sections;
 mod security;
 mod shell;
+mod start;
 mod traps;
 mod user32;
 mod windows;
@@ -212,6 +213,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("k32", k32::run),
     ("traps", traps::run),
     ("chromium", chromium::run),
+    ("start", start::run),
     ("pipes", pipes::run),
     ("wwise", wwise::run),
     ("handles", handles::run),
@@ -258,6 +260,7 @@ fn asked_for(name: &str) -> bool {
 pub extern "win64" fn start() -> ! {
     say(b"apitest: what a Unity player imports\n");
     traps::child();
+    start::child();
     for &(name, run) in GROUPS {
         if asked_for(name) {
             run();

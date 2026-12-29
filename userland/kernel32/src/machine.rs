@@ -253,7 +253,7 @@ fn length_fits(size: &Size, length: u32) -> bool {
 
 /// The process environment block's address: GS points at the thread's
 /// block and that holds it at 0x60, as on Windows.
-fn peb() -> u64 {
+pub(crate) fn peb() -> u64 {
     let at: u64;
     unsafe {
         core::arch::asm!("mov {}, gs:[0x60]", out(reg) at, options(nostack, readonly, preserves_flags));
