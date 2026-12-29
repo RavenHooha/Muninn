@@ -670,6 +670,13 @@ pub(crate) struct Window {
     pub scroll: [Scroll; 2],
 }
 
+impl Window {
+    /// Whether it is on the desktop that is seen, and so may have a surface.
+    pub fn shows(&self) -> bool {
+        self.seen
+    }
+}
+
 /// What a program has told a scroll bar.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Scroll {
@@ -792,13 +799,21 @@ pub(crate) fn children(h: Handle) -> Vec<Handle> {
     with(|s| s.window(h).map(|w| w.children.iter().map(|&c| as_handle(c)).collect()).unwrap_or_default())
 }
 
-/// How many windows this process has, or drawing objects: gdi32 keeps none
-/// that it counts. Of another process nothing is known.
+/// How many windows this process has, or drawing objects, which gdi32
+/// counts. Of another process nothing is known.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetGuiResources(_process: Handle, which: u32) -> u32 {
-    const GR_USEROBJECTS: u32 = 1;
-    const GR_USEROBJECTS_PEAK: u32 = 4;
-    if which == GR_USEROBJECTS || which == GR_USEROBJECTS_PEAK { with(|s| s.all().count() as u32) } else { 0 }
+pub extern "win64" fn GetGuiResources(process: Handle, which: u32) -> u32 {
+    if process.is_null() || which > 4 {
+        fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match which {
+        // GR_GDIOBJECTS, GR_GDIOBJECTS_PEAK
+        0 | 2 => crate::draw::objects(which == 2),
+        // GR_USEROBJECTS, GR_USEROBJECTS_PEAK
+        1 | 4 => with(|s| s.all().count() as u32),
+        _ => 0,
+    }
 }
 
 pub(crate) fn as_handle(h: u32) -> Handle {
@@ -1094,6 +1109,7 @@ unsafe fn take_down(window: Handle, told: bool) {
             crate::notice::window_gone(h);
             crate::notice::window_did(crate::notice::EVENT_OBJECT_DESTROY, h);
             queue::call_own(h, WM_NCDESTROY, 0, 0);
+            crate::draw::window_gone(h);
             let glass = with(|s| {
                 let g = s.window(h).and_then(|w| w.glass);
                 if let Some(g) = g {

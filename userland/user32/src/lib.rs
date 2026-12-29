@@ -23,11 +23,9 @@
 //! in its parent with messages of its own; nothing clips or composes what
 //! it draws.
 //!
-//! The device context a program is handed is not a drawing interface:
-//! it is the address of the window's own pixels, four bytes each in
-//! blue-green-red order. `gdi32` is where drawing *into* that belongs,
-//! and a program that writes the pixels itself - which is what a game or
-//! any software renderer does - needs nothing else.
+//! Which surface a device context draws on is draw.rs's to say, with the
+//! frames and edges user32 draws; the contexts themselves are gdi32's.
+//! Cursors and icons are pictures.rs.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -43,6 +41,7 @@ mod clip;
 mod dialog;
 mod display;
 mod dpi;
+mod draw;
 mod extras;
 mod game;
 mod hooks;
@@ -50,6 +49,7 @@ mod input;
 mod keyboard;
 mod letters;
 mod notice;
+mod pictures;
 mod points;
 mod queue;
 mod resource;
@@ -100,6 +100,20 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize)
         }
     }
     dst
+}
+
+/// What comparing two runs of names or numbers comes down to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    unsafe {
+        for i in 0..n {
+            let (x, y) = (a.add(i).read_volatile(), b.add(i).read_volatile());
+            if x != y {
+                return x as i32 - y as i32;
+            }
+        }
+    }
+    0
 }
 
 pub(crate) type Handle = *mut c_void;
@@ -160,15 +174,6 @@ pub(crate) const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
 const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 const ERROR_CLASS_HAS_WINDOWS: u32 = 1412;
-
-// `FillRect` is a `user32` call that does `gdi32` work, which is where
-// Windows draws the line too - the brush is a GDI object and the
-// rectangle is a window idea. There are no brushes here, so the colour
-// goes across directly.
-#[link(name = "gdi32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn muninn_fill(dc: Handle, x: i32, y: i32, w: i32, h: i32, colour: u32) -> i32;
-}
 
 pub(crate) const MAKE: u64 = 0;
 pub(crate) const LOCATE: u64 = 1;
@@ -586,6 +591,7 @@ pub unsafe extern "win64" fn UpdateWindow(window: Handle) -> i32 {
 pub extern "win64" fn IsIconic(_window: Handle) -> i32 { 0 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -656,12 +662,7 @@ pub unsafe extern "win64" fn GetWindowRect(window: Handle, into: *mut Rect) -> i
     1
 }
 
-// ---- drawing ---------------------------------------------------------
-//
-// A device context here is the window's pixels and nothing else. There
-// is no drawing interface behind it: a program writes the bytes. That is
-// what a software renderer does anyway, and it is the honest shape of
-// what this provides.
+// ---- what is to be painted ---------------------------------------------
 
 /// `PAINTSTRUCT`, enough of it to be the right size. A program reads
 /// `hdc` and sometimes `rcPaint`; the rest it passes back unchanged.
@@ -675,62 +676,6 @@ pub struct PaintStruct {
     pub reserved: [u8; 32],
 }
 
-/// The address of a window's pixels, which is what this system's device
-/// context is.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetDC(window: Handle) -> Handle {
-    unsafe {
-        let Some(i) = wm::glass_made(window) else {
-            return core::ptr::null_mut();
-        };
-        let at = muninn_window(LOCATE, i as u64, 0, 0);
-        if at == REFUSED { core::ptr::null_mut() } else { at as Handle }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn ReleaseDC(window: Handle, _dc: Handle) -> i32 {
-    // Drawing done outside WM_PAINT becomes visible here, which is
-    // where a program that draws that way expects it to.
-    unsafe {
-        if let Some(i) = wm::glass(window) {
-            muninn_window(PRESENT, i as u64, 0, 0);
-        }
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn BeginPaint(window: Handle, paint: *mut PaintStruct) -> Handle {
-    unsafe {
-        let dc = GetDC(window);
-        if !paint.is_null() {
-            core::ptr::write_bytes(paint as *mut u8, 0, core::mem::size_of::<PaintStruct>());
-            (*paint).hdc = dc;
-            GetClientRect(window, &raw mut (*paint).paint);
-        }
-        dc
-    }
-}
-
-/// Ends a paint, and puts what was painted on the screen.
-///
-/// The showing happens here rather than on every write, which is the
-/// reason a program draws into its own buffer: a half-drawn frame is
-/// never on the glass.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn EndPaint(window: Handle, _paint: *const PaintStruct) -> i32 {
-    unsafe {
-        if !set_dirty(window, false) {
-            return 0;
-        }
-        if let Some(i) = wm::glass(window) {
-            muninn_window(PRESENT, i as u64, 0, 0);
-        }
-        1
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn InvalidateRect(
     window: Handle, _rect: *const Rect, _erase: i32,
@@ -741,47 +686,6 @@ pub unsafe extern "win64" fn InvalidateRect(
         return 1;
     }
     set_dirty(window, true) as i32
-}
-
-/// Fills a rectangle with a brush's colour.
-///
-/// A brush here is its colour and nothing else: `CreateSolidBrush`
-/// returns the `COLORREF` as a handle, and this reads it back. That
-/// works for a solid brush, which is the only kind anything makes, and
-/// would be wrong for a hatched or pattern brush - of which there are
-/// none.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32 {
-    unsafe {
-        if rect.is_null() {
-            return 0;
-        }
-        let colour = (brush as usize & 0x00FF_FFFF) as u32;
-        muninn_fill(dc, (*rect).left, (*rect).top,
-                    (*rect).right - (*rect).left,
-                    (*rect).bottom - (*rect).top, colour)
-    }
-}
-
-/// A brush is its colour. The handle is the `COLORREF` with a bit set so
-/// a null brush and black are not the same handle.
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreateSolidBrush(colour: u32) -> Handle {
-    ((colour & 0x00FF_FFFF) as usize | 0x0100_0000) as Handle
-}
-
-/// The stock objects, as far as they are colours. A program asking for a
-/// font or a pen gets a handle that means black, which is wrong for a
-/// font and harmless for a pen that nothing draws with.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetStockObject(which: i32) -> Handle {
-    let colour: u32 = match which {
-        0 => 0x00FF_FFFF,  // WHITE_BRUSH
-        4 => 0x0000_0000,  // BLACK_BRUSH
-        5 => 0x0080_8080,  // DKGRAY_BRUSH, near enough
-        _ => 0x0000_0000,
-    };
-    (colour as usize | 0x0100_0000) as Handle
 }
 
 // ---- messages --------------------------------------------------------
