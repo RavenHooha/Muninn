@@ -1,7 +1,8 @@
-//! `shlwapi.dll`: the shell's light helpers - two of them.
-//!
-//! Unity imports `PathCanonicalizeW` and `SHDeleteKeyW` (read off
-//! UnityPlayer.dll's import table). Both are small and both are real.
+//! `shlwapi.dll`: the shell's light helpers - the ones programs here ask
+//! for: Unity's `PathCanonicalizeW` and `SHDeleteKeyW`, and Chromium's
+//! path calls (`path.rs`), `SHCreateMemStream` and `QISearch`. All are
+//! small and all are real. The last two are imported by number (see
+//! build.rs).
 //!
 //! `PathCanonicalizeW` removes `.` and `..` segments from a path, as
 //! Microsoft documents it: a `.` goes, a `..` takes the segment before it
@@ -27,6 +28,14 @@
 
 #![no_std]
 #![allow(non_snake_case)]
+
+#[path = "../../common/com.rs"]
+mod com;
+mod path;
+#[path = "../../common/stream.rs"]
+mod stream;
+
+use com::*;
 
 use core::ffi::c_void;
 
@@ -65,6 +74,28 @@ pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
     }
     dst
 }
+
+/// As `memset`, for copies.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    for i in 0..n {
+        unsafe { dst.add(i).write_volatile(src.add(i).read_volatile()) };
+    }
+    dst
+}
+
+/// And for copies onto themselves.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if (dst as usize) <= src as usize {
+        return unsafe { memcpy(dst, src, n) };
+    }
+    for i in (0..n).rev() {
+        unsafe { dst.add(i).write_volatile(src.add(i).read_volatile()) };
+    }
+    dst
+}
+
 const KEY_ALL_ACCESS: u32 = 0xF003F;
 
 #[unsafe(no_mangle)]
@@ -266,6 +297,61 @@ pub extern "system" fn SHDeleteKeyW(key: usize, subkey: *const u16) -> i32 {
         return ERROR_ACCESS_DENIED;
     }
     delete_tree(key, narrow.as_ptr())
+}
+
+// ---- objects ------------------------------------------------------------
+
+/// `#12`: a stream on a copy of the caller's bytes. No bytes, or no
+/// pointer to them, is an empty one.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SHCreateMemStream(bytes: *const u8, count: u32) -> *mut c_void {
+    unsafe {
+        let made = stream::on(stream::Manner::Memory, core::ptr::null_mut(), 0, true);
+        if made.is_null() || bytes.is_null() || count == 0 {
+            return made;
+        }
+        if stream::fill(made, bytes, count) {
+            return made;
+        }
+        release(made);
+        core::ptr::null_mut()
+    }
+}
+
+/// One interface an object has, and where in the object its table is.
+#[repr(C)]
+pub struct Interface {
+    iid: *const Guid,
+    offset: u32,
+}
+
+/// `#219`: an object's `QueryInterface`, from a table of what it has. The
+/// first is also its `IUnknown`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn QISearch(
+    this: *mut c_void, table: *const Interface, iid: *const Guid, out: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        out.write_unaligned(core::ptr::null_mut());
+        if table.is_null() || iid.is_null() {
+            return E_NOINTERFACE;
+        }
+        let wanted = iid.read_unaligned();
+        let mut at = table;
+        while !(*at).iid.is_null() {
+            if (*at).iid.read_unaligned() == wanted || at == table && wanted == IID_IUNKNOWN {
+                let interface = (this as *mut u8).wrapping_add((*at).offset as usize) as *mut c_void;
+                add_ref(interface);
+                out.write_unaligned(interface);
+                return S_OK;
+            }
+            at = at.add(1);
+        }
+        E_NOINTERFACE
+    }
 }
 
 #[panic_handler]

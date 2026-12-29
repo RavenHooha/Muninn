@@ -26,6 +26,8 @@ mod appmodel;
 mod chromium;
 mod pipes;
 mod game;
+#[path = "../../common/com.rs"]
+mod common;
 mod dbghelp;
 mod handles;
 mod k32;
@@ -34,6 +36,7 @@ mod net;
 mod nls;
 mod screen;
 mod security;
+mod shell;
 mod user32;
 mod winsock_db;
 mod wwise;
@@ -202,6 +205,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("handles", handles::run),
     ("libs", libs::run),
     ("security", security::run),
+    ("shell", shell::run),
     ("user32", user32::run),
     ("screen", screen::run),
     ("nls", nls::run),
