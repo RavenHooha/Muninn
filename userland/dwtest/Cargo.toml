@@ -1,0 +1,21 @@
+[package]
+name = "dwtest"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "dwtest"
+path = "src/main.rs"
+
+# The interfaces' shapes, from the same source the library takes them.
+[dependencies]
+windows = { version = "0.62.2", default-features = false, features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Gdi", "Win32_Foundation", "Foundation_Numerics"] }
+windows-core = { version = "0.62.2", default-features = false }
+windows-numerics = { version = "0.3.1", default-features = false }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

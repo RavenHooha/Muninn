@@ -1,0 +1,24 @@
+[package]
+name = "dwritelib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "dwrite"
+crate-type = ["cdylib"]
+
+# Microsoft's own description of the interfaces, generated from the
+# Windows SDK's metadata (MIT or Apache-2.0): the order of 200-odd methods
+# and the layout of their structures, which a hand could copy wrongly in
+# a way no compiler would see. Only types are used from it.
+[dependencies]
+windows = { version = "0.62.2", default-features = false, features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Gdi", "Win32_Foundation", "Foundation_Numerics"] }
+windows-core = { version = "0.62.2", default-features = false }
+windows-numerics = { version = "0.3.1", default-features = false }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+
+[workspace]

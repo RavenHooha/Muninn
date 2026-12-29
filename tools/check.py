@@ -69,6 +69,10 @@ def checks():
         out.append(Check(d + " tests", d, ["cargo", "test", "-q"], d))
     for t in ("amlcheck", "drawcheck", "fatcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "unwindcheck"):
         out.append(Check(f"tools/{t} tests", f"tools/{t}", ["cargo", "test", "-q", "-p", t], "workspace"))
+    # DirectWrite's modules name each other the plain way, by `mod`, which
+    # is not followed: so the whole library is named here.
+    out.append(Check("tools/dwritecheck tests", "tools/dwritecheck", ["cargo", "test", "-q", "-p", "dwritecheck"],
+                     "workspace", needs=["userland/dwrite"]))
     out.append(Check("tools/intrcheck", "tools/intrcheck", ["cargo", "run", "-q", "-p", "intrcheck"], "workspace"))
     out.append(Check("xtask", "xtask", ["cargo", "build", "-q", "-p", "xtask"], "workspace"))
     out.append(Check("tools/hivecheck", "tools/hivecheck", ["cargo", "build", "--release", "-q"], "tools/hivecheck"))

@@ -166,6 +166,9 @@ PROGRAMS = [
     # And one that loads each of those libraries and calls every function
     # in them, checking what comes back.
     ("dlltest", "x86_64-pc-windows-msvc", "dlltest.exe", "DLLTEST.EXE"),
+    # And one that uses DirectWrite as Skia does, on a font it makes
+    # itself: glyphs, measurements, outlines and pixels, each known.
+    ("dwtest", "x86_64-pc-windows-msvc", "dwtest.exe", "DWTEST.EXE"),
     # And one that reads the Windows drive through Win32: a large file at
     # an offset, every change refused write-protected, a library found
     # beside the program and one loaded by full path.
@@ -248,6 +251,8 @@ LIBRARIES = [
     ("winhttp", "x86_64-pc-windows-msvc", "winhttp.dll", "WINHTTP.DLL"),
     ("iphlpapi", "x86_64-pc-windows-msvc", "iphlpapi.dll", "IPHLPAPI.DLL"),
     ("dwmapi", "x86_64-pc-windows-msvc", "dwmapi.dll", "DWMAPI.DLL"),
+    # DirectWrite, for Chromium (2026-12-29): fonts, and glyphs drawn.
+    ("dwrite", "x86_64-pc-windows-msvc", "dwrite.dll", "DWRITE.DLL"),
     ("shlwapi", "x86_64-pc-windows-msvc", "shlwapi.dll", "SHLWAPI.DLL"),
     ("bcrypt", "x86_64-pc-windows-msvc", "bcrypt.dll", "BCRYPT.DLL"),
     ("bcryptprimitives", "x86_64-pc-windows-msvc", "bcryptprimitives.dll", "BCRYPTPRIMITIVES.DLL"),
