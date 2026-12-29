@@ -666,6 +666,27 @@ have been refused. They take turns (`redraw::Turns`):
   most. Before a review of this, the frame being composed on the other core
   would have been flipped over the panic's words.
 
+**f2bb119 (2026-12-29), the first run on the card: right.** 10440 updates
+went in, some hundred times round the push page, and none was lost; the
+panel went back to the UEFI's picture at poweroff. HDRPTest, frames in five
+seconds after the first five:
+
+| shown by | frames in 5 s | average | on the card, for showing one |
+|---|---|---|---|
+| flips | 595 574 555 543 538 | 561 | 0 us |
+| copies | 550 545 542 543 551 | 546 | 108 us |
+
+That does not say flips are faster: the first run had cold fans at 4100 rpm,
+the second began with a hot card, and cooling took the processor's boost
+away half way through the first and ten seconds into the second. 108 us of a
+frame of 9 ms is about what there was to win for a window that size. The
+copies waited 1.2 ms for a blank on average and the flips 5.8: most copies
+found a blank's mark from before the frame was drawn and went out in the
+middle of a scan, which can tear. A flip cannot.
+
+A flip asked for late in a frame takes the blank after next: one in six of
+HDRPTest's took over 8.5 ms.
+
 **46d3cdb (2026-12-28): the switch went right, and every program after it
 lost its channel** - "Shader Program Header 11 Error" and 18, compression on
 or off, four of four. The clearing of the picture at 0 went through BAR1
