@@ -563,13 +563,15 @@ go to `combase.dll` as Windows' API set schema sends them, and
 
 What Unity's player imports beyond those has a library each, under the
 name Windows gives it: `winmm` (the timer, on the same clock as
-`GetTickCount64`; no wave devices), `hid` (no devices), `UIAutomationCore`
+`GetTickCount64`; no wave devices and no MIDI), `hid` (no devices), `UIAutomationCore`
 (no clients), `oleaut32` (BSTR, VARIANT and SAFEARRAY, real, at Windows'
 ordinals), `crypt32` (stores, chains and the SSL policy, real - see
 "Trusting a server" below),
 `opengl32` (no context), `winhttp` (sessions, and no proxy), `iphlpapi`
 (no ICMP for programs), `dwmapi` (no compositor), `shlwapi`, `bcrypt`
 (`RDRAND`, then `RDSEED`, or a failure - never a weak substitute),
+`bcryptprimitives` (`ProcessPrng`, from the same source; it has no way to
+report a failure, so without a generator it ends the program),
 `shcore` (96 dpi), `secur32` (a table with no packages) and `combase`
 (real HSTRINGs and apartments; no classes to activate). Each says what is
 true here, in its own comments. `DLLTEST.EXE` calls every function.
@@ -577,6 +579,23 @@ XInput is there under all three names a game probes for -
 `xinput1_4`, `xinput1_3`, `xinput9_1_0`, each with Windows' export
 numbers, the guide-button calls by number only - and says what is true:
 no controller is connected.
+
+### Overlapped sockets (`userland/ws2_32`)
+
+Chromium has one thread for all its sockets and never blocks on one: it
+starts a receive, and an event or a completion port says when it is done.
+The kernel's sockets only block or say "would block", so ws2_32 makes the
+difference up. A send finishes in the call. So does a receive with
+something there; one with nothing there returns `WSA_IO_PENDING` and is
+finished by a thread of the library's own, which looks once a millisecond
+while any receive waits (`pending.rs`). `closesocket` completes what is
+left as aborted. `CancelIo` does not reach it yet.
+
+`WSASendTo` and `WSARecvFrom` are two kernel calls of their own, so that
+the sender's address comes with its datagram. A bound port keeps the
+datagrams it has not been asked for in a queue, and a datagram to
+127.0.0.0/8 or to the machine's own address is delivered here without a
+card. There is no loopback for TCP.
 
 ### Trusting a server (`userland/crypt32`)
 
@@ -638,6 +657,17 @@ HTTPS to test servers on the host (tools/tlstest/serve.py - a page from
 the good ones, refusals from the expired, wrong-name, untrusted and
 tampered ones), and example.com's real chain against the root store.
 On the laptop the last one runs against the laptop's own Windows store.
+
+Chromium builds its chains itself and asks crypt32 for the material: each
+registry place of ROOT, CA, Disallowed and TrustedPeople on its own, in a
+collection, and for each root what it is trusted for. That is answered
+from the same hive. The user's own part of the store is not read (it is
+in NTUSER.DAT), so a root or a refusal added for one user is not seen.
+
+`CryptProtectData` is real encryption with a key in a readable file,
+because there is no password to lock it with: it protects a blob that has
+gone somewhere without that file, and not from another program here or
+from someone who has the disk. `protect.rs` says it in full.
 
 `GetSystemTimeAsFileTime` is the battery-backed clock the kernel read at
 boot, carried forward by the cycle counter (`SYS_WALLCLOCK`). A

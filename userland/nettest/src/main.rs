@@ -5,10 +5,14 @@
 //! `WSAStartup`, `getaddrinfo`, `socket`, `connect`, `send` and `recv`,
 //! which is how a Windows program does it and is the only way to know
 //! that layer is real rather than merely present.
+//!
+//! Then the overlapped calls against the same servers; see overlapped.rs.
 
 #![no_std]
 #![no_main]
 #![allow(non_snake_case)]
+
+mod overlapped;
 
 use core::ffi::c_void;
 
@@ -127,7 +131,6 @@ pub extern "win64" fn start() -> ! {
         say("  it would not connect\n");
         unsafe { ExitProcess(53) };
     }
-    unsafe { freeaddrinfo(info) };
     say("  connected\n");
 
     let request = b"GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n";
@@ -151,7 +154,6 @@ pub extern "win64" fn start() -> ! {
         have += n as usize;
     }
     unsafe { closesocket(s) };
-    unsafe { WSACleanup() };
 
     say("  read ");
     number(have as u32);
@@ -169,7 +171,24 @@ pub extern "win64" fn start() -> ! {
             == b"HTTP/1.";
     if good {
         say("  a page, over Winsock\n");
-        unsafe { ExitProcess(7) };
+        let port = unsafe { overlapped::port() };
+        let step = match unsafe { overlapped::names(port) } {
+            0 => match unsafe { overlapped::page(address, port, request) } {
+                0 => 0,
+                n => 40 + n,
+            },
+            n => n,
+        };
+        unsafe { freeaddrinfo(info) };
+        unsafe { WSACleanup() };
+        if step == 0 {
+            unsafe { ExitProcess(7) };
+        }
+        // Below 40 it is the DNS question, from 40 the page.
+        say("  the overlapped calls failed at step ");
+        number(step);
+        say("\n");
+        unsafe { ExitProcess(56) };
     }
     say("  nothing sensible came back\n");
     unsafe { ExitProcess(55) };
