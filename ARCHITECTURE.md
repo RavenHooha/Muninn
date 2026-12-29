@@ -167,6 +167,12 @@ A fresh thread's vector save area is **not zeroed**. In an `FXSAVE`
 (or XSAVE) image, `MXCSR = 0` means every SSE exception unmasked, and the first
 inexact result raises a vector with no handler.
 
+**Urgent threads** are the ones that play. A thread with time-critical
+priority, or that asked `avrt.dll` for a task about sound, goes ahead of
+the others on its core when it wakes. All of them together get half of a
+core that way, counted over each 10 ms, and wait their turn past that. The
+other priorities are kept and given back, and change nothing yet.
+
 **Leases** are the distinctive part. A lease hands one or more cores to a
 task outright: no other thread scheduled there, no timer, no kernel
 housekeeping. Work stealing respects a lease — a leased queue is not
@@ -252,6 +258,15 @@ through D3hot and back.
 controller lives in a global behind a mutex so that a system call can
 reach it; it used to be a local in `main`, which works for code the boot
 calls and is impossible for code that arrives from ring 3.
+
+**Sound** (`hda.rs`, `audio.rs`, `sound.rs`; `design/SOUND.md`): the HD
+Audio controller, the codec's graph and the way through it to a
+loudspeaker, and the mixer. Each stream is a ring in its program's own
+memory, 48 kHz and two channels of 32-bit integers; the chip interrupts
+every 10 ms and the handler adds the streams up, a few milliseconds ahead
+of what is being played. Everything about formats and rates is done in the
+program (`userland/common/samples.rs`). A number a program writes into the
+ring's first page is cut to what is possible before it is used.
 
 **xHCI and USB** (`xhci.rs`, `usb.rs`, `msc.rs`): BIOS handoff, reset,
 command and event rings, device slots, HID boot-protocol keyboards, and
@@ -563,7 +578,7 @@ go to `combase.dll` as Windows' API set schema sends them, and
 
 What Unity's player imports beyond those has a library each, under the
 name Windows gives it: `winmm` (the timer, on the same clock as
-`GetTickCount64`; no wave devices and no MIDI), `hid` (no devices), `UIAutomationCore`
+`GetTickCount64`, and `waveOut`; nothing records, and no MIDI), `hid` (no devices), `UIAutomationCore`
 (no clients), `oleaut32` (BSTR, VARIANT and SAFEARRAY, real, at Windows'
 ordinals), `crypt32` (stores, chains and the SSL policy, real - see
 "Trusting a server" below),
@@ -618,9 +633,21 @@ object of a window's own to whoever asks, inside one process. `dxcore`
 lists adapters with a Direct3D 12 or compute driver, and there are none.
 
 `ole32` has COM's streams, initialising with its counts and spies, and
-the ends of clipboard media, and no classes. A new compound file
+the ends of clipboard media. Classes are Muninn's own, of which there is
+one so far, and those a program registered with a library to be in; none
+that would run in another process. A new compound file
 (`docfile/`) is a tree in memory, written whole to its byte array when it
 is committed or let go; an old one is not opened.
+
+`mmdevapi` is the sound device and WASAPI, for FMOD, Wwise and Chromium:
+one endpoint when the codec has a way out, none otherwise, and no
+microphone. A program's samples are converted and written into its ring
+when it gives a buffer back, without a system call, and a thread of the
+library's sets its events by the mixer's period. The answers are Windows
+11's (`apitest only audio nowrite`). `winmm`'s `waveOut` goes to the same
+mixer, and `avrt` makes a thread urgent. `PLAYTEST.EXE` plays known tones,
+which the emulator writes to a file (`MUNINN_WAV`) and
+`tools/wavcheck.py` compares.
 
 ### Security descriptors, and no tokens (`userland/advapi32`)
 

@@ -1765,6 +1765,7 @@ pub unsafe fn release(
     // lets go before any page the card could still reach is freed.
     crate::gpu::close_all(process.id);
     crate::window::close_all(process.id);
+    crate::sound::close_all(process.id);
     crate::socket::close_all(process.id);
     // Its files: a handle left open for writing and sharing nothing
     // would otherwise keep the file from being opened by anybody again.

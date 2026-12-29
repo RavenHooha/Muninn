@@ -59,6 +59,7 @@ PROGRAMS = [
     # And one that opens the sound device and streams a tone into it,
     # which is the first program here to make a noise.
     ("beep", "x86_64-pc-windows-msvc", "beep.exe", "BEEP.EXE"),
+    ("playtest", "x86_64-pc-windows-msvc", "playtest.exe", "PLAYTEST.EXE"),
     # And one that reads its command line and its input.
     ("args", "x86_64-pc-windows-msvc", "args.exe", "ARGS.EXE"),
     # And one that churns the heap harder than a bump allocator
@@ -270,6 +271,9 @@ LIBRARIES = [
     ("propsys", "x86_64-pc-windows-msvc", "propsys.dll", "PROPSYS.DLL"),
     ("oleacc", "x86_64-pc-windows-msvc", "oleacc.dll", "OLEACC.DLL"),
     ("dxcore", "x86_64-pc-windows-msvc", "dxcore.dll", "DXCORE.DLL"),
+    # Sound (2026-12-29): the devices and WASAPI, and the threads that play.
+    ("mmdevapi", "x86_64-pc-windows-msvc", "mmdevapi.dll", "MMDEVAPI.DLL"),
+    ("avrt", "x86_64-pc-windows-msvc", "avrt.dll", "AVRT.DLL"),
     ("wtsapi32", "x86_64-pc-windows-msvc", "wtsapi32.dll", "WTSAPI32.DLL"),
     ("cfgmgr32", "x86_64-pc-windows-msvc", "cfgmgr32.dll", "CFGMGR32.DLL"),
     ("urlmon", "x86_64-pc-windows-msvc", "urlmon.dll", "URLMON.DLL"),

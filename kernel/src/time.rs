@@ -68,34 +68,76 @@ pub fn plausible(hz: u64) -> bool {
 /// wrong, which is to say randomly. Mode 0 has no such state: the
 /// control word drives the pin low and only terminal count raises it.
 ///
+/// By the pin alone a window is as long as the last look at it was late.
+/// Under an emulator whose host is busy one look can take milliseconds,
+/// and in one boot of ten a clock of 3.3 GHz went down as up to 5.3; every
+/// wait and every measurement of that boot was wrong by as much. So the
+/// count is read now, and the cycles before and after each reading say how
+/// far off it can be (`count_once`).
+///
 /// Returns 0 if it could not get a believable answer, which the callers
 /// treat as "no calibration" rather than as a measurement.
 pub fn calibrate() -> u64 {
-    // Interrupts are still off this early, so the only thing that can
-    // stretch a window is an SMI, and an SMI can only make it look
-    // longer. Three goes, keep the smallest believable one.
-    let mut best = 0u64;
-    for _ in 0..3 {
-        let hz = measure_once();
-        if plausible(hz) && (best == 0 || hz < best) {
-            best = hz;
+    /// About a second for all of it, in cycles, since what one is worth is
+    /// what is being found out. Then the best there is has to do.
+    const ALL: u64 = 3_000_000_000;
+    /// Good enough, in millionths.
+    const FINE: u64 = 1000;
+    let until = cycles() + ALL;
+    let (mut best, mut doubt) = (0u64, u64::MAX);
+    while doubt > FINE && cycles() < until {
+        TRIES.fetch_add(1, Ordering::Relaxed);
+        match count_once(until) {
+            Some((hz, off)) if plausible(hz) => {
+                if off < doubt {
+                    (best, doubt) = (hz, off);
+                }
+            }
+            Some(_) => {}
+            // No such counter here.
+            None => break,
         }
     }
+    if best == 0 {
+        // One whose pin can be watched and whose count cannot be read.
+        for _ in 0..3 {
+            let hz = watch_once(cycles() + ALL / 4);
+            if plausible(hz) && (best == 0 || hz < best) {
+                best = hz;
+            }
+        }
+    }
+    DOUBT.store(doubt, Ordering::Relaxed);
     HZ.store(best, Ordering::Relaxed);
     best
 }
 
-fn measure_once() -> u64 {
-    use x86_64::instructions::port::Port;
-    const PIT_HZ: u64 = 1_193_182;
-    /// 10ms worth of ticks. Long enough to swamp the sampling error,
-    /// short enough not to be noticed.
-    const TICKS: u16 = (PIT_HZ / 100) as u16;
-    /// Roughly three seconds at any clock this code can run on. A
-    /// budget in cycles, because the thing being established here is
-    /// what a cycle is worth, so nothing else can be used to bound it.
-    const BUDGET: u64 = 10_000_000_000;
+static DOUBT: AtomicU64 = AtomicU64::new(u64::MAX);
+static TRIES: AtomicU64 = AtomicU64::new(0);
 
+/// How many measurements it took.
+pub fn tries() -> u64 {
+    TRIES.load(Ordering::Relaxed)
+}
+
+/// How far off the calibration may be, in millionths of it, if that is
+/// known.
+pub fn doubt() -> Option<u64> {
+    Some(DOUBT.load(Ordering::Relaxed)).filter(|d| *d != u64::MAX)
+}
+
+const PIT_HZ: u64 = 1_193_182;
+
+/// Channel 2 set to count down from `from`, once, with its pin low until it
+/// is through. What port 0x61 held comes back, to be put back; `None` is a
+/// machine that has no channel 2 there.
+///
+/// SAFETY: the ports are the PIT's own, and nothing else uses the channel.
+unsafe fn count_down(from: u16) -> Option<u8> {
+    use x86_64::instructions::port::Port;
+    /// How long the pin may take to be seen low, which it is at once: well
+    /// inside the 10 ms of the shortest count.
+    const FALLS: u64 = 5_000_000;
     unsafe {
         let mut gate = Port::<u8>::new(0x61);
         let mut mode = Port::<u8>::new(0x43);
@@ -114,29 +156,101 @@ fn measure_once() -> u64 {
         // version lacked.
         mode.write(0xB0);
 
-        // Confirm it, rather than trusting it. A machine with no channel
-        // 2 wired to port 0x61 - and laptops without a speaker are the
-        // obvious candidate - never clears this bit, and saying "no
+        // In mode 0 the low byte halts the counter and the high byte
+        // starts it, so the clock starts the instant after this pair.
+        ch2.write((from & 0xFF) as u8);
+        ch2.write((from >> 8) as u8);
+
+        // Confirm the pin, rather than trusting it. A machine with no
+        // channel 2 wired to port 0x61 - and laptops without a speaker are
+        // the obvious candidate - never clears this bit, and saying "no
         // calibration" is worth more than a fabricated frequency.
-        let mut spins = 0u64;
+        //
+        // After the count and not before: a real chip drops the pin on the
+        // control word, but QEMU works it out from the last count loaded,
+        // which has run out. Looked at before, only the first measurement
+        // of a boot ever came to anything there, and each one after it
+        // waited for seconds.
+        let falls = cycles() + FALLS;
         while gate.read() & 0x20 != 0 {
-            spins += 1;
-            if spins > 1_000_000 {
+            if cycles() >= falls {
                 gate.write(old);
-                return 0;
+                return None;
             }
             core::hint::spin_loop();
         }
+        Some(old)
+    }
+}
 
-        // In mode 0 the low byte halts the counter and the high byte
-        // starts it, so the clock starts the instant after this pair.
-        ch2.write((TICKS & 0xFF) as u8);
-        ch2.write((TICKS >> 8) as u8);
+/// The clock by two readings of the count, 20 ms or more apart, and how
+/// far off it may be in millionths. (0, _) is a try that came to nothing,
+/// `None` a machine without the counter.
+///
+/// A reading is a write that latches the count, and it happens somewhere
+/// between the cycles read before it and after. When the host takes the
+/// core away in the middle those are far apart, so of several readings the
+/// closest pair is taken, and what is left between them is the error.
+fn count_once(until: u64) -> Option<(u64, u64)> {
+    use x86_64::instructions::port::Port;
+    const READINGS: usize = 20;
+    const APART: u64 = PIT_HZ / 50;
+    let mut mode = Port::<u8>::new(0x43);
+    let mut ch2 = Port::<u8>::new(0x42);
+    let mut gate = Port::<u8>::new(0x61);
+    let old = unsafe { count_down(u16::MAX) }?;
+    // (cycles before, cycles after, ticks gone)
+    let mut read = || unsafe {
+        let before = cycles();
+        mode.write(0x80);
+        let after = cycles();
+        let low = ch2.read() as u64;
+        (before, after, u16::MAX as u64 - (low | (ch2.read() as u64) << 8))
+    };
+    let mut closest = |least: u64| {
+        let mut best: Option<(u64, u64, u64)> = None;
+        let mut taken = 0;
+        while taken < READINGS && cycles() < until {
+            let r = read();
+            if r.2 < least {
+                continue;
+            }
+            taken += 1;
+            if best.is_none_or(|b| r.1 - r.0 < b.1 - b.0) {
+                best = Some(r);
+            }
+        }
+        best
+    };
+    // From the second tick on: the first loads the count.
+    let first = closest(2);
+    let second = first.and_then(|f| closest(f.2 + APART));
+    unsafe {
+        // The pin goes up when the count is through, and it starts again
+        // from the top: then nobody knows how often it went round.
+        let through = gate.read() & 0x20 != 0;
+        gate.write(old);
+        let (Some(a), Some(b), false) = (first, second, through) else { return Some((0, u64::MAX)) };
+        let ticks = b.2 - a.2;
+        let took = (b.0 + b.1) / 2 - (a.0 + a.1) / 2;
+        // Half of either's width, and a tick for where in one it was.
+        let off = ((b.1 - b.0) + (a.1 - a.0)) / 2 + took / ticks;
+        Some(((took as u128 * PIT_HZ as u128 / ticks as u128) as u64, (off as u128 * 1_000_000 / took.max(1) as u128) as u64))
+    }
+}
 
+/// The clock by watching the pin until 10 ms are over: too large by
+/// however late the last look was.
+fn watch_once(until: u64) -> u64 {
+    use x86_64::instructions::port::Port;
+    const TICKS: u16 = (PIT_HZ / 100) as u16;
+    unsafe {
+        let mut gate = Port::<u8>::new(0x61);
+        let Some(old) = count_down(TICKS) else { return 0 };
         let start = cycles();
         // Bit 5 of port 0x61 follows channel 2's output.
         while gate.read() & 0x20 == 0 {
-            if cycles() - start > BUDGET {
+            if cycles() >= until {
                 gate.write(old);
                 return 0;
             }

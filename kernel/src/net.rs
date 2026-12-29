@@ -422,6 +422,9 @@ pub extern "C" fn keeper() -> ! {
     const DEAF: u32 = 8;
     let mut listening = arrange_interrupts();
     LISTENING.store(listening, Ordering::Relaxed);
+    // Ahead of whoever has the core, but for no more than its share: a
+    // flood of frames must leave some of it.
+    crate::thread::set_urgent(crate::thread::current_handle(), crate::thread::DEVICE, true);
     let (mut missed, mut missed_at) = (0, 0);
     let mut slept_out = false;
     let mut heard_before = 0;

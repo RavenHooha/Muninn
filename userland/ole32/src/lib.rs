@@ -1,15 +1,12 @@
-//! `ole32.dll`: COM, enough of it to say there is none - and the
-//! handful of its helpers that work whether or not there is.
+//! `ole32.dll`: COM - objects made from the library their class is in, and
+//! the helpers that go with them.
 //!
 //! A program calls `CoInitialize` near the top of `main` whether or not
-//! it will ever make an object, because a library it links might. So
-//! the initialise calls work and count as Windows' do (`init.rs`), and
-//! the one call that would actually hand back an object refuses with a
-//! real COM error rather than a null a program might dereference.
-//!
-//! `REGDB_E_CLASSNOTREG` is the honest refusal: the class is not
-//! registered on this machine, which is true, and is an error every
-//! program that uses COM optionally already knows how to take.
+//! it will ever make an object, because a library it links might. The
+//! initialise calls count as Windows' do (`init.rs`). A class is looked
+//! for among Muninn's own and then in the registry (`class.rs`), and one
+//! that is in neither is `REGDB_E_CLASSNOTREG`, an error every program
+//! that uses COM optionally already knows how to take.
 //!
 //! The rest of the library is the part of COM that is not about
 //! objects at all, and is real: the task allocator (`CoTaskMem*`), on
@@ -35,6 +32,7 @@ extern crate alloc;
 mod com;
 #[path = "../../common/heap.rs"]
 mod heap;
+mod class;
 mod docfile;
 mod init;
 mod lockbytes;
@@ -57,6 +55,7 @@ unsafe extern "system" {
     fn LoadLibraryA(name: *const u8) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GlobalSize(block: *mut c_void) -> usize;
+    fn ExpandEnvironmentStringsW(from: *const u16, to: *mut u16, size: u32) -> u32;
 }
 
 #[panic_handler]
@@ -95,20 +94,6 @@ pub unsafe extern "win64" fn CoGetApartmentType(kind: *mut i32, qualifier: *mut 
         *qualifier = APTTYPEQUALIFIER_NONE;
     }
     S_OK
-}
-
-/// 0x80040154 - the class is not registered. A program asking for a
-/// shell link or a drop target gets a refusal it has a path for,
-/// instead of a null pointer it does not.
-#[unsafe(no_mangle)]
-pub extern "win64" fn CoCreateInstance(
-    _class: *const u8, _outer: *mut c_void, _context: u32,
-    _iid: *const u8, out: *mut *mut c_void,
-) -> i32 {
-    if !out.is_null() {
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
-    0x8004_0154u32 as i32
 }
 
 // ---- the task allocator ---------------------------------------------------
@@ -273,16 +258,29 @@ unsafe fn parse_guid(text: *const u16) -> Option<Guid> {
     Some(guid((digits >> 96) as u32, (digits >> 80) as u16, (digits >> 64) as u16, (digits as u64).to_be_bytes()))
 }
 
-/// The class a program id stands for: the `CLSID` key under its own in
-/// HKEY_CLASSES_ROOT. advapi32 is asked only when there is a name to
-/// look up.
+/// The class a program id stands for: the `CLSID` key under its own.
 unsafe fn registered(name: *const u16) -> Option<Guid> {
+    let mut key = alloc::vec::Vec::new();
+    unsafe {
+        while name.add(key.len()).read_unaligned() != 0 {
+            key.push(name.add(key.len()).read_unaligned());
+        }
+        key.extend("\\CLSID\0".encode_utf16());
+        parse_guid(root_text(&key)?.as_ptr())
+    }
+}
+
+/// What a key under HKEY_CLASSES_ROOT says, with a zero after it: its
+/// default value, when that is text. advapi32 is loaded only when there is
+/// something to look up.
+unsafe fn root_text(name: &[u16]) -> Option<alloc::vec::Vec<u16>> {
     type Open = unsafe extern "system" fn(usize, *const u16, u32, u32, *mut usize) -> i32;
     type Query = unsafe extern "system" fn(usize, *const u16, *mut u32, *mut u32, *mut u16, *mut u32) -> i32;
     type Close = unsafe extern "system" fn(usize) -> i32;
     const HKEY_CLASSES_ROOT: usize = 0x8000_0000u32 as i32 as usize;
     const KEY_READ: u32 = 0x2_0019;
     const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
     unsafe {
         let library = LoadLibraryA(c"advapi32.dll".as_ptr() as *const u8);
         if library.is_null() {
@@ -297,21 +295,28 @@ unsafe fn registered(name: *const u16) -> Option<Guid> {
         let open: Open = core::mem::transmute(open);
         let value: Query = core::mem::transmute(value);
         let close: Close = core::mem::transmute(close);
-        let (mut key, mut class) = (0, 0);
-        if open(HKEY_CLASSES_ROOT, name, 0, KEY_READ, &mut key) != 0 {
+        let mut key = 0;
+        if open(HKEY_CLASSES_ROOT, name.as_ptr(), 0, KEY_READ, &mut key) != 0 {
             return None;
         }
-        let clsid = "CLSID\0".encode_utf16().collect::<alloc::vec::Vec<u16>>();
-        let found = open(key, clsid.as_ptr(), 0, KEY_READ, &mut class) == 0;
+        // As long as a path may be, and a zero that is there whether or
+        // not whoever wrote it wrote one.
+        let mut text = alloc::vec![0u16; 1025];
+        let (mut kind, mut bytes) = (0, 2048);
+        let read = value(key, core::ptr::null(), core::ptr::null_mut(), &mut kind, text.as_mut_ptr(), &mut bytes);
         close(key);
-        if !found {
+        if read != 0 {
             return None;
         }
-        let mut text = [0u16; 40];
-        let (mut kind, mut bytes) = (0, 78);
-        let read = value(class, core::ptr::null(), core::ptr::null_mut(), &mut kind, text.as_mut_ptr(), &mut bytes);
-        close(class);
-        if read == 0 && kind == REG_SZ { parse_guid(text.as_ptr()) } else { None }
+        match kind {
+            REG_SZ => Some(text),
+            REG_EXPAND_SZ => {
+                let mut whole = alloc::vec![0u16; 1025];
+                let n = ExpandEnvironmentStringsW(text.as_ptr(), whole.as_mut_ptr(), 1024);
+                (n != 0 && n <= 1024).then_some(whole)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -387,7 +392,7 @@ pub unsafe extern "win64" fn GetHGlobalFromStream(stream: *mut c_void, out: *mut
 /// Sets the security a proxy uses for calls through it. The real thing
 /// asks the proxy for `IClientSecurity` and calls its `SetBlanket`, and
 /// so does this. No proxies exist here - every object a program has is
-/// its own, in its own process, because `CoCreateInstance` makes none -
+/// its own, in its own process, since classes come from libraries only -
 /// so the question is answered by the object a program passes, which
 /// for an ordinary object is E_NOINTERFACE: there is no proxy to set a
 /// blanket on.

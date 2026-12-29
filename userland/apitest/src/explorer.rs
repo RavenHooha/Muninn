@@ -19,6 +19,7 @@ unsafe extern "system" {
     fn DragQueryFileW(list: Pointer, index: u32, into: *mut u16, room: u32) -> u32;
     fn DragQueryFileA(list: Pointer, index: u32, into: *mut u8, room: u32) -> u32;
     fn DragFinish(list: Pointer);
+    fn DllGetVersion(info: *mut [u32; 5]) -> u32;
     fn SHCreateItemFromParsingName(name: *const u16, context: Pointer, iid: *const Guid, out: *mut Pointer) -> u32;
     fn SHGetDesktopFolder(out: *mut Pointer) -> u32;
     fn SHGetSpecialFolderPathW(window: Pointer, into: *mut u16, csidl: i32, create: i32) -> i32;
@@ -100,6 +101,12 @@ pub fn run() {
 }
 
 fn checks() {
+    let mut v = [20u32, 0, 0, 0, 0];
+    let r = unsafe { DllGetVersion(&mut v) };
+    check_val(r == 0 && v[1..] == [10, 0, 10586, 2], b"DllGetVersion: 10.0.10586, as every Windows 11 says", r as u64);
+    v[0] = 40;
+    let r = unsafe { DllGetVersion(&mut v) };
+    check_val(r == 0x8007_0057, b"in the longer form: E_INVALIDARG", r as u64);
     dropped();
     folders_and_icons();
     let mut own = [0u16; 300];

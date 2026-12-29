@@ -1,5 +1,4 @@
-//! `winmm.dll`: the multimedia timer, and a wave device list that is
-//! empty because nothing here plays or records through it.
+//! `winmm.dll`: the multimedia timer, and playing by the buffer.
 //!
 //! Unity imports 23 functions from here (read off UnityPlayer.dll's
 //! import table). Three are on its start-up path and are real:
@@ -19,10 +18,12 @@
 //!   begin before it for that period is TIMERR_NOCANDO too.
 //! - `timeGetDevCaps` reports 1 ms to 1,000,000 ms, Windows' own range.
 //!
-//! The wave calls are Unity's microphone (`waveIn*`) and FMOD's oldest
-//! output path (`waveOut*`). Muninn's sound driver is not behind this
-//! API, so there are no wave devices: both counts are 0, which is a state
-//! Windows reaches on a machine with no audio endpoint, and every call
+//! `waveOut`, FMOD's oldest output path and every old program's only one, is
+//! in `wave.rs` and goes to the same mixer as everything else. Its device is
+//! number 0 when there is a sound chip, and there is none when there is not.
+//!
+//! Unity's microphone (`waveIn*`) is not there: nothing here records, which
+//! is a state Windows reaches on a PC without a microphone, and every call
 //! after that fails the way the documentation says it fails for a device
 //! that is not there:
 //!
@@ -45,6 +46,22 @@
 #![no_std]
 #![allow(non_snake_case)]
 
+extern crate alloc;
+
+#[path = "../../common/bare.rs"]
+mod bare;
+#[path = "../../common/com.rs"]
+mod com;
+#[path = "../../common/heap.rs"]
+mod heap;
+#[path = "../../common/samples.rs"]
+mod samples;
+#[path = "../../common/sound.rs"]
+mod sound;
+#[path = "../../common/sync.rs"]
+mod sync;
+mod wave;
+
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -63,9 +80,12 @@ const TIMERR_NOCANDO: u32 = 97;
 const PERIOD_MIN: u32 = 1;
 const PERIOD_MAX: u32 = 1_000_000;
 
+/// The handler named by the unwinding tables of Rust's own `alloc`, which
+/// is built to unwind. This library stops at a panic, so it is never
+/// called.
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: *mut c_void, _reason: u32, _reserved: *mut c_void) -> i32 {
-    1
+unsafe extern "C" fn __CxxFrameHandler3() -> ! {
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
 // ---- the timer -------------------------------------------------------
@@ -131,7 +151,7 @@ pub extern "system" fn timeEndPeriod(period: u32) -> u32 {
     TIMERR_NOERROR
 }
 
-// ---- wave devices: none ----------------------------------------------
+// ---- recording: no devices ----------------------------------------------
 
 /// WAVE_MAPPER is `(UINT)-1`. Passed as a UINT_PTR it arrives
 /// zero-extended, so only the low half is compared.
@@ -152,11 +172,6 @@ fn clear(handle: *mut *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn waveOutGetNumDevs() -> u32 {
-    0
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn waveInGetNumDevs() -> u32 {
     0
 }
@@ -165,16 +180,6 @@ pub extern "system" fn waveInGetNumDevs() -> u32 {
 /// argument. A number names no device; a handle names nothing either,
 /// since none was ever handed out - so the number's answer covers both.
 #[unsafe(no_mangle)]
-pub extern "system" fn waveOutGetDevCapsA(device: usize, _caps: *mut c_void, _size: u32) -> u32 {
-    no_device(device)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutGetDevCapsW(device: usize, _caps: *mut c_void, _size: u32) -> u32 {
-    no_device(device)
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn waveInGetDevCapsA(device: usize, _caps: *mut c_void, _size: u32) -> u32 {
     no_device(device)
 }
@@ -182,15 +187,6 @@ pub extern "system" fn waveInGetDevCapsA(device: usize, _caps: *mut c_void, _siz
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInGetDevCapsW(device: usize, _caps: *mut c_void, _size: u32) -> u32 {
     no_device(device)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutOpen(
-    handle: *mut *mut c_void, device: u32, _format: *const c_void,
-    _callback: usize, _instance: usize, _flags: u32,
-) -> u32 {
-    clear(handle);
-    no_device(device as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -204,36 +200,6 @@ pub extern "system" fn waveInOpen(
 
 // Everything that takes an open wave handle. No open has ever
 // succeeded, so whatever is passed is not one.
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutClose(_wave: *mut c_void) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutPrepareHeader(_wave: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutUnprepareHeader(_wave: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutWrite(_wave: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutReset(_wave: *mut c_void) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutGetPosition(_wave: *mut c_void, _time: *mut c_void, _size: u32) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInClose(_wave: *mut c_void) -> u32 {
@@ -262,16 +228,6 @@ pub extern "system" fn waveInStart(_wave: *mut c_void) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInReset(_wave: *mut c_void) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutPause(_wave: *mut c_void) -> u32 {
-    MMSYSERR_INVALHANDLE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn waveOutRestart(_wave: *mut c_void) -> u32 {
     MMSYSERR_INVALHANDLE
 }
 
@@ -375,11 +331,3 @@ pub extern "system" fn midiInUnprepareHeader(_midi: *mut c_void, _header: *mut c
 pub extern "system" fn midiInAddBuffer(_midi: *mut c_void, _header: *mut c_void, _size: u32) -> u32 {
     MMSYSERR_INVALHANDLE
 }
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
-

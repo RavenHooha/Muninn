@@ -183,6 +183,13 @@ pub const SYS_CLONE: u64 = 34;
 /// is `vm::OP_VIEW`, and `SYS_UNSHARE` closes a handle.
 pub const SYS_SECTION: u64 = 110;
 
+/// `sound(what, a, b)` - the mixer (`sound::call`).
+pub const SYS_SOUND: u64 = 120;
+/// `priority(thread, what, value)` - what a program says about how soon a
+/// thread of its should run. `what` 0 asks for the priority it gave, 1
+/// gives one, and 2 says whether it is one that plays (`avrt.dll`).
+pub const SYS_PRIORITY: u64 = 121;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SectionAsk {
@@ -574,22 +581,15 @@ pub struct RegRequest {
 /// what counting per pipe could not express.
 pub const PIPE_MARK: u64 = 0x5000_0000;
 
-/// A handle with this in its high byte is the sound device.
-///
-/// One device, one handle value, no table entry - because there is one
-/// sound card and a second opener would get a second DMA engine
-/// feeding the same converter, which is two drivers fighting over one
-/// wire. Everything that makes a handle an object rather than a number
-/// - duplication, independent closing, per-process ownership - is
-/// deliberately absent until something needs it, and naming that here
-/// is better than discovering it later.
+/// A handle with this in its high byte is a stream of samples to the
+/// mixer (`sound::file`), whose number is the rest of it.
 ///
 /// It was 0x6000_0000 - the socket mark, and exactly the handle of the
 /// first socket - so a `CloseHandle` of that socket drained and released
 /// the sound card, and a `WriteFile` to it went to the loudspeaker.
 pub const AUDIO_MARK: u64 = 0x6800_0000;
 
-/// Whether a handle names the sound device.
+/// Whether a handle is one of those.
 pub fn is_audio(handle: u64) -> bool {
     handle & 0xFF00_0000 == AUDIO_MARK
 }
@@ -748,7 +748,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_LEAVE => "leave", crate::start::SYS_CREATE => "create process", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
         SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_STATUS => "status",
-        SYS_SECTION => "section", SYS_UNSHARE => "unshare",
+        SYS_SECTION => "section", SYS_SOUND => "sound", SYS_PRIORITY => "priority", SYS_UNSHARE => "unshare",
         SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to", SYS_STD => "std",
         SYS_DESCRIPTOR => "descriptor", SYS_MAP => "map", SYS_WINDOW => "window",
         SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
@@ -970,14 +970,12 @@ fn serve(r: &mut Regs) {
         }
         SYS_CLOSE => {
             if is_audio(r.rdi) {
-                // Drained and then stopped, because a program that
-                // wrote a sound and closed the handle meant for the
-                // sound to be heard. Stopping on the spot would cut
-                // off up to a third of a second of it, and the program
-                // has no way to know that or to wait.
-                crate::sound::drain();
-                crate::sound::release();
-                return_zero()
+                let me = crate::process::current().map_or(0, |p| p.id);
+                if crate::sound::file::finish(me, (r.rdi & 0xFF_FFFF) as u32, true) {
+                    return_zero()
+                } else {
+                    REFUSED
+                }
             } else if let Some(h) = pipe_slot(r.rdi) {
                 // A real close again, now that a handle is its own
                 // object: two descriptors naming one end hold two
@@ -1169,6 +1167,8 @@ fn serve(r: &mut Regs) {
         // says it has; a running one reports zero, which is why the two
         // are separate calls rather than one that tries to mean both.
         SYS_STATUS => crate::thread::status(crate::thread::Handle::from_u64(r.rdi)),
+        SYS_SOUND => crate::sound::call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
+        SYS_PRIORITY => priority_call(r.rdi, r.rsi, r.rdx),
         SYS_SECTION => section_call(r.rdi, r.rsi, r.rdx).unwrap_or_else(|e| crate::vm::FAILED | e as u64),
         // Closes a handle - once. The region is let go only when the
         // handle was really in this process's table: closing the same
@@ -1549,7 +1549,7 @@ fn serve(r: &mut Regs) {
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
                          | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES
-                         | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT);
+                         | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT | SYS_SOUND);
     if took > 250 && !waits {
         crate::log_println!("  slow call: {} took {} ms", called, took);
     }
@@ -2136,10 +2136,8 @@ fn write_to(handle: u64, ptr: u64, len: u64) -> u64 {
         if !crate::vm::copy_from_user(bytes, ptr) {
             return u64::MAX;
         }
-        // A program writing samples means to be heard: the quiet
-        // route the device came up with opens here, once.
-        crate::sound::loudspeaker();
-        return crate::sound::write(bytes) as u64;
+        let me = crate::process::current().map_or(0, |p| p.id);
+        return crate::sound::file::write(me, (handle & 0xFF_FFFF) as u32, bytes, true) as u64;
     }
     // Zero, one and two are the console, and so is anything else: a write
     // to a file goes through `append`.
@@ -2593,6 +2591,22 @@ fn suspend_call(which: u64, more: bool) -> u64 {
     }
 }
 
+/// `SYS_PRIORITY`. Same ownership rule as `suspend`.
+fn priority_call(which: u64, what: u64, value: u64) -> u64 {
+    let thread = if which == u64::MAX { crate::thread::current_handle() } else { crate::thread::Handle::from_u64(which) };
+    let mine = crate::process::current_ptr();
+    if mine.is_null() || crate::thread::owner_of(thread) != mine {
+        return REFUSED;
+    }
+    match what {
+        0 => return crate::thread::priority(thread) as u32 as u64,
+        1 => crate::thread::set_priority(thread, value as i32),
+        2 => crate::thread::set_urgent(thread, crate::thread::PRO_AUDIO, value != 0),
+        _ => return REFUSED,
+    }
+    0
+}
+
 /// `SYS_TERMINATE`. Same ownership rule as `suspend`. A thread that has
 /// finished has nothing to be told, and its exit code stays its own.
 fn terminate_call(which: u64, code: u32) -> u64 {
@@ -2906,15 +2920,8 @@ fn open(ptr: u64, len: u64) -> u64 {
         // The sound device, before the filesystem is asked - there is
         // no file of that name and there should not have to be.
         Some(name) if names_audio(&name) => {
-            let mut mapper = unsafe {
-                crate::memory::page_table(crate::memory::phys_offset())
-            };
-            let devices = crate::pci::scan();
-            if crate::sound::acquire(&devices, &mut mapper) {
-                AUDIO_MARK
-            } else {
-                0
-            }
+            let me = crate::process::current().map_or(0, |p| p.id);
+            crate::sound::file::open(me).map_or(0, |id| AUDIO_MARK | id as u64)
         }
         Some(name) => crate::vfs::open_for_process(&name).unwrap_or(0),
         None => 0,

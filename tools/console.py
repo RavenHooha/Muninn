@@ -32,6 +32,7 @@ ACCEL = os.environ.get("MUNINN_ACCEL", "whpx")
 UEFI = "--uefi" in sys.argv
 # Another stick than the suite's: one made with MUNINN_ADD, say.
 STICK = os.environ.get("MUNINN_STICK", f"{ROOT}/target/muninn-stick.img")
+WAV = os.environ.get("MUNINN_WAV", "")
 if UEFI:
     sys.argv.remove("--uefi")
 FIRMWARE = "uefi" if UEFI else "bios"
@@ -79,8 +80,11 @@ args = [
     # finds no codecs and there is nobody to send a verb to. This is
     # the codec: a separate device on the HDA bus, which is exactly how
     # the hardware is arranged.
-    "-device", "hda-duplex,audiodev=none0",
-    "-audiodev", "none,id=none0",
+    # What it plays goes nowhere - or, with MUNINN_WAV=<file>, into that
+    # file, which tools/wavcheck.py looks at. Never out loud: this runs on
+    # a PC somebody is using.
+    "-device", "hda-duplex,audiodev=snd0",
+    "-audiodev", (f"wav,id=snd0,path={WAV},out.frequency=48000" if WAV else "none,id=snd0"),
     "-netdev", "user,id=net0",
     # The 82574L, for it interrupts by a message, as the laptop's card
     # does. MUNINN_NIC=e1000 has the older one, which can only be asked.

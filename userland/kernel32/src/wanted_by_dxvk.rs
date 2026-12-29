@@ -69,21 +69,34 @@ pub extern "win64" fn GetTickCount64() -> u64 {
     (unsafe { call(SYS_UPTIME, 0, 0, 0) }) / (clock_hz() / 1000).max(1)
 }
 
-/// THREAD_PRIORITY_NORMAL, which is every thread's: the scheduler here
-/// has no priorities to report.
+/// The priority a thread was given, 0 to begin with.
 #[unsafe(no_mangle)]
-pub extern "win64" fn GetThreadPriority(_thread: Handle) -> i32 {
-    0
+pub extern "win64" fn GetThreadPriority(thread: Handle) -> i32 {
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    match crate::context::priority_call(thread, 0, 0) {
+        Some(p) => p,
+        None => THREAD_PRIORITY_ERROR_RETURN,
+    }
 }
 
-/// Accepted and not acted on. DXVK lowers its background compiler
-/// threads' priority so they do not compete with the render thread;
-/// with no priorities in the scheduler they compete equally, which
-/// costs some smoothness and nothing in correctness - and refusing
-/// would make DXVK log an error for every worker it starts.
+/// THREAD_PRIORITY_TIME_CRITICAL makes a thread urgent: it goes ahead of
+/// the others on its core when it wakes (`kernel/src/thread.rs`), which is
+/// what sound threads use it for. The rest is kept and given back and does
+/// nothing more yet: DXVK lowers its background compiler threads so they do
+/// not compete with the render thread, and here they compete equally, which
+/// costs some smoothness and nothing in correctness.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetThreadPriority(_thread: Handle, _priority: i32) -> i32 {
-    1
+pub extern "win64" fn SetThreadPriority(thread: Handle, priority: i32) -> i32 {
+    // Idle, the five in between and time critical; and the two that turn
+    // background mode on and off for the thread itself.
+    if !matches!(priority, -15 | -2..=2 | 15 | 0x10000 | 0x20000) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if priority >= 0x10000 {
+        return 1;
+    }
+    crate::context::priority_call(thread, 1, priority as i64 as u64).is_some() as i32
 }
 
 /// Lowers a thread's suspend count and returns what it was; at zero the

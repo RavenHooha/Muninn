@@ -72,3 +72,20 @@ pub unsafe extern "win64" fn SHGetStockIconInfo(which: i32, _wanted: u32, info: 
     }
     places::NOT_FOUND
 }
+
+/// Which shell this is, in a DLLVERSIONINFO, the short form only. Windows
+/// 11 says 10.0.10586 whatever it is, and so does this. A Unity player
+/// without a window asks before it does anything, and goes no further
+/// without an answer.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DllGetVersion(info: *mut u32) -> i32 {
+    const SIZE: u32 = 20;
+    const DLLVER_PLATFORM_NT: u32 = 2;
+    if info.is_null() || unsafe { info.read_unaligned() } != SIZE {
+        return com::E_INVALIDARG;
+    }
+    for (i, v) in [10, 0, 10586, DLLVER_PLATFORM_NT].into_iter().enumerate() {
+        unsafe { info.add(1 + i).write_unaligned(v) };
+    }
+    com::S_OK
+}

@@ -443,22 +443,27 @@ unsafe fn winmm() {
         let r = timeGetDevCaps(caps.as_mut_ptr(), 4);
         check(r == 97, b"timeGetDevCaps with a short buffer is TIMERR_NOCANDO", r as u64);
 
-        check(waveOutGetNumDevs() == 0 && waveInGetNumDevs() == 0, b"no wave devices, in or out", 0);
+        // With a sound chip there is a device to play on, which apitest's
+        // group `audio` tries. Without one there is none, either way.
+        let plays = waveOutGetNumDevs();
+        check(plays <= 1 && waveInGetNumDevs() == 0, b"one wave device at the most, and none that records", plays as u64);
+        let without = |code: u32, with: u32| if plays == 0 { code } else { with };
         let mut caps = [0u8; 128];
         let p = caps.as_mut_ptr();
         let r = [
             waveOutGetDevCapsA(0, p, 52), waveOutGetDevCapsW(0, p, 84),
             waveInGetDevCapsA(0, p, 48), waveInGetDevCapsW(0, p, 80),
         ];
-        check(r == [2, 2, 2, 2], b"device 0's caps: MMSYSERR_BADDEVICEID, all four", r[0] as u64);
+        let out = without(2, 0);
+        check(r == [out, out, 2, 2], b"device 0's caps: MMSYSERR_BADDEVICEID where there is none", r[0] as u64);
         let r = waveOutGetDevCapsW(u32::MAX as usize, p, 84);
-        check(r == 6, b"WAVE_MAPPER's caps: MMSYSERR_NODRIVER", r as u64);
+        check(r == without(6, 0), b"WAVE_MAPPER's caps: MMSYSERR_NODRIVER with nothing to map onto", r as u64);
         let mut h: Handle = BOGUS;
         let r = waveOutOpen(&mut h, u32::MAX, core::ptr::null(), 0, 0, 0);
-        check(r == 6 && h.is_null(), b"waveOutOpen(WAVE_MAPPER): MMSYSERR_NODRIVER, handle NULL", r as u64);
+        check(plays != 0 && r == 11 || r == 6 && h.is_null(), b"waveOutOpen(WAVE_MAPPER) without a format: refused", r as u64);
         h = BOGUS;
-        let r = waveOutOpen(&mut h, 0, core::ptr::null(), 0, 0, 0);
-        check(r == 2 && h.is_null(), b"waveOutOpen(0): MMSYSERR_BADDEVICEID, handle NULL", r as u64);
+        let r = waveOutOpen(&mut h, 7, core::ptr::null(), 0, 0, 0);
+        check(plays != 0 && r == 11 || r == 2 && h.is_null(), b"waveOutOpen(7) without a format: refused", r as u64);
         h = BOGUS;
         let r = waveInOpen(&mut h, 0, core::ptr::null(), 0, 0, 0);
         check(r == 2 && h.is_null(), b"waveInOpen(0): MMSYSERR_BADDEVICEID, handle NULL", r as u64);
