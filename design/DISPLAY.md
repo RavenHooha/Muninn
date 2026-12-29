@@ -5,7 +5,7 @@ card's memory. The firmware keeps the tags of compressed memory in the
 same place (design/COMPRESSION.md), so compressed targets draw black lines
 on the glass and the desktop destroys their tags. This is how Muninn takes
 the display: first the same picture from memory of our own, then flips
-instead of a copy. Steps 1 and 2 have run on the card (section 7).
+instead of a copy. Steps 1 to 7 have run on the card (section 7).
 
 What a claim rests on:
 
@@ -599,6 +599,22 @@ with straight edges.
 This is the first goal. After it `gpu compress on` can be tried while the
 card shows our surface, with nothing at 0 on the glass.
 
+**Steps 3 to 7 on the card, 2026-12-28, build 2d70f1f.** All went well the
+first time, and the bet was won: the window alone was updated, the core was
+never sent a word, and the head did not miss a frame.
+
+- New instance memory did not disturb the head. The names were kept.
+- The core's assembly after the allocation is the UEFI's state: 0 of 62
+  words differ. A core UPDATE would change nothing.
+- Making window channel 0 left its armed state and the picture alone, and
+  its assembly blank. So the first update must be the whole of 3.1.
+- PUT to BEGUN: 4.0, 4.1 and 5.5 ms, within a frame of 6.06. Colours in
+  their order, borders straight.
+- With the window channel just made, its exception word reads 0x178: the
+  reason is 0, and the method 0x5e0, past the last that is known. After the
+  first update it reads 0x80 again.
+- Freed with PRESERVE_HW, each answered 0.
+
 ### Step 8: `gpu display flip` (about 110 lines)
 
 Two surfaces, a bar that moves by 16 pixels a frame, 600 flips. Logged: time
@@ -612,6 +628,17 @@ see *when* it is written.
 
 Behind `gpu display on` at first; at boot when it has been good for some
 days. The parts are section 8 and section 9's list.
+
+**First half, `gpu display desktop`, still with a copy.** The bottom 23 MB of
+the pool are kept out of it at boot and mapped beside the UEFI's picture.
+The desktop is told to copy its frames there and draws one whole; the
+window is flipped to it; the console and a panic follow (`screen::move_to`).
+Then the memory at 0 is cleared to zeros, which is what it held when the
+firmware laid the tags out [I], and compression is allowed again. The way
+back is the same in the other order. At poweroff the panel is put back on
+the first picture before the channels are freed.
+
+**Second half, to come:** two surfaces and flips instead of the copy.
 
 ### Pure pieces, to be written with their steps
 

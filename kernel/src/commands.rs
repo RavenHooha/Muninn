@@ -48,7 +48,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "date", help: "what the battery-backed clock says", run: date_cmd },
     Command { name: "acpi", help: "acpi [dump] - the firmware's tables, and write them out", run: acpi_cmd },
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
-    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask | take | core | window | same | ours]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
+    Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask | on | take | core | window | same | desktop | ours]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
     Command { name: "boost", help: "boost [auto | on | off] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
@@ -381,9 +381,9 @@ fn desktop_cmd(_: &[&str], _: &mut Ctx) {
     // glass is 260 rows above the pane's bottom edge.
     let (wx, wy) = ((p.x + 132) as u64, (p.y + p.h - 260).max(0) as u64);
     let witness = crate::gsp::regs::pramin::read(
-        &card, wy * sc_pitch as u64 + wx * 4);
+        &card, presented_at() + wy * sc_pitch as u64 + wx * 4);
     let corner = crate::gsp::regs::pramin::read(
-        &card, 16 * sc_pitch as u64 + 16 * 4);
+        &card, presented_at() + 16 * sc_pitch as u64 + 16 * 4);
     let close = |got: Option<u32>, want: u32| -> bool {
         let Some(got) = got else { return false };
         let d = |sh: u32| {
@@ -8343,6 +8343,54 @@ const RT_VA: u64 = 0x40_0000_0000;
 /// so the 3D engine can paint where the panel is looking.
 const SCANOUT_VA: u64 = 0x50_0000_0000;
 
+/// And where a screen's worth of the card's memory is seen that is ours to
+/// show, once the display is (scanout.rs).
+const GLASS_VA: u64 = SCANOUT_VA + 0x1_0000_0000;
+
+/// Where that is in the card's memory: the bottom of the pool, kept out of
+/// it from the start. 0 when it could not be mapped.
+static GLASS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn glass() -> Option<u64> {
+    let at = GLASS.load(core::sync::atomic::Ordering::Acquire);
+    (at != 0).then_some(at)
+}
+
+/// How far from `SCANOUT_VA` the desktop's frames are copied to: 0, or to
+/// `GLASS_VA`.
+static PRESENT_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Somebody wants a frame presented whole, and how many have been.
+static WHOLE_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static WHOLE_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Where in the card's memory the desktop's frames go.
+fn presented_at() -> u64 {
+    if PRESENT_AT.load(core::sync::atomic::Ordering::Acquire) == 0 { 0 } else { glass().unwrap_or(0) }
+}
+
+/// Have the desktop draw into memory of ours, or into the UEFI's picture
+/// again, and wait until a whole frame is there. Whatever the panel shows
+/// stands still until it is pointed at it.
+pub(crate) fn desktop_draws_to(ours: bool) -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    if ours && glass().is_none() {
+        return false;
+    }
+    let before = WHOLE_DONE.load(SeqCst);
+    // In this order: whoever sees the wish sees where to.
+    PRESENT_AT.store(if ours { GLASS_VA - SCANOUT_VA } else { 0 }, SeqCst);
+    WHOLE_WANTED.store(true, SeqCst);
+    let began = crate::time::cycles();
+    while WHOLE_DONE.load(SeqCst) == before {
+        if crate::time::ms_since(began) > 2000 || !DESKTOP_RUN.load(SeqCst) {
+            return false;
+        }
+        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(2)));
+        crate::thread::sleep();
+    }
+    true
+}
+
 /// Where the two shaders are seen, header-first, 128-aligned.
 const SHADER_VA: u64 = 0x60_0000_0000;
 
@@ -8878,6 +8926,16 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                 crate::println!("    the scanout would not map; the screen \
                     stays out of reach this boot.");
             }
+            // As much again of the pool's bottom, for when the display is
+            // ours: taken out of the pool as soon as there is one.
+            let at = carve.floor;
+            GLASS.store(0, Ordering::Release);
+            if held && at % 0x1_0000 == 0 && carve.next > at + pages * 0x1000
+                && (0..pages).all(|page| tables.map(GLASS_VA + page * 0x1000, at + page * 0x1000,
+                                                    crate::nvmmu::Aperture::Video, true, false, &mut place)) {
+                GLASS.store(at, Ordering::Release);
+                crate::println!("    a screen of our own at {:#x}, mapped at {:#x}", at, GLASS_VA);
+            }
         }
 
         // ---- the shaders' ground ------------------------------------
@@ -9352,7 +9410,12 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
 
         // What the boot did not carve becomes a heap that gives back,
         // for everything made after boot.
-        let heap = crate::gpuvm::Space::new(carve.floor, carve.next);
+        let mut heap = crate::gpuvm::Space::new(carve.floor, carve.next);
+        if let Some(at) = glass() {
+            if heap.reserve_at(at, (screen as u64 + 0xfff) & !0xfff, "the screen").is_none() {
+                GLASS.store(0, Ordering::Release);
+            }
+        }
         crate::println!("    {} MiB of the card's memory left for after \
             boot, {:#x}..{:#x}", (carve.next - carve.floor) >> 20,
             carve.floor, carve.next);
@@ -12219,7 +12282,8 @@ impl Rig {
         w.extend_from_slice(&gpfifo::acquire(
             self.shared_va + shared_page::SCANOUT_DRAW_SEMAPHORE_AT, payload));
         w.extend_from_slice(&gpfifo::ce_blit_rect(
-            self.ce, self.back_va + at, self.sc_va + at, self.sc_pitch,
+            self.ce, self.back_va + at,
+            self.sc_va + PRESENT_AT.load(core::sync::atomic::Ordering::SeqCst) + at, self.sc_pitch,
             (r.x1 - r.x0) as u32 * 4, (r.y1 - r.y0) as u32, done, payload));
         w.extend_from_slice(&gpfifo::acquire(done, payload));
         w.extend_from_slice(&gpfifo::release_timed(self.time_va(4), 1));
@@ -12857,7 +12921,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         let pulse = crate::time::ms_since(beat) > 900;
         let slow = crate::cardpower::slow();
         if gen == last_gen && pgen == last_pgen && sgen == last_sgen
-            && !moved && !dragged && !pulse
+            && !moved && !dragged && !pulse && !WHOLE_WANTED.load(Ordering::Acquire)
         {
             step(4);
             // Four milliseconds idle; one while a program the card
@@ -13076,6 +13140,10 @@ fn the_resident_desktop(rig: &mut Rig) {
         } else if pulse {
             damage = screen;
         }
+        let whole = WHOLE_WANTED.swap(false, Ordering::SeqCst);
+        if whole {
+            damage = screen;
+        }
         if damage.is_empty() {
             if copied.contains(&true) {
                 // A surface with new pixels and no part of it on the
@@ -13288,6 +13356,9 @@ fn the_resident_desktop(rig: &mut Rig) {
             desktop_frame_failed(rig, frame, "presented");
             return;
         }
+        if whole {
+            WHOLE_DONE.fetch_add(1, Ordering::SeqCst);
+        }
         DESKTOP_FRAMES.fetch_add(1, Ordering::Release);
         crate::cardpower::desktop_drew(&mut burst);
         let compose = crate::time::us_since(t_compose).saturating_sub(crate::time::us_since(t_vblank));
@@ -13432,6 +13503,7 @@ pub fn desktop_shutdown() {
             crate::time::cycles() + crate::time::ms(2)));
         crate::thread::sleep();
     }
+    crate::scanout::stopping();
     crate::screen::windowed(false);
     crate::println!("  the desktop is down after {} frame(s); the \
         console has the glass back.",

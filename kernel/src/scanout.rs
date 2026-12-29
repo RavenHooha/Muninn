@@ -14,7 +14,7 @@ use crate::nvidia::{answered, show, Card};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use ::core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use ::core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 pub fn command(words: &[&str], ctx: &mut crate::shell::Ctx) {
     let Some(card) = desktop_card() else {
@@ -30,8 +30,9 @@ pub fn command(words: &[&str], ctx: &mut crate::shell::Ctx) {
     let seen = match words {
         [] => { read(&card); true }
         ["ask"] => { ask(&card); true }
-        [step] if STEPS.iter().any(|s| s.0 == *step) => take_step(&card, step),
-        _ => { crate::println!("  gpu display [ask | take | core | window | same | ours]"); true }
+        ["on"] => on(&card),
+        [step] if *step == "ours" || STEPS.iter().any(|s| s.0 == *step) => take_step(&card, step, true),
+        _ => { crate::println!("  gpu display [ask | on | take | core | window | same | desktop | ours]"); true }
     };
     BUSY.store(false, SeqCst);
     if !seen {
@@ -303,11 +304,42 @@ static OURS: crate::lock::Mutex<Option<Ours>> = crate::lock::Mutex::new(None);
 
 type Step = fn(&Card, &mut Ours) -> bool;
 const STEPS: [(&str, Step); 5] =
-    [("take", take), ("core", core), ("window", window), ("same", same), ("ours", ours)];
+    [("take", take), ("core", core), ("window", window), ("same", same), ("desktop", desktop)];
+/// How many of them the window answers to us after: enough for `ours`, a
+/// test beside them.
+const ANSWERS: usize = 4;
 
-/// False when nobody could read the screen after it.
-fn take_step(card: &Card, name: &str) -> bool {
-    let Some(n) = STEPS.iter().position(|s| s.0 == name) else { return true };
+/// The panel shows the desktop from memory of ours.
+static ON_GLASS: AtomicBool = AtomicBool::new(false);
+/// Where the processor reaches the UEFI's picture: where the screen was.
+static FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// All of the steps not yet taken, and one question at the end.
+fn on(card: &Card) -> bool {
+    let from = OURS.lock().as_ref().map_or(Some(0), |o| o.reached);
+    let Some(from) = from else {
+        crate::println!("  display: a step did not go well; not this boot");
+        return true;
+    };
+    if from == STEPS.len() {
+        crate::println!("  display: it is on");
+        return true;
+    }
+    STEPS[from..].iter().all(|s| {
+        let seen = take_step(card, s.0, s.0 == "desktop");
+        // One that did not go well has asked already.
+        seen && OURS.lock().as_ref().is_some_and(|o| o.reached.is_some())
+    }) || !NOBODY.load(SeqCst)
+}
+
+/// Nobody answered a question.
+static NOBODY: AtomicBool = AtomicBool::new(false);
+
+/// False when nobody could read the screen after it. `question`: ask even
+/// when it went well.
+fn take_step(card: &Card, name: &str, question: bool) -> bool {
+    let test = name == "ours";
+    let n = STEPS.iter().position(|s| s.0 == name).unwrap_or(ANSWERS);
     let mut held = OURS.lock().take();
     if n == 0 && held.is_none() {
         held = begin(card);
@@ -326,11 +358,12 @@ fn take_step(card: &Card, name: &str) -> bool {
     }
     crate::println!("  display: step {}", name);
     crate::serial::save_now(&format!("before gpu display {}", name));
-    let good = STEPS[n].1(card, &mut o);
-    o.reached = good.then_some(n + 1);
+    let good = if test { ours(card, &mut o) } else { STEPS[n].1(card, &mut o) };
+    o.reached = good.then_some(if test { n } else { n + 1 });
     crate::println!("  display: step {} {}", name, if good { "went well" } else { "DID NOT GO WELL" });
     crate::serial::save_now(&format!("after gpu display {}", name));
-    let seen = can_be_read(card, &mut o);
+    let seen = !question && good || can_be_read(card, &mut o);
+    NOBODY.store(!seen, SeqCst);
     *OURS.lock() = Some(o);
     seen
 }
@@ -365,7 +398,7 @@ fn can_be_read(card: &Card, o: &mut Ours) -> bool {
     crate::serial::save_now("nobody answered");
     o.reached = None;
     if o.window.is_some() {
-        let back = show_at(card, o, 0, true);
+        let back = home(card, o);
         crate::log_println!("  display: back to the first picture: {}", back);
         crate::serial::save_now("went back to the UEFI's picture");
     }
@@ -651,6 +684,65 @@ fn ours(card: &Card, o: &mut Ours) -> bool {
     shown && good && back && after
 }
 
+/// The desktop, in memory of ours. It draws a whole frame there while the
+/// panel stands still on the last one, and then the panel is pointed at it.
+/// What was under the UEFI's picture is the compression tags' again.
+fn desktop(card: &Card, o: &mut Ours) -> bool {
+    let (Some(at), Some((_, bar, _))) = (crate::commands::glass(), crate::nvidia::bar1().filter(|_| crate::gpu::bar1_ready()))
+    else {
+        crate::println!("  display: no memory for a screen of our own, or no way to it");
+        return false;
+    };
+    let began = crate::time::cycles();
+    if !crate::commands::desktop_draws_to(true) {
+        crate::println!("  display: the desktop did not draw into {:#x}", at);
+        crate::commands::desktop_draws_to(false);
+        return false;
+    }
+    let drawn = crate::time::us_since(began);
+    let shown = show_at(card, o, at, false);
+    crate::log_println!("  display: the desktop drawn at {:#x} in {} us, on the glass after {} us", at, drawn,
+        crate::time::us_since(began));
+    if !shown || !well(card, "the desktop from memory of ours") {
+        home(card, o);
+        return false;
+    }
+    let (first, bytes) = crate::screen::where_it_is();
+    FIRST.store(first, SeqCst);
+    // The pool is mapped at its own addresses, and this is of the pool.
+    unsafe { crate::screen::move_to(bar + at) };
+    ON_GLASS.store(true, SeqCst);
+    // The card's memory was zeros when the firmware laid the tags out, and
+    // the UEFI's picture was drawn over them since. No image is compressed
+    // yet: nothing is, while the picture is in the way.
+    unsafe {
+        ::core::ptr::write_bytes(first as *mut u8, 0, bytes as usize);
+        ::core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+    crate::log_println!("  display: {} KiB at 0 cleared: {:?} {:?}", bytes >> 10, pramin::read(card, 0),
+        pramin::read(card, bytes - 4));
+    crate::compression::set_in_the_way(false);
+    well(card, "the old picture is cleared")
+}
+
+/// Back to the UEFI's picture, drawn anew if the desktop had left it.
+fn home(card: &Card, o: &mut Ours) -> bool {
+    crate::compression::set_in_the_way(true);
+    let drawn = crate::commands::desktop_draws_to(false);
+    if ON_GLASS.swap(false, SeqCst) {
+        unsafe { crate::screen::move_to(FIRST.load(SeqCst)) };
+    }
+    show_at(card, o, 0, true) && drawn
+}
+
+/// The desktop has stopped, and the console is about to be given the glass:
+/// on the UEFI's picture again, which `leave` puts there.
+pub fn stopping() {
+    if ON_GLASS.load(SeqCst) {
+        unsafe { crate::screen::move_to(FIRST.load(SeqCst)) };
+    }
+}
+
 /// The test card: a green border with straight edges, a slope of grey, and
 /// words. Red, green and blue bars say the colours are in their order.
 fn draw(to: u64, pitch: u64, w: u64, h: u64) {
@@ -707,6 +799,21 @@ pub fn leave() {
     // a moment ago, or whose answer came too late, is there all the same.
     if !HELD_BY_FIRMWARE.swap(false, SeqCst) {
         return;
+    }
+    if ON_GLASS.swap(false, SeqCst) {
+        let mut o = OURS.lock().take();
+        let back = match (desktop_card(), o.as_mut()) {
+            (Some(card), Some(o)) => show_at(&card, o, 0, false),
+            _ => false,
+        };
+        if !back {
+            // The panel stays where it is, and the last words go there.
+            if let (Some(at), Some((_, bar, _))) = (crate::commands::glass(), crate::nvidia::bar1()) {
+                unsafe { crate::screen::move_to(bar + at) };
+                crate::screen::windowed(false);
+            }
+        }
+        crate::println!("    the panel shows the first picture again: {}", back);
     }
     with_firmware_within(2000, |fw| {
         for (what, handle) in [("window channel", OUR_WINDOW), ("core channel", OUR_CORE), ("display", OUR_DISPLAY)] {

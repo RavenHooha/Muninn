@@ -1500,6 +1500,21 @@ pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
     *SCREEN.lock() = Some(Screen::new(buf, info));
 }
 
+/// The panel shows another piece of memory from now on, as long and laid
+/// out the same: whatever is drawn straight to the glass goes there, a
+/// panic's words above all.
+///
+/// # Safety
+/// `at` is mapped for writing, for as long as the screen's memory is now,
+/// and nobody else's.
+pub unsafe fn move_to(at: u64) {
+    let _np = crate::thread::NoPreempt::new();
+    if let Some(s) = SCREEN.lock().as_mut() {
+        s.fb = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, s.fb.len()) };
+        AT.store(at, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The framebuffer's address in this kernel's space, and its length.
 pub fn where_it_is() -> (u64, u64) {
     (
