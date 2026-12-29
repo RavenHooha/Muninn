@@ -93,6 +93,7 @@ unsafe extern "system" {
     fn LocalFree(at: Pointer) -> Pointer;
     fn GetCurrentThread() -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetModuleFileNameW(module: Handle, into: *mut u16, room: u32) -> u32;
 }
 
 /// Nowhere, of any type.
@@ -477,12 +478,14 @@ fn objects() {
     const KERNEL_OBJECT: u32 = 6;
     const OWNER_AND_DACL: u32 = 5;
     unsafe {
-        // A file there is on both.
-        let name = w!("C:\\Windows\\System32\\kernel32.dll").as_ptr();
+        // A file there is for certain: this program's own.
+        let mut path = [0u16; 512];
+        GetModuleFileNameW(NULL, path.as_mut_ptr(), 511);
+        let name = path.as_ptr();
         let (mut owner, mut dacl, mut sd) = (null(), null(), null());
         let r = GetNamedSecurityInfoW(name, FILE, OWNER_AND_DACL, &mut owner, null(), &mut dacl, null(), &mut sd);
         check_val(r == 0 && IsValidSecurityDescriptor(sd) == 1 && IsValidSid(owner) == 1,
-                  b"GetNamedSecurityInfoW of kernel32.dll is a descriptor with an owner", r as u64);
+                  b"GetNamedSecurityInfoW of this program's file is a descriptor with an owner", r as u64);
         let (mut present, mut list, mut defaulted) = (0, null(), 0);
         GetSecurityDescriptorDacl(sd, &mut present, &mut list, &mut defaulted);
         check(present == 1 && list == dacl && (dacl.is_null() || IsValidAcl(dacl) == 1),

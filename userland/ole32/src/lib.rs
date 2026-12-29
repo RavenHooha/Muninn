@@ -23,8 +23,8 @@
 //! What is made of memory is real too: a stream and a byte array on an
 //! HGLOBAL (`common/stream.rs`, `lockbytes.rs`), a copy of a clipboard
 //! handle and the end of a storage medium (`medium.rs`), and an object
-//! handed to another thread by way of a stream (`marshal.rs`). A compound
-//! file is not: `StgCreateDocfileOnILockBytes` is E_NOTIMPL.
+//! handed to another thread by way of a stream (`marshal.rs`). So is a
+//! new compound file (`docfile`).
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -35,6 +35,7 @@ extern crate alloc;
 mod com;
 #[path = "../../common/heap.rs"]
 mod heap;
+mod docfile;
 mod init;
 mod lockbytes;
 mod marshal;
