@@ -22,6 +22,13 @@ unsafe extern "system" {
     fn QISearch(object: Pointer, table: *const Entry, iid: *const Guid, out: *mut Pointer) -> i32;
 }
 
+#[link(name = "ole32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// What COM hands over is freed with this.
+    #[link_name = "CoTaskMemFree"]
+    pub fn free(at: Pointer);
+}
+
 /// One of `QISearch`'s interfaces, and where in the object it is.
 #[repr(C)]
 struct Entry {

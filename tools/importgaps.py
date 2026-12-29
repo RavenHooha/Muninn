@@ -133,7 +133,7 @@ def built_libraries():
     """{lower file name: path} for every DLL xtask puts on the disk."""
     xt = read("xtask/src/main.rs")
     out = {}
-    for label, path in re.findall(r'\("([A-Za-z0-9_.]+\.(?:DLL|DRV|dll))", root\.join\("([^"]+)"\)\)', xt):
+    for label, path in re.findall(r'\("([A-Za-z0-9_.]+\.(?:DLL|DRV|CPL|dll))", root\.join\("([^"]+)"\)\)', xt):
         out[label.lower()] = os.path.join(ROOT, path)
     return out
 
@@ -158,7 +158,7 @@ class Routing:
         """The file a library name is answered by: 'SHIM', a file name,
         or '' for a set with no host."""
         lower = name.lower()
-        if not lower.endswith((".dll", ".drv")):
+        if not lower.endswith((".dll", ".drv", ".cpl")):
             lower += ".dll"
         crt = lower.startswith(("ucrtbase", "api-ms-win-crt", "vcruntime", "msvcp", "msvcr"))
         if crt and not lower.startswith("msvcrt"):

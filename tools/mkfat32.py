@@ -127,7 +127,7 @@ def put_fat(i, v):
 
 put_fat(0, 0x0FFFFFF8)   # media descriptor
 put_fat(1, 0x0FFFFFFF)   # end of chain marker
-put_fat(2, 0x0FFFFFFF)   # root directory, one cluster
+put_fat(2, 0x0FFFFFFF)   # root directory, which grows as it fills
 
 def entry(name, ext, cluster, size, attr=0x20):
     e = bytearray(32)
@@ -163,18 +163,37 @@ def lfn_entries(text, shortname):
 
 
 CLUSTER = SPC * SECTOR
-root = data_start * SECTOR
 
 # Cluster 2 is the root directory; everything else is laid down after
 # it, each file taking as many clusters as it needs and chained through
 # the FAT the way a reader will follow it.
-next_cluster = 3
+next_cluster_box = [3]
 listed = []
 slot = 0
+root_cluster = 2
 aliases = 0
+
+
+def in_root(record):
+    """One more record in the root directory, and one more cluster chained
+    to it when the last is full."""
+    global slot, root_cluster
+    per = CLUSTER // 32
+    if slot == per:
+        more = next_cluster_box[0]
+        next_cluster_box[0] += 1
+        put_fat(root_cluster, more)
+        put_fat(more, 0x0FFFFFFF)
+        root_cluster, slot = more, 0
+    at = (data_start + (root_cluster - 2) * SPC) * SECTOR + slot * 32
+    img[at:at + 32] = record
+    slot += 1
+
+
 for name, ext, data in files:
     need = max(1, (len(data) + CLUSTER - 1) // CLUSTER)
-    first = next_cluster
+    first = next_cluster_box[0]
+    next_cluster_box[0] += need
     for n in range(need):
         c = first + n
         put_fat(c, 0x0FFFFFFF if n == need - 1 else c + 1)
@@ -195,12 +214,8 @@ for name, ext, data in files:
     else:
         records.append(entry(name, ext, first, len(data)))
     for r in records:
-        if (slot + 1) * 32 > CLUSTER:
-            sys.exit("mkfat32.py: the root directory is one cluster and it is full")
-        img[root + slot * 32:root + (slot + 1) * 32] = r
-        slot += 1
+        in_root(r)
     listed.append(f"{name}.{ext} = {len(data)} bytes over {need} cluster(s)")
-    next_cluster += need
 
 # Subdirectories: a cluster of entries each, "." and ".." first, chained
 # from the directory above the way a reader walks down a path.
@@ -216,7 +231,6 @@ def place(data):
     return first
 
 
-next_cluster_box = [next_cluster]
 for path, contents in directories:
     # Clusters for each level first, so each can name its parent.
     clusters = []
@@ -236,10 +250,7 @@ for path, contents in directories:
         at = (data_start + (c - 2) * SPC) * SECTOR
         for i, e in enumerate(entries):
             img[at + i * 32:at + (i + 1) * 32] = e
-    if (slot + 1) * 32 > CLUSTER:
-        sys.exit("mkfat32.py: the root directory is one cluster and it is full")
-    img[root + slot * 32:root + (slot + 1) * 32] = entry(path[0], "", clusters[0], 0, 0x10)
-    slot += 1
+    in_root(entry(path[0], "", clusters[0], 0, 0x10))
     listed.append("\\".join(path) + "\\" + ", ".join(n for n, _, _ in contents))
 
 io.open(PATH, "wb").write(img)

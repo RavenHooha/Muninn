@@ -32,6 +32,7 @@ mod common;
 mod dbghelp;
 mod desk;
 mod text;
+mod devices;
 mod handles;
 mod k32;
 mod libs;
@@ -215,6 +216,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("security", security::run),
     ("shell", shell::run),
     ("com", com::run),
+    ("devices", devices::run),
     ("user32", user32::run),
     ("windows", windows::run),
     ("desk", desk::run),
