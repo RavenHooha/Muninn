@@ -161,7 +161,8 @@ pub mod sr {
 /// coordinates (TLD), a four-texel gather of one component (TLD4), a
 /// sample with explicit gradients (TXD), the level of detail a sample
 /// would take (TMML), or a query of the header (TXQ: 0 the dimensions
-/// and level count, 1 the texture type).
+/// and level count, 1 the texture type, whose third result is the
+/// sample count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexOp {
     Tex,
@@ -285,7 +286,9 @@ pub enum Op {
     /// with `scalar` the rebalanced form that takes them as pairs or
     /// single registers. `lod_mode` (87:89): 0 implicit, 1 level zero,
     /// 2 bias, 3 a level (NAK's TexLodMode); `dc` a depth comparison
-    /// (78); `aoffi` texel offsets from a source (76).
+    /// (78) - or on a fetch, where the same bit is NAK's `is_ms`, a
+    /// fetch from a multisampled image, the sample its last source;
+    /// `aoffi` texel offsets from a source (76).
     Tex {
         op: TexOp, dst0: u8, dst1: u8, src0: u8, src1: u8, n0: u8, n1: u8, cb: u8, offset: u16,
         dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool, lod_mode: u8, dc: bool, aoffi: bool,
@@ -773,9 +776,13 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
                 }
                 TexOp::Tld => {
                     // A fetch's level is always explicit: 1, level zero,
-                    // or 3, a level from the sources.
+                    // or 3, a level from the sources. Bit 78 is .MS, a
+                    // fetch of one sample of a multisampled image
+                    // (sm70_encode.rs OpTld: `set_bit(78, self.is_ms)`
+                    // below SM120).
                     e.bit(60, scalar);
                     e.bit(76, aoffi);
+                    e.bit(78, dc);
                     e.set(87, 3, if lod_mode == 0 { 1 } else { lod_mode } as u64);
                 }
                 TexOp::Tld4(comp) => {

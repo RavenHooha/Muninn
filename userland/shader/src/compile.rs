@@ -354,13 +354,15 @@ enum TexSrc {
 }
 
 /// A sample's image operands, as far as they are compiled: a bias, a
-/// level, gradients (x then y), constant texel offsets.
+/// level, gradients (x then y), constant texel offsets, and which
+/// sample of a multisampled image a fetch reads.
 #[derive(Default)]
 struct ImageOperands {
     bias: Option<Val>,
     lod: Option<Val>,
     grad: Option<(Vec<Val>, Vec<Val>)>,
     offset: Option<Vec<u32>>,
+    sample: Option<Val>,
 }
 
 /// The coordinate components a shape takes, its array layer included.
@@ -465,8 +467,9 @@ enum Place {
     /// element's (NIR's nir_lower_indirect_derefs_to_if_else_trees, as
     /// selects), the variable staying in registers.
     LocalDyn { var: Id, at: u32, stride: u32, count: u32, idx: Val, inner: u32, ty: Id },
-    /// A combined image and sampler, by descriptor set and binding.
-    Texture { set: u32, binding: u32, dim: TexDim },
+    /// A combined image and sampler, by descriptor set and binding; `ms`
+    /// a multisampled one, which only a fetch and the queries read.
+    Texture { set: u32, binding: u32, dim: TexDim, ms: bool },
     /// An image or a sampler alone (dim None), perhaps one element of
     /// an array of them.
     Part { set: u32, binding: u32, dim: Option<ImageKind>, index: Option<Val> },
@@ -509,8 +512,10 @@ enum Space {
 struct Lower<'a> {
     m: &'a Module,
     bind: Bindings<'a>,
-    /// What each loaded or combined texture value samples through.
+    /// What each loaded or combined texture value samples through, and
+    /// which of them are multisampled images.
     textures: BTreeMap<Id, (TexSrc, TexDim)>,
+    ms_textures: BTreeSet<Id>,
     /// Loaded images (with their kind) and samplers, not yet combined.
     parts: BTreeMap<Id, (Word, Option<ImageKind>)>,
     stage: Stage,
@@ -686,7 +691,8 @@ impl Lower<'_> {
             };
             let piece = match self.m.types.get(&element) {
                 Some(Type::SampledImage { image }) if !array => {
-                    return Ok(Place::Texture { set, binding, dim: self.image_dim(*image)? });
+                    let (dim, ms) = self.image_shape(*image)?;
+                    return Ok(Place::Texture { set, binding, dim, ms });
                 }
                 Some(Type::Image { .. }) => Some(self.image_kind(element)?),
                 Some(Type::Sampler) => None,
@@ -2427,11 +2433,14 @@ impl Lower<'_> {
                 }
                 op::LOAD => {
                     let p = self.place(w[3])?;
-                    if let Place::Texture { set, binding, dim } = p {
+                    if let Place::Texture { set, binding, dim, ms } = p {
                         let (cb, offset) = (self.bind)(set, binding, Kind::Texture).ok_or_else(|| {
                             format!("descriptor set {set} binding {binding} is not in the pipeline layout")
                         })?;
                         self.textures.insert(w[2], (TexSrc::Bound(cb, offset), dim));
+                        if ms {
+                            self.ms_textures.insert(w[2]);
+                        }
                         return Ok(());
                     }
                     if let Place::Part { set, binding, dim, index } = p {
@@ -2481,11 +2490,13 @@ impl Lower<'_> {
                         TexSrc::Bound(cb, offset) => Word { cb, offset, index: None },
                         TexSrc::Pair(image, _) => image,
                     };
-                    self.parts.insert(w[2], (word, Some(ImageKind::Sampled(dim))));
+                    let kind = if self.ms_textures.contains(&w[3]) { ImageKind::Multisampled(dim) }
+                               else { ImageKind::Sampled(dim) };
+                    self.parts.insert(w[2], (word, Some(kind)));
                 }
-                // textureSize (with a level, or of a level-less image)
-                // and textureQueryLevels: TXQ (`query`).
-                103 | 104 | 106 => self.query(inst.opcode, w)?,
+                // textureSize (with a level, or of a level-less image),
+                // textureQueryLevels and textureSamples: TXQ (`query`).
+                103 | 104 | 106 | 107 => self.query(inst.opcode, w)?,
                 // Storage images and storage texel buffers: SULD, SUST,
                 // and the texel an atomic names (compile/image.rs).
                 98 => self.storage_read(w)?,
@@ -3066,8 +3077,13 @@ impl Lower<'_> {
                 op::SAMPLED_IMAGE => {
                     let (image, dim) = *self.parts.get(&w[3]).ok_or("an image that was not loaded")?;
                     let (sampler, _) = *self.parts.get(&w[4]).ok_or("a sampler that was not loaded")?;
-                    let Some(ImageKind::Sampled(dim)) = dim else {
-                        return Err("a sampled image made from something not a sampled image".into());
+                    let dim = match dim {
+                        Some(ImageKind::Sampled(dim)) => dim,
+                        Some(ImageKind::Multisampled(dim)) => {
+                            self.ms_textures.insert(w[2]);
+                            dim
+                        }
+                        _ => return Err("a sampled image made from something not a sampled image".into()),
                     };
                     self.textures.insert(w[2], (TexSrc::Pair(image, sampler), dim));
                 }
@@ -4256,16 +4272,20 @@ impl Lower<'_> {
     }
 
     /// An image type's shape: 1D, 2D, 3D or cube, arrayed or not, with
-    /// or without a depth comparison (the opcode says which). Not
-    /// multisampled, rectangle, buffer or subpass images.
-    fn image_dim(&self, image: Id) -> Result<TexDim, String> {
+    /// or without a depth comparison (the opcode says which) - and
+    /// whether it is multisampled, which a 2D image or a 2D array may be
+    /// (GLSL's sampler2DMS and sampler2DMSArray; NAK takes them as the 2D
+    /// shapes too, with the fetch's multisample bit). Not rectangle,
+    /// buffer or subpass images.
+    fn image_shape(&self, image: Id) -> Result<(TexDim, bool), String> {
         let Some(Type::Image { dim, arrayed, ms, .. }) = self.m.types.get(&image) else {
             return Err("an image of a type that is not an image".into());
         };
-        if *ms {
-            return Err("a multisampled image is not compiled yet".into());
+        if *ms && *dim != 1 {
+            return Err(format!("a multisampled image of dimension {dim} (only 2D ones are)"));
         }
-        Ok(match (dim, arrayed) {
+        let ms = *ms;
+        Ok((match (dim, arrayed) {
             (0, false) => TexDim::D1,
             (0, true) => TexDim::Array1,
             (1, false) => TexDim::D2,
@@ -4274,7 +4294,7 @@ impl Lower<'_> {
             (3, false) => TexDim::Cube,
             (3, true) => TexDim::ArrayCube,
             _ => return Err(format!("an image of dimension {dim}{} is not compiled", if *arrayed { " arrayed" } else { "" })),
-        })
+        }, ms))
     }
 
     /// The image operands from word `at` of an instruction: the mask,
@@ -4313,7 +4333,7 @@ impl Lower<'_> {
             return Err("four gather offsets (ConstOffsets) are not compiled yet".into());
         }
         if mask & 0x40 != 0 {
-            return Err("a multisample index is not compiled yet".into());
+            o.sample = Some(next(self)?[0]);
         }
         if mask & 0x80 != 0 {
             return Err("MinLod is not compiled yet".into());
@@ -4391,6 +4411,9 @@ impl Lower<'_> {
     /// OpImageQueryLod (TMML). Sources as NAK lays them (`Ir::Tex`).
     fn sample(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
         let (src, dim) = *self.textures.get(&w[3]).ok_or("a sample of an image that is not a loaded texture")?;
+        if self.ms_textures.contains(&w[3]) {
+            return Err("a sample of a multisampled image (a fetch names its sample; nothing filters one)".into());
+        }
         let gather = opcode == 96 || opcode == 97;
         let query_lod = opcode == 105;
         let explicit = opcode == 88 || opcode == 90;
@@ -4403,6 +4426,9 @@ impl Lower<'_> {
             _ => (None, 0, 5),
         };
         let o = if query_lod { ImageOperands::default() } else { self.image_operands(w, at)? };
+        if o.sample.is_some() {
+            return Err("a sample index on something that is not a fetch".into());
+        }
         let implicit = !explicit && !gather && o.grad.is_none();
         if implicit && self.stage != Stage::Fragment {
             return Err("an implicit-LOD sample outside a pixel shader".into());
@@ -4544,10 +4570,19 @@ impl Lower<'_> {
     /// OpImageFetch: TLD at integer coordinates, the image's descriptor
     /// word (its TIC index) the handle - level zero needs no source,
     /// any other level an integer after it; offsets packed after that.
+    ///
+    /// From a multisampled image the Sample operand says which sample:
+    /// the last source, after the handle and any offsets, with the
+    /// instruction's multisample bit - a multisampled image has one
+    /// level, so the level is zero and takes no source (NAK's lowering of
+    /// nir_texop_txf_ms: `lod_mode = ZERO`, `PUSH(src1, ms_idx)` last,
+    /// `OpTld { is_ms }`). The texture unit finds the sample from the
+    /// header's MULTI_SAMPLE_COUNT; the coordinates stay pixels.
     fn fetch(&mut self, w: &[u32]) -> Result<(), String> {
         let (image, kind) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
-        let dim = match kind {
-            Some(ImageKind::Sampled(dim)) => dim,
+        let (dim, ms) = match kind {
+            Some(ImageKind::Sampled(dim)) => (dim, false),
+            Some(ImageKind::Multisampled(dim)) => (dim, true),
             Some(ImageKind::TexelBuffer) => return self.buffer_fetch(w, image),
             Some(ImageKind::Storage { .. }) => return Err("a fetch from a storage image (OpImageRead reads one)".into()),
             None => return Err("a fetch from a sampler".into()),
@@ -4558,6 +4593,15 @@ impl Lower<'_> {
         let o = self.image_operands(w, 5)?;
         if o.bias.is_some() || o.grad.is_some() {
             return Err("a texel fetch with a bias or gradients".into());
+        }
+        let sample = match (ms, o.sample) {
+            (true, Some(s)) => Some(s),
+            (true, None) => return Err("a fetch from a multisampled image that names no sample".into()),
+            (false, Some(_)) => return Err("a sample index on a fetch from an image of one sample".into()),
+            (false, None) => None,
+        };
+        if ms && !matches!(o.lod, None | Some(Val::Imm(0))) {
+            return Err("a fetch from a level of a multisampled image (it has one)".into());
         }
         let n = coordinates(dim);
         let all = self.get(w[4])?;
@@ -4583,7 +4627,9 @@ impl Lower<'_> {
         src1.extend(level);
         let offset = o.offset.as_ref().map(|v| pack_offsets(v, 4));
         src1.extend(offset.map(Val::Imm));
-        let dst = self.tex(TexOp::Tld, src0, src1, None, dim, lod_mode, false, offset.is_some(), 0xf)?;
+        src1.extend(sample);
+        // `dc` on a fetch is its multisample bit (`Op::Tex`).
+        let dst = self.tex(TexOp::Tld, src0, src1, None, dim, lod_mode, ms, offset.is_some(), 0xf)?;
         self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
         Ok(())
     }
@@ -4592,17 +4638,28 @@ impl Lower<'_> {
     /// dimension query at a level, the image's descriptor word (its TIC
     /// index) the handle, handle and level together in one register pair
     /// (NAK's build_txq). Width, height, depth, levels come back; the
-    /// size is the first components, as many as the shape has.
+    /// size is the first components, as many as the shape has. A
+    /// multisampled image's size is its pixels (the header's).
+    ///
+    /// OpImageQuerySamples: TXQ's texture type query, the handle alone,
+    /// whose third result is the sample count (NAK's
+    /// build_txq_samples_raw: `nir_texop_tex_type_nv`, channel 2) - the
+    /// count the header's MULTI_SAMPLE_COUNT stands for.
     fn query(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
         let (image, kind) = *self.parts.get(&w[3]).ok_or("a query of an image that was not loaded")?;
         let dim = match kind {
-            Some(ImageKind::Sampled(dim)) => dim,
+            Some(ImageKind::Sampled(dim)) | Some(ImageKind::Multisampled(dim)) => dim,
             Some(k) if opcode == 104 => return self.surface_query(w, image, k),
             Some(_) => return Err("a level query of a texel buffer or storage image".into()),
             None => return Err("a query of a sampler".into()),
         };
         let t = self.word(image)?;
         let h = self.int_reg(t);
+        if opcode == 107 {
+            let dst = self.tex(TexOp::Txq(1), vec![Val::V(h)], Vec::new(), None, TexDim::D2, 0, false, false, 0x4)?;
+            self.set_values(w[2], vec![Val::V(dst[0])]);
+            return Ok(());
+        }
         let lod = if opcode == 103 { self.get(w[4])?[0] } else { Val::Imm(0) };
         let dst = self.tex(TexOp::Txq(0), vec![Val::V(h), lod], Vec::new(), None, TexDim::D2, 0, false, false, 0xf)?;
         let pick: &[usize] = match (opcode, dim) {
@@ -7280,7 +7337,7 @@ pub const MAX_GEOMETRY_INVOCATIONS: u32 = 32;
 /// A lowering of module `m`, nothing lowered yet.
 fn lower_new<'a>(m: &'a Module, bind: Bindings<'a>, stage: Stage, emit_keys: Vec<u16>) -> Lower<'a> {
     Lower {
-        m, bind, textures: BTreeMap::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
+        m, bind, textures: BTreeMap::new(), ms_textures: BTreeSet::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
         locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
         types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
         bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),

@@ -176,12 +176,6 @@ const REFUSED: &[(&str, &str, &str)] = &[
      "DXVK's compute mipgen needs shaderFloat16, not reported"),
     ("dxvk-builtin-dxgi.dll_004b7a00_17192", "module-level opcode 39",
      "the same shader in dxgi.dll"),
-    // DXVK's presenter for a multisampled back buffer: images here have
-    // one sample (sampledImageColorSampleCounts is 1).
-    ("dxvk-builtin-d3d11.dll_00659880_4469", "a multisampled image",
-     "the presenter's multisampled variant; images have one sample here"),
-    ("dxvk-builtin-d3d11.dll_0065de60_4046", "a multisampled image",
-     "the same, the resolve variant"),
 ];
 
 #[test]
