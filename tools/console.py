@@ -110,7 +110,8 @@ args = [
     "-device", os.environ.get("MUNINN_NIC", "e1000e") + ",netdev=net0",
     "-serial", f"tcp:127.0.0.1:{PORT},server,nowait",
     "-monitor", f"tcp:127.0.0.1:{MONITOR},server,nowait",
-    "-m", "4096M", "-no-reboot", "-display", "none",
+    # MUNINN_MEM=6144M: more than the usual, for a program that wants it.
+    "-m", os.environ.get("MUNINN_MEM", "4096M"), "-no-reboot", "-display", "none",
 ]
 def newest_source(*folders):
     """The most recently touched source file under any of these, and when."""
