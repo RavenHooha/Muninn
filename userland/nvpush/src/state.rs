@@ -59,7 +59,8 @@ pub const CALL: u8 = 8;
 /// The depth and stencil tests, bias, clamp and clip.
 pub const DEPTH: u8 = 9;
 /// Blending, write masks, the logic op, alpha to coverage, the sample
-/// mask - for as many colour targets as the target group binds.
+/// mask, where the samples are - for as many colour targets, of as many
+/// samples, as the target group binds.
 pub const BLEND: u8 = 10;
 
 /// A derived constant buffer binding: what BIND_GROUP_CONSTANT_BUFFER
@@ -83,13 +84,14 @@ const BOUND: u8 = 2;
 struct Memo {
     ground: (u32, u64),
     pools: (u64, u32, u64, u32),
-    /// The surface clip, the colour targets and their count, and the
-    /// zeta target as (bound, target): an Option is not known to be
-    /// valid as zero bytes, which is how the memo is made.
-    target: (u32, u32, [Color; MAX_TARGETS], u32, (bool, Zeta)),
+    /// The surface clip, the colour targets and their count, the zeta
+    /// target as (bound, target) - an Option is not known to be valid as
+    /// zero bytes, which is how the memo is made - and their samples.
+    target: (u32, u32, [Color; MAX_TARGETS], u32, (bool, Zeta), u32),
     depth: Depth,
-    /// The blend state and the colour target count it was sent for.
-    blend: (Blend, u32),
+    /// The blend state, and the colour target count and the sample
+    /// count it was sent for.
+    blend: (Blend, u32, u32),
     /// Every viewport's six words, and how many were sent.
     viewport: ([[u32; 6]; draw::VIEWPORTS], u32),
     shaders: [(u64, u32, u32); 3],
@@ -372,7 +374,8 @@ impl Recorder<'_> {
             s.set(out, SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
             s.set(out, SET_CT_MRT_ENABLE, &[1]);
             s.set(out, SET_ANTI_ALIAS_ENABLE, &[1]);
-            s.set(out, crate::gpfifo::GR_SET_ANTI_ALIAS, &[0]);
+            // SET_ANTI_ALIAS is the target group's: it is the targets'
+            // sample layout.
             s.set(out, SET_SHADER_LOCAL_MEMORY_WINDOW, &[LOCAL_MEMORY_WINDOW]);
             s.set(out, SET_ATTRIBUTE_DEFAULT, &[ATTRIBUTE_DEFAULT]);
             s.set(out, SET_VERTEX_STREAM_SUBSTITUTE_A, &[(t.zero_va >> 32) as u32, t.zero_va as u32]);
@@ -393,13 +396,14 @@ impl Recorder<'_> {
         // SET_BLEND(0), which the always-emit stream clears here, is the
         // blend group's below: it sends the draw's after.
         let zeta = (t.targets.zeta.is_some(), t.targets.zeta.unwrap_or_default());
-        let target = (t.width, t.height, t.targets.colors, t.targets.count, zeta);
+        let target = (t.width, t.height, t.targets.colors, t.targets.count, zeta, t.targets.samples);
         let same = s.memo.target == target;
         s.memo.target = target;
         s.group(out, TARGET, same, |s, out| {
             use crate::gpfifo::*;
             s.set(out, GR_SET_SURFACE_CLIP, &[t.width << 16, t.height << 16]);
             t.targets.emit(&mut |m, d| { s.set(out, m, d); });
+            s.set(out, GR_SET_ANTI_ALIAS, &[t.targets.anti_alias()]);
         });
 
         // ---- the depth and stencil tests -------------------------------
@@ -410,11 +414,11 @@ impl Recorder<'_> {
         });
 
         // ---- how the pixels meet the colour targets --------------------
-        let blend = (t.blend, t.targets.count);
+        let blend = (t.blend, t.targets.count, t.targets.samples);
         let same = s.memo.blend == blend;
         s.memo.blend = blend;
         s.group(out, BLEND, same, |s, out| {
-            t.blend.emit(t.targets.count, &mut |m, d| { s.set(out, m, d); });
+            t.blend.emit(t.targets.count, t.targets.samples, &mut |m, d| { s.set(out, m, d); });
         });
 
         // ---- the viewport ----------------------------------------------

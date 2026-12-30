@@ -26,7 +26,8 @@
 //! ## The layout
 //!
 //! Block-linear, as nil (Mesa's image layout library, MIT) lays out a 2D
-//! image of one level, one layer, one sample: memory is a row-major
+//! image of one level, one layer, one sample (an image of four samples
+//! is the image of its samples, `image` says how): memory is a row-major
 //! array of blocks, each block a column of GOBs, each GOB 64 bytes wide
 //! and 8 rows tall (512 bytes, its bytes swizzled inside - which only
 //! matters to a processor reading it, and nothing here does). Blocks
@@ -52,7 +53,8 @@ use crate::gpfifo::{header, GR_SUBCHANNEL};
 pub const GOB_BYTES: u32 = 64;
 pub const GOB_ROWS: u32 = 8;
 
-/// A 2D block-linear surface of one level, one layer, one sample.
+/// A 2D block-linear surface of one level and one layer; its rows are
+/// rows of samples when the image has four a pixel (`of_level`).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct BlockLinear {
     /// Block height in GOBs, log 2 - the `HEIGHT` of every BLOCK_SIZE
@@ -381,19 +383,42 @@ pub const COLOR_TARGET_STRIDE: u32 = 64;
 /// beside a zeta target - or none) and the zeta target, if any. `count`
 /// is SET_CT_SELECT's TARGET_COUNT: targets 0..count are bound, in
 /// order (TARGETn = n), and every one of them is written out.
+///
+/// `samples`: how many samples a pixel of every one of them has, one or
+/// four. The targets themselves cannot say - SET_COLOR_TARGET_* and
+/// SET_ZT_* have no field for it (NVK's begin rendering says the same) -
+/// so SET_ANTI_ALIAS says it for all of them, and each target's height
+/// is then its rows of samples and its width its row stride in samples,
+/// as nil lays a multisampled image out (`image`). The surface clip,
+/// the viewports and the scissors stay in pixels.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Targets {
     pub colors: [Color; crate::blend::MAX_TARGETS],
     pub count: u32,
     pub zeta: Option<Zeta>,
+    pub samples: u32,
 }
+
+/// `SET_ANTI_ALIAS`'s SAMPLES (3:0) for a sample count: MODE_1X1 for
+/// one, MODE_2X2 for four - the layout an image of four samples is made
+/// in, which NVK names the same way (`nil_to_nv9097_samples_mode`).
+pub const fn anti_alias_mode(samples: u32) -> u32 {
+    if samples == 4 { ANTI_ALIAS_2X2 } else { ANTI_ALIAS_1X1 }
+}
+pub const ANTI_ALIAS_1X1: u32 = 0;
+pub const ANTI_ALIAS_2X2: u32 = 2;
 
 impl Targets {
     /// One surface's targets: a single colour target, a single layer.
     pub fn new(color: crate::gpfifo::ClearTarget, format: u32, memory: u32, zeta: Option<Zeta>) -> Targets {
         let mut colors = [Color::none(1); crate::blend::MAX_TARGETS];
         colors[0] = Color::new(color, format, memory);
-        Targets { colors, count: 1, zeta }
+        Targets { colors, count: 1, zeta, samples: 1 }
+    }
+
+    /// SET_ANTI_ALIAS's word for them.
+    pub fn anti_alias(&self) -> u32 {
+        anti_alias_mode(self.samples)
     }
 
     /// SET_CT_SELECT: TARGET_COUNT in 3:0, TARGETn (3 bits from bit 4)
@@ -462,10 +487,11 @@ impl Clear {
         w | ((self.layer & 0xffff) << 10)
     }
 
-    /// The state a clear of `clip` (x, y, width, height) sets before its
-    /// CLEAR_SURFACE: the values, the surface clip that bounds it with
-    /// the control word zero (as `gr_clear_as`), the targets, one sample
-    /// and render-always.
+    /// The state a clear of `clip` (x, y, width, height, in pixels) sets
+    /// before its CLEAR_SURFACE: the values, the surface clip that bounds
+    /// it with the control word zero (as `gr_clear_as`), the targets,
+    /// their sample layout and render-always. Every sample of a pixel in
+    /// the clip is cleared.
     pub fn emit(&self, t: &Targets, clip: (u32, u32, u32, u32), m: &mut dyn FnMut(u32, &[u32])) {
         use crate::gpfifo::*;
         let (x, y, w, h) = clip;
@@ -481,7 +507,7 @@ impl Clear {
         m(GR_SET_SURFACE_CLIP, &[(x & 0xffff) | (w << 16), (y & 0xffff) | (h << 16)]);
         m(GR_SET_CLEAR_SURFACE_CONTROL, &[0]);
         t.emit(m);
-        m(GR_SET_ANTI_ALIAS, &[0]);
+        m(GR_SET_ANTI_ALIAS, &[t.anti_alias()]);
         m(GR_SET_RENDER_ENABLE_OVERRIDE, &[GR_OVERRIDE_ALWAYS]);
     }
 }
@@ -914,6 +940,49 @@ mod tests {
         std::assert_eq!(said(&t), (Some(0), Some(0), Some(0), Some(0)));
         let pitch = Targets::new(ClearTarget { pitch: 1024, ..target }, GR_FORMAT_A8B8G8R8, GR_LAYOUT_PITCH, None);
         std::assert_eq!(said(&pitch), (Some(0), None, None, None));
+    }
+
+    /// A pass into four samples, as NVK's begin rendering binds it: a
+    /// 100x60 RGBA8 colour image and a D24S8 beside it, each laid out as
+    /// its samples (`image::Layout::multisampled`). The colour target's
+    /// WIDTH is its row stride in samples and its HEIGHT its rows of
+    /// samples, 120 - not 60; the zeta target's the same; and a clear of
+    /// them says SET_ANTI_ALIAS MODE_2X2 where a clear of one sample says
+    /// 1X1, with the surface clip still the pixels asked for.
+    #[test]
+    fn four_sample_targets_are_bound_in_samples() {
+        use crate::gpfifo::{ClearTarget, GR_SET_ANTI_ALIAS, GR_SET_COLOR_TARGET, GR_SET_SURFACE_CLIP};
+        use crate::image::{Element, Layout};
+        let colour = Layout::multisampled(Element::texel(4), 100, 60, 1, 4).unwrap();
+        let zl = Layout::multisampled(Element::texel(4), 100, 60, 1, 4).unwrap();
+        let (_, rows, _) = colour.level_extent_sa(0);
+        std::assert_eq!(rows, 120);
+        let lv = colour.level[0];
+        let surface = ClearTarget { va: 0x10_0000_0000, pitch: lv.row_stride / 4, height: rows };
+        let zeta = Zeta { va: 0x10_0100_0000, format: ZT_S8Z24, layout: BlockLinear::of_level(&zl, 0), texel: 4,
+                          height: rows, layer: 0, layers: 1, compressed: false };
+        let mut t = Targets::new(surface, 0xd5, lv.tiling.block_size(), Some(zeta));
+        t.samples = 4;
+        // 200 samples a row are 800 bytes, thirteen GOBs: 832 bytes, 208
+        // samples. Height 60 chooses 3; 120 rows are fifteen GOBs, which
+        // keeps it; 64-row tiles, so 128 rows.
+        std::assert_eq!((lv.row_stride, lv.tiling.y_log2, BlockLinear::of_level(&zl, 0).rows), (832, 3, 128));
+        let c = Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: Some(0), layer: 0, target: 0 };
+        let w = gr_clear_targets(0xc797, &t, (10, 20, 50, 30), &c, 0x20_0000_0100, 1);
+        let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+        let i = at(GR_SET_COLOR_TARGET, 9);
+        std::assert_eq!(&w[i + 2..i + 6], &[208, 120, 0xd5, 3 << 4]);
+        let i = at(SET_ZT_SIZE_A, 3);
+        std::assert_eq!(&w[i..i + 3], &[208, 120, 1]);
+        std::assert_eq!(w[at(GR_SET_ANTI_ALIAS, 1)], ANTI_ALIAS_2X2);
+        let i = at(GR_SET_SURFACE_CLIP, 2);
+        std::assert_eq!(&w[i..i + 2], &[10 | (50 << 16), 20 | (30 << 16)]);
+        t.samples = 1;
+        let w = gr_clear_targets(0xc797, &t, (10, 20, 50, 30), &c, 0x20_0000_0100, 1);
+        let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+        std::assert_eq!(w[at(GR_SET_ANTI_ALIAS, 1)], ANTI_ALIAS_1X1);
+        std::assert_eq!(GR_SET_ANTI_ALIAS, number(CLC797, "NVC797_SET_ANTI_ALIAS"));
+        std::assert_eq!(ANTI_ALIAS_2X2, number(CLC797, "NVC797_SET_ANTI_ALIAS_SAMPLES_MODE_2X2"));
     }
 
     /// The kinds against dev_mmu.h's numbers and RM's choice of them.

@@ -352,6 +352,12 @@ impl World {
             targets.colors[1 + i] = Color { third: if c.format == 0 { third } else { c.third }, ..*c };
             targets.count = 2 + i as u32;
         }
+        // Every other block-linear target has four samples, so that the
+        // sequences go between sample counts: the sample layout, the
+        // samples' places and the mask must follow the target each time.
+        if memory != gpfifo::GR_LAYOUT_PITCH && t % 2 == 1 {
+            targets.samples = 4;
+        }
         targets
     }
 

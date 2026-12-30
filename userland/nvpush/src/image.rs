@@ -5,8 +5,8 @@
 //!
 //! This is nil's (Mesa's NVIDIA image layout library, MIT; src/nouveau/
 //! nil/image.rs and tiling.rs) for the cases a Vulkan driver for Ampere
-//! needs: one sample, no sparse residency, no modifiers. Written again
-//! here, not copied, from those files.
+//! needs: one sample or four, no sparse residency, no modifiers. Written
+//! again here, not copied, from those files.
 //!
 //! An image is an array of layers; each layer holds every mip level, one
 //! after another, level 0 first. A level is block-linear: memory is an
@@ -25,6 +25,17 @@
 //! A linear image is one 2D level of one layer, rows at a pitch - the
 //! only linear shape the hardware samples or renders (nil's
 //! `new_linear` asserts the same).
+//!
+//! An image of four samples is laid out as the image of its samples: a
+//! pixel is a 2x2 square of them (nil's `SampleLayout::_2x2`, which is
+//! what `choose_sample_layout` gives four), sample `s` of pixel (x, y)
+//! the element at (2x + (s & 1), 2y + (s >> 1)) - so the memory is that
+//! of an image twice as wide and twice as tall. The tile height is still
+//! chosen from the height in pixels and then clamped to the rows there
+//! are, which are rows of samples (`Tiling::choose` takes `extent_px`
+//! and clamps with `extent_px.to_B(format, sample_layout)`). One level,
+//! 2D, block-linear: nil asserts as much of what it makes (`new_linear`:
+//! one sample; `level_extent_px`: level 0 unless 1x1).
 //!
 //! ## The texture header
 //!
@@ -67,6 +78,26 @@ pub enum Dim {
     One,
     Two,
     Three,
+}
+
+/// The square a pixel's samples are laid out in, across and down, for a
+/// sample count images are made with: one sample is itself, four are
+/// nil's `_2x2` (`px_extent_sa`). None for any other count - two and
+/// eight have layouts on the card (2X1_D3D, 4X2_D3D) that nothing here
+/// makes.
+pub const fn sample_grid(samples: u32) -> Option<(u32, u32)> {
+    match samples {
+        1 => Some((1, 1)),
+        4 => Some((2, 2)),
+        _ => None,
+    }
+}
+
+/// Where sample `s` of a pixel is in that square, across and down
+/// (nil's `sa_offset` for `_2x2`: `(s & 1, s >> 1)`; one sample is at
+/// the origin).
+pub const fn sample_offset(samples: u32, s: u32) -> (u32, u32) {
+    if samples == 4 { (s & 1, (s >> 1) & 1) } else { (0, 0) }
 }
 
 /// GOB size: 64 bytes by 8 rows on every generation since Fermi.
@@ -135,6 +166,9 @@ pub struct Layout {
     pub depth: u32,
     pub layers: u32,
     pub levels: u32,
+    /// Samples a pixel: one, or four (a 2D image of one level, laid out
+    /// as its samples - see the top).
+    pub samples: u32,
     /// Pitch-linear (one 2D level, one layer) rather than block-linear.
     pub linear: bool,
     pub level: [Level; MAX_LEVELS],
@@ -159,6 +193,23 @@ impl Layout {
     #[allow(clippy::too_many_arguments)]
     pub fn tiled(dim: Dim, el: Element, width: u32, height: u32, depth: u32, layers: u32, levels: u32,
                  view_2d: bool) -> Layout {
+        Layout::tiled_of(dim, el, width, height, depth, layers, levels, view_2d, 1)
+    }
+
+    /// A block-linear 2D image of `samples` samples a pixel (one or
+    /// four), one level: nil's `new_tiled` with the sample layout
+    /// `choose_sample_layout` gives. None for a count with no layout
+    /// here, or a compressed format (a block is not a sample).
+    pub fn multisampled(el: Element, width: u32, height: u32, layers: u32, samples: u32) -> Option<Layout> {
+        if sample_grid(samples).is_none() || (samples > 1 && el.compressed()) {
+            return None;
+        }
+        Some(Layout::tiled_of(Dim::Two, el, width, height, 1, layers, 1, false, samples))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tiled_of(dim: Dim, el: Element, width: u32, height: u32, depth: u32, layers: u32, levels: u32,
+                view_2d: bool, samples: u32) -> Layout {
         let levels = levels.clamp(1, MAX_LEVELS as u32);
         let mut chosen = Tiling::default();
         match dim {
@@ -186,7 +237,7 @@ impl Layout {
             chosen.z_log2 = 0;
         }
         let mut layout = Layout {
-            dim, el, width, height, depth: depth.max(1), layers: layers.max(1), levels, linear: false,
+            dim, el, width, height, depth: depth.max(1), layers: layers.max(1), levels, samples, linear: false,
             level: [Level::default(); MAX_LEVELS], array_stride: 0, size: 0, align: 0,
         };
         let (_, rows0, d0) = layout.level_extent_bytes(0);
@@ -217,20 +268,48 @@ impl Layout {
         let mut level = [Level::default(); MAX_LEVELS];
         level[0] = Level { offset: 0, tiling: Tiling::default(), row_stride };
         Layout {
-            dim: Dim::Two, el, width, height, depth: 1, layers: 1, levels: 1, linear: true, level,
+            dim: Dim::Two, el, width, height, depth: 1, layers: 1, levels: 1, samples: 1, linear: true, level,
             array_stride: size, size, align: row_align,
         }
     }
 
-    /// Level `l`'s extent in texels.
+    /// Level `l`'s extent in texels (pixels, whatever the sample count).
     pub fn level_extent(&self, l: u32) -> (u32, u32, u32) {
         (minify(self.width, l), minify(self.height, l), minify(self.depth, l))
     }
 
-    /// Level `l`'s extent in elements (compressed blocks count as one).
-    pub fn level_extent_el(&self, l: u32) -> (u32, u32, u32) {
+    /// The square a pixel's samples take, across and down: (1, 1) for
+    /// one sample, (2, 2) for four.
+    pub fn px_sa(&self) -> (u32, u32) {
+        match sample_grid(self.samples) {
+            Some(g) => g,
+            None => (1, 1),
+        }
+    }
+
+    /// Level `l`'s extent in samples (nil's `level_extent_sa`): what a
+    /// render target's height and a copy's rectangle count in.
+    pub fn level_extent_sa(&self, l: u32) -> (u32, u32, u32) {
         let (w, h, d) = self.level_extent(l);
+        let (sx, sy) = self.px_sa();
+        (w * sx, h * sy, d)
+    }
+
+    /// Level `l`'s extent in elements (compressed blocks count as one;
+    /// each sample of a multisampled image is one).
+    pub fn level_extent_el(&self, l: u32) -> (u32, u32, u32) {
+        let (w, h, d) = self.level_extent_sa(l);
         (w.div_ceil(self.el.block_w), h.div_ceil(self.el.block_h), d)
+    }
+
+    /// A multisampled image as the image of its samples: the same
+    /// memory, tiling and strides, one sample, twice the width and
+    /// height (nil's `msaa_as_samples`) - what a copy between two
+    /// multisampled images copies, a rectangle of samples. An image of
+    /// one sample is itself.
+    pub fn as_samples(&self) -> Layout {
+        let (w, h, _) = self.level_extent_sa(0);
+        Layout { width: w, height: h, samples: 1, ..*self }
     }
 
     /// Level `l`'s extent in bytes across, element rows, and slices.
@@ -293,8 +372,8 @@ impl Layout {
         level[0] = Level { offset: 0, ..lv };
         let stride = self.depth_stride(l);
         Some((Layout {
-            dim: Dim::Two, el: self.el, width: w, height: h, depth: 1, layers: d, levels: 1, linear: false,
-            level, array_stride: stride, size: stride * d as u64, align: lv.tiling.bytes(),
+            dim: Dim::Two, el: self.el, width: w, height: h, depth: 1, layers: d, levels: 1, samples: 1,
+            linear: false, level, array_stride: stride, size: stride * d as u64, align: lv.tiling.bytes(),
         }, lv.offset))
     }
 
@@ -314,8 +393,8 @@ impl Layout {
         level[0] = Level { offset: 0, ..lv };
         let size = self.level_layer_size(l);
         Some((Layout {
-            dim: self.dim, el: self.el, width: w, height: h, depth: d, layers: 1, levels: 1, linear: false,
-            level, array_stride: size, size, align: lv.tiling.bytes(),
+            dim: self.dim, el: self.el, width: w, height: h, depth: d, layers: 1, levels: 1,
+            samples: self.samples, linear: false, level, array_stride: size, size, align: lv.tiling.bytes(),
         }, lv.offset))
     }
 }
@@ -359,6 +438,14 @@ pub struct View {
     pub min_lod: f32,
 }
 
+/// MULTI_SAMPLE_COUNT (TEXHEAD_BL, 235:232): MODE_1X1 for one sample,
+/// MODE_2X2 for four - the layout an image of four is made in, as nil's
+/// `nil_rs_to_nvb097_multi_sample_count` names it. With it the header's
+/// width and height stay the image's in pixels (nil's `normalize_extent`
+/// widens them only for a storage view), and a fetch names the sample.
+pub const MULTI_SAMPLE_COUNT_1X1: u32 = 0;
+pub const MULTI_SAMPLE_COUNT_2X2: u32 = 2;
+
 /// HEADER_VERSION.
 const SELECT_PITCH: u32 = 2;
 const SELECT_BLOCKLINEAR: u32 = 3;
@@ -378,11 +465,17 @@ pub fn ufixed(v: f32, bits: u32) -> u32 {
 /// The texture header for `view` of the image laid out as `layout`,
 /// whose memory starts at card address `va`. None for what the header
 /// cannot say: a view past the image, a block-linear address not on a
-/// 512-byte boundary, a pitch image that is not one 2D level.
+/// 512-byte boundary, a pitch image that is not one 2D level, a
+/// multisampled image seen as anything but 2D or a 2D array.
 pub fn tic(layout: &Layout, va: u64, format: &TicFormat, view: &View) -> Option<[u32; 8]> {
     if view.levels == 0 || view.base_level + view.levels > layout.levels || view.layers == 0 {
         return None;
     }
+    let msc = match layout.samples {
+        1 => MULTI_SAMPLE_COUNT_1X1,
+        4 if !layout.linear && matches!(view.ty, ViewType::Two | ViewType::TwoArray) => MULTI_SAMPLE_COUNT_2X2,
+        _ => return None,
+    };
     let three = view.ty == ViewType::Three;
     let layer_va = va + if three { 0 } else { view.base_layer as u64 * layout.array_stride };
     if !three && view.base_layer + view.layers > layout.layers {
@@ -449,9 +542,10 @@ pub fn tic(layout: &Layout, va: u64, format: &TicFormat, view: &View) -> Option<
     // ANISO_FINE_SPREAD_FUNC TWO (216:215 = 2), ANISO_COARSE_SPREAD_FUNC
     // ONE (218:217 = 1).
     w[6] = (2 << 23) | (1 << 25);
-    // The view's levels, and the minimum LOD clamp relative to its base.
+    // The view's levels, the sample layout, and the minimum LOD clamp
+    // relative to its base.
     let max_view = view.base_level + view.levels - 1;
-    w[7] = view.base_level | (max_view << 4)
+    w[7] = view.base_level | (max_view << 4) | (msc << 8)
         | (ufixed(view.min_lod - view.base_level as f32, 12) << 12);
     Some(w)
 }
@@ -619,6 +713,66 @@ mod tests {
         std::assert_eq!(Layout::tiled(Dim::Two, BC1, 2, 2, 1, 1, 1, false).level_extent_el(0), (1, 1, 1));
     }
 
+    /// Four samples, nil's way, worked by hand: 64x64 RGBA8 is 128x128
+    /// samples - 512 bytes by 128 rows. `Tiling::choose` takes the height
+    /// in pixels, 64, which chooses 3 (eight GOBs, 64 rows); the clamp
+    /// takes the rows there are, 128 of samples, sixteen GOBs, which
+    /// leaves 3. A one-sample image of 128x128 chooses 4: the two are the
+    /// same bytes and rows and differ in the tile, which is why the layout
+    /// is told the samples and not handed an image twice the size.
+    #[test]
+    fn four_samples_are_laid_out_as_nil_lays_them() {
+        let l = Layout::multisampled(RGBA8, 64, 64, 1, 4).unwrap();
+        std::assert_eq!((l.width, l.height, l.samples), (64, 64, 4));
+        std::assert_eq!(l.level_extent(0), (64, 64, 1));
+        std::assert_eq!(l.level_extent_sa(0), (128, 128, 1));
+        std::assert_eq!(l.level_extent_el(0), (128, 128, 1));
+        std::assert_eq!(l.level_extent_bytes(0), (512, 128, 1));
+        std::assert_eq!((l.level[0].tiling.y_log2, l.level[0].row_stride), (3, 512));
+        std::assert_eq!((l.array_stride, l.align, l.size), (512 * 128, 4096, 512 * 128));
+        let twice = Layout::tiled(Dim::Two, RGBA8, 128, 128, 1, 1, 1, false);
+        std::assert_eq!((twice.level[0].tiling.y_log2, twice.array_stride), (4, 512 * 128));
+        // 5x5: ten samples a row are 40 bytes, one GOB across; height 5
+        // chooses one GOB, the ten rows pad to sixteen. Two layers, each
+        // a kibibyte; the image a page.
+        let s = Layout::multisampled(RGBA8, 5, 5, 2, 4).unwrap();
+        std::assert_eq!((s.level[0].tiling.y_log2, s.level[0].row_stride), (0, 64));
+        std::assert_eq!((s.array_stride, s.level_layer_offset(0, 1), s.size), (1024, 1024, 4096));
+        std::assert_eq!(s.level_layer_size(0), 1024);
+        // 1080p, the size a game draws at: 3840x2160 samples, 15360 bytes
+        // by 2160 rows; sixteen GOBs to a tile (the clamp allows 270
+        // GOBs), 128 rows, so 2176 rows; 8 KiB tiles.
+        let hd = Layout::multisampled(RGBA8, 1920, 1080, 1, 4).unwrap();
+        std::assert_eq!((hd.level[0].tiling.y_log2, hd.level[0].row_stride), (4, 15360));
+        std::assert_eq!((hd.array_stride, hd.align), (15360 * 2176, 8192));
+        // One sample through the same door is `tiled`'s image.
+        std::assert_eq!(Layout::multisampled(RGBA8, 64, 64, 3, 1).unwrap(),
+                        Layout::tiled(Dim::Two, RGBA8, 64, 64, 1, 3, 1, false));
+        // Two and eight have no layout here; a block is not a sample.
+        std::assert!(Layout::multisampled(RGBA8, 64, 64, 1, 2).is_none());
+        std::assert!(Layout::multisampled(RGBA8, 64, 64, 1, 8).is_none());
+        std::assert!(Layout::multisampled(BC1, 64, 64, 1, 4).is_none());
+    }
+
+    /// Where a pixel's samples are (nil's `sa_offset` for `_2x2`: x is
+    /// `s & 1`, y is `s >> 1`), and the image of samples (nil's
+    /// `msaa_as_samples`): the same memory read as one sample, twice the
+    /// width and height, the tiling and strides untouched.
+    #[test]
+    fn a_pixel_is_a_square_of_its_samples() {
+        std::assert_eq!(sample_grid(4), Some((2, 2)));
+        std::assert_eq!(sample_grid(1), Some((1, 1)));
+        std::assert_eq!([0, 1, 2, 3].map(|s| sample_offset(4, s)), [(0, 0), (1, 0), (0, 1), (1, 1)]);
+        std::assert_eq!(sample_offset(1, 0), (0, 0));
+        let l = Layout::multisampled(RGBA8, 64, 64, 2, 4).unwrap();
+        let sa = l.as_samples();
+        std::assert_eq!((sa.width, sa.height, sa.samples), (128, 128, 1));
+        std::assert_eq!((sa.level, sa.array_stride, sa.size, sa.align), (l.level, l.array_stride, l.size, l.align));
+        std::assert_eq!(sa.level_extent_bytes(0), l.level_extent_bytes(0));
+        let one = Layout::tiled(Dim::Two, RGBA8, 64, 64, 1, 1, 1, false);
+        std::assert_eq!(one.as_samples(), one);
+    }
+
     // ---- the header, decoded by the class header's own field names ----
 
     /// clb097tex.h and clc097tex.h, as NVIDIA publishes them (MIT): the
@@ -721,6 +875,41 @@ mod tests {
         std::assert_eq!(get(&w, bl("MULTI_SAMPLE_COUNT")), bl_value("MULTI_SAMPLE_COUNT_MODE_1X1"));
         // 1.5 - 1 = 0.5 in 4.8 fixed point.
         std::assert_eq!(get(&w, bl("MIN_LOD_CLAMP")), 128);
+    }
+
+    /// A four-sample image's header: MULTI_SAMPLE_COUNT says MODE_2X2 by
+    /// the class header's name, and the width and height are the image's
+    /// in pixels, not in samples (nil widens them for a storage view
+    /// only). Seen as a 2D array of two layers, the third dimension is
+    /// the layers; seen as a cube, or from linear memory, there is no
+    /// such header.
+    #[test]
+    fn a_multisampled_header_names_its_sample_layout() {
+        let l = Layout::multisampled(RGBA8, 200, 100, 2, 4).unwrap();
+        let view = View { ty: ViewType::TwoArray, base_level: 0, levels: 1, base_layer: 0, layers: 2, min_lod: 0.0 };
+        let w = tic(&l, 0x4000_0000, &rgba8(), &view).unwrap();
+        std::assert_eq!(get(&w, bl("MULTI_SAMPLE_COUNT")), bl_value("MULTI_SAMPLE_COUNT_MODE_2X2"));
+        std::assert_eq!(MULTI_SAMPLE_COUNT_2X2, bl_value("MULTI_SAMPLE_COUNT_MODE_2X2"));
+        std::assert_eq!(MULTI_SAMPLE_COUNT_1X1, bl_value("MULTI_SAMPLE_COUNT_MODE_1X1"));
+        std::assert_eq!(get(&w, bl("WIDTH_MINUS_ONE")), 199);
+        std::assert_eq!(get(&w, bl("HEIGHT_MINUS_ONE")), 99);
+        std::assert_eq!(get(&w, bl("DEPTH_MINUS_ONE")), 1);
+        std::assert_eq!(get(&w, bl("TEXTURE_TYPE")), bl_value("TEXTURE_TYPE_TWO_D_ARRAY"));
+        std::assert_eq!(get(&w, bl("GOBS_PER_BLOCK_HEIGHT")), l.level[0].tiling.y_log2);
+        std::assert_eq!((get(&w, bl("RES_VIEW_MIN_MIP_LEVEL")), get(&w, bl("RES_VIEW_MAX_MIP_LEVEL"))), (0, 0));
+        std::assert_eq!(get(&w, bl("MIN_LOD_CLAMP")), 0);
+        // Its second layer alone starts a layer stride on, and is 2D.
+        let second = View { ty: ViewType::Two, base_layer: 1, layers: 1, ..view };
+        let w = tic(&l, 0x4000_0000, &rgba8(), &second).unwrap();
+        std::assert_eq!(get(&w, bl("ADDRESS_BITS31TO9")) << 9, 0x4000_0000 + l.array_stride as u32);
+        std::assert_eq!(get(&w, bl("MULTI_SAMPLE_COUNT")), bl_value("MULTI_SAMPLE_COUNT_MODE_2X2"));
+        std::assert_eq!(get(&w, bl("MAX_MIP_LEVEL")), 0);
+        // The image of its samples is a plain texture twice the size.
+        let w = tic(&l.as_samples(), 0x4000_0000, &rgba8(), &second).unwrap();
+        std::assert_eq!(get(&w, bl("MULTI_SAMPLE_COUNT")), bl_value("MULTI_SAMPLE_COUNT_MODE_1X1"));
+        std::assert_eq!((get(&w, bl("WIDTH_MINUS_ONE")), get(&w, bl("HEIGHT_MINUS_ONE"))), (399, 199));
+        std::assert!(tic(&l, 0x4000_0000, &rgba8(), &View { ty: ViewType::Cube, layers: 6, ..view }).is_none());
+        std::assert!(tic(&Layout { samples: 4, ..Layout::linear(RGBA8, 4, 4, 256) }, 0x1000, &rgba8(), &second).is_none());
     }
 
     /// Pascal's extra height and depth bits, by their names in clc097tex.h.
