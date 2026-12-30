@@ -4513,3 +4513,22 @@ until the same three starts were tried again.
 
 The kind: *only ever the first time*. A program that keeps things is to be
 started twice on the same disk before it is said to run.
+
+## 2026-12-30: a bench faster than the machine
+
+On the laptop a browser's dozen programs stood behind one lock for two and
+three seconds at a time, and the emulator had never shown it: its stick is a
+file on an NVMe drive and answers in microseconds, so whoever held the
+volumes while the stick was busy held them for no time at all. Everything
+that was wrong was there to be seen - one lock for every question, the stick
+written to with it held, a directory read again for every name in it - and
+it took a slow device to make it cost anything.
+
+In the same code, a search gave out a directory's names by number, counted
+afresh each time in the directory as it was by then. A program that deletes
+what it finds, which is how a directory is emptied, was shown every other
+name. Nothing here did that, so nothing here saw it.
+
+The kind: *the bench is kinder than the machine*. What the machine is slow
+at, the bench is to be slow at too (`MUNINN_SLOW`), and a timing that is fine
+on the bench says nothing until it is.

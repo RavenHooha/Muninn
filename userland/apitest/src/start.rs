@@ -28,6 +28,9 @@ unsafe extern "system" {
     fn RemoveDirectoryW(path: *const u16) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn DeleteFileW(path: *const u16) -> i32;
+    fn FindFirstFileW(pattern: *const u16, data: *mut u8) -> Handle;
+    fn FindNextFileW(find: Handle, data: *mut u8) -> i32;
+    fn FindClose(find: Handle) -> i32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut c_void, how: u32, flags: u32, template: Handle) -> Handle;
     fn CloseHandle(h: Handle) -> i32;
     fn GetCommandLineW() -> *const u16;
@@ -539,6 +542,33 @@ fn starting() {
         set_last_error(777);
         check(odd && SetStdHandle(1, was) == 0 && last_error() == 6, b"no such standard handle: ERROR_INVALID_HANDLE");
 
+        // How a directory is emptied: each name deleted as it is found. A
+        // search is the directory as it was when it began; found by number
+        // in the directory as it is, every other one was passed over.
+        let mut name = [0u16; 40];
+        let stem: [u16; 14] = core::array::from_fn(|i| b"STARTTST\\Sub\\e"[i] as u16);
+        name[..14].copy_from_slice(&stem);
+        for n in 0..7u16 {
+            name[14] = b'0' as u16 + n;
+            name[15] = 0;
+            CloseHandle(CreateFileW(name.as_ptr(), 0xC000_0000, 0, null_mut(), 2, 0, null_mut()));
+        }
+        let mut data = [0u8; 600];
+        let find = FindFirstFileW(w!("STARTTST\\Sub\\e*").as_ptr(), data.as_mut_ptr());
+        let (mut found, mut deleted) = (0, 0);
+        while find as isize != -1 {
+            found += 1;
+            // The name is at 44 in WIN32_FIND_DATAW.
+            for i in 0..20 {
+                name[13 + i] = u16::from_le_bytes([data[44 + i * 2], data[45 + i * 2]]);
+            }
+            deleted += DeleteFileW(name.as_ptr());
+            if FindNextFileW(find, data.as_mut_ptr()) == 0 {
+                break;
+            }
+        }
+        FindClose(find);
+        check(found == 7 && deleted == 7, b"a search shows every name to a program that deletes each as it finds it");
         DeleteFileW(w!("STARTTST\\file.txt").as_ptr());
         RemoveDirectoryW(w!("STARTTST\\Sub").as_ptr());
         check(RemoveDirectoryW(w!("STARTTST").as_ptr()) == 1, b"the test's directory is taken away again");

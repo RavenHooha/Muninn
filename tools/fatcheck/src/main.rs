@@ -937,9 +937,51 @@ mod tests {
     /// quarter the size of the disk, with its writer always half way
     /// through something and sometimes refused, and every byte read is what
     /// was last written; and at the end the disk has it all.
+    /// A page is read from the disk with nothing held (`stick.rs`). What
+    /// was written to it before is on its way to the disk meanwhile, gets
+    /// there, and the page would be let go of for others: the reader comes
+    /// back with what the disk had before, and that must not become the page.
+    #[test]
+    fn what_lands_while_a_page_is_read_stays() {
+        use crate::pages::*;
+        let mut disk = Slow { bytes: vec![0u8; 512 * 8 * 64], reads: 0, writes: 0, refuses: false };
+        let mut cache = Pages::new(4);
+        assert!(cache.write(&mut disk, 3, &[7u8; 512], false));
+        let flying = cache.take(0, 1 << 16, true).unwrap();
+        let mut got = [0u8; 4096];
+        let Look::Missing(m) = cache.look(0, &mut got, false) else { panic!("the page is not whole") };
+        let mut all = vec![0u8; m.bytes()];
+        assert!(crate::pages::Dev::read(&mut disk, m.sector(), &mut all));
+        assert!(crate::pages::Dev::write(&mut disk, flying.sector, &flying.data));
+        cache.done(&flying, true);
+        for page in 1..40 {
+            assert!(cache.read(&mut disk, page * 8, &mut [0u8; 4096]));
+        }
+        assert!(cache.bring(m, Some(&all[..]), 0, &mut got));
+        assert!(got[3 * 512..4 * 512] == [7u8; 512] && got[..3 * 512] == [0u8; 3 * 512], "the reader has it");
+        let mut again = [0u8; 4096];
+        assert!(cache.read(&mut disk, 0, &mut again));
+        assert!(again == got, "and so has the next");
+        assert!(cache.size().0 <= 8 * PAGE, "and it is let go of after");
+    }
+
     #[test]
     fn a_disk_in_memory_never_lies() {
         use crate::pages::*;
+        /// What goes on while somebody reads the disk with nothing held.
+        fn meanwhile(cache: &mut Pages, disk: &mut Slow, flying: &mut Vec<Batch>, roll: &mut impl FnMut(usize) -> usize) {
+            while !flying.is_empty() && roll(3) != 0 {
+                let b = flying.swap_remove(roll(flying.len()));
+                let taken = crate::pages::Dev::write(disk, b.sector, &b.data);
+                cache.done(&b, taken);
+            }
+            // Sometimes enough of them to push out everything that was here.
+            for _ in 0..if roll(4) == 0 { 32 } else { roll(3) } {
+                let mut far = vec![0u8; 512 * (1 + roll(250))];
+                let other = roll(8 * 1024 - 600);
+                assert!(cache.read(disk, other as u64, &mut far));
+            }
+        }
         // Not a whole number of pages, so that the last one cannot be read.
         const SECTORS: usize = 8 * 1024 + 3;
         let mut dice = 0x9E37_79B9_7F4A_7C15u64;
@@ -959,10 +1001,32 @@ mod tests {
             let sector = roll(SECTORS - len.div_ceil(512) + 1);
             let at = sector * 512;
             match roll(5) {
-                0 | 1 => {
+                0 => {
                     let mut got = vec![0u8; len];
                     assert!(cache.read(&mut disk, sector as u64, &mut got), "read {n}");
                     assert!(got == truth[at..at + len], "read {n} of {len} at {sector}");
+                }
+                1 => {
+                    // As the kernel reads: the disk's part with nothing
+                    // held, and meanwhile what was flying lands and others
+                    // read and push pages out.
+                    let mut got = vec![0u8; len];
+                    let mut seen = match cache.look(sector as u64, &mut got, roll(2) == 0) {
+                        Look::Here => None,
+                        Look::Past(seen) => Some(seen),
+                        Look::Missing(m) => {
+                            let mut all = vec![0u8; m.bytes()];
+                            let whole = crate::pages::Dev::read(&mut disk, m.sector(), &mut all);
+                            meanwhile(&mut cache, &mut disk, &mut flying, &mut roll);
+                            (!cache.bring(m, whole.then_some(&all[..]), sector as u64, &mut got)).then(|| cache.landed())
+                        }
+                    };
+                    while let Some(was) = seen {
+                        assert!(plain(&mut disk, sector as u64, &mut got), "read {n}");
+                        meanwhile(&mut cache, &mut disk, &mut flying, &mut roll);
+                        seen = (!cache.lay_over(sector as u64, &mut got, was)).then(|| cache.landed());
+                    }
+                    assert!(got == truth[at..at + len], "read in steps {n} of {len} at {sector}");
                 }
                 2 | 3 => {
                     let new: Vec<u8> = (0..len).map(|i| (i ^ n) as u8).collect();

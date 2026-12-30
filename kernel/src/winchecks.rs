@@ -186,8 +186,7 @@ fn the_drive_refuses_writes(place: &crate::vfs::WindowsPlace) {
     let refused_before = nvme.refused_writes.load(Ordering::Relaxed);
 
     // A directory that is on the Windows drive and on none of Muninn's.
-    let dir = (0..1024)
-        .filter_map(|i| crate::vfs::entry("\\", i))
+    let dir = crate::vfs::listing("\\").into_iter()
         .find(|e| e.directory && crate::vfs::protected(&rooted(&e.name)))
         .map(|e| rooted(&e.name));
     let Some(dir) = dir else {
@@ -195,8 +194,7 @@ fn the_drive_refuses_writes(place: &crate::vfs::WindowsPlace) {
         return;
     };
     let new_file = alloc::format!("{}\\MUNINN-WROTE-THIS.TXT", dir);
-    let existing = (0..4096)
-        .filter_map(|i| crate::vfs::entry(&dir, i))
+    let existing = crate::vfs::listing(&dir).into_iter()
         .find(|e| !e.directory)
         .map(|e| alloc::format!("{}\\{}", dir, e.name));
 
@@ -345,7 +343,7 @@ fn against_the_manifest(text: &str) {
     for (dir, want) in children.iter().filter(|(d, _)| !d.is_empty()) {
         listings.1 += 1;
         let path = rooted(dir);
-        let mut got: Vec<String> = (0..).map_while(|i| crate::vfs::entry(&path, i)).map(|e| e.name).collect();
+        let mut got: Vec<String> = crate::vfs::listing(&path).into_iter().map(|e| e.name).collect();
         let mut want = want.clone();
         got.sort();
         want.sort();

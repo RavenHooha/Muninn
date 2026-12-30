@@ -43,6 +43,62 @@ struct Page {
     /// Of the owed sectors in `known`, the sum of what the disk has.
     known: u8,
     before: [u32; PER as usize],
+    /// How many are reading it from the disk just now, with nothing held:
+    /// it stays until they are back.
+    reading: u16,
+    /// Somebody wrote to the disk past this while it was being read: what
+    /// the readers bring is not kept.
+    spoiled: bool,
+    /// Nobody has read or written it as anything but what is in a file.
+    /// These are let go of first. A browser reads hundreds of megabytes of
+    /// its own files as it starts, and that pushed out the directories and
+    /// the table: whoever then looked up a name went to the stick for it,
+    /// with everybody who wanted to change a file waiting behind, and
+    /// everybody else behind them (2026-12-30).
+    file: bool,
+}
+
+/// What `look` found.
+pub enum Look {
+    /// All of it, and it is copied.
+    Here,
+    /// Not to be kept: read with `plain`, and then `lay_over`, which wants
+    /// this back: how many writes had reached the disk by now.
+    Past(u64),
+    /// These pages are to be read whole, with nothing held, and then `bring`.
+    Missing(Missing),
+}
+
+pub struct Missing {
+    first: u64,
+    pages: usize,
+    epoch: u64,
+}
+
+impl Missing {
+    pub fn sector(&self) -> u64 {
+        self.first * PER
+    }
+    pub fn bytes(&self) -> usize {
+        self.pages * PAGE
+    }
+}
+
+/// Whole sectors and a last one in part, from the disk as it is.
+pub fn plain(dev: &mut impl Dev, sector: u64, into: &mut [u8]) -> bool {
+    let tail = into.len() % SECTOR;
+    let len = into.len();
+    if len > tail && !dev.read(sector, &mut into[..len - tail]) {
+        return false;
+    }
+    if tail != 0 {
+        let mut one = [0u8; SECTOR];
+        if !dev.read(sector + (len / SECTOR) as u64, &mut one) {
+            return false;
+        }
+        into[len - tail..].copy_from_slice(&one[..tail]);
+    }
+    true
 }
 
 pub struct Pages {
@@ -54,6 +110,14 @@ pub struct Pages {
     most: usize,
     pub hits: u64,
     pub misses: u64,
+    /// Which disk's these are: one more each time it is emptied.
+    epoch: u64,
+    /// How many times something owed has reached the disk, or the disk was
+    /// written past this. A long read is not marked page by page; it is
+    /// read again if this moved while it was under way, because what it
+    /// read may be older than what was here when it began and is here no
+    /// more.
+    landed: u64,
 }
 
 /// Something `take` gave out: the first sector, what is to be there, and
@@ -78,7 +142,15 @@ fn parts(sector: u64, count: u64) -> impl Iterator<Item = (u64, u64, u64)> {
 
 impl Pages {
     pub const fn new(most: usize) -> Pages {
-        Pages { pages: BTreeMap::new(), owed: BTreeSet::new(), maps: 0, clock: 0, most, hits: 0, misses: 0 }
+        Pages { pages: BTreeMap::new(), owed: BTreeSet::new(), maps: 0, clock: 0, most, hits: 0, misses: 0, epoch: 0, landed: 0 }
+    }
+
+    /// Nothing is here any more: the disk is another, or is not what it was.
+    /// How many bytes were owed to the old one.
+    pub fn empty(&mut self) -> usize {
+        let owed = self.size().1;
+        *self = Pages { epoch: self.epoch + 1, landed: self.landed + 1, hits: self.hits, misses: self.misses, ..Pages::new(self.most) };
+        owed
     }
 
     /// Bytes of pages that are here, and of those with something the disk
@@ -100,7 +172,7 @@ impl Pages {
             data.try_reserve_exact(PAGE).ok()?;
             data.resize(PAGE, 0u8);
             let data = data.into_boxed_slice().try_into().ok()?;
-            self.pages.insert(n, Page { data, here: 0, owed: 0, flying: 0, used: 0, map: false, known: 0, before: [0; PER as usize] });
+            self.pages.insert(n, Page { data, here: 0, owed: 0, flying: 0, used: 0, map: false, known: 0, before: [0; PER as usize], reading: 0, spoiled: false, file: true });
         }
         let clock = self.clock;
         let p = self.pages.get_mut(&n)?;
@@ -108,58 +180,120 @@ impl Pages {
         Some(p)
     }
 
-    /// Reads whole sectors, and a last one in part.
+    /// Reads whole sectors, and a last one in part: for whoever has the
+    /// disk to itself. Somebody who shares it does the three steps, and the
+    /// disk's part with nothing held (`stick.rs`).
     pub fn read(&mut self, dev: &mut impl Dev, sector: u64, into: &mut [u8]) -> bool {
-        let count = into.len().div_ceil(SECTOR) as u64;
-        if into.len() > LONG {
-            // What the disk has, and over it what it does not have yet.
-            return into.len() % SECTOR == 0 && dev.read(sector, into) && {
-                self.lay_over(sector, into);
-                true
-            };
+        match self.look(sector, into, false) {
+            Look::Here => true,
+            Look::Past(seen) => plain(dev, sector, into) && self.lay_over(sector, into, seen),
+            Look::Missing(m) => {
+                let mut all = Vec::new();
+                let whole = all.try_reserve_exact(m.bytes()).is_ok() && {
+                    // At most `LONG` and two pages.
+                    all.resize(m.bytes(), 0u8);
+                    dev.read(m.sector(), &mut all)
+                };
+                // Its very end, or no memory: just what was asked for.
+                self.bring(m, whole.then_some(&all[..]), sector, into)
+                    || plain(dev, sector, into) && self.lay_over(sector, into, self.landed)
+            }
         }
+    }
+
+    /// The first step of a read: what is here is copied, and what is not is
+    /// marked as being read, so that it is still here when they come back.
+    /// `file` for what is in a file.
+    pub fn look(&mut self, sector: u64, into: &mut [u8], file: bool) -> Look {
+        if into.len() > LONG {
+            return Look::Past(self.landed);
+        }
+        let count = into.len().div_ceil(SECTOR) as u64;
         let have = |s: &Self, (n, from, to): (u64, u64, u64)| {
             s.pages.get(&n).is_some_and(|p| p.here & bits(from, to) == bits(from, to))
         };
         if parts(sector, count).all(|p| have(self, p)) {
             self.hits += 1;
-        } else {
-            self.misses += 1;
-            // Whole pages, all of them in one go: the disk takes as long
-            // for one sector as for eight.
-            let (first, last) = (sector / PER, (sector + count).div_ceil(PER));
-            let mut all = Vec::new();
-            let bytes = (last - first) as usize * PAGE;
-            let whole = all.try_reserve_exact(bytes).is_ok() && {
-                // At most `LONG` and two pages.
-                all.resize(bytes, 0u8);
-                dev.read(first * PER, &mut all)
-            };
-            if !whole || !self.keep(first, &all) {
-                // Its very end, or no memory: just what was asked for.
-                let mut one = [0u8; SECTOR];
-                let tail = into.len() % SECTOR;
-                let len = into.len();
-                if len > tail && !dev.read(sector, &mut into[..len - tail]) {
-                    return false;
+            self.copy(sector, into, file);
+            return Look::Here;
+        }
+        self.misses += 1;
+        // Whole pages, all of them in one go: the disk takes as long for
+        // one sector as for eight.
+        let (first, last) = (sector / PER, (sector + count).div_ceil(PER));
+        for n in first..last {
+            match self.page(n) {
+                Some(p) => {
+                    p.reading += 1;
+                    p.file &= file;
                 }
-                if tail != 0 {
-                    if !dev.read(sector + count - 1, &mut one) {
-                        return false;
-                    }
-                    into[len - tail..].copy_from_slice(&one[..tail]);
+                None => {
+                    self.back(first, n);
+                    return Look::Past(self.landed);
                 }
-                self.lay_over(sector, into);
-                return true;
             }
         }
-        self.copy(sector, into);
-        self.make_room();
-        true
+        Look::Missing(Missing { first, pages: (last - first) as usize, epoch: self.epoch })
     }
 
-    /// Lays what of a range is here over what the disk said.
-    fn lay_over(&self, sector: u64, into: &mut [u8]) {
+    /// Those who read pages `first..last` are back.
+    fn back(&mut self, first: u64, last: u64) {
+        for n in first..last {
+            let Some(p) = self.pages.get_mut(&n) else { continue };
+            p.reading = p.reading.saturating_sub(1);
+            if p.reading == 0 {
+                p.spoiled = false;
+                if p.here == 0 && p.owed == 0 && p.flying == 0 {
+                    self.pages.remove(&n);
+                }
+            }
+        }
+    }
+
+    /// The last step: `all` is what the disk said of the pages `look` named,
+    /// or None if it would not. What was written here meanwhile stays, and
+    /// is what the reader gets. False if the reader has nothing.
+    pub fn bring(&mut self, m: Missing, all: Option<&[u8]>, sector: u64, into: &mut [u8]) -> bool {
+        let (first, last) = (m.first, m.first + m.pages as u64);
+        // Emptied meanwhile: these are another disk's pages now.
+        let same = m.epoch == self.epoch;
+        let done = match all {
+            Some(all) if all.len() == m.bytes() => {
+                if same {
+                    self.keep(first, all);
+                }
+                for (n, from, to) in parts(sector, into.len().div_ceil(SECTOR) as u64) {
+                    let at = ((n * PER + from) - sector) as usize * SECTOR;
+                    let len = ((to - from) as usize * SECTOR).min(into.len() - at);
+                    let there = ((n - first) * PER + from) as usize * SECTOR;
+                    match self.pages.get(&n).filter(|p| same && p.here & bits(from, to) == bits(from, to)) {
+                        Some(p) => into[at..at + len].copy_from_slice(&p.data[from as usize * SECTOR..][..len]),
+                        None => into[at..at + len].copy_from_slice(&all[there..there + len]),
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        if same {
+            self.back(first, last);
+            self.make_room();
+        }
+        done
+    }
+
+    /// How many writes have reached the disk.
+    pub fn landed(&self) -> u64 {
+        self.landed
+    }
+
+    /// Lays what of a range is here and the disk does not have over what
+    /// the disk said. False, and nothing done, if a write has reached the
+    /// disk since `seen`: what the disk said may be from before it.
+    pub fn lay_over(&self, sector: u64, into: &mut [u8], seen: u64) -> bool {
+        if seen != self.landed {
+            return false;
+        }
         for (n, from, to) in parts(sector, into.len().div_ceil(SECTOR) as u64) {
             let Some(p) = self.pages.get(&n) else { continue };
             for s in (from..to).filter(|s| (p.owed | p.flying) & 1 << s != 0) {
@@ -168,14 +302,16 @@ impl Pages {
                 into[at..at + len].copy_from_slice(&p.data[s as usize * SECTOR..][..len]);
             }
         }
+        true
     }
 
-    fn copy(&mut self, sector: u64, into: &mut [u8]) {
+    fn copy(&mut self, sector: u64, into: &mut [u8], file: bool) {
         for (n, from, to) in parts(sector, into.len().div_ceil(SECTOR) as u64) {
             self.clock += 1;
             let clock = self.clock;
             let Some(p) = self.pages.get_mut(&n) else { continue };
             p.used = clock;
+            p.file &= file;
             let at = ((n * PER + from) - sector) as usize * SECTOR;
             let len = ((to - from) as usize * SECTOR).min(into.len() - at);
             into[at..at + len].copy_from_slice(&p.data[from as usize * SECTOR..][..len]);
@@ -186,6 +322,9 @@ impl Pages {
     fn keep(&mut self, first: u64, all: &[u8]) -> bool {
         for (i, from) in all.chunks_exact(PAGE).enumerate() {
             let Some(p) = self.page(first + i as u64) else { return false };
+            if p.spoiled {
+                continue;
+            }
             for s in (0..PER as usize).filter(|s| p.here & 1 << s == 0) {
                 p.data[s * SECTOR..][..SECTOR].copy_from_slice(&from[s * SECTOR..][..SECTOR]);
             }
@@ -228,6 +367,7 @@ impl Pages {
                 self.maps += !p.map as usize;
                 p.map = true;
             }
+            p.file &= !map;
             p.data[a as usize * SECTOR..][..len].copy_from_slice(&from[at..at + len]);
             p.here |= bits(a, b);
             p.owed |= bits(a, b);
@@ -306,6 +446,7 @@ impl Pages {
 
     /// Whether the disk took them.
     pub fn done_map(&mut self, all: &[Owed], taken: bool) {
+        self.landed += 1;
         for o in all {
             let Some(p) = self.pages.get_mut(&o.page) else { continue };
             p.flying = 0;
@@ -323,6 +464,7 @@ impl Pages {
 
     /// Whether the disk took it. If not, it is still owed.
     pub fn done(&mut self, batch: &Batch, taken: bool) {
+        self.landed += 1;
         for &(n, what, map) in &batch.pages {
             let Some(p) = self.pages.get_mut(&n) else { continue };
             p.flying = 0;
@@ -339,9 +481,14 @@ impl Pages {
 
     /// Somebody wrote to the disk past this: what is here of it is old.
     pub fn forget(&mut self, sector: u64, count: u64) {
+        self.landed += 1;
         for (n, _, _) in parts(sector, count) {
-            if self.pages.get(&n).is_some_and(|p| p.owed == 0 && p.flying == 0) {
-                self.pages.remove(&n);
+            match self.pages.get_mut(&n) {
+                Some(p) if p.owed != 0 || p.flying != 0 => {}
+                // Somebody is reading it, and brings what the disk had.
+                Some(p) if p.reading != 0 => (p.here, p.spoiled) = (0, true),
+                Some(_) => drop(self.pages.remove(&n)),
+                None => {}
             }
         }
     }
@@ -352,11 +499,13 @@ impl Pages {
         if self.pages.len() - self.owed.len() <= self.most + self.most / 8 {
             return;
         }
-        let mut old: Vec<(u64, u64)> = Vec::new();
+        // What is in files before what says where they are, and of each
+        // the longest unused first.
+        let mut old: Vec<((bool, u64), u64)> = Vec::new();
         if old.try_reserve_exact(self.pages.len()).is_err() {
             return;
         }
-        old.extend(self.pages.iter().filter(|(_, p)| p.owed == 0 && p.flying == 0).map(|(&n, p)| (p.used, n)));
+        old.extend(self.pages.iter().filter(|(_, p)| p.owed == 0 && p.flying == 0 && p.reading == 0).map(|(&n, p)| ((!p.file, p.used), n)));
         let extra = old.len().saturating_sub(self.most);
         if extra == 0 {
             return;

@@ -90,6 +90,157 @@ impl<T: ?Sized> Mutex<T> {
     }
 }
 
+/// A lock that any number may have at once to look, and one alone to change
+/// what the others look at.
+///
+/// The table of volumes was a `Mutex`, and whoever wanted to know whether a
+/// file is there had it alone. A browser is a dozen programs that ask that
+/// thousands of times as they start: on 2026-12-30 they waited for each other
+/// for 865 seconds between them in a run of 110.
+///
+/// Nobody new looks while somebody wants it alone, so that one is not kept
+/// out for as long as there is always somebody looking. Whoever looks must
+/// therefore not ask to look again before letting go.
+///
+/// A wait begins on the spot, answering other cores, because most holds are a
+/// few microseconds; after that the core goes to somebody else, because a
+/// hold may also be a read from a stick.
+pub struct Shared<T> {
+    /// How many look, or `ALONE`.
+    state: core::sync::atomic::AtomicU32,
+    /// How many want it alone.
+    wanted: core::sync::atomic::AtomicU32,
+    inside: core::cell::UnsafeCell<T>,
+}
+const ALONE: u32 = u32::MAX;
+
+unsafe impl<T: Send> Send for Shared<T> {}
+unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+
+pub struct Looking<'a, T>(&'a Shared<T>);
+pub struct Alone<'a, T>(&'a Shared<T>);
+
+impl<T> Shared<T> {
+    pub const fn new(t: T) -> Self {
+        use core::sync::atomic::AtomicU32;
+        Self { state: AtomicU32::new(0), wanted: AtomicU32::new(0), inside: core::cell::UnsafeCell::new(t) }
+    }
+
+    fn number(&self) -> usize {
+        &self.state as *const _ as usize
+    }
+
+    #[inline]
+    pub fn try_look(&self) -> Option<Looking<'_, T>> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.wanted.load(Acquire) != 0 {
+            return None;
+        }
+        let mut now = self.state.load(Relaxed);
+        loop {
+            if now >= ALONE - 1 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(now, now + 1, Acquire, Relaxed) {
+                Ok(_) => return Some(Looking(self)),
+                Err(is) => now = is,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn try_alone(&self) -> Option<Alone<'_, T>> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        self.state.compare_exchange(0, ALONE, Acquire, Relaxed).ok().map(|_| Alone(self))
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn look(&self) -> Looking<'_, T> {
+        if let Some(held) = self.try_look() {
+            return held;
+        }
+        let mut waiting = Waiting::new(self.number(), core::panic::Location::caller());
+        loop {
+            if let Some(held) = self.try_look() {
+                return held;
+            }
+            waiting.turn();
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn alone(&self) -> Alone<'_, T> {
+        use core::sync::atomic::Ordering::AcqRel;
+        if let Some(held) = self.try_alone() {
+            return held;
+        }
+        let mut waiting = Waiting::new(self.number(), core::panic::Location::caller());
+        self.wanted.fetch_add(1, AcqRel);
+        loop {
+            if let Some(held) = self.try_alone() {
+                self.wanted.fetch_sub(1, AcqRel);
+                return held;
+            }
+            waiting.turn();
+        }
+    }
+}
+
+impl<T> core::ops::Deref for Looking<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.0.inside.get() }
+    }
+}
+impl<T> Drop for Looking<'_, T> {
+    fn drop(&mut self) {
+        self.0.state.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+}
+impl<T> core::ops::Deref for Alone<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.0.inside.get() }
+    }
+}
+impl<T> core::ops::DerefMut for Alone<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.0.inside.get() }
+    }
+}
+impl<T> Drop for Alone<'_, T> {
+    fn drop(&mut self) {
+        self.0.state.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Somebody waiting for a lock that may be held across a sleep: on the spot
+/// for a twentieth of a millisecond, and from then on giving the core away
+/// between tries, if it may.
+pub struct Waiting {
+    watch: crate::watch::Wait,
+    began: u64,
+}
+
+impl Waiting {
+    pub fn new(lock: usize, at: &'static core::panic::Location<'static>) -> Self {
+        Self { watch: crate::watch::Wait::new(lock, at), began: crate::time::cycles() }
+    }
+
+    #[inline]
+    pub fn turn(&mut self) {
+        self.watch.still();
+        let long = crate::time::cycles().saturating_sub(self.began) > crate::time::ms(1) / 20;
+        if long && crate::thread::may_give_up() {
+            crate::thread::yield_now();
+        } else {
+            wait_a_little();
+        }
+    }
+}
+
 /// One turn of any loop that waits for another core.
 #[inline(always)]
 pub fn wait_a_little() {

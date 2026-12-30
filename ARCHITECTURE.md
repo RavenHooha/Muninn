@@ -332,6 +332,31 @@ at eight megabytes. A FAT write anywhere bumps a generation number;
 cached blocks and open files' runs made under an older one are made
 again, because a rewrite can move a file.
 
+**Who waits for whom** (`lock.rs` `Shared`, `stick.rs`, `pages.rs`).
+The table of volumes is looked at by any number at once and had alone
+only by whoever changes a file; a file's own lock is the same. Nobody
+holds either while a stick is busy, in so far as it can be helped:
+
+- a file's bytes are read without the volumes, and read again if the
+  file was changed by name meanwhile;
+- what is not in memory is read from the stick with the page cache let
+  go, the pages it belongs in marked so that they are still there after;
+- one thread writes to the stick. A program that wants its file safe
+  asks and sleeps until a write that began after it asked is over, which
+  is one write for everybody who asked meanwhile; one that left a lot
+  owed waits for the writer after it has let go of the volumes;
+- the writer lets readers at the stick first, between its pieces;
+- what says where files are stays in memory ahead of what is in them;
+- a directory search is the whole directory at one moment
+  (`SYS_LIST`), kept by the program that searches;
+- a core waiting for a stick or the disk answers the other cores
+  (`tlb.rs`), as one waiting for a lock does.
+
+Measured with `MUNINN_SLOW=1` (`tools/console.py`), which makes the
+emulator's stick as slow as a real one: three starts of a browser had
+their threads wait 890 seconds for each other in a run of 110, and 58
+after.
+
 ### The Windows drive (`gpt.rs`, `ntfs.rs`)
 
 The laptop's internal disk is GPT, and Windows' partition on it is NTFS.

@@ -41,10 +41,16 @@ pub enum Disk {
 pub struct Mount {
     pub disk: Disk,
     pub label: String,
-    fs: Fat,
+    /// Shared with whoever reads a file's bytes, which is done without the
+    /// table (`fill`).
+    fs: Arc<Fat>,
 }
 
-static MOUNTS: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+/// Looked at by any number at once - is it there, how large, what is in it,
+/// its bytes - and had alone by whoever changes a file (`lock::Shared`).
+/// Nobody writes to a disk with it held: what a change left owed is the
+/// writer's (`stick.rs`).
+static MOUNTS: crate::lock::Shared<Vec<Mount>> = crate::lock::Shared::new(Vec::new());
 
 /// Which volume an open file is on: an index into `MOUNTS`, or this for
 /// the Windows volume, which is not in that table.
@@ -74,7 +80,10 @@ pub struct File {
     /// which has none, and for the Windows volume's files, which nothing
     /// here can change.
     place: Mutex<Option<crate::fat::Place>>,
-    inner: Mutex<FileInner>,
+    /// Looked at by all who read the file at once, and had alone by whoever
+    /// changes it or finds out again where it is. One reader waiting for a
+    /// stick used to keep the others from what was in memory.
+    inner: crate::lock::Shared<FileInner>,
     /// Deleted while open, with every handle sharing delete: it goes when
     /// the last of them closes, as on Windows.
     delete_pending: AtomicBool,
@@ -372,9 +381,6 @@ struct Windows {
     dev: crate::nvme::ReadOnlyPart,
     /// Where it is, for the log and the checks.
     place: WindowsPlace,
-    /// The last directory listed, by path: `entry` is asked for one name
-    /// at a time, and System32 has twenty thousand of them.
-    listed: Option<(String, Vec<crate::ntfs::DirEntry>)>,
 }
 
 /// Where the Windows volume was found.
@@ -389,6 +395,18 @@ pub struct WindowsPlace {
 }
 
 static WINDOWS: Mutex<Option<Windows>> = Mutex::new(None);
+/// Whether there is one, for whoever only wants to know that: asking the
+/// lock meant waiting for somebody listing System32.
+static HAS_WINDOWS: AtomicBool = AtomicBool::new(false);
+
+/// What reading a file's bytes from the Windows volume takes, to do it with
+/// nothing held: a library of a hundred megabytes is read for as long as
+/// that takes, and everybody else's names are looked up meanwhile.
+fn windows_reader() -> Option<((u64, u64), crate::nvme::ReadOnlyPart)> {
+    let held = crate::thread::hold(&WINDOWS);
+    let w = held.as_ref()?;
+    Some((w.fs.geometry(), w.dev))
+}
 
 /// Runs `f` on the Windows volume and its read-only device, if one is
 /// mounted.
@@ -447,7 +465,7 @@ fn mount_windows() -> Option<String> {
                         Some(_) => has_windows,
                     };
                     if better {
-                        found = Some(Windows { fs, dev, place, listed: None });
+                        found = Some(Windows { fs, dev, place });
                     }
                     if has_windows {
                         break;
@@ -476,6 +494,7 @@ fn mount_windows() -> Option<String> {
         line.push_str(" - marked dirty: Windows will check this drive on its next start");
     }
     *crate::thread::hold(&WINDOWS) = Some(w);
+    HAS_WINDOWS.store(true, Ordering::Release);
     Some(line)
 }
 
@@ -494,7 +513,7 @@ fn windows_stat(path: &str) -> Option<(bool, u64)> {
 /// where the path resolves - when none of Muninn's volumes has it first.
 pub fn windows_attr_if_windows(path: &str) -> Option<crate::ntfs::Attr> {
     {
-        let mounts = crate::thread::hold(&MOUNTS);
+        let mounts = MOUNTS.look();
         if mounts.iter().any(|m| with_disk(m.disk, |b| m.fs.walk(b, path)).flatten().is_some()) {
             return None;
         }
@@ -539,11 +558,11 @@ pub fn protected(path: &str) -> bool {
     if crate::blackbox::is_it(path) || crate::stick::is_journal(path) {
         return true;
     }
-    if crate::thread::hold(&WINDOWS).is_none() {
+    if !HAS_WINDOWS.load(Ordering::Acquire) {
         return false;
     }
     let on_ours = |p: &str| -> bool {
-        let mounts = crate::thread::hold(&MOUNTS);
+        let mounts = MOUNTS.look();
         mounts.iter().any(|m| with_disk(m.disk, |b| m.fs.walk(b, p)).flatten().is_some())
     };
     if on_ours(path) {
@@ -582,7 +601,7 @@ pub fn writable(path: &str) -> Option<bool> {
     if protected(path) {
         return Some(false);
     }
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     let parent = parent_of(path);
     let there = |p: &str| mounts.iter().any(|m| with_disk(m.disk, |b| m.fs.walk(b, p)).flatten().is_some());
     (there(path) || is_root(parent) || there(parent)).then_some(true)
@@ -627,7 +646,7 @@ fn sync_disk(disk: Disk) -> Option<bool> {
 
 /// Everything written so far is on its medium when this returns.
 pub fn sync() {
-    let disks: Vec<Disk> = crate::thread::hold(&MOUNTS).iter().map(|m| m.disk).collect();
+    let disks: Vec<Disk> = MOUNTS.look().iter().map(|m| m.disk).collect();
     for d in disks {
         sync_disk(d);
     }
@@ -638,17 +657,17 @@ pub fn sync() {
 /// file's, in order, as runs. For somebody who writes them by number
 /// (`blackbox.rs`); never the internal disk.
 pub fn fixed_file(name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u64, u64)>)> {
-    let sticks: Vec<Disk> = crate::thread::hold(&MOUNTS).iter().map(|m| m.disk).filter(|d| matches!(d, Disk::Stick(_))).collect();
+    let sticks: Vec<Disk> = MOUNTS.look().iter().map(|m| m.disk).filter(|d| matches!(d, Disk::Stick(_))).collect();
     for disk in sticks {
         let there = || {
-            let mounts = crate::thread::hold(&MOUNTS);
+            let mounts = MOUNTS.look();
             let m = mounts.iter().find(|m| m.disk == disk)?;
             runs_of(m, name, bytes)
         };
         let found = there().or_else(|| {
             let empty = crate::heap::filled(bytes, b'\n')?;
             {
-                let mounts = crate::thread::hold(&MOUNTS);
+                let mounts = MOUNTS.alone();
                 let m = mounts.iter().find(|m| m.disk == disk)?;
                 durable(disk, |b| m.fs.create(b, name, &empty)).flatten()?;
             }
@@ -678,7 +697,7 @@ fn runs_of(m: &Mount, name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u6
 
 /// Nobody is in the middle of changing a file for as long as this is held.
 pub fn between() -> impl Sized {
-    crate::thread::hold(&MOUNTS)
+    MOUNTS.alone()
 }
 
 /// A stick's volume, once whatever the last boot left half done on it is
@@ -686,7 +705,7 @@ pub fn between() -> impl Sized {
 fn mount_stick(i: usize) -> Option<Mount> {
     let look = || {
         let fs = with_disk(Disk::Stick(i), |b| Fat::mount(b))??;
-        Some(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs })
+        Some(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs: Arc::new(fs) })
     };
     let m = look()?;
     match runs_of(&m, crate::journal::NAME, crate::journal::SIZE) {
@@ -700,14 +719,14 @@ fn mount_stick(i: usize) -> Option<Mount> {
 fn begin_journal() {
     let begun = fixed_file(crate::journal::NAME, crate::journal::SIZE)
         .is_some_and(|(stick, _, runs)| crate::stick::begin_journal(stick, runs));
-    if !begun && crate::thread::hold(&MOUNTS).iter().any(|m| m.disk != Disk::Internal) {
+    if !begun && MOUNTS.look().iter().any(|m| m.disk != Disk::Internal) {
         crate::serial_println!("  vfs: no journal on the stick; every change to its files is written at once");
     }
 }
 
 /// Something done with the table of volumes held: for `crash`.
 pub fn held<T>(f: impl FnOnce() -> T) -> T {
-    let _held = crate::thread::hold(&MOUNTS);
+    let _held = MOUNTS.alone();
     f()
 }
 
@@ -729,7 +748,7 @@ pub fn mount_all() -> usize {
     if crate::nvme::present() && crate::nvme::disk().is_some_and(|d| d.is_ours(1)) {
         if let Some(Some(fs)) = crate::nvme::with_blocks(|b| Fat::mount_at(b, 0)) {
             if fs.label == "MUNINN" {
-                found.push(Mount { disk: Disk::Internal, label: fs.label.clone(), fs });
+                found.push(Mount { disk: Disk::Internal, label: fs.label.clone(), fs: Arc::new(fs) });
             } else {
                 crate::serial_println!("  internal disk: FAT volume [{}] is not ours - left unmounted", fs.label);
             }
@@ -742,7 +761,7 @@ pub fn mount_all() -> usize {
     }
 
     let n = found.len();
-    *crate::thread::hold(&MOUNTS) = found;
+    *MOUNTS.alone() = found;
     begin_journal();
 
     // And Windows' own drive, if the internal disk has one, read-only.
@@ -763,14 +782,14 @@ pub fn mount_new_sticks() -> usize {
     let count = crate::thread::hold(&crate::usb::STACK).len();
     let mut n = 0;
     for i in 0..count {
-        if MOUNTS.lock().iter().any(|m| m.disk == Disk::Stick(i)) {
+        if MOUNTS.look().iter().any(|m| m.disk == Disk::Stick(i)) {
             continue;
         }
         if let Some(m) = mount_stick(i) {
             crate::serial_println!("  mounted {} - a usb disk that arrived after the scan", m.label);
             // What is on it comes before what is on others.
             crate::imgcache::changed("");
-            crate::thread::hold(&MOUNTS).push(m);
+            MOUNTS.alone().push(m);
             n += 1;
         }
     }
@@ -782,7 +801,7 @@ pub fn mount_new_sticks() -> usize {
 
 pub fn volumes() -> Vec<(String, bool)> {
     MOUNTS
-        .lock()
+        .look()
         .iter()
         .map(|m| (m.label.clone(), m.disk == Disk::Internal))
         .collect()
@@ -790,7 +809,7 @@ pub fn volumes() -> Vec<(String, bool)> {
 
 /// Everything in the root of every volume.
 pub fn list() -> Vec<(String, String, u32)> {
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     let mut out = Vec::new();
     for m in mounts.iter() {
         let root = m.fs.root_cluster;
@@ -814,7 +833,7 @@ pub fn list() -> Vec<(String, String, u32)> {
 /// of path rather than of luck; this one has no directories above the
 /// root and two disks.
 pub fn read(name: &str) -> Option<Vec<u8>> {
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     for m in mounts.iter() {
         // Through the path walker rather than by scanning the root, so
         // that `DIR\\FILE.TXT` means what it says. A bare name still
@@ -844,22 +863,23 @@ const WHOLE_MAX: usize = 64 << 20;
 
 /// A whole file from the Windows volume, up to `WHOLE_MAX`.
 fn read_windows_whole(name: &str) -> Option<Vec<u8>> {
-    with_windows(|fs, dev| {
+    let stream = with_windows(|fs, dev| {
         let f = fs.walk(dev, name).ok()?;
-        let stream = fs.open(dev, f).ok()?;
-        let size = usize::try_from(stream.size()).ok().filter(|&n| n <= WHOLE_MAX)?;
-        let mut out = crate::heap::zeroed(size)?;
-        let mut at = 0usize;
-        while at < size {
-            let n = fs.read(dev, &stream, at as u64, &mut out[at..]).ok()?;
-            if n == 0 {
-                return None;
-            }
-            at += n;
-        }
-        Some(out)
+        fs.open(dev, f).ok()
     })
-    .flatten()
+    .flatten()?;
+    let (geometry, mut dev) = windows_reader()?;
+    let size = usize::try_from(stream.size()).ok().filter(|&n| n <= WHOLE_MAX)?;
+    let mut out = crate::heap::zeroed(size)?;
+    let mut at = 0usize;
+    while at < size {
+        let n = crate::ntfs::read_at(&mut dev, geometry, &stream, at as u64, &mut out[at..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        at += n;
+    }
+    Some(out)
 }
 
 /// Makes a directory, on the first volume that will take it.
@@ -868,12 +888,19 @@ fn read_windows_whole(name: &str) -> Option<Vec<u8>> {
 /// the stick is the disk that is ours and that can be carried to another
 /// machine and read.
 pub fn mkdir(path: &str) -> Option<String> {
+    let done = mkdir_now(path);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn mkdir_now(path: &str) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if refused(path) {
         return None;
     }
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.alone();
     // Removable first, the same two-pass shape `write` uses - a mount
     // does not record whether it is removable, it is known from the disk.
     for removable in [true, false] {
@@ -891,7 +918,7 @@ pub fn mkdir(path: &str) -> Option<String> {
 
 /// Lists what is inside a directory, by path.
 pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     for m in mounts.iter() {
         let found = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten();
         if let Some(e) = found {
@@ -938,7 +965,7 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
 /// the USB stack: for a machine that is dying, which must not wait on a
 /// lock the thing that killed it may be holding.
 pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
-    let mounts = MOUNTS.try_lock()?;
+    let mounts = MOUNTS.try_alone()?;
     if crate::usb::STACK.try_lock().is_none() {
         return None;
     }
@@ -956,12 +983,19 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
 }
 
 pub fn write(name: &str, data: &[u8]) -> Option<String> {
+    let done = write_now(name, data);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn write_now(name: &str, data: &[u8]) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if refused(name) {
         return None;
     }
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.alone();
     for removable in [true, false] {
         for m in mounts.iter() {
             if (m.disk != Disk::Internal) != removable {
@@ -1048,7 +1082,7 @@ struct Found {
 }
 
 fn find_fat(name: &str) -> Option<Found> {
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     for (i, m) in mounts.iter().enumerate() {
         let Some(entry) = with_disk(m.disk, |b| m.fs.walk(b, name)).flatten() else { continue };
         if entry.directory {
@@ -1082,7 +1116,7 @@ fn file_for(open: &Tables, found: Found, name: &str) -> Arc<File> {
         volume: found.volume,
         name: Mutex::new(String::from(name)),
         place: Mutex::new(found.place),
-        inner: Mutex::new(FileInner { size: found.body.size, backing }),
+        inner: crate::lock::Shared::new(FileInner { size: found.body.size, backing }),
         delete_pending: AtomicBool::new(false),
     })
 }
@@ -1172,7 +1206,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
         let (h, obj) = obj;
         if empties {
             let emptied = {
-                let mut inner = crate::thread::hold(&obj.file.inner);
+                let mut inner = obj.file.inner.alone();
                 refresh(&obj.file, &mut inner).ok_or(Error::NotFound)
                     .and_then(|_| change_length(&obj.file, &mut inner, 0))
             };
@@ -1223,7 +1257,7 @@ fn open_windows(name: &str) -> Option<File> {
         volume: WINDOWS_VOLUME,
         name: Mutex::new(String::from(name)),
         place: Mutex::new(None),
-        inner: Mutex::new(FileInner { size, backing }),
+        inner: crate::lock::Shared::new(FileInner { size, backing }),
         delete_pending: AtomicBool::new(false),
     };
     with_windows(|fs, dev| {
@@ -1329,6 +1363,13 @@ pub enum Where {
 /// is all of them or an error: a short write on a disk file would mean a
 /// full disk, and that is said as ERROR_DISK_FULL.
 pub fn write_ex(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
+    let done = write_ex_now(h, at, data);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn write_ex_now(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
     let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & (WRITE | APPEND) == 0 {
         return Err(Error::Denied);
@@ -1340,7 +1381,7 @@ pub fn write_ex(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
     // aimed at, as on Windows.
     let at = if obj.access & WRITE == 0 { Where::End } else { at };
     let flags = obj.flags.load(Ordering::Relaxed);
-    let mut inner = crate::thread::hold(&obj.file.inner);
+    let mut inner = obj.file.inner.alone();
     refresh(&obj.file, &mut inner).ok_or(Error::NotFound)?;
     let offset = match at {
         Where::Position => obj.at.load(Ordering::Acquire),
@@ -1362,6 +1403,13 @@ pub fn write_ex(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
 /// Makes the file behind a handle `len` bytes long - `SetEndOfFile`.
 /// The position is left where it was, past the end or not.
 pub fn set_len(h: u64, len: u64) -> Result<(), Error> {
+    let done = set_len_now(h, len);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn set_len_now(h: u64, len: u64) -> Result<(), Error> {
     let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & WRITE == 0 {
         return Err(Error::Denied);
@@ -1369,7 +1417,7 @@ pub fn set_len(h: u64, len: u64) -> Result<(), Error> {
     if obj.file.volume == WINDOWS_VOLUME {
         return Err(Error::WriteProtect);
     }
-    let mut inner = crate::thread::hold(&obj.file.inner);
+    let mut inner = obj.file.inner.alone();
     refresh(&obj.file, &mut inner).ok_or(Error::NotFound)?;
     change_length(&obj.file, &mut inner, len)
 }
@@ -1391,7 +1439,7 @@ fn flush_volume(volume: usize) -> Result<(), Error> {
     }
     // Not with the volumes held: on a slow stick this is seconds, and
     // everybody else goes on in memory meanwhile.
-    let disk = crate::thread::hold(&MOUNTS).get(volume).ok_or(Error::Device)?.disk;
+    let disk = MOUNTS.look().get(volume).ok_or(Error::Device)?.disk;
     match sync_disk(disk) {
         Some(true) => Ok(()),
         _ => {
@@ -1474,7 +1522,7 @@ fn in_place(file: &File, inner: &mut FileInner, grows: u64,
     let mut place = file.place.lock().ok_or(Error::Denied)?;
     let mut body = crate::fat::Body { first: *first, size: inner.size, runs: core::mem::take(runs) };
     let old_first = body.first;
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.alone();
     let m = mounts.get(file.volume).ok_or(Error::Device)?;
     let done = with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false);
     // Refused for want of room, as far as the free count can say: what
@@ -1501,9 +1549,46 @@ fn in_place(file: &File, inner: &mut FileInner, grows: u64,
 }
 
 /// The bytes of a file from `offset`, through the block cache.
+///
+/// Read without the volumes: where its bytes are was made with them
+/// (`refresh`), and a stick takes milliseconds for what is not in memory,
+/// which everybody looking up a name then waited for. Nothing changes this
+/// file's bytes meanwhile but through its own lock, held here, or by name -
+/// and that moves `FAT_GEN`, so what was read across such a change is read
+/// again.
 fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
-    let mut inner = crate::thread::hold(&file.inner);
-    refresh(file, &mut inner)?;
+    for _ in 0..16 {
+        let inner = current(file)?;
+        let got = read_as_it_is(file, &inner, offset, into);
+        let Backing::Fat { first, runs, stamp } = &inner.backing else { return got };
+        if *stamp == FAT_GEN.load(Ordering::Acquire) {
+            return got;
+        }
+        // Something was changed by name meanwhile. Nearly always something
+        // else: read again only if this file is not where it was.
+        let was = (*first, runs.clone(), inner.size);
+        drop(inner);
+        let inner = current(file)?;
+        if matches!(&inner.backing, Backing::Fat { first, runs, .. } if (*first, runs, inner.size) == (was.0, &was.1, was.2)) {
+            return got;
+        }
+    }
+    None
+}
+
+/// A file's size and where its bytes are, to look at, as they are now.
+fn current(file: &File) -> Option<crate::lock::Looking<'_, FileInner>> {
+    loop {
+        let inner = file.inner.look();
+        if !matches!(&inner.backing, Backing::Fat { stamp, .. } if *stamp != FAT_GEN.load(Ordering::Acquire)) {
+            return Some(inner);
+        }
+        drop(inner);
+        refresh(file, &mut file.inner.alone())?;
+    }
+}
+
+fn read_as_it_is(file: &File, inner: &FileInner, offset: u64, into: &mut [u8]) -> Option<usize> {
     if offset >= inner.size || into.is_empty() {
         return Some(0);
     }
@@ -1561,7 +1646,7 @@ fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
         return Some(());
     }
     let name = file.name.lock().clone();
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     let m = mounts.get(file.volume)?;
     let (place, body) = with_disk(m.disk, |b| {
         let (place, e) = m.fs.locate(b, &name)?;
@@ -1581,14 +1666,12 @@ fn fill(volume: usize, backing: &Backing, start: u64, into: &mut [u8]) -> bool {
     match backing {
         Backing::Nothing => true,
         Backing::Fat { runs, .. } => {
-            let mounts = crate::thread::hold(&MOUNTS);
-            let Some(m) = mounts.get(volume) else { return false };
-            with_disk(m.disk, |b| m.fs.read_extents(b, runs, start, into)).unwrap_or(false)
+            let Some((disk, fs)) = MOUNTS.look().get(volume).map(|m| (m.disk, m.fs.clone())) else { return false };
+            with_disk(disk, |b| fs.read_extents(b, runs, start, into)).unwrap_or(false)
         }
-        Backing::Ntfs { stream, .. } => {
-            with_windows(|fs, dev| matches!(fs.read(dev, stream, start, into), Ok(n) if n == into.len()))
-                .unwrap_or(false)
-        }
+        Backing::Ntfs { stream, .. } => windows_reader().is_some_and(|(geometry, mut dev)| {
+            matches!(crate::ntfs::read_at(&mut dev, geometry, stream, start, into), Ok(n) if n == into.len())
+        }),
     }
 }
 
@@ -1642,9 +1725,8 @@ pub fn size_ex(h: u64) -> Option<u64> {
 
 fn size_in(who: u64, h: u64) -> Option<u64> {
     let obj = object(who, h)?;
-    let mut inner = crate::thread::hold(&obj.file.inner);
-    refresh(&obj.file, &mut inner)?;
-    Some(inner.size)
+    let size = current(&obj.file)?.size;
+    Some(size)
 }
 
 /// What a handle is: its access bits, its flags, and whether it is on a
@@ -1687,12 +1769,14 @@ pub fn close_in(who: u64, handle: u64) -> bool {
     };
     if let Some(file) = doomed {
         let name = file.name.lock().clone();
-        let mounts = crate::thread::hold(&MOUNTS);
+        let mounts = MOUNTS.alone();
         if let Some(m) = mounts.get(file.volume) {
             if durable(m.disk, |b| m.fs.remove(b, &name)) != Some(true) {
                 crate::serial_println!("  vfs: {} was deleted while open and could not be removed at its last close", name);
             }
         }
+        drop(mounts);
+        crate::stick::catch_up();
     }
     true
 }
@@ -1730,7 +1814,7 @@ pub fn describe(h: u64) -> Option<(String, String)> {
         let label = windows_info().map(|(i, _)| i.label).unwrap_or_default();
         return Some((label, name));
     }
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     let label = mounts.get(obj.file.volume)?.label.clone();
     Some((label, name))
 }
@@ -1767,6 +1851,13 @@ pub fn remove(path: &str) -> Option<String> {
 /// and otherwise marked, so it goes when the last handle closes - until
 /// then it is still there and can no longer be opened.
 pub fn remove_ex(path: &str) -> Result<String, Error> {
+    let done = remove_ex_now(path);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn remove_ex_now(path: &str) -> Result<String, Error> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if refused(path) {
@@ -1783,12 +1874,12 @@ pub fn remove_ex(path: &str) -> Result<String, Error> {
                     return Err(Error::Denied);
                 }
                 file.delete_pending.store(true, Ordering::Release);
-                let mounts = crate::thread::hold(&MOUNTS);
+                let mounts = MOUNTS.look();
                 return Ok(mounts.get(found.volume).map(|m| m.label.clone()).unwrap_or_default());
             }
         }
     }
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.alone();
     for m in mounts.iter() {
         if durable(m.disk, |b| m.fs.remove(b, path)).unwrap_or(false) {
             return Ok(m.label.clone());
@@ -1812,6 +1903,13 @@ pub fn rename(from: &str, to: &str) -> Option<String> {
 /// is removed and the rename made with the volume held throughout, so
 /// nothing sees the moment between.
 pub fn rename_ex(from: &str, to: &str, replace: bool) -> Result<String, Error> {
+    let done = rename_ex_now(from, to, replace);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn rename_ex_now(from: &str, to: &str, replace: bool) -> Result<String, Error> {
     if refused(from) | refused(to) {
         return Err(Error::WriteProtect);
     }
@@ -1845,7 +1943,7 @@ pub fn rename_ex(from: &str, to: &str, replace: bool) -> Result<String, Error> {
             doomed = Some(there.volume);
         }
     }
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.alone();
     let m = mounts.get(source.volume).ok_or(Error::Device)?;
     let done = durable(m.disk, |b| {
         if doomed == Some(source.volume) && !m.fs.remove(b, &target) {
@@ -1886,12 +1984,12 @@ pub fn truncate(path: &str) -> Option<String> {
     }
     if let Some(found) = find_fat(path) {
         if let Some(file) = opened(&found) {
-            let mut inner = crate::thread::hold(&file.inner);
+            let mut inner = file.inner.alone();
             refresh(&file, &mut inner)?;
             change_length(&file, &mut inner, 0).ok()?;
             drop(inner);
             flush_volume(file.volume).ok();
-            let mounts = crate::thread::hold(&MOUNTS);
+            let mounts = MOUNTS.look();
             return mounts.get(file.volume).map(|m| m.label.clone());
         }
     }
@@ -1909,6 +2007,13 @@ pub fn truncate(path: &str) -> Option<String> {
 /// Removable first for a new file, the same order `write` uses; an
 /// existing file is extended wherever it already is.
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
+    let done = append_now(path, data);
+    // With the volumes let go: see `stick::catch_up`.
+    crate::stick::catch_up();
+    done
+}
+
+fn append_now(path: &str, data: &[u8]) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if refused(path) {
@@ -1922,13 +2027,13 @@ pub fn append(path: &str, data: &[u8]) -> Option<String> {
                 let open = OPEN.lock();
                 file_for(&open, found, path)
             };
-            let mut inner = crate::thread::hold(&file.inner);
+            let mut inner = file.inner.alone();
             refresh(&file, &mut inner)?;
             let end = inner.size;
             write_file_at(&file, &mut inner, end, data).ok()?;
             drop(inner);
             flush_volume(volume).ok();
-            let mounts = crate::thread::hold(&MOUNTS);
+            let mounts = MOUNTS.look();
             mounts.get(volume).map(|m| m.label.clone())
         }
         None => write(path, data),
@@ -1949,7 +2054,7 @@ pub fn stat(path: &str) -> Option<bool> {
 /// directory is zero. Answered from the record, so asking costs a walk
 /// and not a read of the file.
 pub fn stat_size(path: &str) -> Option<(bool, u64)> {
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.look();
     for m in mounts.iter() {
         if let Some(e) = with_disk(m.disk, |b| m.fs.walk(b, path)).flatten() {
             return Some((e.directory, e.size as u64));
@@ -1959,7 +2064,7 @@ pub fn stat_size(path: &str) -> Option<(bool, u64)> {
     windows_stat(path)
 }
 
-/// The nth thing in a directory, skipping `.` and `..`, with its long
+/// Everything in a directory, skipping `.` and `..`, each with its long
 /// name and its 8.3 alias both.
 ///
 /// Those two are real entries and a program enumerating a directory does
@@ -1979,11 +2084,18 @@ pub fn stat_size(path: &str) -> Option<(bool, u64)> {
 /// had the directory, and every volume has a root: a file written to the
 /// stick could be opened by name and was missing from a listing of the
 /// root, because the internal disk's root was the one listed.
-pub fn entry(path: &str, index: usize) -> Option<Listed> {
+///
+/// All of it at once, as it is at one moment. It was asked for a name at a
+/// time by number, the directory read and put together again for each: a
+/// search of a thousand names was a million, with the volumes held, and it
+/// was what a browser's programs waited for most (2026-12-30). And a program
+/// that removes what it finds as it goes - how a directory is emptied - was
+/// given every other name, because the numbers moved under it.
+pub fn listing(path: &str) -> Vec<Listed> {
     use alloc::collections::BTreeSet;
     let mut listed: Vec<Listed> = Vec::new();
     {
-        let mounts = crate::thread::hold(&MOUNTS);
+        let mounts = MOUNTS.look();
         // Upper-cased names from the volumes already listed; only filled
         // once a second volume turns out to have the directory too, so a
         // directory on one volume costs nothing extra.
@@ -2008,36 +2120,29 @@ pub fn entry(path: &str, index: usize) -> Option<Listed> {
                         continue;
                     }
                 }
-                if listed.len() == index {
-                    return Some(Listed::from_fat(&e));
-                }
                 listed.push(Listed::from_fat(&e));
                 this.push(e);
             }
         }
     }
     // Then the Windows volume's, after everything of Muninn's, leaving
-    // out names already listed. The listing is kept between calls: this
-    // is asked for one name at a time, and System32 has twenty thousand.
-    let mut held = crate::thread::hold(&WINDOWS);
-    let w = held.as_mut()?;
-    let fresh = !matches!(&w.listed, Some((p, _)) if p == path);
-    if fresh {
-        let f = w.fs.walk(&mut w.dev, path).ok()?;
-        let entries = w.fs.list(&mut w.dev, f).ok()?;
-        w.listed = Some((String::from(path), entries));
-    }
-    let (_, entries) = w.listed.as_ref()?;
-    let want = index - listed.len();
-    if listed.is_empty() {
-        return entries.get(want).map(Listed::from_ntfs);
-    }
+    // out names already listed.
+    let entries = with_windows(|fs, dev| {
+        let f = fs.walk(dev, path).ok()?;
+        fs.list(dev, f).ok()
+    })
+    .flatten()
+    .unwrap_or_default();
     let ours: BTreeSet<String> = listed.iter().map(|e| e.name.chars().map(crate::fat::upcase).collect()).collect();
-    entries
-        .iter()
-        .filter(|e| !ours.contains(&e.name.chars().map(crate::fat::upcase).collect::<String>()))
-        .nth(want)
-        .map(Listed::from_ntfs)
+    listed.extend(entries.iter()
+        .filter(|e| ours.is_empty() || !ours.contains(&e.name.chars().map(crate::fat::upcase).collect::<String>()))
+        .map(Listed::from_ntfs));
+    listed
+}
+
+/// The nth of `listing`: for a check that wants one.
+pub fn entry(path: &str, index: usize) -> Option<Listed> {
+    listing(path).into_iter().nth(index)
 }
 
 /// One thing in a directory, from whichever volume it is on.
@@ -2094,7 +2199,7 @@ impl Listed {
 /// for a check that has to write things a bug could get wrong: it can
 /// only ever reach a disk image, never the stick the machine boots from.
 pub fn on_internal<T>(f: impl FnOnce(&Fat, &mut dyn crate::fat::Blocks) -> T) -> Option<T> {
-    let mounts = crate::thread::hold(&MOUNTS);
+    let mounts = MOUNTS.alone();
     let m = mounts.iter().find(|m| m.disk == Disk::Internal)?;
     durable(m.disk, |b| f(&m.fs, b))
 }

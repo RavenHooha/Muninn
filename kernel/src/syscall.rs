@@ -98,6 +98,15 @@ pub const SYS_APPEND: u64 = 18;
 /// a directory is quadratic in its length, which for a directory nothing
 /// here fills with thousands of files is a cost nobody pays.
 pub const SYS_ENTRY: u64 = 19;
+/// `list(dir, len, into, room)` - everything in a directory, as it is at
+/// this moment, as records one after the other: the size at 0, when it was
+/// made, written and read at 8, 16 and 24 as FILETIMEs, its FILE_ATTRIBUTE_
+/// bits at 32, the bytes of its name at 36 and of its 8.3 alias at 38 as
+/// two u16, then the name and the alias as UTF-8, and zeroes up to a
+/// multiple of eight. Answers how many bytes that is; they are written only
+/// if there is room for all of them. A search is one of these (`vfs::listing`
+/// says why).
+pub const SYS_LIST: u64 = 20;
 /// `pipe()` - a pipe's two ends, the read end in the low 32 bits and the
 /// write end in the high ones.
 pub const SYS_PIPE: u64 = 24;
@@ -655,7 +664,7 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_SEEK => "seek", SYS_SPAWN => "spawn", SYS_JOINED => "joined",
         SYS_LEAVE => "leave", crate::start::SYS_CREATE => "create process", SYS_STAT => "stat",
         SYS_REMOVE => "remove", SYS_MKDIR => "mkdir", SYS_RENAME => "rename",
-        SYS_APPEND => "append", SYS_ENTRY => "entry",
+        SYS_APPEND => "append", SYS_ENTRY => "entry", SYS_LIST => "list",
         SYS_SECTION => "section", crate::handles::SYS_HANDLE => "handle", SYS_SOUND => "sound",
         SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to",
         SYS_MAP => "map", SYS_WINDOW => "window",
@@ -986,6 +995,37 @@ fn serve(r: &mut Regs) {
         // handed over as its alias - which opens the same file, but is
         // not the name, and a program that lists a directory to find a
         // file by name never found it.
+        SYS_LIST => match name_from_user(r.rdi, r.rsi) {
+            Some(dir) => {
+                let all = crate::vfs::listing(&dir);
+                let size = |e: &crate::vfs::Listed| (40 + e.name.len() + e.short.len() + 7) & !7;
+                let bytes: usize = all.iter().map(size).sum();
+                if bytes as u64 > r.r10 {
+                    bytes as u64
+                } else if bytes != 0 && !crate::user::writable(r.rdx, bytes as u64) {
+                    REFUSED
+                } else {
+                    let mut at = r.rdx as *mut u8;
+                    for e in &all {
+                        let n = size(e);
+                        unsafe {
+                            core::ptr::write_bytes(at, 0, n);
+                            for (i, v) in [e.size, e.created, e.modified, e.accessed].into_iter().enumerate() {
+                                (at.add(i * 8) as *mut u64).write_unaligned(v);
+                            }
+                            (at.add(32) as *mut u32).write_unaligned(e.attributes);
+                            (at.add(36) as *mut u16).write_unaligned(e.name.len() as u16);
+                            (at.add(38) as *mut u16).write_unaligned(e.short.len() as u16);
+                            core::ptr::copy_nonoverlapping(e.name.as_ptr(), at.add(40), e.name.len());
+                            core::ptr::copy_nonoverlapping(e.short.as_ptr(), at.add(40 + e.name.len()), e.short.len());
+                            at = at.add(n);
+                        }
+                    }
+                    bytes as u64
+                }
+            }
+            None => REFUSED,
+        },
         SYS_ENTRY => match name_from_user(r.rdi, r.rsi) {
             Some(dir) => {
                 const RECORD: u64 = 832;

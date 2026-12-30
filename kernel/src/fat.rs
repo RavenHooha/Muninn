@@ -84,6 +84,13 @@ pub trait Blocks {
         true
     }
 
+    /// `read_many` for what is in a file, and not where files are: for a
+    /// disk that keeps in memory what it has read and has to choose what to
+    /// let go of (`pages.rs`).
+    fn read_data(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        self.read_many(lba, into)
+    }
+
     /// The same for what is in a file, and not where files are: for a disk
     /// that has to know which is which (`journal.rs`).
     fn write_data(&mut self, lba: u64, from: &[u8]) -> bool {
@@ -1170,14 +1177,14 @@ impl Fat {
             let skip = (within % sector) as usize;
             let piece = &mut into[done..done + n];
             if skip == 0 && n % sector as usize == 0 {
-                if !dev.read_many(lba, piece) {
+                if !dev.read_data(lba, piece) {
                     return false;
                 }
             } else {
                 let sectors = (skip + n).div_ceil(sector as usize);
                 // At most what is wanted and a sector.
                 let mut tmp = alloc::vec![0u8; sectors * sector as usize];
-                if !dev.read_many(lba, &mut tmp) {
+                if !dev.read_data(lba, &mut tmp) {
                     return false;
                 }
                 piece.copy_from_slice(&tmp[skip..skip + n]);
@@ -1220,7 +1227,7 @@ impl Fat {
             buf.try_reserve_exact(more).ok()?;
             // At most a megabyte, which is how much of a run is read at once.
             buf.resize(sectors * self.bytes_per_sector as usize, 0);
-            if !dev.read_many(self.cluster_lba(start), &mut buf) {
+            if !dev.read_data(self.cluster_lba(start), &mut buf) {
                 return None;
             }
             out.extend_from_slice(&buf[..want]);

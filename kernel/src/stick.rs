@@ -20,24 +20,38 @@
 //! box is: nobody's own stick gets one for having been put in. On those, what
 //! says where files are is written when it is said, as it always was.
 //!
-//! Two locks. The pages', for as long as it takes to copy some bytes, or to
-//! read what is missing. And the writer's, so that nobody waits for the pages
-//! while the stick is busy with a write. Whoever wants the table of volumes
-//! too has that first, and nobody waits for that table with the writer's.
+//! Two locks. The pages', for as long as it takes to copy some bytes: what
+//! is missing is read with nothing held, the pages it belongs in marked so
+//! that they are still there after. And the writer's, so that nobody waits
+//! for the pages while the stick is busy with a write. Whoever wants the
+//! table of volumes too has that first, and nobody waits for that table with
+//! the writer's.
+//!
+//! One thread writes. A program that wants its file safe used to do the
+//! writing itself, in its system call: seconds with interrupts off on its
+//! core, everything else on that core standing, and fourteen of them one
+//! behind the other each doing it again. Now it asks, and sleeps until a
+//! write that began after it asked is over - which is one write for all who
+//! asked meanwhile. And nobody writes to the stick with the volumes held any
+//! more: an operation that left a lot owed waits for the writer after it has
+//! let go of them (`catch_up`), and the others go on.
 
 use crate::fat::Blocks;
 use crate::lock::Mutex;
 use crate::journal::{self, Failed, Found, Place};
-use crate::pages::{Dev, Pages, PAGE, SECTOR};
+use crate::pages::{Dev, Look, Pages, PAGE, SECTOR};
 use crate::thread::hold;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const STICKS: usize = 4;
 /// What it keeps of each that the stick has too, and what may be owed
 /// before whoever writes more does the writing.
 const KEPT: usize = 96 << 20;
 const OWED: usize = 32 << 20;
+/// What may be owed in the middle of one operation, which cannot wait for
+/// the writer: it has the volumes.
+const OWED_WITHIN: usize = 4 * OWED;
 /// One command's worth: a few milliseconds, and then the mouse has its turn.
 const PIECE: usize = 64 << 10;
 
@@ -57,12 +71,44 @@ struct Stick {
     /// gone. Kept here because asking the stick's own record takes the lock
     /// that a write holds for as long as the write takes.
     block: AtomicU32,
+    /// Bytes owed and pages owed that say where files are, as they were when
+    /// somebody last had the pages: for `catch_up`, which asks after every
+    /// change and must not take a lock to hear "nothing".
+    owed: AtomicUsize,
+    maps: AtomicUsize,
+    /// How many have asked for everything to be on the stick; how many of
+    /// them have had it; and whether the last write took.
+    asked: AtomicU64,
+    done: AtomicU64,
+    took: AtomicBool,
 }
 static OF: [Stick; STICKS] = [const {
     Stick { pages: Mutex::new(Pages::new(KEPT / PAGE)), writer: Mutex::new(()), journal: Mutex::new(None),
         said: AtomicU64::new(0), goes: AtomicU64::new(0), without: AtomicU64::new(0), writes: AtomicU64::new(0), bytes: AtomicU64::new(0),
-        block: AtomicU32::new(0) }
+        block: AtomicU32::new(0), owed: AtomicUsize::new(0), maps: AtomicUsize::new(0),
+        asked: AtomicU64::new(0), done: AtomicU64::new(0), took: AtomicBool::new(true) }
 }; STICKS];
+
+/// The writer is there to be asked.
+static WRITER: AtomicBool = AtomicBool::new(false);
+
+impl Stick {
+    /// What is owed now, for those who ask without the pages.
+    fn note(&self, pages: &Pages) {
+        self.owed.store(pages.size().1, Ordering::Relaxed);
+        self.maps.store(pages.maps(), Ordering::Relaxed);
+    }
+
+    /// What its askers sleep on.
+    fn news(&self) -> crate::thread::Wait {
+        crate::thread::Wait::Object(&self.done as *const _ as u64)
+    }
+}
+
+/// What the writer sleeps on.
+fn work() -> crate::thread::Wait {
+    crate::thread::Wait::Object(&WRITER as *const _ as u64)
+}
 
 /// Something done to a stick's blocks past all that, with the USB stack's
 /// lock held for it.
@@ -94,6 +140,14 @@ pub fn block(stick: usize) -> Option<usize> {
     Some(bs as usize)
 }
 
+/// How many are reading each stick or waiting to. A stick does one thing at
+/// a time, and whoever writes takes it back the moment it lets go: somebody
+/// who wanted one page of a directory waited for all the writer had, up to
+/// 1.7 s (2026-12-30). So the writer looks here between pieces and lets
+/// readers go first - somebody is waiting for what they read, and nobody for
+/// what it writes, or they asked and wait for it knowingly.
+static READING: [AtomicU32; STICKS] = [const { AtomicU32::new(0) }; STICKS];
+
 /// The same for a range of any length, a piece at a time.
 struct Raw(usize);
 
@@ -108,7 +162,11 @@ impl Dev for Raw {
         let bs = self.block();
         let mut lba = lba;
         for chunk in into.chunks_mut((PIECE / bs).max(1) * bs) {
-            if !raw(self.0, |d| d.read_many(lba, chunk)).unwrap_or(false) {
+            let reading = READING.get(self.0);
+            reading.map(|r| r.fetch_add(1, Ordering::AcqRel));
+            let read = raw(self.0, |d| d.read_many(lba, chunk)).unwrap_or(false);
+            reading.map(|r| r.fetch_sub(1, Ordering::AcqRel));
+            if !read {
                 return false;
             }
             lba += chunk.len().div_ceil(bs) as u64;
@@ -119,6 +177,16 @@ impl Dev for Raw {
         let bs = self.block();
         let mut lba = lba;
         for chunk in from.chunks((PIECE / bs).max(1) * bs) {
+            // Not for ever: readers that never stop must not keep what is
+            // owed from the stick.
+            let began = crate::time::cycles();
+            while READING.get(self.0).is_some_and(|r| r.load(Ordering::Acquire) != 0) && crate::time::ms_since(began) < 50 {
+                if crate::thread::may_give_up() {
+                    crate::thread::yield_now();
+                } else {
+                    crate::lock::wait_a_little();
+                }
+            }
             if !raw(self.0, |d| d.write_many(lba, chunk)).unwrap_or(false) {
                 return false;
             }
@@ -135,6 +203,49 @@ impl Dev for Raw {
 pub struct Kept(pub usize);
 
 impl Kept {
+    /// What is not in memory is read with the pages let go: the stick takes
+    /// milliseconds, and everybody else's are there. `file` for what is in a
+    /// file, which is let go of before what says where files are.
+    fn get(&mut self, lba: u64, into: &mut [u8], file: bool) -> bool {
+        let Some(s) = self.of() else { return Raw(self.0).read(lba, into) };
+        let look = hold(&s.pages).look(lba, into, file);
+        // From the stick as it is, and over it what the stick does not have
+        // yet; again if a write reached the stick meanwhile, and after a few
+        // of those with the pages held, so that none can.
+        let plain = |into: &mut [u8], mut seen: u64| {
+            for _ in 0..4 {
+                if !crate::pages::plain(&mut Raw(self.0), lba, into) {
+                    return false;
+                }
+                let pages = hold(&s.pages);
+                if pages.lay_over(lba, into, seen) {
+                    return true;
+                }
+                seen = pages.landed();
+            }
+            let pages = hold(&s.pages);
+            crate::pages::plain(&mut Raw(self.0), lba, into) && pages.lay_over(lba, into, pages.landed())
+        };
+        match look {
+            Look::Here => true,
+            Look::Past(seen) => plain(into, seen),
+            Look::Missing(m) => {
+                let mut all = Vec::new();
+                let whole = all.try_reserve_exact(m.bytes()).is_ok() && {
+                    // At most `pages::LONG` and two pages.
+                    all.resize(m.bytes(), 0u8);
+                    Raw(self.0).read(m.sector(), &mut all)
+                };
+                let (brought, seen) = {
+                    let mut pages = hold(&s.pages);
+                    (pages.bring(m, whole.then_some(&all[..]), lba, into), pages.landed())
+                };
+                // Its very end, or no memory: just what was asked for.
+                brought || plain(into, seen)
+            }
+        }
+    }
+
     /// One whose blocks are not of 512 bytes is read and written as it is:
     /// there are few, and the pages count in those.
     fn of(&self) -> Option<&'static Stick> {
@@ -145,7 +256,9 @@ impl Kept {
         let Some(s) = self.of() else { return Raw(self.0).write(lba, from) };
         let (kept, owed) = {
             let mut pages = hold(&s.pages);
-            (pages.write(&mut Raw(self.0), lba, from, map), pages.size().1)
+            let kept = pages.write(&mut Raw(self.0), lba, from, map);
+            s.note(&pages);
+            (kept, pages.size().1)
         };
         if !kept {
             // No memory for it, or the last few sectors there are: after
@@ -161,7 +274,10 @@ impl Kept {
             let _writer = hold(&s.writer);
             return write_owed(self.0, s, false) && write_owed(self.0, s, true);
         }
-        owed < OWED || {
+        // Whoever is here has the volumes, and everybody waits for them. So
+        // only when one operation alone is more than memory should hold; the
+        // rest is for after it (`catch_up`).
+        owed < OWED_WITHIN || {
             let _writer = hold(&s.writer);
             write_owed(self.0, s, false)
         }
@@ -178,10 +294,11 @@ impl Blocks for Kept {
     }
 
     fn read_many(&mut self, lba: u64, into: &mut [u8]) -> bool {
-        match self.of() {
-            Some(s) => hold(&s.pages).read(&mut Raw(self.0), lba, into),
-            None => Raw(self.0).read(lba, into),
-        }
+        self.get(lba, into, false)
+    }
+
+    fn read_data(&mut self, lba: u64, into: &mut [u8]) -> bool {
+        self.get(lba, into, true)
     }
 
     fn write_many(&mut self, lba: u64, from: &[u8]) -> bool {
@@ -193,19 +310,11 @@ impl Blocks for Kept {
     }
 
     /// The end of an operation, and whoever is here has the volumes. It is
-    /// in memory, and there it may stay, unless there is a lot by now.
-    /// Whoever wants it to be on the stick says `sync`.
+    /// in memory, and there it stays: whoever wants it to be on the stick
+    /// says `sync`, and whoever left a lot says `catch_up`, both once they
+    /// have let go of the volumes.
     fn flush(&mut self) -> bool {
-        let Some(s) = self.of() else { return raw(self.0, |d| d.flush()).unwrap_or(false) };
-        let (owed, map) = {
-            let p = hold(&s.pages);
-            (p.size().1, p.maps())
-        };
-        (owed < OWED && map < journal::MOST / 2) || {
-            let _writer = hold(&s.writer);
-            let map = hold(&s.pages).take_map();
-            write_all(self.0, s, map)
-        }
+        self.of().is_some() || raw(self.0, |d| d.flush()).unwrap_or(false)
     }
 
     fn block_size(&self) -> u32 {
@@ -250,7 +359,7 @@ fn write_all(stick: usize, s: &Stick, map: Option<Vec<journal::Owed>>) -> bool {
             Err(Failed::Another) => {
                 // What is owed belongs to a stick that is not there any more.
                 hold(&s.journal).take();
-                *hold(&s.pages) = Pages::new(KEPT / PAGE);
+                hold(&s.pages).empty();
                 crate::serial_println!("  stick {}: is another than it was; {} KiB for the old one are lost", stick, map.len() * PAGE / 1024);
                 return false;
             }
@@ -267,8 +376,47 @@ fn write_all(stick: usize, s: &Stick, map: Option<Vec<journal::Owed>>) -> bool {
 
 /// Everything written to a stick so far is on it when this returns. Not for
 /// somebody who has the volumes.
+///
+/// The writer does it, and whoever asks sleeps meanwhile: all who asked
+/// before one write began are served by it. Where there is no writer to ask
+/// or no sleeping - before the threads, with the machine ending - it is done
+/// here.
 pub fn sync(stick: usize) -> bool {
     let Some(s) = OF.get(stick) else { return raw(stick, |d| d.flush()).unwrap_or(false) };
+    if !WRITER.load(Ordering::Acquire) || !crate::thread::may_give_up() || crate::ending::begun() {
+        return sync_now(stick, s);
+    }
+    let mine = s.asked.fetch_add(1, Ordering::AcqRel) + 1;
+    crate::thread::wake(work());
+    let began = crate::time::cycles();
+    loop {
+        crate::thread::arm(s.news());
+        if s.done.load(Ordering::Acquire) >= mine {
+            crate::thread::disarm();
+            return s.took.load(Ordering::Acquire);
+        }
+        // A writer that does not come back is not waited for for ever.
+        if crate::time::ms_since(began) > 30_000 {
+            crate::thread::disarm();
+            return sync_now(stick, s);
+        }
+        crate::thread::sleep_at_most(100);
+        crate::thread::disarm();
+    }
+}
+
+/// An operation that changed files is over and has let go of the volumes. If
+/// a lot is owed by now, it waits here for the writer, so that programs
+/// cannot write faster for long than the stick takes it.
+pub fn catch_up() {
+    for (i, s) in OF.iter().enumerate() {
+        if s.owed.load(Ordering::Relaxed) >= OWED || s.maps.load(Ordering::Relaxed) >= journal::MOST / 2 {
+            sync(i);
+        }
+    }
+}
+
+fn sync_now(stick: usize, s: &Stick) -> bool {
     let (_writer, map) = loop {
         // Between two operations, so that none of them goes by halves.
         let between = crate::vfs::between();
@@ -278,7 +426,9 @@ pub fn sync(stick: usize) -> bool {
         drop(between);
         drop(hold(&s.writer));
     };
-    write_all(stick, s, map)
+    let done = write_all(stick, s, map);
+    s.note(&hold(&s.pages));
+    done
 }
 
 /// The journal of a stick that was just mounted, if it has one: what the last
@@ -295,7 +445,7 @@ pub fn finish_the_last(stick: usize, runs: Vec<(u64, u64)>) -> bool {
         Found::Refused => crate::serial_println!("  stick {}: its journal could not be read", stick),
     }
     matches!(found, Found::Finished(_)) && {
-        *hold(&s.pages) = Pages::new(KEPT / PAGE);
+        hold(&s.pages).empty();
         true
     }
 }
@@ -352,9 +502,12 @@ pub fn is_journal(path: &str) -> bool {
 }
 
 extern "C" fn writer() -> ! {
+    WRITER.store(true, Ordering::Release);
     loop {
-        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(1000)));
-        crate::thread::sleep();
+        crate::thread::arm(work());
+        if !OF.iter().any(|s| s.asked.load(Ordering::Acquire) > s.done.load(Ordering::Acquire)) {
+            crate::thread::sleep_until(crate::time::cycles() + crate::time::ms(1000));
+        }
         crate::thread::disarm();
         write_what_is_owed();
     }
@@ -375,19 +528,36 @@ pub fn write_past(stick: usize, lba: u64, from: &[u8]) -> bool {
     done
 }
 
-/// Once a second.
+/// Once a second, and when somebody asks.
 fn write_what_is_owed() {
     for (i, s) in OF.iter().enumerate() {
-        if s.block.load(Ordering::Relaxed) == 0 {
-            continue;
-        }
-        if hold(&crate::usb::STACK).get(i).is_none_or(|s| s.disk.is_none()) {
+        // Those who asked before this began are served by it.
+        let upto = s.asked.load(Ordering::Acquire);
+        let asked = upto > s.done.load(Ordering::Acquire);
+        let took = if s.block.load(Ordering::Relaxed) == 0 {
+            // Nobody has read or written it by way of here.
+            !asked || sync_now(i, s)
+        } else if hold(&crate::usb::STACK).get(i).is_none_or(|s| s.disk.is_none()) {
             s.block.store(0, Ordering::Relaxed);
             hold(&s.journal).take();
-            let lost = core::mem::replace(&mut *hold(&s.pages), Pages::new(KEPT / PAGE)).size().1;
+            let lost = {
+                let mut pages = hold(&s.pages);
+                let lost = pages.empty();
+                s.note(&pages);
+                lost
+            };
             crate::log_println!("  stick {}: taken out with {} KiB still to be written to it", i, lost / 1024);
-        } else if hold(&s.pages).size().1 != 0 && !sync(i) {
+            false
+        } else if (asked || hold(&s.pages).size().1 != 0) && !sync_now(i, s) {
             crate::log_println!("  stick {}: did not take what is to be written to it; again in a second", i);
+            false
+        } else {
+            true
+        };
+        if asked {
+            s.took.store(took, Ordering::Release);
+            s.done.store(upto, Ordering::Release);
+            crate::thread::wake(s.news());
         }
     }
 }

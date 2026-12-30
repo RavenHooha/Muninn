@@ -339,7 +339,7 @@ fn deed(kind: Event, a: u64) -> Option<Chord> {
         Event::Fault => Some(Chord::Trouble),
         Event::Enter | Event::Leave => Some(Chord::Programs),
         Event::CallIn => match a {
-            s::SYS_OPEN | s::SYS_READ | s::SYS_CLOSE | s::SYS_SIZE | s::SYS_SEEK | s::SYS_STAT..=s::SYS_ENTRY
+            s::SYS_OPEN | s::SYS_READ | s::SYS_CLOSE | s::SYS_SIZE | s::SYS_SEEK | s::SYS_STAT..=s::SYS_LIST
             | s::SYS_TRUNCATE | s::SYS_FILEINFO | s::SYS_FOPEN..=s::SYS_FCTL => Some(Chord::Files),
             s::SYS_ALLOC | s::SYS_MAP | crate::vm::SYS_VM | s::SYS_SECTION => Some(Chord::Memory),
             s::SYS_SOCKET..=s::SYS_NETINFO | s::SYS_SOCKREADY | s::SYS_ADDRESS

@@ -44,6 +44,10 @@ ACCEL = os.environ.get("MUNINN_ACCEL", "whpx")
 UEFI = "--uefi" in sys.argv
 # Another stick than the suite's: one made with MUNINN_ADD, say.
 STICK = os.environ.get("MUNINN_STICK", f"{ROOT}/target/muninn-stick.img")
+# MUNINN_SLOW=1: the stick is as slow as a real one. The file behind it
+# answers in microseconds, and what queues for a stick never queued here.
+SLOW = ",".join(["", "throttling.iops-read=800", "throttling.bps-read=60000000",
+                 "throttling.iops-write=120", "throttling.bps-write=12000000"]) if os.environ.get("MUNINN_SLOW") else ""
 WAV = os.environ.get("MUNINN_WAV", "")
 if UEFI:
     sys.argv.remove("--uefi")
@@ -82,7 +86,7 @@ args = [
     # MUNINN_MOUSE=1: a mouse as well, moved with mon:mouse_move and
     # mon:mouse_button.
     *(["-device", "usb-mouse,bus=xhci.0"] if os.environ.get("MUNINN_MOUSE") else []),
-    "-drive", f"file={STICK},if=none,id=stick,format=raw",
+    "-drive", f"file={STICK},if=none,id=stick,format=raw{SLOW}",
     "-device", "usb-storage,bus=xhci.0,drive=stick",
     # A network card, and a network behind it. `user` mode gives the
     # guest a gateway, a DHCP server and a way out to the real internet

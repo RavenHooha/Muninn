@@ -2108,20 +2108,18 @@ pub fn hold<T>(lock: &crate::lock::Mutex<T>) -> crate::lock::MutexGuard<'_, T> {
     if let Some(held) = lock.try_lock() {
         return held;
     }
-    let mut waiting = crate::watch::Wait::new(lock.number(), core::panic::Location::caller());
+    // Not while pinned, and not before there is a scheduler: both mean
+    // there is nobody to hand the core to, and the holder will have to
+    // release it without our help. And not at once: most of these are
+    // held for as long as it takes to copy a page, and giving the core
+    // away for that was to come back milliseconds later and find
+    // somebody else had it.
+    let mut waiting = crate::lock::Waiting::new(lock.number(), core::panic::Location::caller());
     loop {
         if let Some(held) = lock.try_lock() {
             return held;
         }
-        waiting.still();
-        // Not while pinned, and not before there is a scheduler: both
-        // mean there is nobody to hand the core to, and the holder will
-        // have to release it without our help.
-        if may_give_up() {
-            yield_now();
-        } else {
-            crate::lock::wait_a_little();
-        }
+        waiting.turn();
     }
 }
 

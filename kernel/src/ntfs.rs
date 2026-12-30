@@ -858,6 +858,13 @@ fn read_bytes(dev: &mut dyn Sectors, volume: u64, addr: u64, out: &mut [u8]) -> 
 }
 
 /// Positional read from a stream; see `Ntfs::read`.
+/// `Ntfs::read` for somebody who has a stream and the volume's `geometry`,
+/// and not the volume: a file's bytes are where the stream says, and reading
+/// them asks nothing of what the volume keeps.
+pub fn read_at(dev: &mut dyn Sectors, geometry: (u64, u64), s: &Stream, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
+    stream_read(dev, geometry.0, geometry.1, s, offset, into)
+}
+
 fn stream_read(
     dev: &mut dyn Sectors,
     volume: u64,
@@ -1876,6 +1883,11 @@ impl Ntfs {
     /// pieces the runlist allows (bounce buffer only for a partial sector at either end).
     pub fn read(&mut self, dev: &mut dyn Sectors, s: &Stream, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
         stream_read(dev, self.volume, self.boot.cluster_size as u64, s, offset, into)
+    }
+
+    /// What `read_at` needs of the volume: nothing that changes.
+    pub fn geometry(&self) -> (u64, u64) {
+        (self.volume, self.boot.cluster_size as u64)
     }
 
     // -----------------------------------------------------------------

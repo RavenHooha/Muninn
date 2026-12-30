@@ -2333,7 +2333,7 @@ const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 
 // ---- enumerating a directory -----------------------------------------
 
-const SYS_ENTRY: u64 = 19;
+const SYS_LIST: u64 = 20;
 const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
 const SYS_WINDOW: u64 = 29;

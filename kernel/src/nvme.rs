@@ -873,7 +873,7 @@ spun {}, interrupts seen {}, preemptible {}",
                 crate::thread::sleep();
             } else {
                 SPUN.fetch_add(1, Ordering::Relaxed);
-                core::hint::spin_loop();
+                crate::lock::wait_a_little();
             }
         }
     }
@@ -1410,6 +1410,7 @@ impl crate::fat::Blocks for Shim<'_> {
 /// Every read is bounds-checked against the partition before the
 /// controller sees it, so a filesystem bug can at worst read the wrong
 /// part of its own partition.
+#[derive(Clone, Copy)]
 pub struct ReadOnlyPart {
     nvme: &'static Nvme,
     nsid: u32,

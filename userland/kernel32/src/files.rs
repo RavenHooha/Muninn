@@ -25,7 +25,7 @@ use crate::winpath::{self, Rules, LONGEST_PATH};
 use crate::{
     call, call_four, heap_alloc, heap_free, set_error, Handle, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
-    HANDLE_INVALID, REFUSED, SYS_ENTRY, SYS_MKDIR, SYS_OPEN, SYS_REMOVE,
+    HANDLE_INVALID, REFUSED, SYS_LIST, SYS_MKDIR, SYS_OPEN, SYS_REMOVE,
     SYS_FILEINFO, SYS_RENAME, SYS_STAT,
 };
 
@@ -1399,33 +1399,60 @@ pub struct FindDataW {
     pub alternate: [u16; 14],
 }
 
-/// What the kernel writes for one entry. The layout is the kernel's and
-/// this file's to agree on (`SYS_ENTRY` in kernel/src/syscall.rs): the
-/// size, a flag, the 8.3 alias and the long name, both UTF-8 and
-/// NUL-terminated.
+/// The head of what the kernel writes for one entry, the name and the
+/// alias after it as UTF-8. The layout is the kernel's and this file's to
+/// agree on (`SYS_LIST` in kernel/src/syscall.rs).
 #[repr(C)]
 struct Entry {
     size: u64,
-    directory: u64,
-    alias: [u8; 48],
-    name: [u8; 768],
-}
-
-fn until_nul(b: &[u8]) -> &[u8] {
-    &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+    created: u64,
+    modified: u64,
+    accessed: u64,
+    attributes: u32,
+    name: u16,
+    alias: u16,
 }
 
 /// A search in progress, in a heap block: which directory, the pattern,
-/// and how far through the directory it has got. The position is kept
-/// here rather than in the kernel, which is why the kernel's call takes
-/// an index - a cursor in the kernel would be state per program that
-/// something has to clean up when the program dies.
+/// everything that was in the directory when the search began, and how far
+/// through that it has got. All of it is here and none in the kernel - state
+/// there per program is something to clean up when the program dies.
+///
+/// The directory as it was, as Windows gives it: a program that deletes
+/// what it finds as it goes is still shown every name. It was asked of the
+/// kernel a name at a time by number, and the numbers moved.
 #[repr(C)]
 struct Search {
     at: usize,
     dir_len: usize,
     pattern_len: usize,
+    list: *mut u8,
+    list_len: usize,
     // Then the directory's bytes, then the pattern's units (aligned).
+}
+
+/// Everything in a directory, in a heap block of the caller's to free: null
+/// with no bytes for one with nothing in it, None for no memory.
+fn list_of(dir: &[u8]) -> Option<(*mut u8, usize)> {
+    let mut room = 0usize;
+    let mut block: *mut u8 = core::ptr::null_mut();
+    loop {
+        let need = unsafe { call_four(SYS_LIST, dir.as_ptr() as u64, dir.len() as u64, block as u64, room as u64) };
+        if need == REFUSED {
+            heap_free(block);
+            return Some((core::ptr::null_mut(), 0));
+        }
+        if need as usize <= room {
+            return Some((block, need as usize));
+        }
+        // More than was there a moment ago: with some to spare.
+        heap_free(block);
+        room = need as usize + 4096;
+        block = heap_alloc(room);
+        if block.is_null() {
+            return None;
+        }
+    }
 }
 
 impl Search {
@@ -1461,18 +1488,19 @@ fn search_of(handle: Handle) -> Option<&'static mut Search> {
 /// that matches its pattern, by long name or by alias as Windows
 /// matches. False when there are no more.
 fn next_match(s: &mut Search, into: &mut FindDataW) -> bool {
-    let mut e = Entry { size: 0, directory: 0, alias: [0; 48], name: [0; 768] };
+    const HEAD: usize = core::mem::size_of::<Entry>();
     loop {
-        let got = unsafe {
-            call_four(SYS_ENTRY, s.dir().as_ptr() as u64, s.dir_len as u64, s.at as u64,
-                      &mut e as *mut Entry as u64)
-        };
-        if got != 0 {
+        if s.at + HEAD > s.list_len {
             return false;
         }
-        s.at += 1;
-        let name = until_nul(&e.name);
-        let alias = until_nul(&e.alias);
+        let e = unsafe { (s.list.add(s.at) as *const Entry).read_unaligned() };
+        let (n, m) = (e.name as usize, e.alias as usize);
+        if s.at + HEAD + n + m > s.list_len {
+            return false;
+        }
+        let name = unsafe { core::slice::from_raw_parts(s.list.add(s.at + HEAD), n) };
+        let alias = unsafe { core::slice::from_raw_parts(s.list.add(s.at + HEAD + n), m) };
+        s.at += (HEAD + n + m + 7) & !7;
         let mut wide = [0u16; 260];
         let n = winpath::utf16_from_utf8(name, &mut wide);
         if n >= wide.len() {
@@ -1487,7 +1515,10 @@ fn next_match(s: &mut Search, into: &mut FindDataW) -> bool {
             continue;
         }
         unsafe { core::ptr::write_bytes(into as *mut FindDataW as *mut u8, 0, core::mem::size_of::<FindDataW>()) };
-        into.attributes = if e.directory & 1 != 0 { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+        into.attributes = e.attributes;
+        into.created = [e.created as u32, (e.created >> 32) as u32];
+        into.accessed = [e.accessed as u32, (e.accessed >> 32) as u32];
+        into.written = [e.modified as u32, (e.modified >> 32) as u32];
         into.size_low = e.size as u32;
         into.size_high = (e.size >> 32) as u32;
         into.name[..n].copy_from_slice(&wide[..n]);
@@ -1511,9 +1542,13 @@ fn find_first(path: KernelPath, into: &mut FindDataW) -> Handle {
     if block.is_null() {
         return fail(ERROR_NOT_ENOUGH_MEMORY, invalid());
     }
+    let Some((list, list_len)) = list_of(dir) else {
+        heap_free(block);
+        return fail(ERROR_NOT_ENOUGH_MEMORY, invalid());
+    };
     let s = block as *mut Search;
     unsafe {
-        s.write(Search { at: 0, dir_len: dir.len(), pattern_len: units });
+        s.write(Search { at: 0, dir_len: dir.len(), pattern_len: units, list, list_len });
         let base = s.add(1) as *mut u8;
         core::ptr::copy_nonoverlapping(dir.as_ptr(), base, dir.len());
         let pat = core::slice::from_raw_parts_mut(base.add((dir.len() + 1) & !1) as *mut u16, units);
@@ -1528,6 +1563,7 @@ fn find_first(path: KernelPath, into: &mut FindDataW) -> Handle {
             l.path(path.bytes());
             l.error(why);
         });
+        heap_free(list);
         heap_free(block);
         return fail(why, invalid());
     }
@@ -1536,6 +1572,7 @@ fn find_first(path: KernelPath, into: &mut FindDataW) -> Handle {
             return fail(ERROR_SUCCESS, (SEARCH_MARK | i) as Handle);
         }
     }
+    heap_free(list);
     heap_free(block);
     fail(ERROR_NOT_ENOUGH_MEMORY, invalid())
 }
@@ -1648,6 +1685,7 @@ pub unsafe extern "win64" fn FindClose(handle: Handle) -> i32 {
     if block == 0 {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
+    heap_free(unsafe { (*(block as *const Search)).list });
     heap_free(block as *mut u8);
     1
 }

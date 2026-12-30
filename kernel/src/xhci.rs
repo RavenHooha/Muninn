@@ -745,7 +745,7 @@ impl Xhci {
             if f(self) {
                 return true;
             }
-            core::hint::spin_loop();
+            crate::lock::wait_a_little();
         }
         f(self)
     }
@@ -811,7 +811,7 @@ impl Xhci {
                     self.put_aside(e);
                 }
             }
-            core::hint::spin_loop();
+            crate::lock::wait_a_little();
         }
         None
     }
@@ -856,7 +856,7 @@ impl Xhci {
             if let Some(e) = self.transfer_for(slot, dci) {
                 return Some(e);
             }
-            core::hint::spin_loop();
+            crate::lock::wait_a_little();
         }
         None
     }
