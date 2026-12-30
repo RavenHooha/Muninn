@@ -1293,6 +1293,19 @@ pub fn abandon_window() {
     WINDOWED.store(false, core::sync::atomic::Ordering::Release);
 }
 
+/// All of the glass, empty, for the last page (`ending.rs`). How many
+/// characters and rows of them it has.
+pub fn whole() -> (usize, usize) {
+    let mut fits = (0, 0);
+    console(|s| {
+        let (w, h) = s.capacity();
+        s.resize(w, h);
+        s.clear();
+        fits = (s.cols(), s.rows());
+    });
+    fits
+}
+
 /// The rounded-corner atlas: two 12x12 cells side by side in a
 /// 24x12 BGRA image, each an antialiased quarter disc whose arc
 /// faces up-left and whose centre sits at the cell's bottom-right.

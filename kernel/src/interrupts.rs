@@ -128,6 +128,9 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         idt.non_maskable_interrupt
             .set_handler_addr(stub_addr(stub_unmaskable))
             .set_stack_index(gdt::UNMASKABLE_IST);
+        // Of the processor's own making, at any instruction at all.
+        idt.machine_check.set_handler_addr(stub_addr(stub_machine_check))
+            .set_stack_index(gdt::DOUBLE_FAULT_IST);
         // Four a program can raise on purpose or by accident, which had
         // no entry: a single step or `int1`, an unmasked x87 or SIMD
         // floating-point exception, an alignment check. Each arrived at
@@ -424,12 +427,23 @@ fault_stub!(stub_invalid_opcode -> on_invalid_opcode, no_error);
 fault_stub!(stub_general_protection -> on_general_protection, error);
 fault_stub!(stub_page_fault -> on_page_fault, error);
 fault_stub!(stub_double_fault -> on_double_fault, error);
+fault_stub!(stub_machine_check -> on_machine_check, no_error);
 fault_stub!(stub_debug -> on_debug, no_error);
 fault_stub!(stub_breakpoint -> on_breakpoint, no_error);
 fault_stub!(stub_fast_fail -> on_fast_fail, no_error);
 fault_stub!(stub_x87 -> on_x87, no_error);
 fault_stub!(stub_alignment -> on_alignment, error);
 fault_stub!(stub_simd -> on_simd, no_error);
+
+/// The processor has found something wrong in itself that it could not put
+/// right (`mca.rs`). Whatever ran, a program or the kernel, may be wrong now.
+extern "C" fn on_machine_check(f: *mut Frame) -> ! {
+    let end = crate::ending::begin(crate::song::Chord::Faulted, false);
+    serial_println!("");
+    serial_println!("  === MACHINE CHECK ===");
+    registers(unsafe { &*f });
+    crate::ending::finish(end)
+}
 
 extern "C" fn on_debug(f: *mut Frame) -> ! {
     fault("debug trap", 1, f, false)
@@ -458,6 +472,9 @@ extern "C" fn on_invalid_opcode(f: *mut Frame) -> ! {
 extern "C" fn on_general_protection(f: *mut Frame) -> ! {
     let frame = unsafe { &*f };
     user_fault_returns("general protection fault", 13, f);
+    if frame.cs & 3 == 0 && frame.rflags & 1 << 9 == 0 {
+        crate::fence::catch_fault(format_args!("a general protection fault at {:#x}", frame.rip));
+    }
     let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     serial_println!("");
     serial_println!("  === GENERAL PROTECTION FAULT ===");
@@ -554,6 +571,10 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
         );
     }
     user_fault_returns("page fault", 14, f);
+    if frame.cs & 3 == 0 && frame.rflags & 1 << 9 == 0 {
+        crate::fence::catch_fault(format_args!("a page fault at {:#x}, touching {:#x}", frame.rip,
+            x86_64::registers::control::Cr2::read_raw()));
+    }
     let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     let code = PageFaultErrorCode::from_bits_truncate(frame.error);
     serial_println!("");

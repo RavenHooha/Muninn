@@ -1129,6 +1129,16 @@ fn crash(args: &[&str], _: &mut Ctx) {
         // Not the machine's end: the next so many times that something
         // comes for a connection, or goes.
         "frame" => crate::net::MISREAD.store(true, core::sync::atomic::Ordering::Relaxed),
+        "sound" => {
+            let was = crate::sound::begun_again();
+            crate::sound::trip();
+            let began = crate::time::cycles();
+            while crate::sound::begun_again() == was && crate::time::ms_since(began) < 500 {
+                crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(10)));
+                crate::thread::sleep();
+            }
+            crate::log_println!("  crash: the mixer began again: {}", crate::sound::begun_again() != was);
+        }
         "net" => crate::socket::trip(args.get(1).and_then(|a| a.parse().ok()).unwrap_or(1)),
         // The power goes with a change to the files written down and not done.
         "journal" => {
@@ -1143,7 +1153,7 @@ fn crash(args: &[&str], _: &mut Ctx) {
             crate::serial::save_now("before every core is stopped");
             crate::ending::freeze()
         }
-        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf|journal|frame|net [times]>"),
+        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf|journal|frame|net [times]|sound>"),
     }
 }
 

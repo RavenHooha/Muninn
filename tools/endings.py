@@ -11,7 +11,7 @@ cut: the emulator is ended while the machine is talking.
 import os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STICK = os.path.join(ROOT, "target", "endings-stick.img")
+STICK = os.path.join(ROOT, "target", f"endings-stick-{os.getpid()}.img")  # several of these may run at once
 
 # What is typed; what the box has to say; whether it has to say why.
 WAYS = {
@@ -27,6 +27,10 @@ WAYS = {
     "killed": ("ls", "ls took", False),
     # Not an end at all: the machine goes on.
     "frame": ("crash frame", "was thrown away", False),
+    # A write far beside the sound chip's ring: once it is a gap in what is
+    # played, and twice the end.
+    "sound": ("audio song on;crash sound", "the mixer began again: true", False),
+    "sounds": ("audio song on;crash sound;crash sound", "PAGE FAULT", True),
     # Two that go on running, with something wrong that the watchers have to
     # find by themselves: each waits for what the other has, and a core that
     # lets nothing in for 25 s and then does.

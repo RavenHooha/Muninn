@@ -122,8 +122,40 @@ A check does it a hundred times at every boot, with another connection talking
 in between that must not notice. `crash net 5` and `crash frame` do it on
 demand. It costs 32 cycles a call.
 
-Next: sound, whose mixer is another table. TLS and certificates, seven
-thousand lines, should not be in the kernel at all.
+The sound mixer is the second. It is one table too, and runs a hundred times
+a second in an interrupt. If something in it goes wrong there is a gap, the
+ring is emptied, and it goes on from where the chip is; the streams keep their
+places. For the mixer a processor's fault is caught as well, once each time the
+machine is started, and the next one stops it (`run_even_faulting`). `crash
+sound` does it, and `tools/endings.py sound sounds` looks from outside.
+
+TLS and certificates, seven thousand lines, should not be in the kernel at all.
+
+## The first real one (2026-12-30)
+
+The first time the laptop ran with all of this, it stopped by itself, 117 s in,
+in the middle of the sound test, and sang. What was in the box:
+
+    page fault on core 0, interrupts off, writing 0x2221c10646fc
+    rip = Output::mix, the store into the chip's ring
+
+The place is worked out from a frame's number, 0x3b25bf, which was in a register
+and right. Less 31 trips round the ring, 31 x 0x78000 = 0x00e88000. What had been
+taken away was 0x40e88000. One bit, in a register, between a multiplication and
+the subtraction after it, with interrupts off. Everything before and after it
+was right, and the address the processor complained of agrees.
+
+No code of ours is known that could do that, and one time is not enough to say
+that the processor did. So:
+
+- the mixer is behind the fence, as above;
+- a core is asked what it has written down about itself, when it comes up and
+  at the end (`mca.rs`), and may say so as it happens;
+- whoever sits in front of it gets a page that says what to do. What there was
+  before stood in the desktop's last picture, down to where the terminal ended,
+  and was taken for a window that would not open.
+
+If it comes again at the same instruction, it is ours after all.
 
 ## What it found
 

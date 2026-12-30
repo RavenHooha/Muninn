@@ -229,6 +229,7 @@ pub unsafe fn install(block: *mut CpuLocal) {
         Msr::new(0xC000_0102).write(block as u64);
         crate::interrupts::init();
         enable_vector_instructions();
+        crate::mca::enable_here();
         // STAR, LSTAR and the SCE bit are per-core registers, so every
         // core has to be told again. A core that skipped this treats
         // `syscall` as an invalid opcode.

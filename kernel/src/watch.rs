@@ -236,6 +236,7 @@ pub fn start() {
     }
     LOOKED.store(crate::time::cycles(), Ordering::Relaxed);
     crate::stick::start();
+    crate::mca::report();
     let cores = crate::thread::cores_ready().max(1);
     if crate::thread::spawn_on(1 % cores, "watcher", first).is_none() {
         crate::thread::spawn("watcher", first);
@@ -268,6 +269,7 @@ fn rounds(late_ms: u64) -> ! {
         LOOKED.store(crate::time::cycles(), Ordering::Release);
         LOOKS.fetch_add(1, Ordering::Relaxed);
         look();
+        crate::fence::tell_later();
         if let Some(b) = buffer.as_mut() {
             crate::blackbox::write_now(b);
         }

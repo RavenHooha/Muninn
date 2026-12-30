@@ -248,6 +248,8 @@ pub fn finish(_: Ending) -> ! {
                 *b = b'?';
             }
         }
+        let _ = write!(cause, "\n");
+        crate::mca::here(&mut cause);
         let _ = write!(cause, "\nThe other cores:\n");
         for core in (0..MAX_CPUS).filter(|c| e.sent & 1 << c != 0) {
             if e.stopped & 1 << core == 0 {
@@ -282,7 +284,35 @@ pub fn finish(_: Ending) -> ! {
         Ok(()) => crate::serial_println!("  it is written down: LASTWORD.TXT on the stick says why."),
         Err(why) => crate::serial_println!("  not written down: {}. Take a picture.", why),
     }
+    if !again() {
+        page(core::str::from_utf8(&cause.to[..cause.n]).unwrap_or(""), told);
+    }
     crate::interrupts::stop_for_good()
+}
+
+/// The whole screen, for whoever sits in front of it: that it has stopped,
+/// what to do now, and then what it was. Last of all, since the box is
+/// written by then, and nothing is lost if this goes wrong. What was said
+/// before stood in the desktop's last picture, as far down as the terminal
+/// reached, and was taken for a window that would not open.
+fn page(cause: &str, told: Result<(), &str>) {
+    use crate::screen::_print as say;
+    let (across, down) = crate::screen::whole();
+    say(format_args!("\n  \x1b[1;33mMUNINN HAS STOPPED\x1b[0m\n\n"));
+    say(format_args!("  Something went wrong in the kernel, and it is safer to stop than to go on.\n"));
+    match told {
+        Ok(()) => say(format_args!("  What happened is written down on the stick. It is safe to turn it off.\n\n")),
+        Err(why) => say(format_args!("  It could not be written down: {}. Take a picture of this.\n\n", why)),
+    }
+    say(format_args!("  \x1b[1;32mHold the power button until it is off, and start again.\x1b[0m\n\n"));
+    // The rest is for whoever mends it. The trace is in the box, and long.
+    let lines = cause.lines().take_while(|l| !l.starts_with("What happened before"))
+        // Nor what lay on the stack, which only the kernel's file can read.
+        .filter(|l| !l.starts_with("    ") && !l.contains("---- trace") && !l.trim().is_empty() && l.trim() != "stack");
+    for l in lines.take(down.saturating_sub(12)) {
+        // Text of ours, and every byte of it a letter.
+        say(format_args!("  {}\n", &l[..l.len().min(across.saturating_sub(4))]));
+    }
 }
 
 /// The stick, with its lock held for good.

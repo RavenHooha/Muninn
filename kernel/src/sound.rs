@@ -309,6 +309,15 @@ static OUTPUT: Mutex<Output> = Mutex::new(Output {
 /// How many times something was mixed: what a thread waiting for the next
 /// period compares.
 static MIXED: AtomicU64 = AtomicU64::new(0);
+/// How often the mixer had to begin again (`crash sound`).
+static BEGUN_AGAIN: AtomicU32 = AtomicU32::new(0);
+static TRIP: AtomicU32 = AtomicU32::new(0);
+pub fn trip() {
+    TRIP.fetch_add(1, Ordering::Relaxed);
+}
+pub fn begun_again() -> u32 {
+    BEGUN_AGAIN.load(Ordering::Relaxed)
+}
 /// Interrupts that came.
 static CAME: AtomicU64 = AtomicU64::new(0);
 /// Whether the chip's interrupt cannot be relied on, so that whoever waits
@@ -392,6 +401,18 @@ impl Output {
         e.run(true);
     }
 
+    /// After something went wrong in the middle of the mixing: a gap, and
+    /// from where the engine is now on as before. The streams stay where
+    /// they are.
+    fn begin_again(&mut self) {
+        BEGUN_AGAIN.fetch_add(1, Ordering::Relaxed);
+        self.on = false;
+        self.sum = [[0; 2]; PERIOD];
+        self.wipe(0, FRAMES as u64);
+        flush();
+        self.begin();
+    }
+
     fn wanted(&self) -> [i64; 2] {
         if self.muted { [0; 2] } else { self.gain.map(|g| (g as i64) << 16) }
     }
@@ -414,6 +435,9 @@ impl Output {
         let Some(e) = self.engine else { return false };
         if !self.on || crate::song::over() {
             return false;
+        }
+        if TRIP.load(Ordering::Relaxed) != 0 {
+            self.tripped();
         }
         let began = crate::time::cycles();
         if e.status() & hda::TROUBLE != 0 {
@@ -473,6 +497,14 @@ impl Output {
         news
     }
 
+    /// A gigabyte beside the ring, as a processor once did it.
+    #[cold]
+    #[inline(never)]
+    fn tripped(&mut self) {
+        TRIP.fetch_sub(1, Ordering::Relaxed);
+        unsafe { self.ring.wrapping_byte_sub(1 << 30).write_volatile(0) };
+    }
+
     /// Adds up the next `n` frames and puts them in the ring.
     fn mix(&mut self, n: usize, hz: u64, running: bool) {
         let to = self.mixed;
@@ -526,7 +558,16 @@ fn flush() {
 fn period_over() {
     CAME.fetch_add(1, Ordering::Relaxed);
     // Interrupts are off in here already.
-    let news = OUTPUT.lock().service();
+    let mut o = OUTPUT.lock();
+    // Behind a fence: it is one table, and calls nothing that keeps anything.
+    let news = match crate::fence::run_even_faulting(|| o.service()) {
+        Some(news) => news,
+        None => {
+            o.begin_again();
+            true
+        }
+    };
+    drop(o);
     if news {
         thread::wake(Wait::Sound);
     }
