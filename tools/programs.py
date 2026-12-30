@@ -279,6 +279,7 @@ LIBRARIES = [
     ("urlmon", "x86_64-pc-windows-msvc", "urlmon.dll", "URLMON.DLL"),
     ("dhcpcsvc", "x86_64-pc-windows-msvc", "dhcpcsvc.dll", "DHCPCSVC.DLL"),
     ("tbs", "x86_64-pc-windows-msvc", "tbs.dll", "TBS.DLL"),
+    ("netapi32", "x86_64-pc-windows-msvc", "netapi32.dll", "NETAPI32.DLL"),
     ("ncrypt", "x86_64-pc-windows-msvc", "ncrypt.dll", "NCRYPT.DLL"),
     ("winusb", "x86_64-pc-windows-msvc", "winusb.dll", "WINUSB.DLL"),
     ("pdh", "x86_64-pc-windows-msvc", "pdh.dll", "PDH.DLL"),

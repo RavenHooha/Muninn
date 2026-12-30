@@ -115,6 +115,31 @@ pub unsafe extern "system" fn DwmSetWindowAttribute(
     DWM_E_COMPOSITIONDISABLED
 }
 
+/// A message that Windows' compositor may want for itself: a click on
+/// the buttons it draws in a title bar, or a hit test over them. Nothing
+/// here draws such buttons, so no message is its, and the window deals
+/// with every one.
+#[unsafe(no_mangle)]
+pub extern "system" fn DwmDefWindowProc(
+    _window: *mut c_void, _message: u32, _wparam: usize, _lparam: isize, _result: *mut isize,
+) -> i32 {
+    0
+}
+
+/// Lets the frame the compositor draws reach into the window, for glass
+/// behind a toolbar. A request to a compositor that is not there, as
+/// setting an attribute is.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DwmExtendFrameIntoClientArea(window: *mut c_void, margins: *const [i32; 4]) -> i32 {
+    if unsafe { IsWindow(window) } == 0 {
+        return E_HANDLE;
+    }
+    if margins.is_null() {
+        return E_INVALIDARG;
+    }
+    DWM_E_COMPOSITIONDISABLED
+}
+
 /// When frames were and will be composed. Its arguments are looked at in
 /// Windows' order: the structure, its size, and then the window, which
 /// must be NULL since Windows 8.1.

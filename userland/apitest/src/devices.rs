@@ -56,6 +56,16 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn DhcpCApiInitialize(version: *mut u32) -> u32;
 }
+#[link(name = "netapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NetGetJoinInformation(server: *const u16, name: *mut *mut u16, status: *mut u32) -> u32;
+    fn NetApiBufferFree(buffer: *mut u8) -> u32;
+    fn DsRoleGetPrimaryDomainInformation(server: *const u16, level: u32, buffer: *mut *mut u8) -> u32;
+    fn DsRoleFreeMemory(buffer: *mut u8);
+    fn NetGetAadJoinInformation(tenant: *const u16, info: *mut *mut u8) -> i32;
+    fn NetFreeAadJoinInformation(info: *mut u8);
+    fn NetUserGetInfo(server: *const u16, user: *const u16, level: u32, buffer: *mut *mut u8) -> u32;
+}
 #[link(name = "tbs", kind = "raw-dylib")]
 unsafe extern "system" {
     fn Tbsi_GetDeviceInfo(size: u32, info: *mut u32) -> u32;
@@ -403,6 +413,51 @@ fn properties() {
     }
 }
 
+/// What the machine is joined to: nothing, as a Windows machine that was
+/// never joined to anything. (Run on one that is, these differ.)
+fn joined() {
+    unsafe {
+        let none = core::ptr::null();
+        let (mut name, mut status) = (core::ptr::null_mut(), 77);
+        let r = NetGetJoinInformation(none, &mut name, &mut status);
+        check_val(r == 0 && status == 2 && !name.is_null() && wide_eq(name, "WORKGROUP"),
+                  b"NetGetJoinInformation: a workgroup, WORKGROUP", status as u64);
+        check(NetApiBufferFree(name as *mut u8) == 0 && NetApiBufferFree(core::ptr::null_mut()) == 0, b"NetApiBufferFree, of nothing too");
+        let mut role = core::ptr::null_mut();
+        let r = DsRoleGetPrimaryDomainInformation(none, 1, &mut role);
+        let basic = if r == 0 && !role.is_null() { core::slice::from_raw_parts(role as *const u64, 6) } else { &[77; 6] };
+        check_val(basic[0] == 0 && basic[2] == 0 && basic[3] == 0 && basic[4] == 0 && basic[5] == 0
+                  && basic[1] != 0 && wide_eq(basic[1] as *const u16, "WORKGROUP"),
+                  b"DsRoleGetPrimaryDomainInformation: a workstation that stands alone, in no domain", basic[0]);
+        DsRoleFreeMemory(role);
+        let mut more = [core::ptr::null_mut(); 2];
+        let r = [DsRoleGetPrimaryDomainInformation(none, 2, &mut more[0]), DsRoleGetPrimaryDomainInformation(none, 3, &mut more[1]),
+                 DsRoleGetPrimaryDomainInformation(none, 0, &mut role), DsRoleGetPrimaryDomainInformation(none, 4, &mut role)];
+        check_val(r == [0, 0, 87, 87] && !more[0].is_null() && (more[0] as *const u64).read_unaligned() == 0
+                  && !more[1].is_null() && (more[1] as *const u32).read_unaligned() == 0,
+                  b"  no upgrade, nothing under way, and no other level", r[2] as u64);
+        DsRoleFreeMemory(more[0]);
+        DsRoleFreeMemory(more[1]);
+        let mut cloud = 77 as *mut u8;
+        let r = NetGetAadJoinInformation(none, &mut cloud);
+        check_val(r == 1 && cloud.is_null(), b"NetGetAadJoinInformation: S_FALSE, and nothing", r as u64);
+        NetFreeAadJoinInformation(cloud);
+        let mut user = 77 as *mut u8;
+        let r = [NetUserGetInfo(none, w!("no-such-user-zz").as_ptr(), 1, &mut user), user as usize as u32,
+                 NetUserGetInfo(none, none, 1, &mut user)];
+        check_val(r == [2221, 0, 2202], b"NetUserGetInfo: NERR_UserNotFound, and with no name NERR_BadUsername", r[0] as u64);
+        // Muninn's own user, which is nobody on Windows.
+        if NetUserGetInfo(none, w!("MUNINN").as_ptr(), 1, &mut user) == 0 {
+            let name = (user as *const *const u16).read_unaligned();
+            let flags = (user.add(40) as *const u32).read_unaligned();
+            check_val(wide_eq(name, "muninn") && flags == 0x1_0221, b"  the one user here: an ordinary account with no password",
+                      flags as u64);
+            let r = [NetApiBufferFree(user), NetUserGetInfo(none, w!("muninn").as_ptr(), 3, &mut user)];
+            check_val(r == [0, 124], b"  and a level nothing is kept for: ERROR_INVALID_LEVEL", r[1] as u64);
+        }
+    }
+}
+
 /// Group policy, of which none is ever applied here; on Windows none is
 /// applied while this runs.
 fn policy() {
@@ -446,6 +501,8 @@ pub fn run() {
     section(b"userenv");
     environment();
     policy();
+    section(b"netapi32");
+    joined();
     section(b"powrprof and wtsapi32");
     power();
     sessions();

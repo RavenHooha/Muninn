@@ -236,6 +236,11 @@ pub extern "win64" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
 /// With a layout named. There is one layout loaded, so every handle
 /// means it.
 #[unsafe(no_mangle)]
+pub extern "win64" fn MapVirtualKeyExW(code: u32, kind: u32, _layout: Handle) -> u32 {
+    map_virtual_key(code, kind)
+}
+
+#[unsafe(no_mangle)]
 pub extern "win64" fn MapVirtualKeyExA(code: u32, kind: u32, _layout: Handle) -> u32 {
     map_virtual_key(code, kind)
 }

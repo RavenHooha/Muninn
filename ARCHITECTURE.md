@@ -612,7 +612,9 @@ no controller is connected.
 Chromium delay-loads a library for each kind of hardware and service it
 might meet, and a name missing from one ends it. For what Muninn has none
 of, each of these says so in the words Windows has for a machine
-without it: `tbs` (no TPM), `ncrypt` (no key storage provider),
+without it: `tbs` (no TPM), `netapi32` (a machine that stands alone in
+WORKGROUP, joined to no domain and no directory), `ncrypt` (no key
+storage provider),
 `winusb`, `cfgmgr32` (a device tree that is only its root), `pdh` (a
 query, and no object to count), `dhcpcsvc` (no option can be asked for),
 `bthprops.cpl` (no radio), and `powrprof` but for the processors' speed.
@@ -1001,13 +1003,22 @@ smallest pane. The virtual screen is the one monitor; the CCD calls
 target mode is a video signal nothing here reads. A Vulkan swapchain
 whose window has since changed size is out of date, as on Windows.
 
+**Menus are data** (`user32/src/menus.rs`): items with all of
+MENUITEMINFO, found by place or by number through submenus, and the
+menu's own MENUINFO, as Windows keeps them - and shown nowhere, so
+`TrackPopupMenu` has nothing chosen. DDE is there to be set up and told
+that nobody serves (`wanted_by_chromium.rs`, with what else a browser
+names and may never call: touch and pens, of which there are none, and
+hiding a window from capture, which is refused).
+
 **Low-level keyboard and mouse hooks are real** (`user32/src/hooks.rs`):
 called newest first, on the installing thread as it retrieves messages,
 ahead of the window, with `CallNextHookEx` passing the event on and a
 nonzero answer stopping it. They are told what the input path knows -
 a character turned back into its key going down and up, the pointer
 over this program's windows - and LLKHF_INJECTED / LLMHF_INJECTED are
-never set, because nothing here injects input: there is no `SendInput`.
+never set, because nothing here injects input: `SendInput` sends none
+and says so.
 
 **The compositor is one function: redraw every visible window after any
 change.** The console and the windows share one buffer, so a line of text

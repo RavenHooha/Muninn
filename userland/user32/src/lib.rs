@@ -48,12 +48,14 @@ mod hooks;
 mod input;
 mod keyboard;
 mod letters;
+mod menus;
 mod notice;
 mod pictures;
 mod points;
 mod queue;
 mod resource;
 mod station;
+mod wanted_by_chromium;
 mod wm;
 
 /// The compiler emits calls to these when a structure is copied or

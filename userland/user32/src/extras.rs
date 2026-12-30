@@ -101,173 +101,6 @@ pub(crate) fn ticks() -> u32 {
     unsafe { GetTickCount() }
 }
 
-// ---- menus -----------------------------------------------------------
-//
-// Remembered, and shown nowhere. This window system has no menu bar
-// and no popup layer, so a menu here is a list a program can build,
-// check, enable and read back - and `TrackPopupMenu` returns nothing
-// chosen, because nothing was shown for anybody to choose from.
-
-const MAX_MENUS: usize = 8;
-const MAX_MENU_ITEMS: usize = 32;
-#[derive(Clone, Copy)]
-struct MenuItem {
-    id: u32,
-    flags: u32,
-}
-#[derive(Clone, Copy)]
-struct Menu {
-    used: bool,
-    items: [MenuItem; MAX_MENU_ITEMS],
-    count: usize,
-}
-
-static mut MENUS: [Menu; MAX_MENUS] = [Menu {
-    used: false,
-    items: [MenuItem { id: 0, flags: 0 }; MAX_MENU_ITEMS],
-    count: 0,
-}; MAX_MENUS];
-
-const MENU_MARK: usize = 0x1500_0000;
-
-fn new_menu() -> Handle {
-    unsafe {
-        for i in 0..MAX_MENUS {
-            let at = (&raw mut MENUS as *mut Menu).add(i);
-            if !(*at).used {
-                (*at).used = true;
-                (*at).count = 0;
-                return (MENU_MARK | i) as Handle;
-            }
-        }
-    }
-    core::ptr::null_mut()
-}
-
-fn menu_index(h: Handle) -> Option<usize> {
-    let v = h as usize;
-    if v & 0xFF00_0000 != MENU_MARK {
-        return None;
-    }
-    let i = v & 0xFF;
-    if i < MAX_MENUS { Some(i) } else { None }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreateMenu() -> Handle {
-    new_menu()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CreatePopupMenu() -> Handle {
-    new_menu()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn DestroyMenu(menu: Handle) -> i32 {
-    unsafe {
-        let Some(i) = menu_index(menu) else { return 0 };
-        (&raw mut MENUS as *mut Menu).add(i).write(Menu {
-            used: false,
-            items: [MenuItem { id: 0, flags: 0 }; MAX_MENU_ITEMS],
-            count: 0,
-        });
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn AppendMenuA(
-    menu: Handle, flags: u32, id: usize, _text: *const u8,
-) -> i32 {
-    unsafe {
-        let Some(i) = menu_index(menu) else { return 0 };
-        let at = (&raw mut MENUS as *mut Menu).add(i);
-        if (*at).count >= MAX_MENU_ITEMS {
-            return 0;
-        }
-        let n = (*at).count;
-        (*at).items[n] = MenuItem { id: id as u32, flags };
-        (*at).count = n + 1;
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn InsertMenuA(
-    menu: Handle, _before: u32, flags: u32, id: usize, text: *const u8,
-) -> i32 {
-    AppendMenuA(menu, flags, id, text)
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn DeleteMenu(
-    menu: Handle, item: u32, _flags: u32,
-) -> i32 {
-    unsafe {
-        let Some(i) = menu_index(menu) else { return 0 };
-        let at = (&raw mut MENUS as *mut Menu).add(i);
-        for n in 0..(*at).count {
-            if (*at).items[n].id == item {
-                for k in n..(*at).count - 1 {
-                    (*at).items[k] = (*at).items[k + 1];
-                }
-                (*at).count -= 1;
-                return 1;
-            }
-        }
-        0
-    }
-}
-
-fn menu_flag(menu: Handle, item: u32, set: u32, mask: u32) -> u32 {
-    unsafe {
-        let Some(i) = menu_index(menu) else { return u32::MAX };
-        let at = (&raw mut MENUS as *mut Menu).add(i);
-        for n in 0..(*at).count {
-            if (*at).items[n].id == item {
-                let was = (*at).items[n].flags & mask;
-                (*at).items[n].flags =
-                    ((*at).items[n].flags & !mask) | (set & mask);
-                return was;
-            }
-        }
-        u32::MAX
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn CheckMenuItem(
-    menu: Handle, item: u32, check: u32,
-) -> u32 {
-    menu_flag(menu, item, check, 0x8)
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn EnableMenuItem(
-    menu: Handle, item: u32, enable: u32,
-) -> i32 {
-    (menu_flag(menu, item, enable, 0x3) != u32::MAX) as i32
-}
-
-/// Every window's system menu is the same empty one, since there is
-/// no title bar to drop it from.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetSystemMenu(
-    _window: Handle, _revert: i32,
-) -> Handle {
-    new_menu()
-}
-
-/// Nothing was shown, so nothing was chosen.
-#[unsafe(no_mangle)]
-pub extern "win64" fn TrackPopupMenu(
-    _menu: Handle, _flags: u32, _x: i32, _y: i32, _reserved: i32,
-    _window: Handle, _rect: *const i32,
-) -> i32 {
-    0
-}
-
 // ---- the pointer -------------------------------------------------------
 
 /// Where the pointer is, in the window's own pixels - which is what
@@ -379,6 +212,46 @@ pub extern "win64" fn AllowSetForegroundWindow(_process: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetActiveWindow(window: Handle) -> Handle {
     window
+}
+
+/// The window of the program that is the shell, which draws the desktop
+/// and its icons on Windows. The desktop here is the kernel's, and no
+/// program is the shell.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetShellWindow() -> Handle {
+    0 as Handle
+}
+
+/// The child of a window that is above its others, or with no window
+/// the top-level window above the others.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTopWindow(parent: Handle) -> Handle {
+    const GW_CHILD: u32 = 5;
+    crate::wm::GetWindow(if parent as usize == 0 { crate::DESKTOP } else { parent }, GW_CHILD)
+}
+
+/// Whether a window was snapped to a side or a corner of the screen.
+/// Nothing here arranges windows so.
+#[unsafe(no_mangle)]
+pub extern "win64" fn IsWindowArranged(window: Handle) -> i32 {
+    if crate::wm::IsWindow(window) == 0 {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+    }
+    0
+}
+
+/// FLASHWINFO: its size, the window, and how to flash it. Nothing
+/// flashes - there is no taskbar button to - and the answer is whether
+/// the window was the active one before, as `FlashWindow`'s is.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn FlashWindowEx(info: *const u32) -> i32 {
+    const SIZE: u32 = 32;
+    if info.is_null() || unsafe { info.read_unaligned() } != SIZE {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let window = unsafe { (info.add(2) as *const Handle).read_unaligned() };
+    FlashWindow(window, 1)
 }
 
 #[unsafe(no_mangle)]

@@ -646,7 +646,7 @@ pub(crate) struct Window {
     extra: Box<[u8]>,
     /// The parent of a child, or the owner of a top-level window.
     pub parent: u32,
-    children: Vec<u32>,
+    pub(crate) children: Vec<u32>,
     pub message_only: bool,
     pub x: i32,
     pub y: i32,

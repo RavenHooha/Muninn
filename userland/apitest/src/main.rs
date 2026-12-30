@@ -23,6 +23,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod access;
+mod menus;
 mod appmodel;
 mod audio;
 mod chromium;
@@ -238,6 +239,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("user32", user32::run),
     ("windows", windows::run),
     ("desk", desk::run),
+    ("menus", menus::run),
     ("text", text::run),
     ("screen", screen::run),
     ("nls", nls::run),

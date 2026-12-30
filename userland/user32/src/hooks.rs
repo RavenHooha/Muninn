@@ -11,8 +11,9 @@
 //! typed input from input a program injected with `SendInput`; the hook
 //! structures carry that in LLKHF_INJECTED and LLMHF_INJECTED. Those bits
 //! are set here only for input that was injected, and none is: this
-//! user32 has no `SendInput`, `keybd_event` or `mouse_event`, and every
-//! event below comes from the kernel's keyboard and pointer. So they are
+//! user32's `SendInput` sends nothing, there is no `keybd_event` or
+//! `mouse_event`, and every event below comes from the kernel's keyboard
+//! and pointer. So they are
 //! clear, `dwExtraInfo` is zero (as `GetMessageExtraInfo` says), and that
 //! is the truth, not a default.
 //!

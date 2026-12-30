@@ -236,6 +236,8 @@ unsafe extern "system" {
 #[link(name = "dwmapi", kind = "raw-dylib")]
 unsafe extern "system" {
     fn DwmGetWindowAttribute(window: Handle, attribute: u32, value: *mut c_void, size: u32) -> i32;
+    fn DwmDefWindowProc(window: Handle, message: u32, wparam: usize, lparam: isize, result: *mut isize) -> i32;
+    fn DwmExtendFrameIntoClientArea(window: Handle, margins: *const [i32; 4]) -> i32;
     fn DwmSetWindowAttribute(window: Handle, attribute: u32, value: *const c_void, size: u32) -> i32;
 }
 
@@ -861,6 +863,11 @@ unsafe fn dwmapi() {
         let dark = 1u32;
         let r = DwmSetWindowAttribute(BOGUS, 20, &dark as *const u32 as *const c_void, 4);
         check(r == E_HANDLE, b"DwmSetWindowAttribute on no window: E_HANDLE", r as u64);
+        let mut result = 77isize;
+        let r = DwmDefWindowProc(BOGUS, 0x84, 0, 0, &mut result);
+        check(r == 0 && result == 77, b"DwmDefWindowProc: no message is the compositor's, and the result is left alone", r as u64);
+        let r = DwmExtendFrameIntoClientArea(BOGUS, &[0; 4]);
+        check(r == E_HANDLE, b"DwmExtendFrameIntoClientArea on no window: E_HANDLE", r as u64);
     }
 }
 

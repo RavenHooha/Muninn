@@ -63,6 +63,30 @@ unsafe extern "system" {
     fn BringWindowToTop(window: Handle) -> i32;
     fn CharUpperW(text: *mut u16) -> *mut u16;
     fn CharLowerW(text: *mut u16) -> *mut u16;
+    fn CharToOemBuffW(from: *const u16, into: *mut u8, n: u32) -> i32;
+    fn OemToCharBuffA(from: *const u8, into: *mut u8, n: u32) -> i32;
+    fn OemToCharA(from: *const u8, into: *mut u8) -> i32;
+    fn MapVirtualKeyExW(code: u32, kind: u32, layout: Handle) -> u32;
+    fn IsWindowArranged(window: Handle) -> i32;
+    fn FlashWindowEx(info: *const u32) -> i32;
+    fn GetDesktopWindow() -> Handle;
+    fn RedrawWindow(window: Handle, rect: *const c_void, region: Handle, flags: u32) -> i32;
+    fn GetWindowDisplayAffinity(window: Handle, affinity: *mut u32) -> i32;
+    fn SetWindowDisplayAffinity(window: Handle, affinity: u32) -> i32;
+    fn CloseTouchInputHandle(handle: Handle) -> i32;
+    fn GetPointerDevice(device: Handle, info: *mut u8) -> i32;
+    fn RegisterPointerDeviceNotifications(window: Handle, range: i32) -> i32;
+    fn GetAutoRotationState(state: *mut u32) -> i32;
+    fn SendInput(count: u32, inputs: *const u8, size: i32) -> u32;
+    fn DdeInitializeW(instance: *mut u32, callback: *const c_void, flags: u32, reserved: u32) -> u32;
+    fn DdeUninitialize(instance: u32) -> i32;
+    fn DdeGetLastError(instance: u32) -> u32;
+    fn DdeCreateStringHandleW(instance: u32, text: *const u16, page: i32) -> Handle;
+    fn DdeFreeStringHandle(instance: u32, string: Handle) -> i32;
+    fn DdeConnect(instance: u32, service: Handle, topic: Handle, context: *const c_void) -> Handle;
+    fn DdeDisconnect(conversation: Handle) -> i32;
+    fn DdeClientTransaction(data: *const u8, size: u32, conversation: Handle, item: Handle, format: u32, kind: u32,
+                            timeout: u32, result: *mut u32) -> Handle;
     fn GetKeyboardLayoutList(n: i32, into: *mut Handle) -> i32;
     fn GetKeyboardLayout(thread: u32) -> Handle;
     fn ToUnicodeEx(vk: u32, scan: u32, state: *const u8, into: *mut u16, room: i32, flags: u32, layout: Handle) -> i32;
@@ -343,6 +367,81 @@ unsafe fn places() {
     }
 }
 
+/// What Chromium's browser names of user32 and may never call.
+unsafe fn named_by_a_browser() {
+    unsafe {
+        section(b"redrawing, capture, touch and DDE");
+        let top = CreateWindowExW(0, w!("STATIC").as_ptr(), w!("top").as_ptr(), 0x8000_0000, 0, 0, 60, 60, null_mut(), null_mut(), null_mut(), null_mut());
+        let child = CreateWindowExW(0, w!("STATIC").as_ptr(), w!("child").as_ptr(), 0x4000_0000, 0, 0, 5, 5, top, null_mut(), null_mut(), null_mut());
+        set_last_error(0);
+        let r = [RedrawWindow(top, null(), null_mut(), 0x101), RedrawWindow(top, null(), null_mut(), 0),
+                 RedrawWindow(0x7F7F_7F00usize as Handle, null(), null_mut(), 1)];
+        check_val(r == [1, 1, 0] && last_error() == 1400, b"RedrawWindow of a window, with nothing asked, and of no window",
+                  last_error() as u64);
+        check(RedrawWindow(top, null(), null_mut(), 0x008) == 1 && RedrawWindow(null_mut(), null(), null_mut(), 0x1) == 1,
+              b"  to validate one, and of every window");
+
+        let mut affinity = 77;
+        set_last_error(0);
+        let r = [GetWindowDisplayAffinity(top, &mut affinity), SetWindowDisplayAffinity(top, 0)];
+        check_val(r == [1, 1] && affinity == 0, b"a window is in pictures of the screen, and may be told to be", affinity as u64);
+        set_last_error(0);
+        let of_child = (SetWindowDisplayAffinity(child, 1), last_error(), GetWindowDisplayAffinity(child, &mut affinity), last_error());
+        check_val(of_child == (0, 87, 0, 87), b"  a child has no say: ERROR_INVALID_PARAMETER", of_child.1 as u64);
+        set_last_error(0);
+        let none = (SetWindowDisplayAffinity(null_mut(), 0), last_error());
+        let desktop = (SetWindowDisplayAffinity(GetDesktopWindow(), 0), last_error());
+        check_val(none == (0, 1400) && desktop == (0, 5), b"  no window, and the desktop, which is not this program's",
+                  desktop.1 as u64);
+
+        set_last_error(0);
+        check_val(CloseTouchInputHandle(0x1234 as Handle) == 0 && last_error() == 6, b"CloseTouchInputHandle of no such handle",
+                  last_error() as u64);
+        let mut device = [0u8; 1200];
+        set_last_error(0);
+        let r = (GetPointerDevice(0x1234 as Handle, device.as_mut_ptr()), last_error(), GetPointerDevice(null_mut(), device.as_mut_ptr()), last_error());
+        check_val(r == (0, 6, 0, 87), b"GetPointerDevice of no such device, and of none", r.1 as u64);
+        set_last_error(0);
+        let r = [RegisterPointerDeviceNotifications(top, 0), RegisterPointerDeviceNotifications(top, 1),
+                 RegisterPointerDeviceNotifications(0x7F7F_7F00usize as Handle, 0)];
+        check_val(r == [1, 0, 0] && last_error() == 1400, b"RegisterPointerDeviceNotifications: once for a window, and of no window",
+                  last_error() as u64);
+        set_last_error(0);
+        check_val(GetAutoRotationState(null_mut()) == 0 && last_error() == 87, b"GetAutoRotationState with nowhere to say",
+                  last_error() as u64);
+        let input = [0u8; 40];
+        set_last_error(0);
+        let r = (SendInput(0, input.as_ptr(), 40), last_error(), SendInput(1, input.as_ptr(), 39), last_error(),
+                 SendInput(1, null(), 40), last_error());
+        check_val(r == (0, 87, 0, 87, 0, 998), b"SendInput of nothing, of a wrong size, from nowhere", r.5 as u64);
+        DestroyWindow(top);
+
+        let mut dde = 0;
+        let r = [DdeInitializeW(&mut dde, null(), 0x10, 5), DdeInitializeW(&mut dde, null(), 0x10, 0)];
+        check_val(r == [0x4006, 0] && dde != 0 && DdeGetLastError(dde) == 0, b"DdeInitializeW: an instance, with no error yet", r[0] as u64);
+        let service = DdeCreateStringHandleW(dde, w!("muninn-no-such-service").as_ptr(), 1200);
+        let again = DdeCreateStringHandleW(dde, w!("MUNINN-no-such-SERVICE").as_ptr(), 1200);
+        let topic = DdeCreateStringHandleW(dde, w!("Topic").as_ptr(), 0);
+        check_val(!service.is_null() && service == again && !topic.is_null() && topic != service && service as usize >= 0xC000,
+                  b"DdeCreateStringHandleW: one handle for the same letters in either case", service as u64);
+        let r = (DdeCreateStringHandleW(dde, w!("").as_ptr(), 1200), DdeGetLastError(dde),
+                 DdeCreateStringHandleW(dde, w!("x").as_ptr(), 7), DdeGetLastError(dde));
+        check_val(r == (null_mut(), 0, null_mut(), 0x4006), b"  none for no text, nor for a code page there is not", r.3 as u64);
+        let r = (DdeConnect(dde, service, topic, null()), DdeGetLastError(dde), DdeGetLastError(dde));
+        check_val(r == (null_mut(), 0x400A, 0), b"DdeConnect: nobody answers, DMLERR_NO_CONV_ESTABLISHED, said once", r.1 as u64);
+        let mut result = 77;
+        let r = (DdeClientTransaction(null(), 0, null_mut(), topic, 1, 0x20B0, 1000, &mut result), DdeGetLastError(dde), result);
+        check_val(r == (null_mut(), 0x4006, 77), b"DdeClientTransaction in no conversation", r.1 as u64);
+        let r = (DdeDisconnect(null_mut()), DdeGetLastError(dde));
+        check_val(r == (0, 0x4006), b"DdeDisconnect of none", r.1 as u64);
+        let r = [DdeFreeStringHandle(dde, service), DdeFreeStringHandle(dde, again), DdeFreeStringHandle(dde, service),
+                 DdeFreeStringHandle(dde, null_mut()), DdeFreeStringHandle(dde, 0x1234 as Handle)];
+        check_val(r == [1, 1, 1, 1, 0], b"DdeFreeStringHandle, and of what is no string handle", r[4] as u64);
+        let r = (DdeUninitialize(dde), DdeUninitialize(dde), DdeGetLastError(dde));
+        check_val(r == (1, 0, 0x4006), b"DdeUninitialize, once", r.2 as u64);
+    }
+}
+
 unsafe fn small() {
     unsafe {
         section(b"letters, layouts and counts");
@@ -353,6 +452,30 @@ unsafe fn small() {
         check(CharLowerW(0xC9 as *mut u16) as usize == 0xE9, b"CharLowerW of one");
         CharLowerW(t.as_mut_ptr());
         check(t == [b'a' as u16, 0xE9, 0xFF, b'1' as u16, 0x3B1, 0x451, 0], b"  of a string");
+        // The OEM page, 437: what it has, what it has something like, and `_`.
+        let wide = [b'A' as u16, 0xE9, 0x20AC, 0x263A, 0xF1, 0xA0, b'z' as u16, 0xD83D, 0xDE00];
+        let mut oem = [0xAAu8; 10];
+        let ok = CharToOemBuffW(wide.as_ptr(), oem.as_mut_ptr(), 9);
+        check_val(ok == 1 && oem == [0x41, 0x82, 0x5F, 0x01, 0xA4, 0xFF, 0x7A, 0x5F, 0x5F, 0xAA],
+                  b"CharToOemBuffW: page 437's bytes, and _ for what it has not got", oem[2] as u64);
+        let from = [0x41u8, 0x82, 0xA4, 0xFF, 0x01, 0xB0, 0xE1, 0x0F, 0x14, 0x15, 0];
+        let mut ansi = [0xAAu8; 12];
+        let ok = OemToCharBuffA(from.as_ptr(), ansi.as_mut_ptr(), 10);
+        check_val(ok == 1 && ansi == [0x41, 0xE9, 0xF1, 0xA0, 0x01, 0xA6, 0xDF, 0xA4, 0xB6, 0xA7, 0xAA, 0xAA],
+                  b"OemToCharBuffA: the ANSI page's, three control bytes as their pictures", ansi[7] as u64);
+        let mut ansi = [0xAAu8; 12];
+        let ok = OemToCharA(from.as_ptr(), ansi.as_mut_ptr());
+        check_val(ok == 1 && ansi[9..] == [0xA7, 0, 0xAA], b"OemToCharA: a string, with its end", ansi[10] as u64);
+        check(CharToOemBuffW(null_mut(), oem.as_mut_ptr(), 1) == 0 && CharToOemBuffW(wide.as_ptr(), oem.as_mut_ptr(), 0) == 1,
+              b"  nothing from nowhere, and none is done at once");
+        let keys = [MapVirtualKeyExW(0x41, 0, null_mut()), MapVirtualKeyExW(0x1E, 1, null_mut()), MapVirtualKeyExW(0x41, 2, null_mut())];
+        check_val(keys == [0x1E, 0x41, 0x41], b"MapVirtualKeyExW: A is scan code 0x1E and back", keys[0] as u64);
+        set_last_error(0);
+        check_val(IsWindowArranged(null_mut()) == 0 && last_error() == 87, b"IsWindowArranged of no window", last_error() as u64);
+        set_last_error(0);
+        let short = [16u32, 0, 0, 0];
+        check_val(FlashWindowEx(short.as_ptr()) == 0 && last_error() == 87, b"FlashWindowEx wants its record's size",
+                  last_error() as u64);
         let n = GetKeyboardLayoutList(0, null_mut());
         let mut all = [null_mut(); 16];
         check(n > 0 && GetKeyboardLayoutList(16, all.as_mut_ptr()) == n.min(16), b"GetKeyboardLayoutList");
@@ -387,5 +510,6 @@ pub fn run() {
         notices();
         places();
         small();
+        named_by_a_browser();
     }
 }

@@ -102,6 +102,8 @@ pub(crate) struct Queue {
     timers: Vec<Timer>,
     next_timer: usize,
     last_time: u32,
+    /// Where the pointer was when the message last taken was made.
+    last_point: (i32, i32),
 }
 
 impl Queue {
@@ -182,7 +184,7 @@ pub(crate) fn own() -> usize {
     let event = unsafe { CreateEventW(null_mut(), 0, 0, core::ptr::null()) } as usize;
     with(|s| s.queues.push(alloc::boxed::Box::new(Queue {
         thread: me, event, posted: Default::default(), input: Default::default(), sent: Default::default(), errands: Vec::new(),
-        answering: Vec::new(), quit: None, fresh: 0, timers: Vec::new(), next_timer: 0x7FFF, last_time: 0,
+        answering: Vec::new(), quit: None, fresh: 0, timers: Vec::new(), next_timer: 0x7FFF, last_time: 0, last_point: (0, 0),
     })));
     event
 }
@@ -831,6 +833,7 @@ fn pick(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<M
         q.fresh &= !kinds;
         if let Some(m) = found.filter(|_| take) {
             q.last_time = m.time;
+            q.last_point = (m.x, m.y);
         }
         found
     })
@@ -937,6 +940,15 @@ unsafe fn dispatch(m: *const Msg, wide: bool) -> isize {
 pub unsafe extern "win64" fn DispatchMessageW(m: *const Msg) -> isize { unsafe { dispatch(m, true) } }
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn DispatchMessageA(m: *const Msg) -> isize { unsafe { dispatch(m, false) } }
+
+/// Where the pointer was, on the screen, when the message last taken was
+/// made: x in the low sixteen bits and y in the next.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetMessagePos() -> u32 {
+    let me = this_thread();
+    let (x, y) = with(|s| s.queue(me).map_or((0, 0), |q| q.last_point));
+    (x as u16 as u32) | (y as u16 as u32) << 16
+}
 
 /// When the message last taken was made.
 #[unsafe(no_mangle)]
