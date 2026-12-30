@@ -991,13 +991,63 @@ pub const PE_STACK_TOP: u64 = PE_STACK + PE_STACK_SIZE;
 /// thread to have it, which is what makes a program that starts and joins
 /// threads in a loop cost nothing after the first round.
 ///
-/// Sixty-four slots, because the set of live ones is a bit mask in one
-/// word; thirty-two megabytes each, because that is a stack no toolchain's
+/// A thousand and twenty-four slots: a browser has hundreds of threads, and
+/// at sixty-four, which was a bit mask in one word, it was refused one
+/// (2026-12-30). Thirty-two megabytes each, because that is a stack no toolchain's
 /// default comes near, with the rest of the slot unmapped and costing
 /// address space only.
 pub const PE_THREADS: u64 = crate::process::USER_BASE + 0x1_0000_0000;
 pub const PE_THREAD_SLOT: u64 = 32 * 1024 * 1024;
-pub const PE_MAX_THREADS: u64 = 64;
+pub const PE_MAX_THREADS: u64 = 1024;
+
+/// Which thread slots of a process are taken. Each bit is claimed and given
+/// back on its own, by whatever core the thread starts or ends on.
+pub struct SlotSet([core::sync::atomic::AtomicU64; PE_MAX_THREADS as usize / 64]);
+
+impl SlotSet {
+    pub const fn new() -> Self {
+        Self([const { core::sync::atomic::AtomicU64::new(0) }; PE_MAX_THREADS as usize / 64])
+    }
+
+    /// The first one's, before there is anybody else.
+    pub fn begin(&self) {
+        self.0[0].store(1, core::sync::atomic::Ordering::Release);
+    }
+
+    pub fn claim(&self) -> Option<u64> {
+        use core::sync::atomic::Ordering;
+        for (n, word) in self.0.iter().enumerate() {
+            let mut held = word.load(Ordering::Relaxed);
+            while held != u64::MAX {
+                let free = (!held).trailing_zeros();
+                match word.compare_exchange(held, held | 1 << free, Ordering::AcqRel, Ordering::Relaxed) {
+                    Ok(_) => return Some(n as u64 * 64 + free as u64),
+                    Err(now) => held = now,
+                }
+            }
+        }
+        None
+    }
+
+    pub fn give_back(&self, slot: u64) {
+        self.0[slot as usize / 64].fetch_and(!(1 << (slot % 64)), core::sync::atomic::Ordering::Release);
+    }
+
+    pub fn taken(&self, slot: u64) -> bool {
+        self.0[slot as usize / 64].load(core::sync::atomic::Ordering::Acquire) & 1 << (slot % 64) != 0
+    }
+
+    /// How many there are besides the first.
+    pub fn others(&self) -> u32 {
+        self.0.iter().map(|w| w.load(core::sync::atomic::Ordering::Acquire).count_ones()).sum::<u32>()
+            - self.taken(0) as u32
+    }
+
+    /// What somebody waits on for there to be fewer.
+    pub fn address(&self) -> u64 {
+        self.0.as_ptr() as u64
+    }
+}
 
 /// Where each part is inside a slot.
 pub const SLOT_TEB: u64 = 0;
@@ -1339,7 +1389,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         return None;
     };
     unsafe {
-        (*process).threads_used.store(1, core::sync::atomic::Ordering::Release);
+        (*process).threads_used.begin();
         // And the process records where it is, because the scheduler
         // puts GS back on every switch and a process whose thread
         // block is zero gets the kernel's own block instead. Ring 3
@@ -1723,7 +1773,7 @@ pub unsafe fn run_prepared(process: u64) -> Option<u64> {
     let p = unsafe { &*process };
     let goes_on = || {
         p.exited.load(core::sync::atomic::Ordering::Acquire) == u64::MAX
-            && p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1 != 0
+            && p.threads_used.others() != 0
     };
     if goes_on() {
         p.signals.thread_over(p, p.strand.tid());
@@ -1795,16 +1845,16 @@ pub unsafe fn release(
     let (body, strand) = (p.body.clone(), p.strand.clone());
     let code = p.exited.load(core::sync::atomic::Ordering::Acquire) as u32;
     let began = crate::time::cycles();
-    while p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1 != 0 {
+    while p.threads_used.others() != 0 {
         if crate::time::ms_since(began) > LEAVING_MS {
             // A thread that will not leave is one stuck inside the
             // kernel, not in the program. Freeing the memory under it
             // would turn a stuck thread into a corrupted machine, so the
             // process is kept - all of it, for good - and said so.
             crate::log_println!(
-                "  process {} ({}): threads {:#x} did not leave within {} ms of its end; \
+                "  process {} ({}): {} thread(s) did not leave within {} ms of its end; \
                  its memory is kept rather than freed under them",
-                p.id, p.name(), p.threads_used.load(core::sync::atomic::Ordering::Acquire) & !1,
+                p.id, p.name(), p.threads_used.others(),
                 LEAVING_MS);
             crate::process::unregister(raw);
             strand.end(code, 0);
@@ -3100,9 +3150,7 @@ extern "C" fn user_thread_start() -> ! {
         if !(*process).ending.load(core::sync::atomic::Ordering::Acquire) {
             (*process).signals.thread_over(&*process, strand.tid());
         }
-        (*process)
-            .threads_used
-            .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
+        (*process).threads_used.give_back(slot);
         crate::thread::wake(fewer);
     }
 
@@ -3181,26 +3229,9 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
 
     // One bit per slot, claimed and given back, rather than a count
     // that only ever rose. Bit zero is the main thread's.
-    let slot = loop {
-        let held = p.threads_used.load(core::sync::atomic::Ordering::Relaxed);
-        let free = (!held).trailing_zeros() as u64;
-        if free >= PE_MAX_THREADS {
-            crate::serial_println!("  no thread slots left - {} at once is the limit",
-                                   PE_MAX_THREADS);
-            return None;
-        }
-        if p
-            .threads_used
-            .compare_exchange(
-                held,
-                held | (1u64 << free),
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            break free;
-        }
+    let Some(slot) = p.threads_used.claim() else {
+        crate::serial_println!("  no thread slots left - {} at once is the limit", PE_MAX_THREADS);
+        return None;
     };
 
     let wanted = if stack == 0 { p.stack_reserve } else { stack };
@@ -3208,8 +3239,7 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
         lay_out_thread(process, slot, wanted, &mut crate::memory::GlobalFrames)
     }) else {
         crate::serial_println!("  no memory for a thread's stack and blocks");
-        p.threads_used
-            .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
+        p.threads_used.give_back(slot);
         return None;
     };
 
@@ -3253,8 +3283,7 @@ pub unsafe fn spawn_thread(entry: u64, arg: u64, stack: u64, suspended: bool,
         crate::serial_println!("  no room for another thread on core {} - {} at once", cpu,
                                crate::thread::PER_CORE);
         drop(unsafe { alloc::boxed::Box::from_raw(start) });
-        p.threads_used
-            .fetch_and(!(1u64 << slot), core::sync::atomic::Ordering::Release);
+        p.threads_used.give_back(slot);
         return None;
     }
     // Its process, now: the program has its handle as soon as this call
@@ -3295,23 +3324,39 @@ pub struct TlsTemplate {
 pub struct ThreadSlots {
     /// Modules with implicit thread-local storage, by their index.
     templates: alloc::vec::Vec<TlsTemplate>,
-    /// How far from each slot's start is mapped: the thread block, the
-    /// TLS arrays and the blocks.
-    area_mapped: [u64; PE_MAX_THREADS as usize],
-    /// How much of each slot's block area the current thread uses.
-    blocks_used: [u64; PE_MAX_THREADS as usize],
-    /// How much stack is mapped below each slot's stack top.
-    stack_mapped: [u64; PE_MAX_THREADS as usize],
+    /// Each slot that has ever been used.
+    of: alloc::vec::Vec<Extent>,
+}
+
+/// What of one slot is mapped.
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    /// How far from its start: the thread block, the TLS arrays and the
+    /// blocks.
+    area: u64,
+    /// How much of its block area the current thread uses.
+    blocks: u64,
+    /// How much stack below its stack top.
+    stack: u64,
 }
 
 impl ThreadSlots {
     pub const fn new() -> Self {
         Self {
             templates: alloc::vec::Vec::new(),
-            area_mapped: [0; PE_MAX_THREADS as usize],
-            blocks_used: [0; PE_MAX_THREADS as usize],
-            stack_mapped: [0; PE_MAX_THREADS as usize],
+            of: alloc::vec::Vec::new(),
         }
+    }
+
+    /// Makes a place to keep what `slot` has. False without the memory.
+    fn know(&mut self, slot: usize) -> bool {
+        let more = (slot + 1).saturating_sub(self.of.len());
+        if self.of.try_reserve(more).is_err() {
+            return false;
+        }
+        // At most PE_MAX_THREADS, and asked for above.
+        self.of.resize(self.of.len() + more, Extent::default());
+        true
     }
 
     /// Makes sure a slot's area is mapped as far as `upto`, from its start.
@@ -3326,7 +3371,7 @@ impl ThreadSlots {
         F: FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>,
     {
         let want = upto.next_multiple_of(0x1000);
-        let have = self.area_mapped[slot];
+        let have = self.of[slot].area;
         if want <= have {
             return true;
         }
@@ -3334,7 +3379,7 @@ impl ThreadSlots {
         if !unsafe { map_fresh(process, base + have, base + want, data_flags(), frames) } {
             return false;
         }
-        self.area_mapped[slot] = want;
+        self.of[slot].area = want;
         true
     }
 
@@ -3352,7 +3397,7 @@ impl ThreadSlots {
     {
         let t = self.templates[index];
         let base = slot_base(slot as u64);
-        let offset = (SLOT_TLS_BLOCKS + self.blocks_used[slot]).next_multiple_of(t.align);
+        let offset = (SLOT_TLS_BLOCKS + self.of[slot].blocks).next_multiple_of(t.align);
         // At least one byte, so that two modules never share an address:
         // a module whose storage is empty still has a block to point at.
         let size = (t.raw + t.zero_fill).max(1);
@@ -3371,7 +3416,7 @@ impl ThreadSlots {
             core::ptr::copy_nonoverlapping(t.start as *const u8, at as *mut u8, t.raw as usize);
             ((base + SLOT_TLS_ARRAY + index as u64 * 8) as *mut u64).write(at);
         }
-        self.blocks_used[slot] = end - SLOT_TLS_BLOCKS;
+        self.of[slot].blocks = end - SLOT_TLS_BLOCKS;
         true
     }
 }
@@ -3559,9 +3604,8 @@ where
     // thing a library loaded after its program started threads needs.
     // A slot being laid out at this moment is laid out again in full
     // under this lock, so it cannot come out without this block.
-    let live = p.threads_used.load(core::sync::atomic::Ordering::Acquire);
-    for slot in 0..PE_MAX_THREADS as usize {
-        if live & (1u64 << slot) != 0 && slots.area_mapped[slot] >= SLOT_TLS_BLOCKS {
+    for slot in 0..slots.of.len() {
+        if p.threads_used.taken(slot as u64) && slots.of[slot].area >= SLOT_TLS_BLOCKS {
             unsafe { slots.place_block(process, slot, index, frames) };
         }
     }
@@ -3594,14 +3638,17 @@ where
     let base = slot_base(slot);
     let mut slots = p.thread_slots.lock();
 
+    if !slots.know(k) {
+        return None;
+    }
     // The block, the expansion slots and the array, always.
     if !unsafe { slots.reach(process, k, SLOT_TLS_BLOCKS, frames) } {
         return None;
     }
     // Whatever the slot's last thread left in them is not this thread's.
-    let used = (SLOT_TLS_BLOCKS + slots.blocks_used[k]).min(slots.area_mapped[k]);
+    let used = (SLOT_TLS_BLOCKS + slots.of[k].blocks).min(slots.of[k].area);
     unsafe { core::ptr::write_bytes(base as *mut u8, 0, used as usize) };
-    slots.blocks_used[k] = 0;
+    slots.of[k].blocks = 0;
     for index in 0..slots.templates.len() {
         if !unsafe { slots.place_block(process, k, index, frames) } {
             return None;
@@ -3617,12 +3664,12 @@ where
     .next_multiple_of(0x1_0000);
     let top = base + SLOT_STACK_TOP;
     let floor = top - stack;
-    let have = slots.stack_mapped[k];
+    let have = slots.of[k].stack;
     if have < stack {
         if !unsafe { map_fresh(process, floor, top - have, data_flags(), frames) } {
             return None;
         }
-        slots.stack_mapped[k] = stack;
+        slots.of[k].stack = stack;
     }
     unsafe { core::ptr::write_bytes(floor as *mut u8, 0, stack as usize) };
     drop(slots);

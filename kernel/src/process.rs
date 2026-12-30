@@ -658,7 +658,7 @@ impl Process {
     /// What its first thread waits for once it has left, for as long as the
     /// program goes on without it: another thread gone, or the end.
     pub fn fewer(&self) -> crate::thread::Wait {
-        crate::thread::Wait::Object(&raw const self.threads_used as u64)
+        crate::thread::Wait::Object(self.threads_used.address())
     }
 
     /// What the program was started as: the first word of its command
@@ -814,7 +814,7 @@ pub struct Process {
     /// thread and the rest are threads the program created. A slot is a
     /// thread block, its thread-local storage and its stack - see
     /// `user::PE_THREADS`.
-    pub threads_used: AtomicU64,
+    pub threads_used: crate::user::SlotSet,
     /// What a handle to it names, which outlives it.
     pub body: alloc::sync::Arc<crate::life::Body>,
     /// The same for its first thread.
@@ -1063,7 +1063,7 @@ impl Process {
             fs_base: AtomicU64::new(0),
             entry_arg: 0,
             heap_used: AtomicU64::new(0),
-            threads_used: AtomicU64::new(0),
+            threads_used: crate::user::SlotSet::new(),
             strand: crate::life::Strand::new(body.clone()),
             body,
             pins: AtomicU64::new(0),

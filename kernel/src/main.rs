@@ -5115,10 +5115,10 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
             user::Door::Iret => "iret",
             user::Door::Sysret => "sysret",
         };
-        let before = syscall::CALLS.load(Ordering::Relaxed);
+        let before = trace::calls();
         match user::run(phys_offset, frames, door, user::Program::Hello) {
             Some(status) => {
-                let calls = syscall::CALLS.load(Ordering::Relaxed) - before;
+                let calls = trace::calls() - before;
                 serial_println!("  via {}: exited with {} after {} system calls",
                                 name, status, calls);
                 ok &= status == 7 && calls == 3;

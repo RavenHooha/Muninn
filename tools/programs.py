@@ -175,6 +175,8 @@ PROGRAMS = [
     ("socktest", "x86_64-pc-windows-msvc", "socktest.exe", "SOCKTEST.EXE"),
     # And one that says how fast the network is.
     ("netspeed", "x86_64-pc-windows-msvc", "netspeed.exe", "NETSPEED.EXE"),
+    # And one that says what a system call and a wake cost.
+    ("sysbench", "x86_64-pc-windows-msvc", "sysbench.exe", "SYSBENCH.EXE"),
     # And one that uses DirectWrite as Skia does, on a font it makes
     # itself: glyphs, measurements, outlines and pixels, each known.
     ("dwtest", "x86_64-pc-windows-msvc", "dwtest.exe", "DWTEST.EXE"),

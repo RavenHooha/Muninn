@@ -1297,9 +1297,12 @@ fn stats(p: &Process) -> [u64; STATS_WORDS] {
         s.free_bytes(),
         free,
         unbacked,
-        // The cores this process's threads run on: one, today - a
-        // process's threads stay together on the core it was placed on.
-        1,
+        // The cores this process's threads run on: all of them. A new
+        // thread goes to the quietest. This said one, from when a process's
+        // threads stayed together on the core it was placed on, for as long
+        // as that was no longer so: a game made no workers and a browser
+        // thought itself on a machine of 2003 (2026-12-30).
+        crate::thread::cores_ready().max(1) as u64,
         s.region_count() as u64,
     ]
 }

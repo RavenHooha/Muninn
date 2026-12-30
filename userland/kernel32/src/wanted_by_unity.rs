@@ -1222,9 +1222,9 @@ fn cache_levels() -> [Option<Cache>; 8] {
     out
 }
 
-/// The process's threads all run on the one core `GetProcessAffinityMask`
-/// reports, so a mask that includes it is already satisfied and the
-/// previous mask is that core; one that excludes it cannot be honoured.
+/// The previous mask, which is always every processor of the process's: what
+/// is asked for is taken and not acted on, since a thread stays on the core
+/// it started on. None of the process's is refused.
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetThreadAffinityMask(_thread: Handle, mask: usize) -> usize {
     let mut process = 0usize;

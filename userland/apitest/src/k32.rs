@@ -674,6 +674,7 @@ fn processors() {
         GetProcessAffinityMask(GetCurrentProcess(), &mut mine, &mut system);
         check(SetThreadAffinityMask(GetCurrentThread(), usize::MAX) == mine,
               b"SetThreadAffinityMask with every processor: the previous mask is the process's");
+        check_val(n > 64 || mine.count_ones() == n, b"  which is as many as GetSystemInfo counts", mine as u64);
         set_last_error(0);
         check(SetThreadAffinityMask(GetCurrentThread(), !mine) == 0 && last_error() == ERROR_INVALID_PARAMETER,
               b"  and a mask outside the process's: ERROR_INVALID_PARAMETER");

@@ -4385,3 +4385,15 @@ that way writes to its core's twice. Alone, taking 64 bytes and giving them
 back cost 53 cycles; with four cores at it, 4,406. The benchmarks at boot
 had always been run by one core. What is made so that cores need not share
 has to be measured with all of them at it.
+
+## 2026-12-30: every program was told it had one processor
+
+`GetSystemInfo` and the affinity masks said one, with a comment saying why:
+a process's threads stay together on the core it was placed on. That was so
+when it was written. New threads have gone to the quietest core since the
+change that made them, which did not look for who else said otherwise. So a
+game asked how many workers to make and made none, on a laptop with sixteen,
+through a month of measuring its frame rate. The check asked that the
+answers agree with each other, and they did. A number a comment explains is
+a number to look for when the explanation stops being true, and one that
+says what the machine is should be held against the machine.

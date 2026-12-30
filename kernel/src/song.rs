@@ -319,8 +319,8 @@ fn song(how: Chord) -> [Chord; NOTES] {
     out[0] = Chord::Hail;
     out[1] = how;
     let mut n = 0;
-    crate::trace::back(|kind, a| {
-        let Some(c) = deed(kind, a) else { return true };
+    crate::trace::back(|e| {
+        let Some(c) = deed(e.kind, e.a) else { return true };
         if !out[2..2 + n].contains(&c) {
             out[2 + n] = c;
             n += 1;

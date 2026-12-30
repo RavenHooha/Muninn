@@ -101,12 +101,14 @@ pub extern "win64" fn SetThreadPriority(thread: Handle, priority: i32) -> i32 {
 
 // `GetThreadContext` and `SetThreadContext` are in context.rs.
 
-/// A process's threads all run on one core - the kernel places a whole
-/// process on one - so the only mask that can be honoured is one that
-/// includes it. `GetProcessAffinityMask` reports the same single bit.
+/// Taken and not acted on: a thread stays on the core it started on, and the
+/// kernel chooses that. Refused, as Windows does, for processors there are
+/// not and for none.
 #[unsafe(no_mangle)]
 pub extern "win64" fn SetProcessAffinityMask(_process: Handle, mask: usize) -> i32 {
-    if mask & 1 == 0 {
+    let mut all = 0usize;
+    crate::GetProcessAffinityMask(core::ptr::null_mut(), core::ptr::null_mut(), &mut all);
+    if mask == 0 || mask & !all != 0 {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }

@@ -2137,11 +2137,14 @@ pub extern "win64" fn IsWow64Process2(process: Handle, theirs: *mut u16, ours: *
 pub extern "win64" fn GetProcessAffinityMask(
     _handle: Handle, process: *mut usize, system: *mut usize,
 ) -> i32 {
-    // One core is available to a program, which is the truth until more
-    // than one runs ring 3.
+    // Every processor, for every process.
+    let all = match mem::processor_count() {
+        n @ 0..64 => (1usize << n) - 1,
+        _ => usize::MAX,
+    };
     unsafe {
-        if !process.is_null() { *process = 1 };
-        if !system.is_null() { *system = 1 };
+        if !process.is_null() { *process = all };
+        if !system.is_null() { *system = all };
     }
     1
 }

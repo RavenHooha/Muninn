@@ -1985,6 +1985,14 @@ pub fn wake(reason: Wait) {
     // reason, and the slots themselves never move - a fixed array rather
     // than a growing one, so a list cannot be reallocated out from under
     // this scan.
+    //
+    // What was changed before this call has to be seen by a thread that says
+    // after it that it waits: this fence, and the one in `arm` between its
+    // saying so and its looking. Then everybody's word is only read. It was
+    // exchanged, and with two hundred threads asleep that was two hundred
+    // lines taken from whatever core had them, for every event set.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let any = Wait::Any.pack();
     for cpu in 0..crate::percpu::MAX_CPUS {
         let at = unsafe { (*(&raw const THREADS))[cpu] };
         if at.is_null() {
@@ -1996,17 +2004,16 @@ pub fn wake(reason: Wait) {
             let Some(th) = t.list[slot].as_ref() else {
                 continue;
             };
-            // The exchange is a full fence, whether or not it is made: what
-            // was changed before this call is seen by a thread that says
-            // after it that it waits.
-            let woken = match th.waiting.compare_exchange(want, 0, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => true,
-                Err(now) if now == Wait::Any.pack() => {
-                    let n = th.any_of.load(Ordering::Relaxed).min(crate::wait::MOST);
-                    th.any[..n].iter().any(|r| r.load(Ordering::Relaxed) == want)
-                        && th.waiting.compare_exchange(now, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
-                }
-                Err(_) => false,
+            let now = th.waiting.load(Ordering::Acquire);
+            if now != want && now != any {
+                continue;
+            }
+            let woken = if now == want {
+                th.waiting.compare_exchange(now, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            } else {
+                let n = th.any_of.load(Ordering::Relaxed).min(crate::wait::MOST);
+                th.any[..n].iter().any(|r| r.load(Ordering::Relaxed) == want)
+                    && th.waiting.compare_exchange(now, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
             };
             if woken {
                 th.asleep.store(false, Ordering::Release);

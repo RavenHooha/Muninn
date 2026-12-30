@@ -24,9 +24,6 @@ use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
 
-/// How many calls have come across the boundary.
-pub static CALLS: AtomicU64 = AtomicU64::new(0);
-
 /// The program's general registers, as the stub leaves them: the first
 /// fifteen words of the trap frame it builds (`interrupts::Frame`), in
 /// the same order. The rest of that frame - the mark, `rip`, the
@@ -803,9 +800,9 @@ pub unsafe fn end_here() -> ! {
 }
 
 fn serve(r: &mut Regs) {
-    crate::trace!(CallIn, r.rax, r.rcx, crate::thread::current_slot());
+    let began = crate::time::cycles();
+    crate::trace::call_in(began, r.rax, r.rcx, crate::thread::current_slot() as u64);
     let called = r.rax;
-    CALLS.fetch_add(1, Ordering::Relaxed);
 
     // Which table this program is asking for. A Linux binary and one
     // of ours both arrive here with a number in `rax`, and the numbers
@@ -819,7 +816,6 @@ fn serve(r: &mut Regs) {
         return;
     }
 
-    let began = crate::time::cycles();
     r.rax = match r.rax {
         SYS_EXIT => {
             // Put the kernel's own block back in KERNEL_GS_BASE before
@@ -1367,15 +1363,16 @@ fn serve(r: &mut Regs) {
     // to the log. A test on the laptop took 28 seconds where QEMU takes
     // one and the log could not say where; this says which call, and
     // will say it for a real program too.
-    let took = crate::time::ms_since(began);
+    let ended = crate::time::cycles();
+    let took = ended.saturating_sub(began);
     // Calls whose whole job is to wait are left out.
     let waits = matches!(called, SYS_REST | SYS_READ | SYS_RECV | SYS_CONNECT
                          | SYS_RECVFROM | SYS_ACCEPT | SYS_RESOLVE | SYS_JOINED | SYS_ADDRESS | SYS_WRITE_TO | SYS_PIPES
                          | SYS_SEND | SYS_SHUT | SYS_SOCKWAIT | crate::wait::SYS_WAIT | SYS_SOUND);
-    if took > 250 && !waits {
-        crate::log_println!("  slow call: {} took {} ms", called, took);
+    if took > crate::time::ms(250) && !waits {
+        crate::log_println!("  slow call: {} took {} ms", called, crate::time::us_between(began, ended) / 1000);
     }
-    crate::trace!(CallOut, called, r.rcx, r.rax);
+    crate::trace::put_at(ended, crate::trace::Event::CallOut, called, r.rcx, r.rax);
 }
 
 /// `write(ptr, len)` - the one call that proves the whole path.
