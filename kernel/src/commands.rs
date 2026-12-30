@@ -1106,11 +1106,15 @@ fn crash(args: &[&str], _: &mut Ctx) {
             _ => panic!("asked for at the prompt"),
         },
         "locks" | "deaf" => stick_fast(which),
+        // Not the machine's end: the next so many times that something
+        // comes for a connection, or goes.
+        "frame" => crate::net::MISREAD.store(true, core::sync::atomic::Ordering::Relaxed),
+        "net" => crate::socket::trip(args.get(1).and_then(|a| a.parse().ok()).unwrap_or(1)),
         "freeze" => {
             crate::serial::save_now("before every core is stopped");
             crate::ending::freeze()
         }
-        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf>"),
+        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf|frame|net [times]>"),
     }
 }
 
@@ -1177,6 +1181,9 @@ fn bench_cmd(_: &[&str], _: &mut Ctx) {
     let lock = crate::lock::Mutex::new(0u64);
     say("a lock nobody else wants", 1000, || for _ in 0..1000 {
         *black_box(&lock).lock() += 1;
+    });
+    say("a call behind a fence", 1000, || for i in 0..1000u64 {
+        black_box(crate::fence::run(|| black_box(i) + 1));
     });
     say("64 bytes taken and given back", 1000, || for _ in 0..1000 {
         black_box(Box::new([0u8; 64]));

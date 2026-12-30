@@ -2667,6 +2667,11 @@ pub fn paid() -> u64 {
     PAID.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many reasons this core has not to switch.
+pub fn held_off() -> usize {
+    preempt_off_here()
+}
+
 /// Set once the scheduler is ready to be interrupted into. Until then
 /// the timer is just a clock.
 static PREEMPTIBLE: core::sync::atomic::AtomicBool =

@@ -25,6 +25,8 @@ WAYS = {
     "pf": ("crash pf", "PAGE FAULT", True),
     "gp": ("crash gp", "GENERAL PROTECTION FAULT", True),
     "killed": ("ls", "ls took", False),
+    # Not an end at all: the machine goes on.
+    "frame": ("crash frame", "was thrown away", False),
     # Two that go on running, with something wrong that the watchers have to
     # find by themselves: each waits for what the other has, and a core that
     # lets nothing in for 25 s and then does.

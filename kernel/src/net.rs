@@ -302,39 +302,24 @@ fn arp_request(target: [u8; 4]) -> [u8; 28] {
 /// machine that asks and never answers can start a conversation and not
 /// hold one. And every ARP carries the sender's pair, so listening is
 /// free knowledge.
-fn handle_arp(body: &[u8]) {
+fn read_arp(body: &[u8], ours: [u8; 4]) -> News<'static> {
     if body.len() < 28 {
-        return;
+        return News::Nothing;
     }
     let operation = u16::from_be_bytes([body[6], body[7]]);
-    let sender_mac: [u8; 6] = body[8..14].try_into().unwrap_or([0; 6]);
-    let sender_ip: [u8; 4] = body[14..18].try_into().unwrap_or([0; 4]);
-    let target_ip: [u8; 4] = body[24..28].try_into().unwrap_or([0; 4]);
-    arp_remember(sender_ip, sender_mac);
-    unpark();
-
-    if operation != 1 || target_ip != ours() || ours() == [0; 4] {
-        return;
-    }
-    let mut reply = [0u8; 28];
-    // The first twenty-eight bytes, not all of them. Ethernet will not
-    // carry a frame under sixty bytes, so a real network pads an ARP out
-    // to that - the body arrives as forty-six bytes and
-    // `copy_from_slice` wants both sides the same length, which is a
-    // panic rather than a wrong answer.
-    //
-    // Nothing in the emulator ever asked this machine who it was, so
-    // this ran for the first time on a real network, in a kernel, with
-    // the whole thing stopping as the result.
-    reply.copy_from_slice(&body[..28]);
-    reply[6..8].copy_from_slice(&2u16.to_be_bytes()); // reply
-    reply[8..14].copy_from_slice(&mac());
-    reply[14..18].copy_from_slice(&ours());
-    reply[18..24].copy_from_slice(&sender_mac);
-    reply[24..28].copy_from_slice(&sender_ip);
-    let mut out = [0u8; FRAME];
-    if let Some(n) = frame_into(&mut out, sender_mac, ETHERTYPE_ARP, &reply) {
-        send(&out[..n]);
+    let target: [u8; 4] = body[24..28].try_into().unwrap_or([0; 4]);
+    News::Arp {
+        ip: body[14..18].try_into().unwrap_or([0; 4]),
+        mac: body[8..14].try_into().unwrap_or([0; 6]),
+        // The first twenty-eight bytes, not all of them. Ethernet will not
+        // carry a frame under sixty bytes, so a real network pads an ARP out
+        // to that, and `copy_from_slice` wants both sides the same length,
+        // which is a panic rather than a wrong answer. Nothing in the
+        // emulator ever asked this machine who it was, so this ran for the
+        // first time on a real network, with the whole machine stopping as
+        // the result.
+        asked: (operation == 1 && target == ours && ours != [0; 4])
+            .then(|| body[..28].try_into().unwrap_or([0; 28])),
     }
 }
 
@@ -519,15 +504,97 @@ pub fn pump() -> usize {
 /// never send. Everything below this reads bytes somebody else wrote,
 /// and in a kernel a length taken on trust is not a wrong answer, it is
 /// the machine stopping - which is exactly how this was found out.
+///
+/// In two halves. What reads the bytes keeps nothing and takes no lock, and
+/// runs behind a fence (`fence.rs`): a mistake in it loses the frame, which
+/// networks do as well. What then does something about it has no bytes to
+/// misread.
 pub fn deliver(frame: &[u8]) {
-    if frame.len() < 14 {
-        return;
+    let ours = ours();
+    let mask = *NETMASK.lock();
+    match crate::fence::run(|| understand(frame, ours, mask)) {
+        Some(news) => act(news, ours),
+        None => crate::log_println!("  network: a frame of {} bytes was thrown away", frame.len()),
     }
-    let kind = u16::from_be_bytes([frame[12], frame[13]]);
-    match kind {
-        ETHERTYPE_ARP => handle_arp(&frame[14..]),
-        ETHERTYPE_IPV4 => handle_ipv4(&frame[14..]),
-        _ => {}
+}
+
+/// What a frame turned out to be.
+enum News<'a> {
+    Nothing,
+    /// Somebody said who they are, and may have asked who we are: the first
+    /// twenty-eight bytes, whatever the frame was padded to.
+    Arp { ip: [u8; 4], mac: [u8; 6], asked: Option<[u8; 28]> },
+    Ping { from: [u8; 4], body: &'a [u8] },
+    Pong(u16, u16),
+    /// Nobody has the port that a datagram from the one went to at the
+    /// other.
+    Nobody(crate::tcp::End, crate::tcp::End),
+    Segment(crate::tcp::Segment),
+    /// And the start of its packet, for the sender if nobody wants it.
+    Datagram { from: crate::tcp::End, to: crate::tcp::End, data: &'a [u8], start: &'a [u8], to_all: bool },
+}
+
+/// The next frame is misread on purpose (`crash frame`).
+pub static MISREAD: AtomicBool = AtomicBool::new(false);
+
+fn understand(frame: &[u8], ours: [u8; 4], mask: [u8; 4]) -> News<'_> {
+    if MISREAD.load(Ordering::Relaxed) && MISREAD.swap(false, Ordering::Relaxed) {
+        panic!("asked for, in the middle of a frame");
+    }
+    if frame.len() < 14 {
+        return News::Nothing;
+    }
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        ETHERTYPE_ARP => read_arp(&frame[14..], ours),
+        ETHERTYPE_IPV4 => read_ipv4(&frame[14..], ours, mask),
+        _ => News::Nothing,
+    }
+}
+
+fn act(news: News, ours: [u8; 4]) {
+    match news {
+        News::Nothing => {}
+        News::Arp { ip, mac: theirs, asked } => {
+            arp_remember(ip, theirs);
+            unpark();
+            let Some(mut reply) = asked else { return };
+            reply[6..8].copy_from_slice(&2u16.to_be_bytes()); // reply
+            reply[8..14].copy_from_slice(&mac());
+            reply[14..18].copy_from_slice(&ours);
+            reply[18..24].copy_from_slice(&theirs);
+            reply[24..28].copy_from_slice(&ip);
+            let mut out = [0u8; FRAME];
+            if let Some(n) = frame_into(&mut out, theirs, ETHERTYPE_ARP, &reply) {
+                send(&out[..n]);
+            }
+        }
+        // Answering is most of what makes a machine feel present on a
+        // network.
+        News::Ping { from, body } => {
+            let mut reply = alloc::vec::Vec::from(body);
+            reply[0] = 0; // echo reply
+            reply[2..4].fill(0);
+            let sum = checksum(&[&reply]);
+            reply[2..4].copy_from_slice(&sum.to_be_bytes());
+            send_ipv4(ours, from, 1, 64, &reply);
+        }
+        News::Pong(id, seq) => *ECHO.lock() = Some((id, seq)),
+        News::Nobody(from, to) => crate::socket::unreachable(from, to),
+        News::Segment(s) => crate::socket::segment(s),
+        News::Datagram { from, to, data, start, to_all } => {
+            let heard = crate::socket::datagram(from, to, data, to_all);
+            // Whatever address this brought is ours by now.
+            let ours = self::ours();
+            if !heard && !to_all && ours != [0; 4] {
+                // Nobody has that port, which the sender is told - with the
+                // start of what it sent, for it to know which.
+                let mut answer = alloc::vec![3u8, 3, 0, 0, 0, 0, 0, 0];
+                answer.extend_from_slice(start);
+                let sum = checksum(&[&answer]);
+                answer[2..4].copy_from_slice(&sum.to_be_bytes());
+                send_ipv4(ours, from.0, 1, 64, &answer);
+            }
+        }
     }
 }
 
@@ -588,16 +655,16 @@ pub fn checksum(parts: &[&[u8]]) -> u16 {
 }
 
 /// What arrived over IP, before anything has looked at it.
-fn handle_ipv4(packet: &[u8]) {
+fn read_ipv4(packet: &[u8], ours: [u8; 4], mask: [u8; 4]) -> News<'_> {
     if packet.len() < 20 {
-        return;
+        return News::Nothing;
     }
     let header = ((packet[0] & 0x0F) as usize) * 4;
     if header < 20 || packet.len() < header {
-        return;
+        return News::Nothing;
     }
     if checksum(&[&packet[..header]]) != 0 {
-        return;
+        return News::Nothing;
     }
     let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let body = &packet[header..packet.len().min(total.max(header))];
@@ -608,30 +675,30 @@ fn handle_ipv4(packet: &[u8]) {
     // on a wire: a packet that says so was made up to look as if it came
     // from in here. Without an address yet, whatever comes may be the
     // one that brings it.
-    let ours = ours();
-    let to_all = everybody(to);
+    let to_all = everybody_on(to, ours, mask);
     if to[0] == 127 || from[0] == 127 || !(to == ours || to_all || ours == [0; 4]) {
-        return;
+        return News::Nothing;
     }
     // A piece of a packet. Nothing here puts them together.
     if packet[6] & 0x3F != 0 || packet[7] != 0 {
-        return;
+        return News::Nothing;
     }
     match protocol {
-        1 => handle_icmp(from, body),
+        1 => read_icmp(from, body),
         6 if !to_all && sum_over(from, to, 6, body) == 0 => {
-            if let Some(s) = crate::tcp::Segment::read(from, to, body) {
-                crate::socket::segment(s);
-            }
+            crate::tcp::Segment::read(from, to, body).map_or(News::Nothing, News::Segment)
         }
-        17 => handle_udp(from, to, to_all, packet, body),
-        _ => {}
+        17 => read_udp(from, to, to_all, packet, body),
+        _ => News::Nothing,
     }
 }
 
 /// Whether an address is everybody on this network at once.
 pub fn everybody(ip: [u8; 4]) -> bool {
-    let (ours, mask) = (ours(), *NETMASK.lock());
+    everybody_on(ip, ours(), *NETMASK.lock())
+}
+
+fn everybody_on(ip: [u8; 4], ours: [u8; 4], mask: [u8; 4]) -> bool {
     ip == [0xFF; 4]
         || ours != [0; 4] && mask != [0; 4] && mask != [0xFF; 4] && (0..4).all(|i| ip[i] == ours[i] | !mask[i])
 }
@@ -719,44 +786,30 @@ fn next_id() -> u16 {
 /// The last echo reply that came back, so a ping can see it.
 static ECHO: crate::lock::Mutex<Option<(u16, u16)>> = crate::lock::Mutex::new(None);
 
-fn handle_icmp(from: [u8; 4], body: &[u8]) {
+fn read_icmp(from: [u8; 4], body: &[u8]) -> News<'_> {
     if body.len() < 8 {
-        return;
+        return News::Nothing;
     }
     match body[0] {
-        // An echo request, which is something else pinging us. Answering
-        // is most of what makes a machine feel present on a network.
-        8 => {
-            let mut reply = alloc::vec::Vec::with_capacity(body.len());
-            reply.extend_from_slice(body);
-            reply[0] = 0; // echo reply
-            reply[2] = 0;
-            reply[3] = 0;
-            let sum = checksum(&[&reply]);
-            reply[2..4].copy_from_slice(&sum.to_be_bytes());
-            send_ipv4(ours(), from, 1, 64, &reply);
-        }
+        // An echo request, which is something else pinging us.
+        8 => News::Ping { from, body },
         // An echo reply, which is an answer to ours.
-        0 => {
-            let id = u16::from_be_bytes([body[4], body[5]]);
-            let seq = u16::from_be_bytes([body[6], body[7]]);
-            *ECHO.lock() = Some((id, seq));
-        }
+        0 => News::Pong(u16::from_be_bytes([body[4], body[5]]), u16::from_be_bytes([body[6], body[7]])),
         // Nobody has that port, says the machine a datagram went to. The
         // start of the datagram is in it, and says whose it was.
         3 if body[1] == 3 && body.len() >= 8 + 20 + 8 => {
             let packet = &body[8..];
             let header = ((packet[0] & 0x0F) as usize) * 4;
             if packet[9] != 17 || header < 20 || packet.len() < header + 4 {
-                return;
+                return News::Nothing;
             }
             let end = |ip: usize, port: usize| {
                 ([packet[ip], packet[ip + 1], packet[ip + 2], packet[ip + 3]],
                  u16::from_be_bytes([packet[header + port], packet[header + port + 1]]))
             };
-            crate::socket::unreachable(end(12, 0), end(16, 2));
+            News::Nobody(end(12, 0), end(16, 2))
         }
-        _ => {}
+        _ => News::Nothing,
     }
 }
 
@@ -803,31 +856,24 @@ fn echo(to: [u8; 4], ms: u64, meanwhile: impl Fn()) -> Option<u64> {
 
 // ---- UDP --------------------------------------------------------------
 
-fn handle_udp(from: [u8; 4], to: [u8; 4], to_all: bool, packet: &[u8], body: &[u8]) {
+fn read_udp<'a>(from: [u8; 4], to: [u8; 4], to_all: bool, packet: &'a [u8], body: &'a [u8]) -> News<'a> {
     if body.len() < 8 {
-        return;
+        return News::Nothing;
     }
     let from_port = u16::from_be_bytes([body[0], body[1]]);
     let to_port = u16::from_be_bytes([body[2], body[3]]);
     let length = u16::from_be_bytes([body[4], body[5]]) as usize;
     if length < 8 || length > body.len() {
-        return;
+        return News::Nothing;
     }
     let body = &body[..length];
     // A checksum of zero is a sender that did not make one.
     if body[6..8] != [0, 0] && sum_over(from, to, 17, body) != 0 {
-        return;
+        return News::Nothing;
     }
-    let heard = crate::socket::datagram((from, from_port), (to, to_port), &body[8..], to_all);
-    if !heard && !to_all && ours() != [0; 4] {
-        // Nobody has that port, which the sender is told - with the start
-        // of what it sent, for it to know which.
-        let start = &packet[..packet.len().min(((packet[0] & 0x0F) as usize) * 4 + 8)];
-        let mut answer = alloc::vec![3u8, 3, 0, 0, 0, 0, 0, 0];
-        answer.extend_from_slice(start);
-        let sum = checksum(&[&answer]);
-        answer[2..4].copy_from_slice(&sum.to_be_bytes());
-        send_ipv4(ours(), from, 1, 64, &answer);
+    News::Datagram {
+        from: (from, from_port), to: (to, to_port), data: &body[8..], to_all,
+        start: &packet[..packet.len().min(((packet[0] & 0x0F) as usize) * 4 + 8)],
     }
 }
 

@@ -602,6 +602,16 @@ impl Conn {
         }
     }
 
+    /// What this end knows of it is not to be relied on any more: the other
+    /// is told that it is gone, and so is whoever has it here.
+    pub fn lose(&mut self, to: &mut Vec<Segment>) {
+        let done = self.state == State::Closed;
+        self.abort(to);
+        if !done {
+            self.over(Some(Ended::Reset));
+        }
+    }
+
     fn over(&mut self, why: Option<Ended>) {
         self.state = State::Closed;
         self.ended = why;

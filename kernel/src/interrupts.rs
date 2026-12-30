@@ -497,8 +497,11 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
     // given yet: committed memory gets its frame on first touch, and a
     // guard page faults once (`vm.rs`). Either ring - the kernel writing
     // into a buffer a program just committed lands here too.
-    match crate::vm::fault(x86_64::registers::control::Cr2::read_raw(), frame.error,
-                           frame.cs & 3 == 3) {
+    let fenced = crate::fence::off();
+    let found = crate::vm::fault(x86_64::registers::control::Cr2::read_raw(), frame.error,
+                                 frame.cs & 3 == 3);
+    crate::fence::on(fenced);
+    match found {
         crate::vm::Fault::Resolved => unsafe { resume(f) },
         crate::vm::Fault::Guard => {
             offer_code(14, Some(crate::seh::GUARD_PAGE_VIOLATION), f);

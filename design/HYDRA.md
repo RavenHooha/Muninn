@@ -13,6 +13,7 @@ is made faster or taken out.**
 |---|---|---|
 | the song | `song.rs`, `design/SOUND.md` | the sound chip plays how it died, with no core alive |
 | the box | `blackbox.rs` | the log is on the stick within a second, always |
+| the fence | `fence.rs` | a panic in there costs what was being done, and not the machine |
 | the watch | `watch.rs`, `lock.rs` | every core comes round, and who has waited too long is named |
 | the end | `ending.rs` | everybody stops, says where they were, and why is written down |
 
@@ -92,6 +93,37 @@ milliseconds for a lock gives the core to somebody else, if it may: the one who
 has the lock may be a thread of this very core that the timer took it from, and
 with interrupts off, as they are in a system call, nothing else would bring
 that thread back.
+
+## The fence
+
+This is a head that grows back. Some of the kernel works on one table, under
+one lock, and calls nothing that keeps anything of its own. Everything it can
+have half done is in that table, and a table can be put right.
+
+`fence::run(|| ...)` is `None` if what is inside panicked. Nothing is unwound:
+the registers are put away on the way in, and a panic goes back to them. So
+what the inside had allocated is lost, it may take no lock, and it runs with
+interrupts off. A panic while a lock is held that counts, the heap's or the
+screen's, stops the machine as before, and so does a processor's fault: that is
+memory gone wrong, not a mistake somebody noticed.
+
+The network is the first behind it, for it reads what strangers send, and it
+has stopped a real machine that way.
+
+- What takes a frame apart (`net::understand`) keeps nothing. A mistake in it
+  loses the frame.
+- Everything that is done to the table of sockets goes through one function
+  (`socket::enter`). A mistake in there throws away the one connection that was
+  being worked on, tells both its ends, and works out from the sockets who has
+  which port and which connection is whose. If it was at no connection, nobody
+  loses anything the first time; the second time within a second, they all go.
+
+A check does it a hundred times at every boot, with another connection talking
+in between that must not notice. `crash net 5` and `crash frame` do it on
+demand. It costs 32 cycles a call.
+
+Next: sound, whose mixer is another table. TLS and certificates, seven
+thousand lines, should not be in the kernel at all.
 
 ## What it found
 

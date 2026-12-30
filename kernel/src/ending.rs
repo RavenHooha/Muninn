@@ -39,6 +39,11 @@ pub fn here() -> bool {
     ENDING.load(Ordering::Relaxed) == core_index()
 }
 
+/// Whether the end has begun.
+pub fn begun() -> bool {
+    TIMES.load(Ordering::Relaxed) != 0
+}
+
 /// Whether this machine is going down and the others have stopped.
 #[inline]
 pub fn alone() -> bool {

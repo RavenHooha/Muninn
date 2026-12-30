@@ -318,18 +318,123 @@ struct Table {
     wakes: Vec<u64>,
     /// Connections that have had something and not answered for it yet.
     unsettled: Vec<u32>,
+    /// The connection being worked on, for `begin_again`.
+    on: u32,
+    /// When it last had to begin again and was at no connection.
+    lost_at: u64,
 }
 
-static TABLE: crate::lock::Mutex<Table> = crate::lock::Mutex::new(Table {
-    sockets: BTreeMap::new(),
-    next: 1,
-    owners: BTreeMap::new(),
-    connections: BTreeMap::new(),
-    ports: BTreeMap::new(),
-    out: VecDeque::new(),
-    wakes: Vec::new(),
-    unsettled: Vec::new(),
-});
+impl Table {
+    const fn new() -> Table {
+        Table {
+            sockets: BTreeMap::new(),
+            next: 1,
+            owners: BTreeMap::new(),
+            connections: BTreeMap::new(),
+            ports: BTreeMap::new(),
+            out: VecDeque::new(),
+            wakes: Vec::new(),
+            unsettled: Vec::new(),
+            on: 0,
+            lost_at: 0,
+        }
+    }
+
+    /// Something in here panicked, and what it was at is half done. The one
+    /// connection it was at is thrown away, as if the other end had: whoever
+    /// has it hears that, and connects again. What is worked out from the
+    /// sockets - who has which port, which connection is whose - is worked
+    /// out again. Everybody else goes on.
+    ///
+    /// If it was at none, nobody is thrown away the first time, and everybody
+    /// the second within a second. If even that cannot be done, the sockets
+    /// go too.
+    fn begin_again(&mut self) {
+        let now = now();
+        let on = core::mem::take(&mut self.on);
+        let all = on == 0 && self.lost_at != 0 && now - self.lost_at < 1000;
+        if on == 0 {
+            self.lost_at = now.max(1);
+        }
+        let done = crate::fence::run(|| {
+            self.connections = self.sockets.iter().filter_map(|(&id, s)| match &s.body {
+                Body::Stream(c) if c.state != State::Closed => Some(((c.us, c.them), id)),
+                _ => None,
+            }).collect();
+            self.ports = BTreeMap::new();
+            for (&id, s) in &self.sockets {
+                if let Some((_, port)) = s.bound {
+                    self.ports.entry((s.stream, port)).or_default().push(id);
+                }
+            }
+            self.unsettled.retain(|id| self.sockets.contains_key(id));
+            let lost: Vec<u32> = if all { self.connections.values().copied().collect() } else { Vec::from([on]) };
+            let mut n = 0;
+            for id in lost {
+                n += self.work(id, |c, _, to| c.lose(to)).is_some() as usize;
+            }
+            self.on = 0;
+            n
+        });
+        match done {
+            Some(n) => crate::log_println!("  network: begun again, {} of {} connection(s) lost", n, self.connections.len() + n),
+            None => {
+                let next = self.next;
+                core::mem::forget(core::mem::replace(self, Table::new()));
+                (self.next, self.lost_at) = (next, now.max(1));
+                crate::log_println!("  network: begun again with nothing");
+            }
+        }
+    }
+}
+
+static TABLE: crate::lock::Mutex<Table> = crate::lock::Mutex::new(Table::new());
+
+/// What is answered when the work was thrown away in the middle.
+trait Lost {
+    fn lost() -> Self;
+}
+impl Lost for () {
+    fn lost() {}
+}
+impl Lost for bool {
+    fn lost() -> bool {
+        false
+    }
+}
+impl Lost for usize {
+    fn lost() -> usize {
+        0
+    }
+}
+impl Lost for (bool, bool) {
+    fn lost() -> (bool, bool) {
+        (false, false)
+    }
+}
+impl<T> Lost for Option<T> {
+    fn lost() -> Option<T> {
+        None
+    }
+}
+impl<T> Lost for Result<T, Fault> {
+    fn lost() -> Result<T, Fault> {
+        Err(Fault::Reset)
+    }
+}
+
+/// How many times somebody wants it to go wrong yet (`crash net`).
+static TRIPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn trip(times: u32) {
+    TRIPS.store(times, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cold]
+#[inline(never)]
+fn tripped() {
+    TRIPS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    panic!("asked for, in the middle of a connection");
+}
 
 /// The subject of a wait for any of a process's sockets, beside those
 /// for one socket, which are its number.
@@ -340,11 +445,16 @@ fn now() -> u64 {
 }
 
 /// Runs with the table, and wakes whoever that concerned.
-fn enter<R>(f: impl FnOnce(&mut Table) -> R) -> (R, bool) {
+fn enter<R: Lost>(f: impl FnOnce(&mut Table) -> R) -> (R, bool) {
     let (r, wakes, more) = {
         let _pinned = NoPreempt::new();
         let mut table = TABLE.lock();
-        let r = f(&mut table);
+        // Everything in here works on the table and on nothing else, so
+        // what goes wrong in here ends here.
+        let r = crate::fence::run(|| f(&mut table)).unwrap_or_else(|| {
+            table.begin_again();
+            R::lost()
+        });
         (r, core::mem::take(&mut table.wakes), !table.out.is_empty())
     };
     for who in wakes {
@@ -354,7 +464,7 @@ fn enter<R>(f: impl FnOnce(&mut Table) -> R) -> (R, bool) {
 }
 
 /// The same, and sends what came of it.
-fn with<R>(f: impl FnOnce(&mut Table) -> R) -> R {
+fn with<R: Lost>(f: impl FnOnce(&mut Table) -> R) -> R {
     let (r, more) = enter(f);
     if more {
         flush();
@@ -468,14 +578,19 @@ impl Table {
         let s = self.sockets.get_mut(&id)?;
         let ttl = s.ttl;
         let Body::Stream(c) = &mut s.body else { return None };
+        self.on = id;
         let was = Look::at(c);
         let mut segments = Vec::new();
         let r = f(c, now(), &mut segments);
         let is = Look::at(c);
+        if TRIPS.load(core::sync::atomic::Ordering::Relaxed) != 0 && !is.connecting() && is.state != State::Closed {
+            tripped();
+        }
         self.out.extend(segments.into_iter().map(|s| Out::Tcp(s, ttl)));
         if was != is {
             self.changed(id, was, is);
         }
+        self.on = 0;
         Some(r)
     }
 

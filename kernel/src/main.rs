@@ -138,6 +138,7 @@ pub mod start;
 pub mod song;
 mod ending;
 mod blackbox;
+mod fence;
 mod watch;
 mod sound;
 pub mod socket;
@@ -2420,6 +2421,7 @@ fn bring_up(
     threads_run_on_other_cores();
     a_black_box();
     somebody_watches();
+    a_fence_holds();
     // Checks rather than bring-up, so a quick boot leaves them out.
     if FULL_CHECKS.load(core::sync::atomic::Ordering::Relaxed) {
         a_program_on_another_core();
@@ -5618,6 +5620,8 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Unless it happened behind a fence, which it goes back to.
+    fence::catch(info);
     // Everybody else first (`ending.rs`): the compositor must not draw over
     // what is about to be said, nor anybody hold what it is said through.
     let end = ending::begin(song::Chord::Panicked, x86_64::instructions::interrupts::are_enabled());
@@ -6081,6 +6085,95 @@ fn a_black_box() {
     } else {
         check::record("a core says where it is", told == asked, "asked by the interrupt nothing can put off");
     }
+}
+
+/// The network goes wrong a hundred times, in the middle of a connection, and
+/// each time it is that connection which is lost and nothing else: another
+/// goes on with what it was saying, a new one is made, and what the kernel
+/// has on its heap is no more than before.
+fn a_fence_holds() {
+    const NAME: &str = "a panic behind a fence";
+    const TIMES: u32 = 100;
+    const AT: (([u8; 4], u16), u64) = (([127, 0, 0, 1], 47_001), 1_000);
+    serial_println!("");
+    serial_println!("  ---- the network going wrong a hundred times ----");
+    let sum = |n: u32| fence::run(|| if n == 7 { panic!("asked for, to be caught") } else { n + 1 });
+    let plain = sum(1) == Some(2) && sum(7).is_none() && sum(2) == Some(3)
+        && fence::run(|| (sum(7), sum(3))) == Some((None, Some(4)));
+
+    let Ok(door) = socket::open(true) else {
+        check::record(NAME, false, "no socket to listen with");
+        return;
+    };
+    let listening = socket::bind(door, AT.0).is_ok() && socket::listen(door, 8).is_ok();
+    let pair = || Some((socket::kernel_connect(AT.0, AT.1)?, socket::accept(door, false, AT.1).ok()?));
+    // Both ways: whether it arrived.
+    let says = |a: u32, b: u64, n: u32| {
+        let word = n.to_le_bytes();
+        let mut got = [0u8; 4];
+        socket::kernel_send(a, &word) == 4 && socket::recv(b, &mut got, false, false, AT.1) == Ok(4) && got == word
+            && socket::send(b, &word, false, true, AT.1) == Ok(4)
+    };
+    let hears = |a: u32, n: u32| {
+        let mut got = [0u8; 4];
+        let until = time::cycles() + time::ms(AT.1);
+        loop {
+            match socket::kernel_recv(a, &mut got) {
+                None => return None,
+                Some(4) => return Some(got == n.to_le_bytes()),
+                _ if time::cycles() > until => return Some(false),
+                _ => {}
+            }
+        }
+    };
+    let caught = fence::caught();
+    let mut good = 0;
+    let mut why = "the first pair was not made";
+    let (mut heap, mut longest) = (0, 0);
+    if let (true, Some((a, b))) = (listening, pair()) {
+        for n in 0..TIMES {
+            why = "no new connection";
+            let Some((c, d)) = pair() else { break };
+            why = "it did not carry anything";
+            if !says(c, d, n) || hears(c, n) != Some(true) {
+                break;
+            }
+            socket::trip(1);
+            let began = time::cycles();
+            socket::kernel_send(c, &[1; 100]);
+            longest = longest.max(time::cycles() - began);
+            why = "it was not lost";
+            if hears(c, n).is_some() || socket::recv(d, &mut [0; 200], false, false, AT.1).is_ok() {
+                break;
+            }
+            why = "the other one was";
+            if !says(a, b, n) || hears(a, n) != Some(true) {
+                break;
+            }
+            socket::kernel_close(c);
+            socket::close_handle(d);
+            good += 1;
+            if n == 9 {
+                heap = heap::used().0;
+            }
+        }
+        socket::kernel_close(a);
+        socket::close_handle(b);
+    }
+    socket::trip(0);
+    socket::close_handle(door);
+    let caught = fence::caught() - caught;
+    let lost = heap::used().0.saturating_sub(heap);
+    net::MISREAD.store(true, core::sync::atomic::Ordering::Relaxed);
+    net::deliver(&[0xFF; 60]);
+    let frame = !net::MISREAD.load(core::sync::atomic::Ordering::Relaxed);
+    serial_println!("  {} of {} times the right one was lost and the others went on ({} caught, {} us at most); {} bytes lost in the last ninety",
+        good, TIMES, caught, time::us_between(0, longest), lost);
+    if good < TIMES {
+        serial_println!("  stopped because {}", why);
+    }
+    check::record(NAME, plain && good == TIMES && caught >= TIMES && frame && lost < 90 * 4096,
+        "a hundred panics in the network cost a hundred connections, and nobody else noticed");
 }
 
 /// Every core comes round, somebody looks, and somebody who waits for a lock
