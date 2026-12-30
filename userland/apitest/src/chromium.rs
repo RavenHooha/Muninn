@@ -284,6 +284,31 @@ const RX: u32 = 0x20;
 unsafe fn memory() {
     section(b"memory");
     unsafe {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn VirtualQuery(at: *const c_void, info: *mut [u64; 6], size: usize) -> usize;
+            fn LoadLibraryA(name: *const u8) -> Handle;
+        }
+        // A library's pages are what its sections say: code that cannot
+        // be written, headers only to read - whether it came with the
+        // program or was asked for later.
+        let about = |at: *const c_void| {
+            let mut info = [0u64; 6];
+            let n = VirtualQuery(at, &mut info, 48);
+            // The protection is the fifth word's upper half, the kind the sixth's.
+            (n, info[0], info[1], (info[4] >> 32) as u32, info[5] as u32)
+        };
+        for (name, function, what) in [
+            (b"user32.dll\0".as_ptr(), b"IsWindow\0".as_ptr(), &b"a library that came with the program: its code is to read and run"[..]),
+            (b"winmm.dll\0".as_ptr(), b"waveOutGetNumDevs\0".as_ptr(), &b"one asked for later, the same"[..]),
+        ] {
+            let library = LoadLibraryA(name);
+            let code = GetProcAddress(library, function);
+            let (n, _, base, protect, kind) = about(code);
+            check_val(n == 48 && base == library as u64 && protect == 0x20 && kind == 0x100_0000, what, protect as u64);
+            let (_, _, _, protect, kind) = about(library as *const c_void);
+            check_val(protect == 0x02 && kind == 0x100_0000, b"  and its headers only to read", protect as u64);
+        }
         let me = GetCurrentProcess();
         let page = VirtualAlloc(null_mut(), 0x3000, 0x2000, 1) as *mut u8;
         VirtualAlloc(page as *mut c_void, 0x2000, 0x1000, RW);

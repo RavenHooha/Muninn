@@ -501,7 +501,11 @@ programs look: Chromium asks whether its own thread holds it by reading
 the section's owner through that pointer.
 
 Images are relocated if they need it. A 140 KiB Rust binary needs 295
-fixups.
+fixups. Once a library is placed, moved, bound and given its
+thread-local storage - all written by the kernel through the program's
+own pages - each of its sections is given the protection its header
+asks for, as the program's own are: code that cannot be written, data
+that cannot be run.
 
 Imports are found **by name or by ordinal**: an import whose thunk has
 the top bit set names an export by number, which is how anything linked

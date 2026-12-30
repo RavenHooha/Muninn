@@ -1474,6 +1474,28 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
                 }
             }
         }
+        // The libraries placed with it, the same: nothing else is
+        // running yet, so the tables are changed where they stand.
+        for lib in libraries.iter() {
+            for (from, to, protect) in section_protections(lib.base, &lib.image) {
+                let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                if protect & (crate::vad::PAGE_READWRITE | crate::vad::PAGE_EXECUTE_READWRITE) != 0 {
+                    flags |= PageTableFlags::WRITABLE;
+                }
+                if protect & (crate::vad::PAGE_EXECUTE_READ | crate::vad::PAGE_EXECUTE_READWRITE) == 0 {
+                    flags |= PageTableFlags::NO_EXECUTE;
+                }
+                let mut at = from;
+                while at < to {
+                    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
+                    unsafe { m.update_flags(page, flags).ok()?.flush() };
+                    at += 0x1000;
+                    if at % (1 << 20) == 0 {
+                        crate::thread::give_way();
+                    }
+                }
+            }
+        }
         // The shim keeps state - the last error, the fibre-local
         // slots, where the image landed - so it is left writable.
         // Splitting its code from its data would be right and needs
@@ -2762,8 +2784,50 @@ pub fn load_library_now(asked: &str) -> Option<u64> {
             }
         }
     }
+    // Placed, moved, bound and given their thread-local storage: all of
+    // which the kernel wrote through the program's own pages. Now each
+    // section is what its header says and no more - code that cannot be
+    // written, data that cannot be run - as the program's own are, and
+    // every core is told.
+    if let Some(p) = crate::process::current() {
+        for lib in libs.iter() {
+            for (from, to, protect) in section_protections(lib.base, &lib.image) {
+                if let Err(code) = crate::vm::protect(p, from, to - from, protect) {
+                    crate::log_println!("  {}: its pages from {:#x} could not be protected ({})", lib.name, from, code);
+                }
+            }
+        }
+    }
     unsafe { tell_the_shim(&libs, &order) };
     Some(base)
+}
+
+/// The pages of an image's headers and of each of its sections, with the
+/// protection its section header asks for, as `VirtualProtect` names
+/// them. None for an image whose sections do not start on pages of
+/// their own: two with different wants would share one.
+fn section_protections(base: u64, image: &crate::pe::Image) -> alloc::vec::Vec<(u64, u64, u32)> {
+    use crate::vad::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE};
+    let mut all = alloc::vec::Vec::new();
+    if image.section_alignment < 0x1000 || image.sections.iter().any(|s| s.rva & 0xFFF != 0) {
+        return all;
+    }
+    all.push((base, base + (image.headers_size as u64).next_multiple_of(0x1000), PAGE_READONLY));
+    for sec in image.sections.iter() {
+        let from = base + sec.rva as u64;
+        let to = (from + sec.virtual_size.max(sec.file_size) as u64).next_multiple_of(0x1000);
+        if to == from || to > base + (image.size_in_memory as u64).next_multiple_of(0x1000) {
+            continue;
+        }
+        let protect = match (sec.executable(), sec.writable()) {
+            (true, true) => PAGE_EXECUTE_READWRITE,
+            (true, false) => PAGE_EXECUTE_READ,
+            (false, true) => PAGE_READWRITE,
+            (false, false) => PAGE_READONLY,
+        };
+        all.push((from, to, protect));
+    }
+    all
 }
 
 /// A run of the library region for a library loaded at run time, mapped
@@ -2787,9 +2851,9 @@ fn library_room(span: u64) -> Option<u64> {
             Err(now) => used = now,
         }
     };
-    // Writable and executable, like the libraries placed at startup:
-    // the loader writes relocations and import slots into pages that are
-    // code, and nothing narrows them afterwards yet.
+    // Writable and executable while the loader writes relocations and
+    // import slots into pages that are code; `load_library_now` gives
+    // each section its own protection when that is done.
     let flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER_ACCESSIBLE;

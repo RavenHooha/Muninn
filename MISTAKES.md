@@ -4349,3 +4349,16 @@ agreed. Windows tells a thread what it asked to be, and says so to a
 thread that asked for nothing. The test had never been made to hold on
 Windows. A comment that argues an answer is right is where to look for
 one that was not asked of anything.
+
+## 2026-12-29: three constants that programs wrote to
+
+msvcrt exported `_fmode`, `_commode` and `_timezone` as constants. They
+are variables: a C program sets its file mode by writing to `_fmode`,
+and busybox does it first thing. It had always worked, because every
+page of every library was writable and executable - the loader left
+them so after writing relocations into them. The day libraries were
+given their sections' own protections, busybox faulted on its first
+instruction but one, and the quick tests, which run none of it, were
+clean; the suite said so. A thing that only works because something
+else is too loose is found when the other thing is tightened, and the
+full suite is what runs the programs nobody thought of.

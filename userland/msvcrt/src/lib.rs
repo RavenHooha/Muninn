@@ -3277,9 +3277,11 @@ pub extern "C" fn clock() -> i64 {
     0
 }
 
-/// No time zone, so no offset, and `_tzset` has nothing to set.
+/// No time zone, so no offset, and `_tzset` has nothing to set. A
+/// variable of the program's to write, as the two modes below are: it
+/// has to be in memory that can be written.
 #[unsafe(no_mangle)]
-pub static _timezone: i64 = 0;
+pub static mut _timezone: i64 = 0;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _tzset() {}
@@ -3347,11 +3349,14 @@ pub extern "C" fn _set_app_type(_kind: i32) {}
 pub extern "C" fn __setusermatherr(_handler: *mut c_void) {}
 
 /// Text or binary mode for the standard streams, which are the same
-/// thing here.
+/// thing here. A program sets them by writing here - busybox does,
+/// before anything else - so they are variables and not constants: as
+/// constants they were in a section that is only to be read, and were
+/// written all the same for as long as every page of a library could be.
 #[unsafe(no_mangle)]
-pub static _commode: i32 = 0;
+pub static mut _commode: i32 = 0;
 #[unsafe(no_mangle)]
-pub static _fmode: i32 = 0;
+pub static mut _fmode: i32 = 0;
 
 /// Runs a table of initialisers - the mechanism behind C++ static
 /// constructors and `#pragma init_seg`. A null entry is a hole to skip
