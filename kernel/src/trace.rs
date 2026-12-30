@@ -49,6 +49,16 @@ pub enum Event {
     Block = 8,
     /// Whatever is being chased this week.
     Mark = 9,
+    /// Something the kernel began that no system call says: 0 a disk, 1
+    /// the network, 2 a command. For `song.rs`.
+    Deed = 10,
+}
+
+impl Event {
+    fn from(n: u64) -> Option<Event> {
+        [Event::Switch, Event::CallIn, Event::CallOut, Event::Enter, Event::Leave, Event::Tables, Event::Fault,
+         Event::Block, Event::Mark, Event::Deed].into_iter().find(|e| *e as u64 == n)
+    }
 }
 
 /// One event. Four words, written in a fixed order, no formatting.
@@ -126,6 +136,20 @@ pub fn count() -> usize {
     NEXT.load(Ordering::Relaxed)
 }
 
+/// The events there are, newest first, for as long as `more` says yes.
+/// Reads while others write, so one may be half of two.
+pub fn back(mut more: impl FnMut(Event, u64) -> bool) {
+    let at = NEXT.load(Ordering::Relaxed);
+    for k in 1..=at.min(SIZE) {
+        let r = &RING[(at - k) & MASK];
+        if let Some(kind) = Event::from(r.kind.load(Ordering::Relaxed)) {
+            if !more(kind, r.a.load(Ordering::Relaxed)) {
+                return;
+            }
+        }
+    }
+}
+
 /// Prints the last `n` events, oldest first.
 ///
 /// Oldest first because the question is almost always "what led to
@@ -174,6 +198,8 @@ pub fn dump(n: usize) {
                 if b == 0 { "active" } else { "kernel" }, c),
             x if x == Event::Mark as u64 => crate::serial_println!(
                 "    +{:<10} mark     {:#x} {:#x} {:#x}", gap, a, b, c),
+            x if x == Event::Deed as u64 => crate::serial_println!(
+                "    +{:<10} deed     {}", gap, ["a disk", "the network", "a command"].get(a as usize).unwrap_or(&"?")),
             _ => {}
         }
     }

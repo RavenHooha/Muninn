@@ -134,7 +134,8 @@ pub mod shell;
 pub mod shm;
 mod signals;
 pub mod start;
-pub mod sound;
+pub mod song;
+mod sound;
 pub mod socket;
 pub mod smp;
 pub mod syscall;
@@ -1597,6 +1598,7 @@ fn devices(
             the_card_says_what_it_is(&all, mapper);
             a_codec_answers(&all, mapper);
             sound_is_a_device();
+    a_song_is_held_back();
             the_radeon_answers(&all, mapper);
             the_card_gets_its_own_addresses();
             a_program_s_card_window_is_its_own_and_comes_back();
@@ -2902,6 +2904,41 @@ fn a_stream_runs(
 /// That what several programs play comes out of the one chip added up, at
 /// the right speed, and that the chip says when a period is over.
 ///
+/// The song (`song.rs`) lies ahead of what is playing, is moved on for as
+/// long as anything here is alive, and is gone when it is switched off.
+/// Whether it is heard when nothing is alive cannot be checked by something
+/// that is: `crash freeze` with MUNINN_WAV, and `tools/songear.py`.
+fn a_song_is_held_back() {
+    const NAME: &str = "a song is held back";
+    if sound::ready().is_none() {
+        check::absent(NAME, "nothing to sing with");
+        return;
+    }
+    let was_listening = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::enable();
+    // Quietly, though nobody should hear it at all.
+    let began = song::begin(100);
+    let mut ahead = alloc::vec::Vec::new();
+    // Pushed from here: whether the timer and the idle do it is measured by
+    // `audio song`, and at boot there may be neither.
+    for _ in 0..4 {
+        time::spin_ms(110);
+        song::idle();
+        ahead.push(song::ahead_ms());
+    }
+    let pushed = song::state().pushes;
+    song::end();
+    let gone = song::ahead_ms();
+    if !was_listening {
+        x86_64::instructions::interrupts::disable();
+    }
+    serial_println!("  song: {} ms ahead after each of four pushes; {} pushes; then {:?}", 
+        ahead.iter().map(|a| a.map_or(alloc::string::String::from("nowhere"), |a| alloc::format!("{a}")))
+            .collect::<alloc::vec::Vec<_>>().join(", "), pushed, gone);
+    check::record(NAME, began && ahead.iter().all(|a| a.is_some_and(|a| (1100..=1200).contains(&a))) && gone.is_none(),
+        "it stayed a second ahead of what was playing, and went when it was told to");
+}
+
 /// Two streams of the mixer's, each a constant: the last frame mixed has to
 /// be their sum. A constant and not a tone because one frame then says all
 /// of it - and nobody hears either, since the way to the loudspeakers is
@@ -5541,8 +5578,9 @@ fn panic(info: &PanicInfo) -> ! {
     // over what is about to be said, and the screen must be known.
     commands::desktop_halt();
     scanout::let_a_flip_end();
-    // Nor must the sound chip play its last 20 ms for ever.
-    sound::silence();
+    // Nor must the sound chip play its last 20 ms for ever: the song, or
+    // nothing.
+    song::last(song::Chord::Panicked);
     // Take both locks back first. A panic raised while something held
     // one would otherwise block here, and on the laptop - which has no
     // serial port - that means a dead machine with a blank screen and

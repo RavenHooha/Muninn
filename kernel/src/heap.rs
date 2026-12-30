@@ -246,9 +246,14 @@ pub static ALLOCATOR: Locked = Locked(Mutex::new(Heap::new()));
 /// kernel cannot go on without, and wrong for a buffer whose size a file
 /// or a program chose: those are refused instead.
 pub fn zeroed(len: usize) -> Option<alloc::vec::Vec<u8>> {
+    filled(len, 0)
+}
+
+/// The same of anything.
+pub fn filled<T: Clone>(len: usize, with: T) -> Option<alloc::vec::Vec<T>> {
     let mut v = alloc::vec::Vec::new();
     v.try_reserve_exact(len).ok()?;
-    v.resize(len, 0);
+    v.resize(len, with);
     Some(v)
 }
 

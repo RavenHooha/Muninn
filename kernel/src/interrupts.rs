@@ -652,6 +652,7 @@ extern "C" fn timer_entry(f: *mut Frame) {
 /// whole job; the way back out does the rest.
 extern "C" fn nudge_entry(f: *mut Frame) {
     apic::eoi();
+    stop_if_told();
     if unsafe { (*f).cs } & 3 != 0 {
         crate::thread::came_from_user(f);
         back_to_user();
@@ -685,7 +686,38 @@ fn timer_body() {
     // the timer stops the moment it does its job.
     apic::rearm();
     apic::eoi();
+    stop_if_told();
+    crate::song::tick();
     crate::thread::preempt();
+}
+
+/// Set by `crash freeze`: every core stops where it next can.
+static FREEZE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn stop_if_told() {
+    if FREEZE.load(Ordering::Relaxed) {
+        stop_for_good();
+    }
+}
+
+/// This core does nothing more, with interrupts off.
+pub fn stop_for_good() -> ! {
+    loop {
+        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
+/// Stops every core, saying nothing: a machine that has frozen, to see what
+/// is left of it.
+pub fn freeze() -> ! {
+    FREEZE.store(true, Ordering::SeqCst);
+    for c in crate::percpu::all() {
+        if c.index as usize != crate::percpu::core_index() {
+            apic::ipi_fixed(c.apic_id, NUDGE_VECTOR);
+        }
+    }
+    stop_for_good()
 }
 
 extern "C" fn spurious(_f: *mut Frame) {
@@ -1012,6 +1044,7 @@ fn fault(what: &str, vector: u8, f: *mut Frame, has_error: bool) -> ! {
         serial_println!("  error code {:#x}", frame.error);
     }
     registers(frame);
+    crate::song::last(crate::song::Chord::Faulted);
     crate::serial::last_words();
     halt();
 }

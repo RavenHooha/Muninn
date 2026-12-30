@@ -57,7 +57,7 @@ Without the interrupt - no MSI, or one that does not come - whoever waits
 for the next period looks at the chip's position instead.
 
 **Nobody pays for silence.** The chip runs while a stream does, and two
-seconds after.
+seconds after - unless the song is on, below.
 
 **A program's event.** Events live in the program, in kernel32, so the
 kernel cannot set one. A thread of mmdevapi's sleeps in the kernel until a
@@ -106,6 +106,35 @@ Unity's player (FMOD) opens one stream of 48 kHz, 16 bit stereo with a buffer
 of 1920 frames, and asks how much is left instead of waiting for events. The
 log has a line when a stream first starts and one when it ends, with the
 frames it was short of; the last period of any sound counts among them.
+
+## The song
+
+`audio song on` at the prompt. The chip's ring is 2.56 s long, the mixer
+needs a few hundredths of it, and the chip reads it whether or not any core
+is alive. So a song is kept 1.2 s ahead of what is playing and pushed on ten
+times a second by whichever core has nothing to do. If the whole machine
+stops, nobody pushes, and it is heard, round and round, until the power is
+off (`kernel/src/song.rs`).
+
+It is eight chords of 160 ms: a hail of three rising notes, how it ended
+(froze, panicked, faulted), and up to six things it did before that, newest
+first, taken from the trace. `python3 -I tools/songear.py <recording>` names
+them, from the emulator's file or a phone.
+
+In the emulator, with every core stopped by `crash freeze`: heard 1.2 s
+later and every 2.56 s from then on, and read back without a mistake - after
+`ls` it said files, after a question to a web server programs, talk and
+network. With 3,225 + 242 checks and a download running instead, it was
+pushed 476 times, never more than 108 ms apart, and never heard. A push
+takes 42 us.
+
+It says that the *machine* stopped. One core stuck among others that are
+well is not heard: they push. It knows the last tenth of a second before the
+end only as far as somebody pushed in it. And it needs the chip to go on
+reading when the cores are stopped, which is for the laptop to show.
+
+The idea is Sean's and an agent's told to look in science fiction: Rocky,
+who speaks in chords, and Hanus, who walks back through what happened.
 
 ## Not done
 

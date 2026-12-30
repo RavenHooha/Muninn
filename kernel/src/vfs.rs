@@ -571,6 +571,7 @@ pub fn writable(path: &str) -> Option<bool> {
 
 /// Runs `f` with block access to whichever disk this volume is on.
 fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    crate::trace!(Deed, 0);
     match disk {
         Disk::Internal => crate::nvme::with_blocks(f),
         Disk::Stick(i) => {

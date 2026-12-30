@@ -34,7 +34,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
     Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
-    Command { name: "crash", help: "crash <pf|gp|ud|div> - fault on purpose", run: crash },
+    Command { name: "crash", help: "crash <pf|gp|ud|div|panic|freeze> - go down on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
     Command { name: "reg", help: "reg <path> [: <name> [= <text>]] - the registry", run: reg_cmd },
     Command { name: "net", help: "the card, the link and the addresses", run: net_cmd },
@@ -940,6 +940,7 @@ pub(crate) fn poweroff(_: &[&str], ctx: &mut Ctx) {
     // account with the firmware is settled - all of it printed, so it
     // lands in the boot log written below.
     desktop_shutdown();
+    crate::song::end();
     crate::sound::silence();
     // The registry, if anything changed it. Written here rather than on
     // every change: a program's startup can set a dozen values, and
@@ -1008,7 +1009,12 @@ fn crash(args: &[&str], _: &mut Ctx) {
             let r = n / zero;
             crate::serial_println!("  no fault, got {}", r);
         }
-        _ => crate::serial_println!("  crash <pf|gp|ud|div>"),
+        "panic" => panic!("asked for at the prompt"),
+        "freeze" => {
+            crate::serial::save_now("before every core is stopped");
+            crate::interrupts::freeze()
+        }
+        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic|freeze>"),
     }
 }
 
@@ -2883,6 +2889,30 @@ fn audio_mixer() {
     }
 }
 
+/// `audio song [on [loudness] | off]`: what is to be heard if the machine
+/// stops (`song.rs`).
+fn audio_song(words: &[&str]) {
+    match words.first().copied() {
+        Some("on") => {
+            // In thousandths of full scale. Forty is about as loud as
+            // somebody talking quietly.
+            let loud = words.get(1).and_then(|w| parse_u32(w)).unwrap_or(40).min(500);
+            if !crate::song::begin(loud as i32 * 32_767 / 1000) {
+                crate::println!("  nothing to sing with.");
+                return;
+            }
+        }
+        Some("off") => crate::song::end(),
+        _ => {}
+    }
+    let s = crate::song::state();
+    crate::println!("  the song is {}", if s.on { "being held back" } else { "off" });
+    if s.pushes > 0 {
+        crate::println!("  pushed {} times, {} us each; {} ms at most between two (it is heard after 1200)",
+            s.pushes, crate::time::us_between(0, s.spent / s.pushes), crate::time::us_between(0, s.longest) / 1000);
+    }
+}
+
 /// The sound codec, and a tone through it.
 ///
 /// `audio` on its own surveys: every HD Audio controller on the
@@ -2897,6 +2927,7 @@ fn audio_mixer() {
 fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     match words.first().copied() {
         Some("mixer") => return audio_mixer(),
+        Some("song") => return audio_song(&words[1..]),
         Some("volume") => {
             if let Some(percent) = words.get(1).and_then(|w| parse_u32(w)) {
                 crate::sound::set_volume(percent.min(100));

@@ -2176,6 +2176,7 @@ pub fn idle_once(wanted: impl Fn() -> bool) {
     // Back from here when no other thread on this core can run.
     yield_now();
     interrupts::disable();
+    crate::song::idle();
     let spin = crate::idle::mode() == crate::idle::Mode::Spin || preempt_off_here() != 0;
     if !spin {
         crate::idle::lie_down(cpu);

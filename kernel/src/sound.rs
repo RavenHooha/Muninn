@@ -8,8 +8,10 @@
 //!
 //! ## The chip's ring
 //!
-//! Eight periods of 480 frames - 80 ms at 48 kHz - that the engine reads
-//! round and round, interrupting at the end of each period. It has no idea
+//! 256 periods of 480 frames - 2.56 s at 48 kHz, and as many as a list may
+//! have - that the engine reads round and round, interrupting at the end of
+//! each period. The mixer uses the first few hundredths of a second ahead
+//! of it; the rest is there for `song.rs`. The engine has no idea
 //! of "no more data": it plays whatever is in the memory when it gets
 //! there. So three positions are kept, in frames since it started, and
 //! everything here is about their order:
@@ -60,7 +62,7 @@ const FRAME: usize = 4;
 /// Ten milliseconds, which is what Windows' engine works in, so what its
 /// programs expect between two events.
 pub const PERIOD: usize = 480;
-const PERIODS: usize = 8;
+const PERIODS: usize = 256;
 const FRAMES: usize = PERIOD * PERIODS;
 
 /// How long the next interrupt may be late before there is a gap, to begin
@@ -313,6 +315,46 @@ static CAME: AtomicU64 = AtomicU64::new(0);
 /// for a period has to look for it.
 static DEAF: AtomicBool = AtomicBool::new(false);
 static MISSED: AtomicU32 = AtomicU32::new(0);
+/// Whether the engine is running, for whoever may not take `OUTPUT`.
+static FETCHING: AtomicBool = AtomicBool::new(false);
+/// The engine and its ring, written once each time the card is taken.
+static RING: Mutex<Option<(hda::Engine, usize)>> = Mutex::new(None);
+
+/// The engine, its ring and how many frames that is, while it runs. For
+/// `song.rs`, which asks with interrupts off, holds a lock of its own that
+/// `end` and `release` wait for, and may be asking on behalf of a core that
+/// has died with `OUTPUT`.
+pub fn ring() -> Option<(hda::Engine, *mut u32, usize)> {
+    if !FETCHING.load(Ordering::Acquire) {
+        return None;
+    }
+    let (engine, at) = (*RING.try_lock()?)?;
+    Some((engine, at as *mut u32, FRAMES))
+}
+
+/// Starts the chip though nothing plays, with the way to the loudspeakers
+/// open, for as long as `song::wanted`.
+pub fn keep_going() -> bool {
+    if ready().is_none() {
+        return false;
+    }
+    open_the_way();
+    with(|o| {
+        if !o.on {
+            o.begin();
+        }
+        o.on
+    })
+}
+
+/// The way to the loudspeakers, which comes up closed.
+fn open_the_way() {
+    let mut card = thread::hold(&CARD);
+    if let Some(c) = card.as_mut().filter(|c| !c.audible) {
+        audio::loudspeaker(&mut c.rig.controller, &c.rig.graph, &c.rig.route);
+        c.audible = true;
+    }
+}
 
 fn with<T>(f: impl FnOnce(&mut Output) -> T) -> T {
     x86_64::instructions::interrupts::without_interrupts(|| f(&mut OUTPUT.lock()))
@@ -341,6 +383,7 @@ impl Output {
         self.played = self.at;
         self.clean = self.at;
         self.busy = self.at;
+        FETCHING.store(true, Ordering::Release);
         self.mixed = self.at + self.fifo + MARGIN_STEP;
         self.looked = crate::time::cycles();
         // From the first sample as loud as it is to be.
@@ -358,6 +401,8 @@ impl Output {
             e.run(false);
         }
         self.on = false;
+        FETCHING.store(false, Ordering::Release);
+        crate::song::let_go();
         self.wipe(0, FRAMES as u64);
         self.peak = [0; 2];
         flush();
@@ -367,7 +412,7 @@ impl Output {
     /// was.
     fn service(&mut self) -> bool {
         let Some(e) = self.engine else { return false };
-        if !self.on {
+        if !self.on || crate::song::over() {
             return false;
         }
         let began = crate::time::cycles();
@@ -392,7 +437,7 @@ impl Output {
         self.clean = self.played;
 
         let running = self.streams.iter().flatten().any(|s| s.running);
-        if running {
+        if running || crate::song::wanted() {
             self.busy = self.played;
         } else if self.played - self.busy > LINGER {
             self.end();
@@ -589,6 +634,7 @@ pub fn ready() -> Option<About> {
         o.ring = ring;
         o.fifo = fifo;
         o.on = false;
+        *RING.lock() = Some((engine, ring as usize));
     });
     *card = Some(Card { rig, stream, vector, msi, audible: false, about });
     Some(about)
@@ -624,7 +670,7 @@ fn listen(at: crate::pci::Address) -> (Option<u8>, Option<crate::msi::Msi>) {
 /// and the chip would go round what is left in its ring.
 pub fn rest() {
     with(|o| {
-        if o.on && !o.streams.iter().flatten().any(|s| s.running) {
+        if o.on && !crate::song::wanted() && !o.streams.iter().flatten().any(|s| s.running) {
             o.end();
         }
     });
@@ -633,6 +679,7 @@ pub fn rest() {
 /// Lets go of the card, for a command that wants it to itself. Not while
 /// anything plays.
 pub fn release() -> bool {
+    crate::song::end();
     let mut held = thread::hold(&CARD);
     let free = with(|o| {
         if o.streams.iter().flatten().any(|s| s.running) {
@@ -644,6 +691,7 @@ pub fn release() -> bool {
         if let Some(e) = o.engine.take() {
             e.announce(false);
         }
+        *RING.lock() = None;
         true
     });
     if !free {
@@ -733,11 +781,7 @@ fn add(owner: u64, region: u64, pages: Vec<PhysFrame<Size4KiB>>, ring: u64) -> R
 fn start(owner: u64, id: u32, audible: bool) -> Result<(), u32> {
     ready().ok_or(ERROR_NOT_READY)?;
     if audible {
-        let mut card = thread::hold(&CARD);
-        if let Some(c) = card.as_mut().filter(|c| !c.audible) {
-            audio::loudspeaker(&mut c.rig.controller, &c.rig.graph, &c.rig.route);
-            c.audible = true;
-        }
+        open_the_way();
     }
     let news = with(|o| -> Result<bool, u32> {
         let silent = !o.streams.iter().flatten().any(|s| s.running);
