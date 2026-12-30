@@ -67,9 +67,39 @@ pub struct Pen {
     pub style: u32,
     pub width: i32,
     pub colour: u32,
+    /// What `ExtCreatePen` says of one and `CreatePen` cannot.
+    pub more: Option<More>,
+}
+
+/// The rest of an EXTLOGPEN: whether the pen is cosmetic or geometric
+/// with how its lines end and join, as the style's upper bits; the brush
+/// it draws with; and the strokes and gaps of a style of the program's
+/// own.
+#[derive(Clone, Copy)]
+pub struct More {
+    pub kind: u32,
+    pub brush: u32,
+    pub hatch: usize,
+    pub count: u32,
+    pub strokes: [u32; 16],
 }
 
 impl Pen {
+    /// `EXTLOGPEN`, with as many strokes as it has.
+    pub fn described_whole(&self, more: &More) -> ([u8; 92], usize) {
+        let mut o = [0; 92];
+        let words = [self.style | more.kind, self.width as u32, more.brush, self.colour];
+        for (i, w) in words.iter().enumerate() {
+            o[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        o[16..24].copy_from_slice(&(more.hatch as u64).to_le_bytes());
+        o[24..28].copy_from_slice(&more.count.to_le_bytes());
+        for (i, s) in more.strokes[..more.count as usize].iter().enumerate() {
+            o[28 + i * 4..32 + i * 4].copy_from_slice(&s.to_le_bytes());
+        }
+        (o, 28 + 4 * more.count as usize)
+    }
+
     /// `LOGPEN`.
     pub fn described(&self) -> [u8; 16] {
         let mut o = [0; 16];
@@ -292,8 +322,59 @@ pub extern "win64" fn CreatePen(style: i32, width: i32, colour: u32) -> Handle {
         if style == PS_NULL {
             return handle(g.stock(8));
         }
-        g.add(Object::Pen(Pen { style, width: width.saturating_abs(), colour }))
+        g.add(Object::Pen(Pen { style, width: width.saturating_abs(), colour, more: None }))
     })
+}
+
+/// A pen with more said of it: cosmetic, a pixel wide whatever the
+/// transform, or geometric, as wide as it says in the program's units,
+/// with ends and joins of a kind and a brush for its ink; and a style
+/// that may be the program's own strokes and gaps. What is taken and
+/// what is refused is Windows 11's.
+///
+/// Thin here: a wide pen's lines are solid and their ends and joins the
+/// pen's own square pixels, whatever it asked for, and a hatched brush
+/// draws in its colour.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ExtCreatePen(style: u32, width: u32, brush: *const u8, count: u32, strokes: *const u32) -> Handle {
+    const PS_GEOMETRIC: u32 = 0x1_0000;
+    const PS_USERSTYLE: u32 = 7;
+    const PS_ALTERNATE: u32 = 8;
+    const BS_SOLID: u32 = 0;
+    const BS_NULL: u32 = 1;
+    const BS_HATCHED: u32 = 2;
+    let refused = || {
+        fail(ERROR_INVALID_PARAMETER);
+        null_mut()
+    };
+    if brush.is_null() {
+        return refused();
+    }
+    let (line, ends, joins, kind) = (style & 0xF, style & 0xF00, style & 0xF000, style & 0xF_0000);
+    let geometric = kind == PS_GEOMETRIC;
+    let (of_brush, colour, hatch) = unsafe {
+        ((brush as *const u32).read_unaligned(), (brush.add(4) as *const u32).read_unaligned(),
+         (brush.add(8) as *const usize).read_unaligned())
+    };
+    let own = line == PS_USERSTYLE;
+    if style & !0xF_FF0F != 0 || kind > PS_GEOMETRIC || line > PS_ALTERNATE || ends > 0x200 || joins > 0x2000
+        || (own && !(1..=16).contains(&count)) || (!own && count != 0) || (own && strokes.is_null())
+        || (line == PS_ALTERNATE && geometric)
+        || (!geometric && (width != 1 || line == PS_INSIDEFRAME || of_brush != BS_SOLID))
+    {
+        return refused();
+    }
+    if line == PS_NULL || of_brush == BS_NULL {
+        return with(|g| handle(g.stock(8)));
+    }
+    if !matches!(of_brush, BS_SOLID | BS_HATCHED) {
+        return refused();
+    }
+    let mut more = More { kind: kind | ends | joins, brush: of_brush, hatch: if of_brush == BS_HATCHED { hatch } else { 0 }, count, strokes: [0; 16] };
+    for i in 0..count as usize {
+        more.strokes[i] = unsafe { strokes.add(i).read_unaligned() };
+    }
+    with(|g| g.add(Object::Pen(Pen { style: line, width: width.min(i32::MAX as u32) as i32, colour, more: Some(more) })))
 }
 
 #[unsafe(no_mangle)]

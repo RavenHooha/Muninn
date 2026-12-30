@@ -74,7 +74,7 @@ impl Object {
             Object::Palette(_) => 0x08,
             Object::Font(_) => 0x0A,
             Object::Brush(_) => 0x10,
-            Object::Pen(_) => 0x30,
+            Object::Pen(p) => if p.more.is_some() { 0x50 } else { 0x30 },
         }
     }
 }
@@ -153,7 +153,7 @@ impl Gdi {
     fn stock_made(&mut self) {
         self.slots.push(Slot { handle: 0, object: None, held: 0, ended: false });
         let solid = |c: u32| Object::Brush(Box::new(Brush::solid(c)));
-        let pen = |style: u32, c: u32| Object::Pen(Pen { style, width: 0, colour: c });
+        let pen = |style: u32, c: u32| Object::Pen(Pen { style, width: 0, colour: c, more: None });
         for i in 0..22 {
             let o = match i {
                 0 => solid(0xFF_FFFF),
@@ -168,7 +168,7 @@ impl Gdi {
                 10..=14 | 16 | 17 => Object::Font(Box::new(crate::text::own_font())),
                 DEFAULT_PALETTE => Object::Palette(crate::bitmap::system_colours()),
                 DC_BRUSH => Object::Brush(Box::new(Brush::of_dc())),
-                DC_PEN => Object::Pen(Pen { style: crate::paint::PEN_OF_DC, width: 0, colour: 0 }),
+                DC_PEN => Object::Pen(Pen { style: crate::paint::PEN_OF_DC, width: 0, colour: 0, more: None }),
                 DEFAULT_BITMAP => Object::Bitmap(Box::new(Bitmap::monochrome(1, 1))),
                 // 9 is no object, and 20 nobody's.
                 _ => continue,
@@ -391,7 +391,7 @@ pub extern "win64" fn GetStockObject(which: i32) -> Handle {
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetObjectType(h: Handle) -> u32 {
     let kind = with(|g| Some(match g.object(h)? {
-        Object::Pen(_) => 1,
+        Object::Pen(p) => if p.more.is_some() { 11 } else { 1 },
         Object::Brush(_) => 2,
         Object::Dc(d) => if d.memory() { 10 } else { 3 },
         Object::Palette(_) => 5,
@@ -429,7 +429,13 @@ unsafe fn describe(h: Handle, room: i32, out: *mut u8, wide: bool) -> i32 {
                 if out.is_null() { (n, n) } else { (n.min(room.max(0)), 0) }
             }
             Object::Brush(b) => (put(&b.described()), 0),
-            Object::Pen(p) => (put(&p.described()), 16),
+            Object::Pen(p) => match &p.more {
+                None => (put(&p.described()), 16),
+                Some(more) => {
+                    let (bytes, n) = p.described_whole(more);
+                    (put(&bytes[..n]), n as i32)
+                }
+            },
             Object::Palette(p) => (put(&(p.len() as u16).to_le_bytes()), 2),
             Object::Bitmap(b) => {
                 let v = b.described();

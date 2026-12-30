@@ -10,6 +10,7 @@ use crate::dc::{drawing, Dc, Map, State, Target};
 use crate::heap::{ceil, floor, round, sqrt};
 use crate::object::{fail, with, Gdi, Handle, Object, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 use crate::paint::{self, Pen, PEN_OF_DC, PS_INSIDEFRAME};
+use crate::path::{recording, BEZIER, LINE, MOVE};
 use crate::region::{Rect, Region, RGN_AND, RGN_DIFF, RGN_OR};
 use alloc::vec::Vec;
 
@@ -107,7 +108,7 @@ fn between(path: &[Point], middle: Point, from: Point, to: Point) -> Vec<Point> 
     out
 }
 
-fn curve(p: [Point; 4], out: &mut Vec<Point>) {
+pub(crate) fn curve(p: [Point; 4], out: &mut Vec<Point>) {
     let far = |a: Point, b: Point| (a.0 - b.0).abs().max((a.1 - b.1).abs());
     let size = far(p[0], p[1]) + far(p[1], p[2]) + far(p[2], p[3]);
     let n = (ceil(sqrt(size)) + 1).clamp(2, 200);
@@ -156,19 +157,24 @@ fn thin(a: Point, b: Point, seen: &Rect, joined: bool, mut each: impl FnMut(i32,
 }
 
 /// The lengths of a broken line's strokes and gaps in turn.
-fn dashes(style: u32) -> &'static [i64] {
-    match style {
+fn dashes(pen: &Pen) -> Vec<i64> {
+    let fixed: &[i64] = match pen.style {
         1 => &[18, 6],
         2 => &[3, 3],
         3 => &[9, 6, 3, 6],
         4 => &[9, 3, 3, 3, 3, 3],
+        // The program's own, which `ExtCreatePen` took, in units of
+        // three pixels as the styles above are; and every other pixel.
+        7 => return pen.more.map_or(Vec::new(), |m| m.strokes[..m.count as usize].iter().map(|&s| s as i64 * 3).collect()),
+        8 => &[1, 1],
         _ => &[],
-    }
+    };
+    fixed.to_vec()
 }
 
 /// The pixels a pen leaves along some paths, and those of the gaps
 /// between its strokes.
-fn stroked(paths: &[Vec<Point>], pen: &Pen, width: i32, seen: &Rect, curved: bool) -> (Region, Region) {
+pub(crate) fn stroked(paths: &[Vec<Point>], pen: &Pen, width: i32, seen: &Rect, curved: bool) -> (Region, Region) {
     let mut ink: Vec<(i32, i32, i32)> = Vec::new();
     let mut gaps: Vec<(i32, i32, i32)> = Vec::new();
     let add = |to: &mut Vec<(i32, i32, i32)>, x: i32, y: i32| match to.last_mut() {
@@ -183,7 +189,7 @@ fn stroked(paths: &[Vec<Point>], pen: &Pen, width: i32, seen: &Rect, curved: boo
             }
             continue;
         }
-        let dashes = dashes(pen.style);
+        let dashes = dashes(pen);
         let long: i64 = dashes.iter().sum();
         let mut walked = 0;
         let mut last: Option<(i32, i32)> = None;
@@ -221,7 +227,7 @@ fn stroked(paths: &[Vec<Point>], pen: &Pen, width: i32, seen: &Rect, curved: boo
 
 /// A context's pen, and how many pixels wide it is there. None for the
 /// one that draws nothing.
-fn pen_of(g: &Gdi, now: &State) -> Option<(Pen, i32)> {
+pub(crate) fn pen_of(g: &Gdi, now: &State) -> Option<(Pen, i32)> {
     let Some(Object::Pen(p)) = g.get(now.pen) else { return None };
     if p.none() {
         return None;
@@ -246,18 +252,18 @@ fn ink(g: &Gdi, dc: Handle, t: &Target, now: &State, pen: &Pen, on: &Region, gap
     compose(t, on, code, Some(&paint::flat(&t.canvas.format, c, back)), None);
 }
 
-fn filled(g: &Gdi, dc: Handle, t: &Target, now: &State, area: &Region) {
+pub(crate) fn filled(g: &Gdi, dc: Handle, t: &Target, now: &State, area: &Region) {
     if let Some(i) = paint::brush(g, now.brush, now, |c| colour(g, dc, c), &t.canvas.format) {
         compose(t, area, of_rop2(now.rop2), Some(&i), None);
     }
 }
 
-fn lines(g: &Gdi, dc: Handle, t: &Target, now: &State, paths: &[Vec<Point>], curved: bool) {
+pub(crate) fn lines(g: &Gdi, dc: Handle, t: &Target, now: &State, paths: &[Vec<Point>], curved: bool) {
     let Some((pen, width)) = pen_of(g, now) else { return };
     let seen = t.clip.bounds();
     // A drawing mode that turns pixels over does it once for every line
     // that crosses one, when the lines are thin and solid.
-    if width == 1 && !curved && dashes(pen.style).is_empty() && !matches!(now.rop2, 1 | 4 | 13 | 16) {
+    if width == 1 && !curved && dashes(&pen).is_empty() && !matches!(now.rop2, 1 | 4 | 13 | 16) {
         for p in paths.iter().flat_map(|p| p.windows(2)) {
             let (on, _) = stroked(&[p.to_vec()], &pen, width, &seen, false);
             ink(g, dc, t, now, &pen, &on, &Region::default());
@@ -278,6 +284,62 @@ fn shape(g: &Gdi, dc: Handle, t: &Target, now: &State, mut paths: Vec<Vec<Point>
         }
     }
     lines(g, dc, t, now, &paths, curved);
+}
+
+// ---- into a path --------------------------------------------------------------------
+
+/// The context's position, in pixels.
+fn here(now: &State) -> Point {
+    now.map().fine(now.at.0, now.at.1)
+}
+
+/// The sides a round shape's curves run along, for a path, and how its
+/// points get to pixels: at once where rectangles stay upright - the
+/// right and bottom sides then a pixel in, or not, as the mode says - and
+/// through the transform where they do not.
+struct Edges {
+    sides: (f64, f64, f64, f64),
+    through: Option<Map>,
+}
+
+impl Edges {
+    fn put(&self, p: Point) -> Point {
+        self.through.as_ref().map_or(p, |m| m.at(p.0, p.1))
+    }
+}
+
+fn edges(now: &State, r: Rect) -> Option<Edges> {
+    let m = now.map();
+    if m.straight() {
+        let b = boxed(now, r)?;
+        return Some(Edges { sides: (b.left as f64, b.top as f64, b.right as f64 - 1.0, b.bottom as f64 - 1.0), through: None });
+    }
+    let r = r.sorted();
+    Some(Edges { sides: (r.left as f64, r.top as f64, r.right as f64, r.bottom as f64), through: Some(m) })
+}
+
+/// A box with its corners rounded to quarters of an ellipse `w` by `h`
+/// at the half, as the pieces of a path: from the right side round by
+/// the top, each corner one curve, with a straight side between them
+/// where `sides` says there are any.
+fn round_corners(l: f64, t: f64, r: f64, b: f64, w: f64, h: f64, sides: bool) -> Vec<(Point, u8)> {
+    let (pw, ph) = (w * PULL, h * PULL);
+    let mut out = alloc::vec![((r, t + h), MOVE)];
+    let mut corner = |out: &mut Vec<(Point, u8)>, by: [Point; 3]| out.extend(by.map(|p| (p, BEZIER)));
+    corner(&mut out, [(r, t + h - ph), (r - w + pw, t), (r - w, t)]);
+    if sides {
+        out.push(((l + w, t), LINE));
+    }
+    corner(&mut out, [(l + w - pw, t), (l, t + h - ph), (l, t + h)]);
+    if sides {
+        out.push(((l, b - h), LINE));
+    }
+    corner(&mut out, [(l, b - h + ph), (l + w - pw, b), (l + w, b)]);
+    if sides {
+        out.push(((r - w, b), LINE));
+    }
+    corner(&mut out, [(r - w + pw, b), (r, b - h + ph), (r, b - h)]);
+    out
 }
 
 // ---- the calls: lines ------------------------------------------------------------
@@ -301,6 +363,10 @@ fn moved(dc: Handle, to: (i32, i32)) {
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn LineTo(dc: Handle, x: i32, y: i32) -> i32 {
+    if recording(dc, |path, now| path.line(here(now), now.map().fine(x, y))).is_some() {
+        moved(dc, (x, y));
+        return 1;
+    }
     let done = drawing(dc, |g, t, now| {
         let path = [now.at, (x, y)];
         let p = unsafe { points(path.as_ptr(), 2, &now.map()) };
@@ -318,6 +384,9 @@ pub unsafe extern "win64" fn Polyline(dc: Handle, p: *const (i32, i32), n: i32) 
         fail(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if recording(dc, |path, now| path.figure(&unsafe { points(p, n as usize, &now.map()) }, false)).is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let p = unsafe { points(p, n as usize, &now.map()) };
         lines(g, dc, t, &now, &[p], false);
@@ -328,6 +397,18 @@ pub unsafe extern "win64" fn Polyline(dc: Handle, p: *const (i32, i32), n: i32) 
 pub unsafe extern "win64" fn PolylineTo(dc: Handle, p: *const (i32, i32), n: u32) -> i32 {
     if p.is_null() || n == 0 {
         return 0;
+    }
+    let to_path = recording(dc, |path, now| unsafe {
+        let mut from = here(now);
+        for to in points(p, n as usize, &now.map()) {
+            path.line(from, to);
+            from = to;
+        }
+        p.add(n as usize - 1).read_unaligned()
+    });
+    if let Some(end) = to_path {
+        moved(dc, end);
+        return 1;
     }
     let done = drawing(dc, |g, t, now| unsafe {
         let m = now.map();
@@ -357,6 +438,14 @@ pub unsafe extern "win64" fn PolyPolyline(dc: Handle, p: *const (i32, i32), coun
         return 0;
     }
     let counts: Vec<usize> = (0..n as usize).map(|i| unsafe { counts.add(i).read_unaligned() as usize }).collect();
+    let to_path = recording(dc, |path, now| {
+        for figure in unsafe { several(p, &counts, &now.map()) } {
+            path.figure(&figure, false);
+        }
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let p = unsafe { several(p, &counts, &now.map()) };
         lines(g, dc, t, &now, &p, false);
@@ -380,6 +469,13 @@ pub unsafe extern "win64" fn PolyBezier(dc: Handle, p: *const (i32, i32), n: u32
         fail(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let to_path = recording(dc, |path, now| {
+        let p = unsafe { points(p, n as usize, &now.map()) };
+        path.pieces(p.iter().enumerate().map(|(i, &at)| (at, if i == 0 { MOVE } else { BEZIER })), false);
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let p = unsafe { points(p, n as usize, &now.map()) };
         lines(g, dc, t, &now, &[curves(&p)], true);
@@ -391,6 +487,18 @@ pub unsafe extern "win64" fn PolyBezierTo(dc: Handle, p: *const (i32, i32), n: u
     if p.is_null() || n < 3 || n % 3 != 0 {
         fail(ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    let to_path = recording(dc, |path, now| unsafe {
+        let mut from = here(now);
+        for c in points(p, n as usize, &now.map()).chunks_exact(3) {
+            path.curve(from, [c[0], c[1], c[2]]);
+            from = c[2];
+        }
+        p.add(n as usize - 1).read_unaligned()
+    });
+    if let Some(end) = to_path {
+        moved(dc, end);
+        return 1;
     }
     let done = drawing(dc, |g, t, now| unsafe {
         let m = now.map();
@@ -435,6 +543,13 @@ fn placed(now: &State, r: Rect, path: impl Fn(f64, f64, f64, f64) -> Vec<Point>)
 #[unsafe(no_mangle)]
 pub extern "win64" fn Rectangle(dc: Handle, l: i32, top: i32, r: i32, b: i32) -> i32 {
     let r = Rect::new(l, top, r, b);
+    let to_path = recording(dc, |path, now| {
+        // The corners its pen would run through, from the top right.
+        path.figure(&placed(now, r, |l, t, r, b| alloc::vec![(r, t), (l, t), (l, b), (r, b)]), true);
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         if !now.map().straight() {
             let p = placed(&now, r, |l, t, r, b| alloc::vec![(r, t), (l, t), (l, b), (r, b)]);
@@ -446,7 +561,7 @@ pub extern "win64" fn Rectangle(dc: Handle, l: i32, top: i32, r: i32, b: i32) ->
             filled(g, dc, t, &now, &Region::rect_or_none(Rect::new(b.left, b.top, b.right - 1, b.bottom - 1)));
             return;
         };
-        if w == 1 && !dashes(pen.style).is_empty() {
+        if w == 1 && !dashes(&pen).is_empty() {
             let (l, t_, r, b_) = (b.left as f64, b.top as f64, b.right as f64 - 1.0, b.bottom as f64 - 1.0);
             filled(g, dc, t, &now, &Region::rect_or_none(Rect::new(b.left + 1, b.top + 1, b.right - 1, b.bottom - 1)));
             lines(g, dc, t, &now, &[alloc::vec![(r, t_), (l, t_), (l, b_), (r, b_), (r, t_)]], false);
@@ -469,6 +584,16 @@ pub extern "win64" fn Rectangle(dc: Handle, l: i32, top: i32, r: i32, b: i32) ->
 #[unsafe(no_mangle)]
 pub extern "win64" fn Ellipse(dc: Handle, l: i32, top: i32, r: i32, b: i32) -> i32 {
     let r = Rect::new(l, top, r, b);
+    let to_path = recording(dc, |path, now| {
+        if let Some(curves) = edges(now, r) {
+            let (l, t, r, b) = curves.sides;
+            let (w, h) = ((r - l) / 2.0, (b - t) / 2.0);
+            path.pieces(round_corners(l, t, r, b, w, h, false).into_iter().map(|(p, kind)| (curves.put(p), kind)), true);
+        }
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         if pen_of(g, &now).is_none() && now.map().straight() {
             if let Some(b) = boxed(&now, r) {
@@ -484,6 +609,19 @@ pub extern "win64" fn Ellipse(dc: Handle, l: i32, top: i32, r: i32, b: i32) -> i
 #[unsafe(no_mangle)]
 pub extern "win64" fn RoundRect(dc: Handle, l: i32, top: i32, r: i32, b: i32, w: i32, h: i32) -> i32 {
     let r = Rect::new(l, top, r, b);
+    let to_path = recording(dc, |path, now| {
+        if let Some(curves) = edges(now, r) {
+            let (l, t, r, b) = curves.sides;
+            let m = now.map();
+            let (w, h) = (w.saturating_abs() as f64 / 2.0, h.saturating_abs() as f64 / 2.0);
+            let (w, h) = if m.straight() { (w * m.a.abs(), h * m.d.abs()) } else { (w, h) };
+            let (w, h) = (w.min((r - l) / 2.0), h.min((b - t) / 2.0));
+            path.pieces(round_corners(l, t, r, b, w, h, true).into_iter().map(|(p, kind)| (curves.put(p), kind)), true);
+        }
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let m = now.map();
         let (w, h) = (w.saturating_abs() as f64, h.saturating_abs() as f64);
@@ -527,6 +665,10 @@ fn arc(now: &State, a: &ArcOf) -> (Vec<Point>, Point) {
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "win64" fn Arc(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i32, ys: i32, xe: i32, ye: i32) -> i32 {
+    let whole = (Rect::new(l, top, r, b), (xs, ys), (xe, ye));
+    if recording(dc, |path, now| path.figure(&arc(now, &whole).0, false)).is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let (p, _) = arc(&now, &(Rect::new(l, top, r, b), (xs, ys), (xe, ye)));
         lines(g, dc, t, &now, &[p], true);
@@ -537,6 +679,20 @@ pub extern "win64" fn Arc(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i32,
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "win64" fn ArcTo(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i32, ys: i32, xe: i32, ye: i32) -> i32 {
+    let to_path = recording(dc, |path, now| {
+        let (p, _) = arc(now, &(Rect::new(l, top, r, b), (xs, ys), (xe, ye)));
+        let mut from = here(now);
+        for &to in &p {
+            path.line(from, to);
+            from = to;
+        }
+        let end = p.last().and_then(|&e| now.map().inverse().map(|i| i.at(e.0, e.1)));
+        end.map_or(now.at, |e| (round(e.0), round(e.1)))
+    });
+    if let Some(end) = to_path {
+        moved(dc, end);
+        return 1;
+    }
     let end = drawing(dc, |g, t, now| {
         let (p, _) = arc(&now, &(Rect::new(l, top, r, b), (xs, ys), (xe, ye)));
         let m = now.map();
@@ -556,6 +712,10 @@ pub extern "win64" fn ArcTo(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i3
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "win64" fn Chord(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i32, ys: i32, xe: i32, ye: i32) -> i32 {
+    let whole = (Rect::new(l, top, r, b), (xs, ys), (xe, ye));
+    if recording(dc, |path, now| path.figure(&arc(now, &whole).0, true)).is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let (p, _) = arc(&now, &(Rect::new(l, top, r, b), (xs, ys), (xe, ye)));
         shape(g, dc, t, &now, alloc::vec![p], true);
@@ -566,6 +726,16 @@ pub extern "win64" fn Chord(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i3
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "win64" fn Pie(dc: Handle, l: i32, top: i32, r: i32, b: i32, xs: i32, ys: i32, xe: i32, ye: i32) -> i32 {
+    let to_path = recording(dc, |path, now| {
+        let (mut p, middle) = arc(now, &(Rect::new(l, top, r, b), (xs, ys), (xe, ye)));
+        if !p.is_empty() {
+            p.push(middle);
+        }
+        path.figure(&p, true);
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let (mut p, middle) = arc(&now, &(Rect::new(l, top, r, b), (xs, ys), (xe, ye)));
         if !p.is_empty() {
@@ -581,6 +751,9 @@ pub unsafe extern "win64" fn Polygon(dc: Handle, p: *const (i32, i32), n: i32) -
         fail(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if recording(dc, |path, now| path.figure(&unsafe { points(p, n as usize, &now.map()) }, true)).is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let p = unsafe { points(p, n as usize, &now.map()) };
         shape(g, dc, t, &now, alloc::vec![p], false);
@@ -594,6 +767,14 @@ pub unsafe extern "win64" fn PolyPolygon(dc: Handle, p: *const (i32, i32), count
         return 0;
     }
     let counts: Vec<usize> = (0..n as usize).map(|i| unsafe { counts.add(i).read_unaligned() }.max(0) as usize).collect();
+    let to_path = recording(dc, |path, now| {
+        for figure in unsafe { several(p, &counts, &now.map()) } {
+            path.figure(&figure, true);
+        }
+    });
+    if to_path.is_some() {
+        return 1;
+    }
     drawing(dc, |g, t, now| {
         let p = unsafe { several(p, &counts, &now.map()) };
         shape(g, dc, t, &now, p, false);

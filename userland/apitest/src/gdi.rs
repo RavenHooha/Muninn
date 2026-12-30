@@ -52,6 +52,7 @@ unsafe extern "system" {
     fn GetTextColor(dc: Handle) -> u32;
     fn SetBkColor(dc: Handle, colour: u32) -> u32;
     fn GetBkMode(dc: Handle) -> i32;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
     fn SetROP2(dc: Handle, rop: i32) -> i32;
     fn GetROP2(dc: Handle) -> i32;
     fn SetStretchBltMode(dc: Handle, mode: i32) -> i32;
@@ -98,6 +99,41 @@ unsafe extern "system" {
     fn Ellipse(dc: Handle, l: i32, t: i32, r: i32, b: i32) -> i32;
     fn MoveToEx(dc: Handle, x: i32, y: i32, was: *mut [i32; 2]) -> i32;
     fn LineTo(dc: Handle, x: i32, y: i32) -> i32;
+
+    fn BeginPath(dc: Handle) -> i32;
+    fn EndPath(dc: Handle) -> i32;
+    fn AbortPath(dc: Handle) -> i32;
+    fn CloseFigure(dc: Handle) -> i32;
+    fn FillPath(dc: Handle) -> i32;
+    fn StrokePath(dc: Handle) -> i32;
+    fn StrokeAndFillPath(dc: Handle) -> i32;
+    fn FlattenPath(dc: Handle) -> i32;
+    fn WidenPath(dc: Handle) -> i32;
+    fn SelectClipPath(dc: Handle, mode: i32) -> i32;
+    fn PathToRegion(dc: Handle) -> Handle;
+    fn GetPath(dc: Handle, points: *mut [i32; 2], kinds: *mut u8, room: i32) -> i32;
+    fn SetMiterLimit(dc: Handle, limit: f32, was: *mut f32) -> i32;
+    fn Polyline(dc: Handle, points: *const [i32; 2], n: i32) -> i32;
+    fn Polygon(dc: Handle, points: *const [i32; 2], n: i32) -> i32;
+    fn PolyBezier(dc: Handle, points: *const [i32; 2], n: u32) -> i32;
+    fn PolyBezierTo(dc: Handle, points: *const [i32; 2], n: u32) -> i32;
+    fn RoundRect(dc: Handle, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
+    fn GetCurrentPositionEx(dc: Handle, at: *mut [i32; 2]) -> i32;
+    fn ExtCreatePen(style: u32, width: u32, brush: *const [u32; 4], count: u32, strokes: *const u32) -> Handle;
+    fn StartDocW(dc: Handle, document: *const c_void) -> i32;
+    fn StartPage(dc: Handle) -> i32;
+    fn EndPage(dc: Handle) -> i32;
+    fn EndDoc(dc: Handle) -> i32;
+    fn SetAbortProc(dc: Handle, ask: *const c_void) -> i32;
+    fn CancelDC(dc: Handle) -> i32;
+    fn ExtEscape(dc: Handle, escape: i32, size: i32, data: *const u8, room: i32, out: *mut u8) -> i32;
+    fn GdiComment(dc: Handle, size: u32, data: *const u8) -> i32;
+    fn CloseEnhMetaFile(dc: Handle) -> Handle;
+    fn PlayEnhMetaFile(dc: Handle, recording: Handle, bounds: *const Rect) -> i32;
+    fn GetEnhMetaFileBits(recording: Handle, room: u32, out: *mut u8) -> u32;
+    fn GetEnhMetaFileHeader(recording: Handle, room: u32, out: *mut u8) -> u32;
+    fn SetEnhMetaFileBits(size: u32, bytes: *const u8) -> Handle;
+    fn EnumEnhMetaFile(dc: Handle, recording: Handle, each: *const c_void, with: *const c_void, bounds: *const Rect) -> i32;
 
     fn DescribePixelFormat(dc: Handle, which: i32, room: u32, out: *mut c_void) -> i32;
     fn GetPixelFormat(dc: Handle) -> i32;
@@ -223,6 +259,8 @@ pub fn run() {
         rows();
         blending();
         shapes();
+        paths();
+        pens_and_paper();
         device();
         text();
     }
@@ -700,6 +738,249 @@ unsafe fn shapes() {
         let (n, b) = s.those(0);
         check_val(b == [1, 1, 18, 18] && n.abs_diff(227) < 8 && s.at(1, 1) == 0x777777 && s.at(9, 9) == 0, b"  fills its rectangle but the corners", n as u64);
         check(SetPixel(s.dc, 50, 50, 0) == u32::MAX && GetPixel(s.dc, 50, 50) == u32::MAX, b"a pixel outside is CLR_INVALID");
+    }
+}
+
+/// A context's finished path: its points, and what each is.
+unsafe fn path_of(dc: Handle) -> ([[i32; 2]; 24], [u8; 24], i32) {
+    let (mut points, mut kinds) = ([[0; 2]; 24], [0; 24]);
+    let n = unsafe { GetPath(dc, points.as_mut_ptr(), kinds.as_mut_ptr(), 24) };
+    (points, kinds, n)
+}
+
+/// Whether a path is these points and kinds.
+unsafe fn path_is(dc: Handle, want: &[(i32, i32, u8)]) -> bool {
+    let (points, kinds, n) = unsafe { path_of(dc) };
+    n == want.len() as i32 && want.iter().enumerate().all(|(i, w)| points[i] == [w.0, w.1] && kinds[i] == w.2)
+}
+
+unsafe fn paths() {
+    unsafe {
+        section(b"gdi32: paths");
+        let s = Sheet::plain(24, 24);
+        let clear = || { s.pixels().fill(0x777777) };
+        clear();
+        let none = [with_error(|| EndPath(s.dc)), with_error(|| CloseFigure(s.dc)), with_error(|| FillPath(s.dc)),
+                    with_error(|| StrokePath(s.dc)), with_error(|| WidenPath(s.dc)), with_error(|| SelectClipPath(s.dc, 5)),
+                    with_error(|| GetPath(s.dc, null_mut(), null_mut(), 0))];
+        check(none[..6].iter().all(|r| *r == (0, 1003)) && none[6] == (-1, 1003),
+              b"with no path, every use of one is ERROR_CAN_NOT_COMPLETE");
+        check(with_error(|| BeginPath(NONE)) == (0, 6), b"BeginPath on no context: ERROR_INVALID_HANDLE");
+
+        let begun = BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        LineTo(s.dc, 9, 1);
+        LineTo(s.dc, 9, 9);
+        let closed = CloseFigure(s.dc);
+        LineTo(s.dc, 3, 7);
+        let mut at = [0; 2];
+        GetCurrentPositionEx(s.dc, &mut at);
+        check(with_error(|| FillPath(s.dc)) == (0, 1003), b"a path still open cannot be used");
+        check(begun == 1 && closed == 1 && EndPath(s.dc) == 1 && with_error(|| EndPath(s.dc)) == (0, 1003), b"BeginPath, CloseFigure, EndPath - once");
+        check(path_is(s.dc, &[(1, 1, 6), (9, 1, 2), (9, 9, 3), (9, 9, 6), (3, 7, 2)]) && at == [3, 7],
+              b"lines go in from where the context is; after a closed figure the next begins where that ended");
+        check(s.those(0x777777).0 == 24 * 24, b"  and nothing is drawn meanwhile");
+        check(GetPath(s.dc, null_mut(), null_mut(), 0) == 5 && with_error(|| GetPath(s.dc, &mut at, &mut 0u8, 1)) == (-1, 87),
+              b"GetPath says how many points, and wants room for them all");
+
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        LineTo(s.dc, 5, 1);
+        Rectangle(s.dc, 12, 10, 2, 3);
+        LineTo(s.dc, 7, 7);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(1, 1, 6), (5, 1, 2), (11, 3, 6), (2, 3, 2), (2, 9, 2), (11, 9, 3), (5, 1, 6), (7, 7, 2)]),
+              b"Rectangle is a closed figure of its own, from the top right, a pixel in on the right and below");
+        SetGraphicsMode(s.dc, 2);
+        BeginPath(s.dc);
+        Rectangle(s.dc, 2, 3, 12, 10);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(12, 3, 6), (2, 3, 2), (2, 10, 2), (12, 10, 3)]), b"  and not a pixel in, in the advanced mode");
+        SetGraphicsMode(s.dc, 1);
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        Polyline(s.dc, [[3, 3], [6, 3], [6, 6]].as_ptr(), 3);
+        Polygon(s.dc, [[13, 3], [16, 3], [16, 6]].as_ptr(), 3);
+        LineTo(s.dc, 8, 8);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(3, 3, 6), (6, 3, 2), (6, 6, 2), (13, 3, 6), (16, 3, 2), (16, 6, 3), (1, 1, 6), (8, 8, 2)]),
+              b"Polyline and Polygon are figures that leave the position alone");
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        PolyBezierTo(s.dc, [[4, 0], [4, 4], [0, 4]].as_ptr(), 3);
+        PolyBezier(s.dc, [[10, 10], [14, 10], [14, 14], [10, 14]].as_ptr(), 4);
+        GetCurrentPositionEx(s.dc, &mut at);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(1, 1, 6), (4, 0, 4), (4, 4, 4), (0, 4, 4), (10, 10, 6), (14, 10, 4), (14, 14, 4), (10, 14, 4)]) && at == [0, 4],
+              b"curves keep their three points each");
+        check(FlattenPath(s.dc) == 1 && {
+            let (_, kinds, n) = path_of(s.dc);
+            n > 8 && kinds[..n as usize].iter().all(|k| *k == 6 || *k == 2)
+        }, b"  until FlattenPath makes them lines");
+        BeginPath(s.dc);
+        Ellipse(s.dc, 0, 0, 10, 10);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(9, 5, 6), (9, 2, 4), (7, 0, 4), (5, 0, 4), (2, 0, 4), (0, 2, 4), (0, 5, 4), (0, 7, 4), (2, 9, 4), (5, 9, 4),
+                              (7, 9, 4), (9, 7, 4), (9, 5, 5)]),
+              b"Ellipse is four curves, from the right round by the top, closed");
+        BeginPath(s.dc);
+        RoundRect(s.dc, 0, 0, 20, 10, 4, 4);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(19, 2, 6), (19, 1, 4), (18, 0, 4), (17, 0, 4), (2, 0, 2), (1, 0, 4), (0, 1, 4), (0, 2, 4), (0, 7, 2), (0, 8, 4),
+                              (1, 9, 4), (2, 9, 4), (17, 9, 2), (18, 9, 4), (19, 8, 4), (19, 7, 5)]),
+              b"RoundRect is a curve at each corner and a line between");
+        SetViewportOrgEx(s.dc, 100, 50, null_mut());
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        LineTo(s.dc, 9, 1);
+        EndPath(s.dc);
+        check(path_is(s.dc, &[(1, 1, 6), (9, 1, 2)]), b"GetPath is in the program's units");
+        SetViewportOrgEx(s.dc, 0, 0, null_mut());
+
+        let boxed = || {
+            BeginPath(s.dc);
+            Rectangle(s.dc, 2, 3, 12, 10);
+            EndPath(s.dc);
+        };
+        boxed();
+        SelectObject(s.dc, GetStockObject(WHITE_BRUSH));
+        let r = FillPath(s.dc);
+        check_val(r == 1 && s.those(0xFF_FFFF) == (54, [2, 3, 11, 9]) && s.those(0).0 == 0, b"FillPath: the inside in the brush, and no pen",
+                  s.those(0xFF_FFFF).0 as u64);
+        check(with_error(|| GetPath(s.dc, null_mut(), null_mut(), 0)) == (-1, 1003), b"  and the path is used up");
+        clear();
+        boxed();
+        let r = StrokePath(s.dc);
+        check_val(r == 1 && s.those(0) == (30, [2, 3, 12, 10]) && s.those(0xFF_FFFF).0 == 0, b"StrokePath: the pen along it, closed figures all round",
+                  s.those(0).0 as u64);
+        clear();
+        boxed();
+        let r = StrokeAndFillPath(s.dc);
+        check_val(r == 1 && s.those(0) == (30, [2, 3, 12, 10]) && s.those(0xFF_FFFF) == (40, [3, 4, 11, 9]), b"StrokeAndFillPath: both",
+                  s.those(0xFF_FFFF).0 as u64);
+        clear();
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        LineTo(s.dc, 9, 1);
+        LineTo(s.dc, 9, 9);
+        EndPath(s.dc);
+        let r = FillPath(s.dc);
+        check_val(r == 1 && s.those(0xFF_FFFF).0 > 20 && s.at(8, 3) == 0xFF_FFFF && s.at(3, 8) == 0x777777,
+                  b"a figure left open is filled as if it were closed", s.those(0xFF_FFFF).0 as u64);
+        clear();
+        boxed();
+        check(with_error(|| SelectClipPath(s.dc, 9)) == (0, 87) && GetPath(s.dc, null_mut(), null_mut(), 0) == 4,
+              b"SelectClipPath with a mode there is not: ERROR_INVALID_PARAMETER, and the path stays");
+        let r = SelectClipPath(s.dc, 5);
+        PatBlt(s.dc, 0, 0, 24, 24, PATCOPY);
+        check_val(r == 1 && s.those(0xFF_FFFF) == (54, [2, 3, 11, 9]), b"  and then only its inside can be drawn on", s.those(0xFF_FFFF).0 as u64);
+        SelectClipRgn(s.dc, NONE);
+        boxed();
+        let region = PathToRegion(s.dc);
+        let mut b = [0; 4];
+        GetRgnBox(region, &mut b);
+        check(b == [2, 3, 11, 9] && with_error(|| PathToRegion(s.dc)) == (NONE, 1003), b"PathToRegion: its inside as a region, once");
+        DeleteObject(region);
+
+        let wide = CreatePen(0, 4, 0);
+        let thin = SelectObject(s.dc, wide);
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 6, 12, null_mut());
+        LineTo(s.dc, 18, 12);
+        EndPath(s.dc);
+        let widened = WidenPath(s.dc);
+        let region = PathToRegion(s.dc);
+        check(widened == 1 && PtInRegion(region, 12, 12) != 0 && PtInRegion(region, 12, 11) != 0 && PtInRegion(region, 12, 18) == 0
+              && PtInRegion(region, 2, 12) == 0, b"WidenPath: the path becomes what the pen would cover");
+        DeleteObject(region);
+        SelectObject(s.dc, thin);
+        DeleteObject(wide);
+
+        BeginPath(s.dc);
+        MoveToEx(s.dc, 1, 1, null_mut());
+        LineTo(s.dc, 5, 5);
+        let again = BeginPath(s.dc);
+        LineTo(s.dc, 7, 7);
+        EndPath(s.dc);
+        check(again == 1 && path_is(s.dc, &[(5, 5, 6), (7, 7, 2)]), b"BeginPath on an open path starts over");
+        SaveDC(s.dc);
+        let gone = AbortPath(s.dc) == 1 && with_error(|| GetPath(s.dc, null_mut(), null_mut(), 0)) == (-1, 1003);
+        RestoreDC(s.dc, -1);
+        check(gone && path_is(s.dc, &[(5, 5, 6), (7, 7, 2)]) && AbortPath(s.dc) == 1 && AbortPath(s.dc) == 1,
+              b"AbortPath throws it away, and RestoreDC brings back the one that was saved");
+        let mut was = 0.0f32;
+        let r = [SetMiterLimit(s.dc, 5.0, &mut was), with_error(|| SetMiterLimit(s.dc, 0.5, null_mut())).1 as i32,
+                 SetMiterLimit(s.dc, 10.0, &mut was)];
+        check(r == [1, 87, 1] && was == 5.0, b"SetMiterLimit: 10 to begin with, and never under 1");
+    }
+}
+
+/// Pens with more said of them, and the printing and recording there is
+/// none of on a context in memory.
+unsafe fn pens_and_paper() {
+    unsafe {
+        section(b"gdi32: ExtCreatePen, printing and metafiles");
+        const GEOMETRIC: u32 = 0x1_0000;
+        let solid = [0u32, 0x11_2233, 0, 0];
+        let described = |pen: Handle| {
+            let mut words = [0xAAAA_AAAAu32; 10];
+            let n = GetObjectW(pen, 40, words.as_mut_ptr() as *mut c_void);
+            (n, words, GetObjectW(pen, 0, null_mut()), GetObjectType(pen))
+        };
+        let pen = ExtCreatePen(GEOMETRIC | 1 | 0x200 | 0x2000, 4, &solid, 0, null());
+        let (n, words, wanted, kind) = described(pen);
+        check_val(!pen.is_null() && n == 28 && wanted == 28 && kind == 11 && words[..7] == [0x1_2201, 4, 0, 0x11_2233, 0, 0, 0],
+                  b"ExtCreatePen: a geometric pen, described by an EXTLOGPEN", n as u64);
+        check(GetObjectW(pen, 16, &mut [0u32; 4] as *mut u32 as *mut c_void) == 0, b"  which a LOGPEN's room is too little for");
+        DeleteObject(pen);
+        let strokes = [4u32, 2];
+        let pen = ExtCreatePen(7, 1, &solid, 2, strokes.as_ptr());
+        let (n, words, _, _) = described(pen);
+        check_val(n == 36 && words[..9] == [7, 1, 0, 0x11_2233, 0, 0, 2, 4, 2], b"  a style of the program's own strokes and gaps", n as u64);
+        let s = Sheet::plain(40, 8);
+        s.pixels().fill(0xFF_FFFF);
+        SetBkMode(s.dc, 1);
+        let was = SelectObject(s.dc, pen);
+        MoveToEx(s.dc, 0, 4, null_mut());
+        LineTo(s.dc, 36, 4);
+        let ink = |x: i32| s.at(x, 4) != 0xFF_FFFF;
+        let first_gap = (0..36).find(|&x| !ink(x)).unwrap_or(0);
+        let next_ink = (first_gap..36).find(|&x| ink(x)).unwrap_or(0);
+        check_val(first_gap == 12 && next_ink == 18, b"  drawn in units of three pixels: twelve on, six off",
+                  (first_gap as u64) << 8 | next_ink as u64);
+        SelectObject(s.dc, was);
+        DeleteObject(pen);
+        let refused = |style: u32, width: u32, brush: [u32; 4], count: u32| {
+            with_error(|| ExtCreatePen(style, width, &brush, count, if count == 0 { null() } else { strokes.as_ptr() })) == (NONE, 87)
+        };
+        check(refused(0, 3, solid, 0) && refused(0, 0, solid, 0) && refused(6, 1, solid, 0) && refused(0, 1, [2, 0, 3, 0], 0),
+              b"  a cosmetic pen is one pixel wide, solid in its brush, and never inside its frame");
+        check(refused(GEOMETRIC | 9, 2, solid, 0) && refused(GEOMETRIC | 8, 1, solid, 0) && refused(GEOMETRIC | 0x300, 2, solid, 0)
+              && refused(GEOMETRIC | 0x3000, 2, solid, 0) && refused(0x2_0000, 1, solid, 0),
+              b"  no style, end, join or kind there is not, and every other pixel only for a cosmetic one");
+        check(refused(GEOMETRIC, 2, solid, 2) && refused(GEOMETRIC | 7, 3, solid, 0) && refused(GEOMETRIC | 7, 3, solid, 17),
+              b"  strokes only with the style for them, one to sixteen");
+        let nothing = [ExtCreatePen(GEOMETRIC | 5, 2, &solid, 0, null()), ExtCreatePen(GEOMETRIC, 2, &[1, 0, 0, 0], 0, null())];
+        check(nothing[0] == GetStockObject(NULL_PEN) && nothing[1] == nothing[0], b"  the style or the brush that draws nothing is the stock pen that does");
+
+        let dc = CreateCompatibleDC(NONE);
+        let document = [40u32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let r = [StartDocW(dc, document.as_ptr() as *const c_void), with_error(|| StartDocW(NONE, document.as_ptr() as *const c_void)).1 as i32];
+        check_val(r == [-1, 6], b"StartDocW on a context that is no printer's, and on none", r[0] as u64);
+        let r = [with_error(|| StartPage(dc)), with_error(|| EndPage(dc)), with_error(|| EndDoc(dc))];
+        check(r == [(-1, 6); 3], b"StartPage, EndPage, EndDoc with no document: ERROR_INVALID_HANDLE");
+        check(SetAbortProc(dc, null()) == -1 && with_error(|| SetAbortProc(NONE, null())) == (-1, 6), b"SetAbortProc likewise");
+        check(CancelDC(dc) == 1 && with_error(|| CancelDC(NONE)) == (0, 6), b"CancelDC: nothing to stop, and no context");
+        let ask = 8u32;
+        check(ExtEscape(dc, 8, 4, &ask as *const u32 as *const u8, 0, null_mut()) == 0 && with_error(|| ExtEscape(NONE, 8, 4, &ask as *const u32 as *const u8, 0, null_mut())) == (0, 6),
+              b"ExtEscape: the driver takes nothing");
+        check(GdiComment(dc, 4, b"note".as_ptr()) == 1, b"GdiComment outside a recording is dropped");
+        check(with_error(|| CloseEnhMetaFile(dc)) == (NONE, 6) && with_error(|| PlayEnhMetaFile(dc, NONE, null())) == (0, 6)
+              && with_error(|| GetEnhMetaFileBits(NONE, 0, null_mut())) == (0, 6) && with_error(|| GetEnhMetaFileHeader(NONE, 0, null_mut())) == (0, 6),
+              b"what is no metafile: ERROR_INVALID_HANDLE");
+        check(with_error(|| SetEnhMetaFileBits(4, b"abcd".as_ptr())) == (NONE, 13) && with_error(|| EnumEnhMetaFile(dc, NONE, null(), null(), null())) == (0, 87),
+              b"  bytes that are none: ERROR_INVALID_DATA; and none named to go through");
+        DeleteDC(dc);
     }
 }
 

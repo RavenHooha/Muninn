@@ -187,6 +187,9 @@ pub struct State {
     view_ext: (i32, i32),
     world: Xform,
     clip: Option<Region>,
+    /// What is being drawn into a path, or was (path.rs).
+    pub path: crate::path::Path,
+    pub miter: f32,
 }
 
 impl State {
@@ -372,6 +375,7 @@ fn new(g: &mut Gdi, kind: Kind) -> Handle {
         text: 0, back: 0xFF_FFFF, back_mode: 2, rop2: 13, stretch: 1, fill_mode: 1, graphics: 1, align: 0, arc: 1,
         dc_brush: 0xFF_FFFF, dc_pen: 0, brush_org: (0, 0), at: (0, 0),
         map_mode: 1, uneven: false, window_org: (0, 0), window_ext: (1, 1), view_org: (0, 0), view_ext: (1, 1), world: SAME, clip: None,
+        path: crate::path::Path::default(), miter: 10.0,
     };
     g.add(Object::Dc(Box::new(Dc { kind, now, saved: Vec::new() })))
 }
@@ -890,7 +894,7 @@ pub unsafe extern "win64" fn DPtoLP(dc: Handle, points: *mut (i32, i32), n: i32)
 
 /// Changes the clipping to `f` of it. What kind of region is left to draw
 /// on.
-fn clipped(dc: Handle, f: impl FnOnce(&Gdi, &Dc, Option<&Region>) -> Option<Option<Region>>) -> i32 {
+pub(crate) fn clipped(dc: Handle, f: impl FnOnce(&Gdi, &Dc, Option<&Region>) -> Option<Option<Region>>) -> i32 {
     with(|g| {
         let Some(d) = g.dc(dc) else {
             fail(ERROR_INVALID_HANDLE);
@@ -907,7 +911,7 @@ fn clipped(dc: Handle, f: impl FnOnce(&Gdi, &Dc, Option<&Region>) -> Option<Opti
 /// The clipping put together with a region; with none set, everything the
 /// context can reach stands for it - or the region alone, where only what
 /// is in both is wanted.
-fn joined(g: &Gdi, d: &Dc, c: Option<&Region>, r: &Region, mode: i32) -> Region {
+pub(crate) fn joined(g: &Gdi, d: &Dc, c: Option<&Region>, r: &Region, mode: i32) -> Region {
     match c {
         Some(c) => c.combined(r, mode),
         None if mode == RGN_AND => r.clone(),

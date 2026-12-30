@@ -977,6 +977,13 @@ character messages, `DispatchMessage` calling the class's own procedure.
 bitmap of the program's own, then `SetDIBitsToDevice`, `StretchDIBits` or
 `BitBlt` to get it onto the window.
 
+Shapes are worked out as the pixels they are and drawn in one go, and a
+**path** (`gdi32/src/path.rs`) is the same calls kept instead of drawn:
+figures of lines and curves, as `GetPath` gives them back, to be filled,
+drawn round, made the clipping or a region. What each call puts into one
+was asked of Windows. Printing and metafiles are not there, and their
+calls say so (`absent.rs`).
+
 **A device context here is the address of the pixels, not an opaque
 handle.** Unusual, stated rather than hidden, and it has a cost:
 `SelectObject` cannot attach a bitmap to a context, so a program that

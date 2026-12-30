@@ -6,26 +6,31 @@
 //! - `region`, `bitmap`, `paint`: sets of pixels, pictures, brushes and
 //!   pens.
 //! - `blit`, `shape`, `text`: what draws with them.
+//! - `path`: what the same calls would have drawn, kept, and used after.
 //!
 //! A window's context draws on the window's surface as the kernel has it;
 //! user32 makes those contexts, through the few `muninn_` calls here that
 //! are not Windows'. The answers are Windows' own, asked of it by
 //! `userland/apitest/src/gdi.rs`.
 //!
-//! Not here: fonts other than the kernel's one, paths (`BeginPath` and its
-//! kin), metafiles, printers, and drawing straight on the screen.
+//! Not here: fonts other than the kernel's one, metafiles and printers
+//! (`absent` has their calls, which say so), drawing straight on the
+//! screen, and for a wide pen its dashes and the ends and joins it asked
+//! for.
 
 #![no_std]
 #![allow(non_snake_case)]
 
 extern crate alloc;
 
+mod absent;
 mod bitmap;
 mod blit;
 mod dc;
 mod heap;
 mod object;
 mod paint;
+mod path;
 mod region;
 mod shape;
 mod text;

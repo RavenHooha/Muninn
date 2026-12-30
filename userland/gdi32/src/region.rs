@@ -325,7 +325,7 @@ impl Region {
 
 // ---- the calls ----------------------------------------------------------
 
-fn made(r: Region) -> Handle {
+pub(crate) fn made(r: Region) -> Handle {
     with(|g| g.add(Object::Region(r)))
 }
 
