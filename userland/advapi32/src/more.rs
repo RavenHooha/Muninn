@@ -383,6 +383,81 @@ pub extern "win64" fn DeregisterEventSource(_source: *mut c_void) -> i32 {
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
+pub extern "win64" fn ReportEventA(
+    _source: *mut c_void, _kind: u16, _category: u16, _id: u32, _sid: *mut c_void,
+    _strings: u16, _size: u32, _text: *const *const u8, _data: *const c_void,
+) -> i32 {
+    unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+    0
+}
+
+// ---- services, and the authority that keeps policy --------------------------------
+//
+// Windows runs a service controller that programs reach to start, stop
+// and ask about services, and a security authority that keeps accounts'
+// rights. Neither is here: there are no services, and one user who may
+// do everything. A program that tries to reach either is told what
+// Windows says when it cannot be reached, and so has no handle to give
+// the calls that want one.
+
+const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
+const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+const RPC_NT_SERVER_UNAVAILABLE: u32 = 0xC002_0017;
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn OpenSCManagerW(_machine: *const u16, _database: *const u16, _access: u32) -> *mut c_void {
+    unsafe { SetLastError(RPC_S_SERVER_UNAVAILABLE) };
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn OpenServiceW(_manager: *mut c_void, _name: *const u16, _access: u32) -> *mut c_void {
+    unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn QueryServiceStatus(_service: *mut c_void, _status: *mut c_void) -> i32 {
+    unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CloseServiceHandle(_handle: *mut c_void) -> i32 {
+    unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LsaOpenPolicy(_system: *const c_void, _attributes: *const c_void, _access: u32, policy: *mut *mut c_void) -> u32 {
+    if !policy.is_null() {
+        unsafe { policy.write_unaligned(core::ptr::null_mut()) };
+    }
+    RPC_NT_SERVER_UNAVAILABLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn LsaClose(_policy: *mut c_void) -> u32 {
+    STATUS_INVALID_HANDLE
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn LsaAddAccountRights(_policy: *mut c_void, _sid: *const c_void, _rights: *const c_void, _count: u32) -> u32 {
+    STATUS_INVALID_HANDLE
+}
+
+/// A status as the error the older calls give for it: ntdll's own table.
+#[unsafe(no_mangle)]
+pub extern "win64" fn LsaNtStatusToWinError(status: u32) -> u32 {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn RtlNtStatusToDosError(status: u32) -> u32;
+    }
+    unsafe { RtlNtStatusToDosError(status) }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "win64" fn ReportEventW(
     _source: *mut c_void, _kind: u16, _category: u16, _id: u32, _sid: *mut c_void,
     _strings: u16, _size: u32, _text: *const *const u16, _data: *const c_void,

@@ -253,6 +253,28 @@ pub unsafe extern "win64" fn SetNamedSecurityInfoW(
     unsafe { set(named(name, kind), info, owner, group, dacl, sacl) }
 }
 
+/// A file's protection from a descriptor: the same asked of a file by
+/// its name, with the parts the flags name.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetFileSecurityW(name: *const u16, info: u32, descriptor: *const c_void) -> i32 {
+    const SE_FILE_OBJECT: u32 = 1;
+    let (mut owner, mut group, mut dacl, mut sacl) = (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+    let (mut defaulted, mut present) = (0, 0);
+    unsafe {
+        if descriptor::IsValidSecurityDescriptor(descriptor) == 0 {
+            return 0;
+        }
+        descriptor::GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted);
+        descriptor::GetSecurityDescriptorGroup(descriptor, &mut group, &mut defaulted);
+        descriptor::GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        descriptor::GetSecurityDescriptorSacl(descriptor, &mut present, &mut sacl, &mut defaulted);
+        match SetNamedSecurityInfoW(name, SE_FILE_OBJECT, info, owner as *const u8, group as *const u8, dacl as *const u8, sacl as *const u8) {
+            ERROR_SUCCESS => 1,
+            code => no(code),
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SetSecurityInfo(
     handle: *mut c_void, kind: u32, info: u32, owner: *const u8, group: *const u8, dacl: *const u8, sacl: *const u8,

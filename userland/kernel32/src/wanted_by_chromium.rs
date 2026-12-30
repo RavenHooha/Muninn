@@ -1616,6 +1616,13 @@ pub unsafe extern "win64" fn QueryUnbiasedInterruptTimePrecise(time: *mut u64) {
     unsafe { time.write_unaligned(unbiased()) };
 }
 
+/// Time since the start with what the machine slept through, which is
+/// none: the same count.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn QueryInterruptTimePrecise(time: *mut u64) {
+    unsafe { time.write_unaligned(unbiased()) };
+}
+
 // ---- the multimedia timer ------------------------------------------------------
 //
 // Windows keeps these five in kernel32 (the API set

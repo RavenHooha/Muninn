@@ -61,6 +61,11 @@ unsafe extern "system" {
     fn GetSecurityDescriptorGroup(sd: *const u8, sid: *mut *mut u8, defaulted: *mut i32) -> i32;
     fn BuildTrusteeWithSidW(trustee: *mut Trustee, sid: *const u8);
     fn SetEntriesInAclW(count: u32, entries: *const Access, old: *const u8, out: *mut *mut u8) -> u32;
+    fn LookupAccountNameW(system: *const u16, name: *const u16, sid: *mut u8, sid_size: *mut u32, domain: *mut u16,
+                          domain_size: *mut u32, kind: *mut u32) -> i32;
+    fn GetAclInformation(acl: *const u8, info: *mut u32, room: u32, class: u32) -> i32;
+    fn ConvertSidToStringSidA(sid: *const u8, out: *mut *mut u8) -> i32;
+    fn LsaNtStatusToWinError(status: u32) -> u32;
     fn BuildExplicitAccessWithNameW(entry: *mut Access, name: *const u16, rights: u32, mode: u32, inheritance: u32);
     fn BuildSecurityDescriptorW(owner: *const Trustee, group: *const Trustee, grants: u32, grant: *const Access,
                                 audits: u32, audit: *const Access, old: *const u8, size: *mut u32,
@@ -199,6 +204,7 @@ pub fn run() {
     lists();
     changes();
     rebuilt();
+    accounts();
     parts();
     section(b"advapi32: tokens and protection");
     tokens();
@@ -390,6 +396,68 @@ fn changes() {
         let mut out = 1 as *mut u8;
         check(SetEntriesInAclW(0, core::ptr::null(), core::ptr::null(), &mut out) == 0 && out.is_null(),
               b"  no changes to no list is no list");
+    }
+}
+
+/// Whose a name is, and how big a list is.
+fn accounts() {
+    unsafe {
+        let looked = |name: &[u16], sid_room: u32, domain_room: u32| {
+            let (mut sid, mut sid_size, mut domain, mut domain_size, mut kind) = ([0u8; 68], sid_room, [0u16; 64], domain_room, 77u32);
+            set_last_error(0);
+            let ok = LookupAccountNameW(core::ptr::null(), name.as_ptr(), sid.as_mut_ptr(), &mut sid_size, domain.as_mut_ptr(),
+                                        &mut domain_size, &mut kind);
+            (ok, last_error(), sid, sid_size, domain, domain_size, kind)
+        };
+        let is = |found: &(i32, u32, [u8; 68], u32, [u16; 64], u32, u32), sddl: &str, domain: &str, kind: u32| {
+            let want = sid(sddl);
+            let same = found.0 == 1 && EqualSid(found.2.as_ptr(), want) != 0 && found.3 == 68 && found.6 == kind
+                && found.5 as usize == domain.len() && crate::wide_eq(found.4.as_ptr(), domain);
+            free(want);
+            same
+        };
+        check(is(&looked(w!("Everyone"), 68, 64), "WD", "", 5) && is(&looked(w!("everyone"), 68, 64), "WD", "", 5),
+              b"LookupAccountNameW: Everyone, in no domain, in either case");
+        check(is(&looked(w!("SYSTEM"), 68, 64), "SY", "NT AUTHORITY", 5) && is(&looked(w!("NT AUTHORITY\\SYSTEM"), 68, 64), "SY", "NT AUTHORITY", 5)
+              && is(&looked(w!("Authenticated Users"), 68, 64), "AU", "NT AUTHORITY", 5),
+              b"  the system's own accounts are NT AUTHORITY's, named with it or without");
+        check(is(&looked(w!("Administrators"), 68, 64), "BA", "BUILTIN", 4) && is(&looked(w!("BUILTIN\\Users"), 68, 64), "BU", "BUILTIN", 4)
+              && is(&looked(w!("BUILTIN"), 68, 64), "S-1-5-32", "BUILTIN", 3) && is(&looked(w!(""), 68, 64), "S-1-5-32", "BUILTIN", 3),
+              b"  the built-in groups, and their domain, which no name at all means too");
+        let nobody = looked(w!("nobody-such-zz"), 68, 64);
+        let authority = looked(w!("NT AUTHORITY"), 68, 64);
+        check_val((nobody.0, nobody.1) == (0, 1332) && (authority.0, authority.1) == (0, 1332), b"  nobody's name: ERROR_NONE_MAPPED",
+                  nobody.1 as u64);
+        let short = looked(w!("SYSTEM"), 68, 12);
+        let none = looked(w!("Everyone"), 0, 0);
+        check_val((short.0, short.1, short.3, short.5) == (0, 122, 12, 13) && (none.0, none.1, none.3, none.5) == (0, 122, 12, 1),
+                  b"  too little room: ERROR_INSUFFICIENT_BUFFER, and what both want", short.5 as u64);
+        let exact = looked(w!("SYSTEM"), 12, 13);
+        check_val(exact.0 == 1 && exact.5 == 12, b"  just enough is enough", exact.1 as u64);
+
+        let list = descriptor("D:(A;;GA;;;WD)(D;;1;;;BA)").unwrap_or(&[]);
+        let acl = list.as_ptr().add(at_old(list, 16));
+        let mut info = [7u32; 4];
+        let size = u16::from_le_bytes([*acl.add(2), *acl.add(3)]) as u32;
+        let r = [GetAclInformation(acl, info.as_mut_ptr(), 4, 1), info[0] as i32, info[1] as i32];
+        check_val(r == [1, 2, 7], b"GetAclInformation: the revision", r[1] as u64);
+        let r = GetAclInformation(acl, info.as_mut_ptr(), 12, 2);
+        check_val(r == 1 && info == [2, size, 0, 7], b"  how many entries, the bytes used and the bytes left", info[1] as u64);
+        set_last_error(0);
+        let r = [GetAclInformation(acl, info.as_mut_ptr(), 11, 2), last_error() as i32, GetAclInformation(acl, info.as_mut_ptr(), 12, 3),
+                 last_error() as i32];
+        check_val(r == [0, 122, 0, 87], b"  too little room, and a class there is not", r[1] as u64);
+        free(list.as_ptr());
+
+        let everyone = sid("WD");
+        let mut text = core::ptr::null_mut();
+        let ok = ConvertSidToStringSidA(everyone, &mut text);
+        check(ok == 1 && core::slice::from_raw_parts(text, 8) == b"S-1-1-0\0", b"ConvertSidToStringSidA: the same text, narrow");
+        free(text);
+        free(everyone);
+        let r = [LsaNtStatusToWinError(0), LsaNtStatusToWinError(0xC000_0022), LsaNtStatusToWinError(0xC000_0008),
+                 LsaNtStatusToWinError(0xC000_000D), LsaNtStatusToWinError(0x1234_5678)];
+        check_val(r == [0, 5, 6, 87, 317], b"LsaNtStatusToWinError: ntdll's own table", r[4] as u64);
     }
 }
 

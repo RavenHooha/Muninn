@@ -45,6 +45,8 @@ unsafe extern "system" {
 }
 #[link(name = "secur32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn GetUserNameExW(format: u32, name: *mut u16, size: *mut u32) -> u8;
+    fn LsaFreeReturnBuffer(buffer: Pointer) -> u32;
     fn AcquireCredentialsHandleW(who: *const u16, package: *const u16, how: u32, id: Pointer, auth: Pointer, get: Pointer,
                                  argument: Pointer, credential: *mut [usize; 2], expiry: *mut u64) -> u32;
     fn FreeCredentialsHandle(credential: *const [usize; 2]) -> u32;
@@ -247,7 +249,38 @@ fn reports() {
     }
 }
 
+/// The user's name in the forms a machine in no domain has.
+fn named() {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn GetComputerNameW(name: *mut u16, room: *mut u32) -> i32;
+    }
+    section(b"secur32: who the user is");
+    unsafe {
+        let (mut name, mut size) = ([0u16; 128], 128);
+        set_last_error(0);
+        let ok = GetUserNameExW(2, name.as_mut_ptr(), &mut size);
+        let n = size as usize;
+        let slash = name[..n].iter().position(|&c| c == b'\\' as u16).unwrap_or(0);
+        let (mut machine, mut length) = ([0u16; 64], 64);
+        GetComputerNameW(machine.as_mut_ptr(), &mut length);
+        check_val(ok == 1 && n > 2 && name[n] == 0 && slash == length as usize && name[..slash] == machine[..slash] && slash + 1 < n,
+                  b"GetUserNameExW, the old form: the machine's name, a backslash, the user's", n as u64);
+        let (mut short, mut room) = ([0x5Au16; 4], 2);
+        set_last_error(0);
+        let r = (GetUserNameExW(2, short.as_mut_ptr(), &mut room), last_error(), room as usize, short[0]);
+        check_val(r == (0, 234, n + 1, 0x5A), b"  with too little room: ERROR_MORE_DATA, and how much would do", r.1 as u64);
+        let mut size = 128;
+        set_last_error(0);
+        let r = (GetUserNameExW(1, name.as_mut_ptr(), &mut size), last_error(), GetUserNameExW(8, name.as_mut_ptr(), &mut size), last_error());
+        check_val(r == (0, 1332, 0, 1332), b"  the forms a directory keeps, outside one: ERROR_NONE_MAPPED", r.1 as u64);
+        let r = LsaFreeReturnBuffer(core::ptr::null_mut());
+        check_val(r == 0xC000_00A0, b"LsaFreeReturnBuffer of what the authority never gave: STATUS_MEMORY_NOT_ALLOCATED", r as u64);
+    }
+}
+
 fn logins() {
+    named();
     section(b"secur32: a package that is not there");
     const SEC_E_INVALID_HANDLE: u32 = 0x8009_0301;
     const SEC_E_SECPKG_NOT_FOUND: u32 = 0x8009_0305;

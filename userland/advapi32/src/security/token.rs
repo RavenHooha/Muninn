@@ -188,6 +188,30 @@ pub unsafe extern "win64" fn CreateProcessAsUserW(
     unsafe { CreateProcessW(name, line, process, thread, inherit, flags, environment, directory, startup, info) }
 }
 
+/// The same by another call, which always names a token.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "win64" fn CreateProcessWithTokenW(
+    token: *mut c_void, _logon: u32, _name: *const u16, _line: *mut u16, _flags: u32, _environment: *const c_void,
+    _directory: *const u16, _startup: *const c_void, _info: *mut c_void,
+) -> i32 {
+    no(wrong_with(token))
+}
+
+/// Logs a user in by name and password, for a token. Nothing here
+/// checks a password - there is one user, there from the start - so
+/// there is nobody to ask: ERROR_NO_LOGON_SERVERS, and no token.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn LogonUserW(
+    _user: *const u16, _domain: *const u16, _password: *const u16, _kind: u32, _provider: u32, token: *mut *mut c_void,
+) -> i32 {
+    const ERROR_NO_LOGON_SERVERS: u32 = 1311;
+    if !token.is_null() {
+        unsafe { token.write_unaligned(core::ptr::null_mut()) };
+    }
+    no(ERROR_NO_LOGON_SERVERS)
+}
+
 // ---- privileges by name ------------------------------------------------------
 
 /// A privilege's number is its place here, from 2. The names and the

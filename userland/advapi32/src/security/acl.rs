@@ -259,6 +259,31 @@ pub unsafe extern "win64" fn InitializeAcl(acl: *mut u8, size: u32, revision: u3
     1
 }
 
+/// A list's revision (class 1), or how many entries it has, the bytes
+/// they and its header take and the bytes left over (class 2).
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetAclInformation(acl: *const u8, info: *mut u32, room: u32, class: u32) -> i32 {
+    const REVISION_INFORMATION: u32 = 1;
+    const SIZE_INFORMATION: u32 = 2;
+    let Some(list) = (unsafe { valid_at(acl) }) else { return no(ERROR_INVALID_PARAMETER) };
+    let words: &[u32] = match class {
+        REVISION_INFORMATION => &[list[0] as u32],
+        SIZE_INFORMATION => {
+            let entries = aces(list).flatten();
+            let (count, used) = entries.fold((0u32, HEADER as u32), |(n, bytes), ace| (n + 1, bytes + ace.len() as u32));
+            &[count, used, list.len() as u32 - used]
+        }
+        _ => return no(ERROR_INVALID_PARAMETER),
+    };
+    if info.is_null() || (room as usize) < words.len() * 4 {
+        return no(ERROR_INSUFFICIENT_BUFFER);
+    }
+    for (i, w) in words.iter().enumerate() {
+        unsafe { info.add(i).write_unaligned(*w) };
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn IsValidAcl(acl: *const u8) -> i32 {
     if unsafe { valid_at(acl) }.is_some() { 1 } else { no(ERROR_INVALID_ACL) }

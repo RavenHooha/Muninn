@@ -42,6 +42,14 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
+/// The file of the input method a keyboard layout has. No layout here
+/// has one: nothing copied, as for a layout on Windows that is only a
+/// layout.
+#[unsafe(no_mangle)]
+pub extern "win64" fn ImmGetIMEFileNameW(_layout: Handle, _name: *mut u16, _room: u32) -> u32 {
+    0
+}
+
 /// No window here has an input context. A program that gets null
 /// skips its composition handling entirely, which is correct.
 #[unsafe(no_mangle)]

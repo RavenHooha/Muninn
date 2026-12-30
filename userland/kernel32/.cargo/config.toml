@@ -654,6 +654,7 @@ rustflags = [
     "-C", "link-arg=--undefined=CompareObjectHandles",
     "-C", "link-arg=--undefined=QueryUnbiasedInterruptTime",
     "-C", "link-arg=--undefined=QueryUnbiasedInterruptTimePrecise",
+    "-C", "link-arg=--undefined=QueryInterruptTimePrecise",
     "-C", "link-arg=--undefined=lstrlenA",
     "-C", "link-arg=--undefined=GetSystemDefaultLCID",
     "-C", "link-arg=--undefined=GetCurrentProcessorNumberEx",

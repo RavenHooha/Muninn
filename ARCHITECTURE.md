@@ -667,6 +667,11 @@ built library beside Windows' own and asks both the same generated
 questions; the bytes agree, but where Windows loses a part of the old
 descriptor that Muninn keeps, which is counted apart.
 
+Accounts have names (`accounts.rs`): the ones every Windows has, the
+machine, and the one user, `MUNINN\muninn`, with the domain and kind
+Windows gives each. A bare name that is both the machine's and a user's
+is the machine's, as there.
+
 What a descriptor is for is not there. There is one user and no access
 check, so the answer to "how is this protected" is the descriptor that
 means not at all - owned by Everyone, a NULL DACL - and setting any other

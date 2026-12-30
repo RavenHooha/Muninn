@@ -545,6 +545,36 @@ pub unsafe extern "win64" fn RegDeleteKeyA(key: usize, subkey: *const u8) -> i32
     ERROR_SUCCESS
 }
 
+/// The wide spellings, and the one that says which view of the registry
+/// is meant: there is one view.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegDeleteValueW(key: usize, name: *const u16) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(name, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe { RegDeleteValueA(key, narrow.as_ptr()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegDeleteKeyW(key: usize, subkey: *const u16) -> i32 {
+    let mut narrow = [0u8; PATH_MAX];
+    let Some(_) = (unsafe { narrowed(subkey, &mut narrow) }) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    unsafe { RegDeleteKeyA(key, narrow.as_ptr()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegDeleteKeyExW(key: usize, subkey: *const u16, _view: u32, _reserved: u32) -> i32 {
+    unsafe { RegDeleteKeyW(key, subkey) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegDeleteKeyExA(key: usize, subkey: *const u8, _view: u32, _reserved: u32) -> i32 {
+    unsafe { RegDeleteKeyA(key, subkey) }
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn RegEnumKeyExA(
@@ -1022,6 +1052,32 @@ pub unsafe extern "win64" fn CryptGetHashParam(
         unsafe { data.add(i).write(*b) };
     }
     1
+}
+
+/// Sets something about a hash: its value, or the key of an HMAC.
+/// Neither can be set here - a hash holds what was put through it and
+/// there are no keys - so the parameter is one this provider has not got.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptSetHashParam(handle: usize, _parameter: u32, _data: *const u8, _flags: u32) -> i32 {
+    crypt_fail(if unsafe { hash_object(handle) }.is_some() { NTE_BAD_TYPE } else { NTE_BAD_HASH })
+}
+
+/// Signs a hash with a key of the provider's. It keeps none.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CryptSignHashW(
+    handle: usize, _key: u32, _description: *const u16, _flags: u32, _signature: *mut u8, _length: *mut u32,
+) -> i32 {
+    const NTE_NO_KEY: u32 = 0x8009_000D;
+    crypt_fail(if unsafe { hash_object(handle) }.is_some() { NTE_NO_KEY } else { NTE_BAD_HASH })
+}
+
+/// Something about the provider: its name, its containers, its kind.
+/// A context here is not one of a named provider with containers - it
+/// is good for random bytes and digests and holds nothing - so there is
+/// no parameter it has.
+#[unsafe(no_mangle)]
+pub extern "win64" fn CryptGetProvParam(provider: usize, _parameter: u32, _data: *mut u8, _length: *mut u32, _flags: u32) -> i32 {
+    crypt_fail(if provider == 0 { NTE_BAD_UID } else { NTE_BAD_TYPE })
 }
 
 #[unsafe(no_mangle)]

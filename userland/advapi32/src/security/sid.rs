@@ -196,6 +196,24 @@ pub unsafe extern "win64" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *m
     1
 }
 
+/// The same in narrow letters, which are all a SID's text has.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ConvertSidToStringSidA(sid: *const u8, out: *mut *mut u8) -> i32 {
+    if sid.is_null() || out.is_null() {
+        return no(ERROR_INVALID_PARAMETER);
+    }
+    let Some(sid) = (unsafe { at(sid) }) else {
+        return no(ERROR_INVALID_SID);
+    };
+    let narrow: Vec<u8> = text(sid).iter().map(|&c| c as u8).collect();
+    let copy = local_copy(&narrow);
+    if copy.is_null() {
+        return no(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    unsafe { out.write_unaligned(copy) };
+    1
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ConvertStringSidToSidW(text: *const u16, out: *mut *mut c_void) -> i32 {
     if text.is_null() || out.is_null() {

@@ -89,6 +89,7 @@ unsafe extern "system" {
 
 #[link(name = "imm32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn ImmGetIMEFileNameW(layout: Handle, name: *mut u16, room: u32) -> u32;
     fn ImmAssociateContext(window: Handle, context: Handle) -> Handle;
     fn ImmAssociateContextEx(window: Handle, context: Handle, flags: u32) -> i32;
     fn ImmGetConversionStatus(context: Handle, conversion: *mut u32, sentence: *mut u32) -> i32;
@@ -846,6 +847,9 @@ fn imm32() {
     section(b"imm32");
     unsafe {
         let null = core::ptr::null_mut();
+        let mut file = [0x5Au16; 16];
+        check(ImmGetIMEFileNameW(0x0409_0409usize as Handle, file.as_mut_ptr(), 16) == 0,
+              b"ImmGetIMEFileNameW: a layout that is only a layout has no input method's file");
         check(ImmAssociateContext(null, null).is_null(), b"ImmAssociateContext: the previous context was none");
         check(ImmAssociateContextEx(null, null, 0) == 1, b"ImmAssociateContextEx with no context succeeds");
         set_last_error(0);
