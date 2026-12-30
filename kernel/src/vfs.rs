@@ -536,7 +536,7 @@ fn is_root(path: &str) -> bool {
 /// always has.
 pub fn protected(path: &str) -> bool {
     // Its blocks are known by number and are written whoever it belongs to.
-    if crate::blackbox::is_it(path) {
+    if crate::blackbox::is_it(path) || crate::stick::is_journal(path) {
         return true;
     }
     if crate::thread::hold(&WINDOWS).is_none() {
@@ -580,21 +580,16 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
     match disk {
         Disk::Internal => crate::nvme::with_blocks(f),
         Disk::Stick(i) => {
-            if crate::thread::hold(&crate::usb::STACK).get(i).and_then(|s| s.disk.as_ref()).is_none() {
-                return None;
-            }
-            Some(f(&mut OneBlockAtATime { stick: i }))
+            crate::stick::block(i)?;
+            Some(f(&mut crate::stick::Kept(i)))
         }
     }
 }
 
-/// `with_disk` for an operation that changes the volume: when it is
-/// done, the device is told to put everything on media before this
-/// returns, so "saved" means saved and not "in the drive's cache".
-///
-/// The flush is per operation, which is the right cost for a filesystem
-/// that writes whole files at a time and the wrong one for the page cache
-/// that will replace it - that one flushes per `fsync` and per writeback.
+/// `with_disk` for an operation that changes the volume. On the internal
+/// disk, everything is on the medium before this returns. On a stick it is
+/// in memory (`stick.rs`), and on the stick within a second, or when
+/// somebody asks for it: `sync`, or a program's `FlushFileBuffers`.
 fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
     // Before and after: a reader that made its runs while this was
     // under way must not keep them.
@@ -609,133 +604,97 @@ fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
     })
 }
 
+fn sync_disk(disk: Disk) -> Option<bool> {
+    match disk {
+        Disk::Internal => with_disk(disk, |b| b.flush()),
+        Disk::Stick(i) => Some(crate::stick::sync(i)),
+    }
+}
+
+/// Everything written so far is on its medium when this returns.
+pub fn sync() {
+    let disks: Vec<Disk> = crate::thread::hold(&MOUNTS).iter().map(|m| m.disk).collect();
+    for d in disks {
+        sync_disk(d);
+    }
+}
+
 /// A file of exactly `bytes` on the first stick there is, made if it is not
 /// there: which stick, how large its blocks are, and which of them are the
 /// file's, in order, as runs. For somebody who writes them by number
 /// (`blackbox.rs`); never the internal disk.
 pub fn fixed_file(name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u64, u64)>)> {
-    let mounts = crate::thread::hold(&MOUNTS);
-    for m in mounts.iter() {
-        let Disk::Stick(stick) = m.disk else { continue };
-        let there = |b: &mut dyn crate::fat::Blocks| m.fs.walk(b, name).filter(|e| !e.directory && e.size as usize == bytes);
-        let found = with_disk(m.disk, |b| there(b)).flatten().or_else(|| {
+    let sticks: Vec<Disk> = crate::thread::hold(&MOUNTS).iter().map(|m| m.disk).filter(|d| matches!(d, Disk::Stick(_))).collect();
+    for disk in sticks {
+        let there = || {
+            let mounts = crate::thread::hold(&MOUNTS);
+            let m = mounts.iter().find(|m| m.disk == disk)?;
+            runs_of(m, name, bytes)
+        };
+        let found = there().or_else(|| {
             let empty = crate::heap::filled(bytes, b'\n')?;
-            durable(m.disk, |b| m.fs.create(b, name, &empty)).flatten()?;
-            with_disk(m.disk, |b| there(b)).flatten()
+            {
+                let mounts = crate::thread::hold(&MOUNTS);
+                let m = mounts.iter().find(|m| m.disk == disk)?;
+                durable(disk, |b| m.fs.create(b, name, &empty)).flatten()?;
+            }
+            // Whoever asks reads and writes it past what is in memory.
+            sync_disk(disk);
+            there()
         });
-        let Some(e) = found else { continue };
-        return with_disk(m.disk, |b| {
-            let block = b.block_size().max(512) as usize;
-            let per = (m.fs.cluster_bytes() / block) as u64;
-            let runs = m.fs.extents(b, e.cluster, bytes as u64).iter()
-                .map(|&(first, count)| (m.fs.cluster_lba(first), count as u64 * per)).collect();
-            (stick, block, runs)
-        });
+        if found.is_some() {
+            return found;
+        }
     }
     None
+}
+
+/// The blocks of a file of exactly `bytes` on this volume, if it is there.
+fn runs_of(m: &Mount, name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u64, u64)>)> {
+    let Disk::Stick(stick) = m.disk else { return None };
+    with_disk(m.disk, |b| {
+        let e = m.fs.walk(b, name).filter(|e| !e.directory && e.size as usize == bytes)?;
+        let block = b.block_size().max(512) as usize;
+        let per = (m.fs.cluster_bytes() / block) as u64;
+        let runs = m.fs.extents(b, e.cluster, bytes as u64).iter()
+            .map(|&(first, count)| (m.fs.cluster_lba(first), count as u64 * per)).collect();
+        Some((stick, block, runs))
+    }).flatten()
+}
+
+/// Nobody is in the middle of changing a file for as long as this is held.
+pub fn between() -> impl Sized {
+    crate::thread::hold(&MOUNTS)
+}
+
+/// A stick's volume, once whatever the last boot left half done on it is
+/// done (`journal.rs`).
+fn mount_stick(i: usize) -> Option<Mount> {
+    let look = || {
+        let fs = with_disk(Disk::Stick(i), |b| Fat::mount(b))??;
+        Some(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs })
+    };
+    let m = look()?;
+    match runs_of(&m, crate::journal::NAME, crate::journal::SIZE) {
+        Some((_, _, runs)) => if crate::stick::finish_the_last(i, runs) { look() } else { Some(m) },
+        None => Some(m),
+    }
+}
+
+/// The first stick's journal, from now on. Without one its files are safe as
+/// well, and slower to change.
+fn begin_journal() {
+    let begun = fixed_file(crate::journal::NAME, crate::journal::SIZE)
+        .is_some_and(|(stick, _, runs)| crate::stick::begin_journal(stick, runs));
+    if !begun && crate::thread::hold(&MOUNTS).iter().any(|m| m.disk != Disk::Internal) {
+        crate::serial_println!("  vfs: no journal on the stick; every change to its files is written at once");
+    }
 }
 
 /// Something done with the table of volumes held: for `crash`.
 pub fn held<T>(f: impl FnOnce() -> T) -> T {
     let _held = crate::thread::hold(&MOUNTS);
     f()
-}
-
-/// Something done to a stick's blocks, with its lock held for it.
-pub fn stick_blocks<T>(stick: usize, f: impl FnOnce(&mut crate::msc::UsbDisk) -> T) -> Option<T> {
-    OneBlockAtATime { stick }.with(f)
-}
-
-/// A USB stick reached one block at a time, with the USB stack's lock
-/// taken for each block and let go between them.
-///
-/// It was held for the whole operation, which is a whole file: the
-/// desktop reads the mouse through the same lock and only tries for it,
-/// so for as long as a file was being written the pointer stood still.
-/// On the 64 GB stick, slow per write, saving a 170 KB log was seconds
-/// of frozen mouse, and a boot that saved its log every fifteen seconds
-/// while PuTTY ran looked like a machine freezing over and over. Each
-/// block is a whole command to the stick on its own, so nothing is lost
-/// by letting go between them; file operations still do not interleave
-/// with each other, because the volume table's lock is held around
-/// each of them.
-///
-/// Letting go did not give the mouse its turn, though (MISTAKES.md,
-/// 2026-12-23): what does is each block serving the input devices
-/// before it lets go - `usb::serve_input`.
-struct OneBlockAtATime {
-    stick: usize,
-}
-
-impl OneBlockAtATime {
-    fn with<T>(&mut self, f: impl FnOnce(&mut crate::msc::UsbDisk) -> T) -> Option<T> {
-        let mut stacks = crate::thread::hold(&crate::usb::STACK);
-        let stack = stacks.get_mut(self.stick)?;
-        let s = stack.disk.as_mut()?;
-        let mut shim = crate::msc::UsbDisk { c: &mut stack.c, s };
-        let done = f(&mut shim);
-        // Letting go between blocks was not enough: the desktop tries
-        // for this lock once every few milliseconds and the next block
-        // takes it back within a microsecond. So the block that holds
-        // it serves the keyboard and mouse on its way out, and the
-        // desktop reads what was taken without needing the lock.
-        crate::usb::serve_input(&mut stacks);
-        Some(done)
-    }
-}
-
-impl crate::fat::Blocks for OneBlockAtATime {
-    fn read(&mut self, lba: u64, into: &mut [u8]) -> bool {
-        use crate::fat::Blocks;
-        self.with(|d| d.read(lba, into)).unwrap_or(false)
-    }
-    fn write(&mut self, lba: u64, from: &[u8]) -> bool {
-        use crate::fat::Blocks;
-        self.with(|d| d.write(lba, from)).unwrap_or(false)
-    }
-    /// Sixty-four kilobytes per hold of the lock: one command to the
-    /// stick, a few milliseconds, then the mouse gets its turn.
-    fn read_many(&mut self, lba: u64, into: &mut [u8]) -> bool {
-        use crate::fat::Blocks;
-        let bs = self.block_size().max(512) as usize;
-        let piece = (64 * 1024 / bs).max(1) * bs;
-        let mut lba = lba;
-        for chunk in into.chunks_mut(piece) {
-            if !self.with(|d| d.read_many(lba, chunk)).unwrap_or(false) {
-                return false;
-            }
-            lba += (chunk.len().div_ceil(bs)) as u64;
-        }
-        true
-    }
-
-    /// Sixty-four kilobytes per hold, as `read_many`.
-    fn write_many(&mut self, lba: u64, from: &[u8]) -> bool {
-        let bs = self.block_size().max(512) as usize;
-        let piece = (64 * 1024 / bs).max(1) * bs;
-        let mut lba = lba;
-        for chunk in from.chunks(piece) {
-            if !self.with(|d| d.write_many(lba, chunk)).unwrap_or(false) {
-                return false;
-            }
-            lba += (chunk.len().div_ceil(bs)) as u64;
-        }
-        true
-    }
-
-    /// Passed on to the stick. It was not: the trait's default answered
-    /// "done" for every flush, so `durable` told the device nothing and
-    /// a file "saved" to the stick could still be in its cache.
-    fn flush(&mut self) -> bool {
-        self.with(|d| d.flush()).unwrap_or(false)
-    }
-
-    fn block_size(&self) -> u32 {
-        let stacks = crate::thread::hold(&crate::usb::STACK);
-        stacks.get(self.stick)
-            .and_then(|s| s.disk.as_ref())
-            .map_or(512, |d| d.block_size)
-    }
 }
 
 /// Mounts everything that will mount. Called once, after the devices
@@ -765,13 +724,12 @@ pub fn mount_all() -> usize {
 
     let count = crate::thread::hold(&crate::usb::STACK).len();
     for i in 0..count {
-        if let Some(Some(fs)) = with_disk(Disk::Stick(i), |b| Fat::mount(b)) {
-            found.push(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs });
-        }
+        found.extend(mount_stick(i));
     }
 
     let n = found.len();
     *crate::thread::hold(&MOUNTS) = found;
+    begin_journal();
 
     // And Windows' own drive, if the internal disk has one, read-only.
     // After Muninn's volumes, so it is last in every lookup.
@@ -794,11 +752,14 @@ pub fn mount_new_sticks() -> usize {
         if MOUNTS.lock().iter().any(|m| m.disk == Disk::Stick(i)) {
             continue;
         }
-        if let Some(Some(fs)) = with_disk(Disk::Stick(i), |b| Fat::mount(b)) {
-            crate::serial_println!("  mounted {} - a usb disk that arrived after the scan", fs.label);
-            crate::thread::hold(&MOUNTS).push(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs });
+        if let Some(m) = mount_stick(i) {
+            crate::serial_println!("  mounted {} - a usb disk that arrived after the scan", m.label);
+            crate::thread::hold(&MOUNTS).push(m);
             n += 1;
         }
+    }
+    if n > 0 && !crate::stick::has_journal() {
+        begin_journal();
     }
     n
 }
@@ -1395,8 +1356,8 @@ pub fn set_len(h: u64, len: u64) -> Result<(), Error> {
 }
 
 /// Puts everything written through a handle on the medium before it
-/// returns - `FlushFileBuffers`. Nothing is held back in memory here, so
-/// it is the device's own cache that is flushed.
+/// returns - `FlushFileBuffers`: what is held back in memory here, and then
+/// the device's own cache.
 pub fn flush(h: u64) -> Result<(), Error> {
     let obj = object(owner(), h).ok_or(Error::BadHandle)?;
     if obj.access & (WRITE | APPEND) == 0 {
@@ -1409,9 +1370,10 @@ fn flush_volume(volume: usize) -> Result<(), Error> {
     if volume == WINDOWS_VOLUME {
         return Ok(());
     }
-    let mounts = crate::thread::hold(&MOUNTS);
-    let m = mounts.get(volume).ok_or(Error::Device)?;
-    match with_disk(m.disk, |b| b.flush()) {
+    // Not with the volumes held: on a slow stick this is seconds, and
+    // everybody else goes on in memory meanwhile.
+    let disk = crate::thread::hold(&MOUNTS).get(volume).ok_or(Error::Device)?.disk;
+    match sync_disk(disk) {
         Some(true) => Ok(()),
         _ => {
             crate::serial_println!("  vfs: the device refused a cache flush - the write may not survive a power cut");

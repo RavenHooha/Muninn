@@ -251,13 +251,13 @@ pub fn finish(stick: &mut impl Stick, cause: &str) -> Result<(), &'static str> {
 struct Gently;
 impl Stick for Gently {
     fn read(&mut self, stick: usize, lba: u64, into: &mut [u8]) -> bool {
-        crate::vfs::stick_blocks(stick, |b| b.read_many(lba, into)).unwrap_or(false)
+        crate::stick::raw(stick, |b| b.read_many(lba, into)).unwrap_or(false)
     }
     fn write(&mut self, stick: usize, lba: u64, from: &[u8]) -> bool {
-        crate::vfs::stick_blocks(stick, |b| b.write_many(lba, from)).unwrap_or(false)
+        crate::stick::write_past(stick, lba, from)
     }
     fn flush(&mut self, stick: usize) -> bool {
-        crate::vfs::stick_blocks(stick, |b| b.flush()).unwrap_or(false)
+        crate::stick::raw(stick, |b| b.flush()).unwrap_or(false)
     }
 }
 

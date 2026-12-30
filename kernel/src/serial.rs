@@ -134,7 +134,11 @@ pub fn save_now(why: &str) {
             continue;
         }
         match crate::vfs::write("BOOT.LOG", text.as_bytes()) {
-            Some(_) => crate::log_println!("  boot log saved ({}): {} bytes", why, text.len()),
+            Some(_) => {
+                // The power may go next.
+                crate::vfs::sync();
+                crate::log_println!("  boot log saved ({}): {} bytes", why, text.len())
+            }
             None => crate::log_println!("  boot log could not be saved ({})", why),
         }
     }

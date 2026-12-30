@@ -141,3 +141,44 @@ thread that got the core wanted the stick, waited in a plain loop, and never
 gave way. Any system call on the core of any thread that had the stick could do
 that, and it may be some of the freezes on the laptop that left nothing. Now it
 gives way after two milliseconds.
+
+## The stick, in memory
+
+A browser made its profile on the stick at 0.3 to 2 seconds a file, with
+fourteen threads waiting for the one that had the stick. Every small write was
+a write of the stick, and read two tables first.
+
+Now what is read from a stick stays in memory, up to 96 MiB, and what is
+written goes there and is owed (`pages.rs` keeps the pages, `stick.rs` pays). A
+thread of its own pays once a second, in long writes, in the order of the
+blocks; so does whoever asks for a flush, and whoever finds more than 32 MiB
+owed. Turning the machine off pays first.
+
+What it costs: a stick that is pulled out, or a machine that dies, loses the
+last second. The black box does not go this way. Its blocks are written past
+the memory, by number, and so are there when nothing else is.
+
+### Cut off in the middle
+
+The first version of this was wrong, and an agent asked to find fault with
+something else found it. `fat.rs` takes care of the order it writes in: a name
+goes before its clusters are freed. Paid in the order of the blocks, the table
+goes first, and a power cut leaves a name whose clusters somebody else gets.
+
+So what says where files are is written down first (`journal.rs`), all that
+belongs together, in one row in `JOURNAL.BIN` with a sum over it, and then goes
+to its places. It is only taken from memory between two operations. What is in
+files goes before it. The next boot finishes what was cut off, unless another
+computer has written to those blocks since, which it can tell.
+
+`tools/fatcheck` does a day of small changes and then cuts the power after
+every sector that went to the disk, some thousands of times. With the journal
+each boot finds one of the moments at which it was written out. Without it,
+1,594 of those cuts lose something. `crash journal` does it to a whole machine,
+and `tools/endings.py journal` looks at what the next boot makes of it.
+
+Only the first stick has a journal, the one with the black box. On another,
+what says where files are is written when it is said, as it always was.
+
+Two hundred calls on small files take 33 ms, then 40 writes in 15 ms, and no
+reads. A check does this at every boot and compares the stick with the memory.

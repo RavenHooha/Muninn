@@ -84,6 +84,12 @@ pub trait Blocks {
         true
     }
 
+    /// The same for what is in a file, and not where files are: for a disk
+    /// that has to know which is which (`journal.rs`).
+    fn write_data(&mut self, lba: u64, from: &[u8]) -> bool {
+        self.write_many(lba, from)
+    }
+
     /// Makes everything written so far survive a power cut. A device
     /// with no cache to lose, or no way to be told, has nothing to do.
     fn flush(&mut self) -> bool {
@@ -1381,7 +1387,7 @@ impl Fat {
         if from >= end {
             return true;
         }
-        self.write_sectors(dev, lba, buf, from / per, end.div_ceil(per))
+        self.write_sectors(dev, lba, buf, from / per, end.div_ceil(per), false)
     }
 
     /// Sectors `first..last` of `buf`, written from `lba` (the sector
@@ -1395,13 +1401,14 @@ impl Fat {
     /// program's own file reads, on another disk entirely, waited the
     /// minute out, and the game sat on a black window.
     fn write_sectors(&self, dev: &mut (impl Blocks + ?Sized), lba: u64, buf: &[u8],
-                     first: usize, last: usize) -> bool {
+                     first: usize, last: usize, contents: bool) -> bool {
+        let mut put = |lba: u64, from: &[u8]| if contents { dev.write_data(lba, from) } else { dev.write_many(lba, from) };
         let per = self.bytes_per_sector as usize;
         if first >= last {
             return true;
         }
         let whole_end = (buf.len() / per).min(last);
-        if whole_end > first && !dev.write_many(lba + first as u64, &buf[first * per..whole_end * per]) {
+        if whole_end > first && !put(lba + first as u64, &buf[first * per..whole_end * per]) {
             return false;
         }
         for i in whole_end.max(first)..last {
@@ -1410,7 +1417,7 @@ impl Fat {
             let mut sec = alloc::vec![0u8; per];
             let n = buf.len().saturating_sub(at).min(per);
             sec[..n].copy_from_slice(&buf[at..at + n]);
-            if !dev.write(lba + i as u64, &sec) {
+            if !put(lba + i as u64, &sec) {
                 return false;
             }
         }
@@ -1594,7 +1601,7 @@ impl Fat {
             let end = ((i + k) * per_cluster).min(data.len());
             let slice = &data[at..end];
             if !self.valid(chain[i])
-                || !self.write_sectors(dev, self.cluster_lba(chain[i]), slice, 0, slice.len().div_ceil(per))
+                || !self.write_sectors(dev, self.cluster_lba(chain[i]), slice, 0, slice.len().div_ceil(per), true)
             {
                 self.release(dev, first);
                 return None;
@@ -2322,7 +2329,7 @@ impl Fat {
                 if skip == 0 && piece.len() >= per as usize {
                     // Whole sectors, as many as there are in one go.
                     let whole = piece.len() / per as usize * per as usize;
-                    if !dev.write_many(lba, &piece[..whole]) {
+                    if !dev.write_data(lba, &piece[..whole]) {
                         return false;
                     }
                     lba += (whole as u64) / per;
@@ -2337,7 +2344,7 @@ impl Fat {
                     return false;
                 }
                 s[skip..skip + take].copy_from_slice(&piece[..take]);
-                if !dev.write(lba, &s) {
+                if !dev.write_data(lba, &s) {
                     return false;
                 }
                 piece = &piece[take..];

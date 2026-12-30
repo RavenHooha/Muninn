@@ -138,6 +138,9 @@ pub mod start;
 pub mod song;
 mod ending;
 mod blackbox;
+mod pages;
+mod journal;
+mod stick;
 mod fence;
 mod watch;
 mod sound;
@@ -2420,6 +2423,7 @@ fn bring_up(
     the_other_cores_can_be_told();
     threads_run_on_other_cores();
     a_black_box();
+    a_stick_in_memory();
     somebody_watches();
     a_fence_holds();
     // Checks rather than bring-up, so a quick boot leaves them out.
@@ -5598,6 +5602,8 @@ fn prove() {
 
 /// Stop every controller we started.
 pub fn quiesce() {
+    // What is on its way to a stick first.
+    vfs::sync();
     let disk = nvme::disk();
     let mut stopped = 0;
     if let Some(mut held) = usb::STACK.try_lock() {
@@ -6085,6 +6091,51 @@ fn a_black_box() {
     } else {
         check::record("a core says where it is", told == asked, "asked by the interrupt nothing can put off");
     }
+}
+
+/// A program's worth of small changes to files - forty directories, each
+/// with a file that is made, read, renamed and looked for - costs the stick
+/// a few long writes and hardly a read, and what a second look at the stick
+/// itself finds is what was written.
+fn a_stick_in_memory() {
+    const NAME: &str = "a stick in memory";
+    serial_println!("");
+    serial_println!("  ---- many small files on the stick ----");
+    let made = |n: usize| alloc::format!("SMALL/dir number {n}");
+    let _ = vfs::mkdir("SMALL");
+    let Some((read0, writes0, bytes0)) = stick::state().first().map(|s| (s.3, s.4, s.5)) else {
+        check::absent(NAME, "no stick, or none with blocks of 512 bytes");
+        return;
+    };
+    let began = time::cycles();
+    let mut good = true;
+    for n in 0..40 {
+        let text = alloc::format!("this is what is in {n}");
+        good &= vfs::mkdir(&made(n)).is_some()
+            && vfs::write(&alloc::format!("{}/a file.txt", made(n)), text.as_bytes()).is_some()
+            && vfs::read(&alloc::format!("{}/a file.txt", made(n))).is_some_and(|b| b == text.as_bytes())
+            && vfs::stat(&made(n)) == Some(true)
+            && vfs::stat("SMALL/not there").is_none();
+    }
+    let took = time::us_between(began, time::cycles());
+    let began = time::cycles();
+    vfs::sync();
+    let synced = time::us_between(began, time::cycles());
+    let (read, writes, bytes) = stick::state().first().map_or((0, 0, 0), |s| (s.3 - read0, s.4 - writes0, s.5 - bytes0));
+    // The same again past what is in memory.
+    let same = vfs::read("SMALL/dir number 39/a file.txt").is_some() && stick::agrees(0);
+    let (pages, goes, without) = stick::journals();
+    for n in 0..40 {
+        good &= vfs::remove(&alloc::format!("{}/a file.txt", made(n))).is_some();
+        good &= vfs::remove(&made(n)).is_some();
+    }
+    good &= vfs::remove("SMALL").is_some();
+    vfs::sync();
+    serial_println!("  {} calls in {} ms; then {} KiB in {} write(s), {} ms, and {} read(s) of the stick; the stick has what memory has: {}",
+        40 * 5, took / 1000, bytes / 1024, writes, synced / 1000, read, same);
+    serial_println!("  {pages} page(s) that say where files are went by way of the journal, in {goes} go(es), and {without} without it");
+    check::record(NAME, good && same && goes > 0 && writes < 60 && read < 120,
+        "two hundred small changes were made in memory, and are on the stick");
 }
 
 /// The network goes wrong a hundred times, in the middle of a connection, and

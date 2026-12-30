@@ -37,6 +37,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
     Command { name: "box", help: "box - the black box: whether there is one, and what it costs", run: box_cmd },
     Command { name: "watch", help: "watch [clear] - how long each core has been silent, and what has waited for which lock", run: watch_cmd },
+    Command { name: "sync", help: "sync - puts everything written so far on the sticks, and says what of them is in memory", run: sync_cmd },
     Command { name: "crash", help: "crash <pf|gp|ud|div|panic|freeze> - go down on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
     Command { name: "reg", help: "reg <path> [: <name> [= <text>]] - the registry", run: reg_cmd },
@@ -996,6 +997,17 @@ fn box_cmd(_: &[&str], _: &mut Ctx) {
         crate::time::us_between(0, longest) / 1000);
 }
 
+fn sync_cmd(_: &[&str], _: &mut Ctx) {
+    let began = crate::time::cycles();
+    let owed = crate::stick::state().iter().map(|s| s.1).sum::<usize>();
+    crate::vfs::sync();
+    crate::serial_println!("  {} KiB written in {} ms", owed / 1024, crate::time::ms_since(began));
+    for (i, (kept, _, hits, misses, writes, bytes)) in crate::stick::state().iter().enumerate() {
+        crate::serial_println!("  stick {}: {} KiB of it in memory; {} read(s) out of memory, {} from the stick; {} KiB written in {} go(es)",
+            i, kept / 1024, hits, misses, bytes / 1024, writes);
+    }
+}
+
 fn watch_cmd(args: &[&str], _: &mut Ctx) {
     if args.first() == Some(&"clear") {
         crate::watch::from_here();
@@ -1110,11 +1122,20 @@ fn crash(args: &[&str], _: &mut Ctx) {
         // comes for a connection, or goes.
         "frame" => crate::net::MISREAD.store(true, core::sync::atomic::Ordering::Relaxed),
         "net" => crate::socket::trip(args.get(1).and_then(|a| a.parse().ok()).unwrap_or(1)),
+        // The power goes with a change to the files written down and not done.
+        "journal" => {
+            crate::log_println!("  crash: the file from before is there: {}", crate::vfs::stat("CUT OFF/a file.txt").is_some());
+            crate::vfs::mkdir("CUT OFF");
+            crate::vfs::write("CUT OFF/a file.txt", b"written down and not done");
+            let done = crate::stick::half_done();
+            crate::log_println!("  crash: a change to the files is written down and not done: {}", done);
+            crate::blackbox::now();
+        }
         "freeze" => {
             crate::serial::save_now("before every core is stopped");
             crate::ending::freeze()
         }
-        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf|frame|net [times]>"),
+        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf|journal|frame|net [times]>"),
     }
 }
 

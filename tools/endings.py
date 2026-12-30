@@ -32,6 +32,9 @@ WAYS = {
     # lets nothing in for 25 s and then does.
     "locks": ("crash locks", "is STUCK: it has waited", False),
     "deaf": ("crash deaf", "moved again", False),
+    # The power goes in the middle of a change to the stick's files, and the
+    # boot after that finishes it.
+    "journal": ("crash journal", "the file from before is there: true", False),
 }
 
 
@@ -60,6 +63,11 @@ for way in sys.argv[1:] or WAYS:
     subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "console.py"), f"wait:{30 if way in ('locks', 'deaf') else 9}"], env=env, cwd=ROOT,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     found = box()
+    if way == "journal" and found and "written down and not done: true" in found[2] and "is there: false" in found[2]:
+        subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "console.py"), "wait:9"], env=env, cwd=ROOT,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        found = box()
+        found = (found[0], "", found[2]) if found and "of it finished now" in found[2] else None
     if found is None:
         good, said = False, "there is no box"
     else:
