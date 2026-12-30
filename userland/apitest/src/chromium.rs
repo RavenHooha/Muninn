@@ -255,6 +255,17 @@ unsafe fn processors() {
 unsafe fn process() {
     section(b"this process");
     unsafe {
+        // Chromium asks whether its thread holds the loader lock by reading
+        // the process block's LoaderLock (0x110) and that section's
+        // OwningThread (0x10), with no check that either is there.
+        let peb: u64;
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        let lock = ((peb + 0x110) as *const u64).read_volatile();
+        let owner = if lock == 0 { u64::MAX } else { ((lock + 0x10) as *const u64).read_volatile() };
+        check_val(lock != 0 && owner != GetCurrentThreadId() as u64,
+                  b"the process block names the loader lock, which this thread does not hold", owner);
+    }
+    unsafe {
         let me = GetCurrentProcess();
         let was = GetPriorityClass(me);
         check(SetPriorityClass(me, 0x4000) != 0 && GetPriorityClass(me) == 0x4000, b"SetPriorityClass is read back");

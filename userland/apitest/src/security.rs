@@ -61,6 +61,10 @@ unsafe extern "system" {
     fn GetSecurityDescriptorGroup(sd: *const u8, sid: *mut *mut u8, defaulted: *mut i32) -> i32;
     fn BuildTrusteeWithSidW(trustee: *mut Trustee, sid: *const u8);
     fn SetEntriesInAclW(count: u32, entries: *const Access, old: *const u8, out: *mut *mut u8) -> u32;
+    fn BuildExplicitAccessWithNameW(entry: *mut Access, name: *const u16, rights: u32, mode: u32, inheritance: u32);
+    fn BuildSecurityDescriptorW(owner: *const Trustee, group: *const Trustee, grants: u32, grant: *const Access,
+                                audits: u32, audit: *const Access, old: *const u8, size: *mut u32,
+                                out: *mut *mut u8) -> u32;
     fn GetNamedSecurityInfoW(name: *const u16, kind: u32, what: u32, owner: *mut *mut u8, group: *mut *mut u8,
                              dacl: *mut *mut u8, sacl: *mut *mut u8, sd: *mut *mut u8) -> u32;
     fn SetNamedSecurityInfoW(name: *const u16, kind: u32, what: u32, owner: *const u8, group: *const u8,
@@ -194,6 +198,7 @@ pub fn run() {
     sids();
     lists();
     changes();
+    rebuilt();
     parts();
     section(b"advapi32: tokens and protection");
     tokens();
@@ -386,6 +391,69 @@ fn changes() {
         check(SetEntriesInAclW(0, core::ptr::null(), core::ptr::null(), &mut out) == 0 && out.is_null(),
               b"  no changes to no list is no list");
     }
+}
+
+/// What Chromium's crash reporter does for its pipe: a descriptor from
+/// text, rebuilt with everything granted to whoever is running.
+fn rebuilt() {
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GRANT: u32 = 1;
+    unsafe {
+        let name = w!("CURRENT_USER");
+        let mut entry: Access = core::mem::zeroed();
+        entry.trustee = Trustee { multiple: 1 as Pointer, operation: 1, form: 9, kind: 9, name: NULL };
+        BuildExplicitAccessWithNameW(&mut entry, name.as_ptr(), GENERIC_ALL, GRANT, 3);
+        let t = &entry.trustee;
+        check(entry.rights == GENERIC_ALL && entry.mode == GRANT && entry.inheritance == 3 && t.multiple.is_null()
+              && t.operation == 0 && t.form == 1 && t.kind == 0 && t.name == name.as_ptr() as Pointer,
+              b"BuildExplicitAccessWithNameW: the rights, and the caller's own string as a name");
+        entry.inheritance = 0;
+
+        let old = descriptor("O:BAG:SYS:(ML;;NW;;;LW)").unwrap_or(&[]);
+        let (mut size, mut new) = (0u32, core::ptr::null_mut());
+        let r = BuildSecurityDescriptorW(core::ptr::null(), core::ptr::null(), 1, &entry, 0, core::ptr::null(),
+                                         old.as_ptr(), &mut size, &mut new);
+        let whole = r == 0 && !new.is_null() && size as usize > old.len() && IsValidSecurityDescriptor(new) != 0;
+        check_val(whole, b"BuildSecurityDescriptorW: a valid descriptor, larger than the old one", r as u64);
+        if whole {
+            let built = core::slice::from_raw_parts(new, size as usize);
+            let at = |field: usize| u32::from_le_bytes([built[field], built[field + 1], built[field + 2], built[field + 3]]) as usize;
+            check_val(built[..4] == [1, 0, 0x14, 0x80], b"  self-relative, and both lists said to be there", at(0) as u64);
+            // The label is 28 bytes; then the new list, the owner and the group.
+            let (owner, group, sacl, dacl) = (at(4), at(8), at(12), at(16));
+            check_val(sacl == 20 && dacl == 48 && built[20..48] == old[at_old(old, 12)..at_old(old, 12) + 28],
+                      b"  the old label first, as it was", sacl as u64);
+            let list = &built[dacl..owner];
+            check_val(list[..8] == [2, 0, list.len() as u8, 0, 1, 0, 0, 0] && list[8..12] == [0, 0, (list.len() - 8) as u8, 0]
+                      && list[12..16] == GENERIC_ALL.to_le_bytes() && IsValidSid(list[16..].as_ptr()) != 0,
+                      b"  then a list of one entry: everything, for the user", list.len() as u64);
+            let (ba, sy) = (sid("BA"), sid("SY"));
+            check_val(group == owner + 16 && size as usize == group + 12 && EqualSid(built[owner..].as_ptr(), ba) != 0
+                      && EqualSid(built[group..].as_ptr(), sy) != 0,
+                      b"  and the old owner and group after it", owner as u64);
+            free(ba);
+            free(sy);
+        }
+        free(new);
+
+        let mut absolute = [0u8; 40];
+        absolute[0] = 1;
+        let (mut size, mut new) = (0xDEADu32, core::ptr::null_mut());
+        let r = BuildSecurityDescriptorW(core::ptr::null(), core::ptr::null(), 0, core::ptr::null(), 0, core::ptr::null(),
+                                         absolute.as_ptr(), &mut size, &mut new);
+        check_val(r == 1338 && size == 0xDEAD && new.is_null(),
+                  b"  an old one with pointers in it is refused: ERROR_INVALID_SECURITY_DESCR", r as u64);
+        let nobody = w!("nobody-of-that-name");
+        BuildExplicitAccessWithNameW(&mut entry, nobody.as_ptr(), 1, GRANT, 0);
+        let r = BuildSecurityDescriptorW(core::ptr::null(), core::ptr::null(), 1, &entry, 0, core::ptr::null(),
+                                         core::ptr::null(), &mut size, &mut new);
+        check_val(r == 1332 && new.is_null(), b"  a name nobody has: ERROR_NONE_MAPPED", r as u64);
+        free(old.as_ptr());
+    }
+}
+
+fn at_old(old: &[u8], field: usize) -> usize {
+    u32::from_le_bytes([old[field], old[field + 1], old[field + 2], old[field + 3]]) as usize
 }
 
 fn parts() {

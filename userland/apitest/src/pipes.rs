@@ -43,6 +43,7 @@ unsafe extern "system" {
     fn PeekNamedPipe(h: Handle, buf: *mut u8, room: u32, read: *mut u32, there: *mut u32, left: *mut u32) -> i32;
     fn SetNamedPipeHandleState(h: Handle, mode: *const u32, most: *const u32, ms: *const u32) -> i32;
     fn GetNamedPipeHandleStateW(h: Handle, mode: *mut u32, instances: *mut u32, most: *mut u32, ms: *mut u32, user: *mut u16, room: u32) -> i32;
+    fn GetFileInformationByHandleEx(h: Handle, class: u32, info: *mut u8, room: u32) -> i32;
     fn GetNamedPipeInfo(h: Handle, flags: *mut u32, out: *mut u32, inn: *mut u32, most: *mut u32) -> i32;
     fn GetNamedPipeClientProcessId(h: Handle, id: *mut u32) -> i32;
     fn GetNamedPipeServerProcessId(h: Handle, id: *mut u32) -> i32;
@@ -132,6 +133,9 @@ unsafe fn anonymous() {
         let (mut r, mut w) = (null_mut(), null_mut());
         check(CreatePipe(&mut r, &mut w, null_mut(), 0) != 0, b"CreatePipe");
         check_val(GetFileType(r) == 3 && GetFileType(w) == 3, b"GetFileType is a pipe's", GetFileType(r) as u64);
+        let mut info = [0xAAu8; 16];
+        let ok = GetFileInformationByHandleEx(r, 2, info.as_mut_ptr(), 16);
+        check_val(ok != 0 && info[..5] == [0, 0, 0, 0, 0xAA], b"and it has no name: FILE_NAME_INFO of no length", info[0] as u64);
         let (mut got, mut there) = (9, 9);
         let mut buf = [0u8; 16];
         let ok = PeekNamedPipe(r, null_mut(), 0, null_mut(), &mut there, null_mut());
@@ -200,6 +204,26 @@ unsafe fn names() {
         check_val(h == BAD && last_error() == 5, b"an instance the other way round: ERROR_ACCESS_DENIED", last_error() as u64);
         let b = CreateNamedPipeA(c"\\\\.\\PIPE\\Muninn.NAMES".as_ptr() as *const u8, DUPLEX, 0, 2, 4096, 4096, 0, null_mut());
         check_val(b != BAD, b"a second, its name in other letters", last_error() as u64);
+        // FILE_NAME_INFO: Chromium's crash handler is handed a pipe and asks
+        // its name, to make more of it.
+        let named = |h: Handle, room: u32| {
+            let mut info = [0xAAu8; 64];
+            set_last_error(0);
+            let ok = GetFileInformationByHandleEx(h, 2, info.as_mut_ptr(), room);
+            (ok != 0, last_error(), info)
+        };
+        let want = w!("\\muninn.names");
+        let want = core::slice::from_raw_parts(want.as_ptr() as *const u8, 26);
+        let (ok, _, info) = named(a, 64);
+        check_val(ok && info[..4] == [26, 0, 0, 0] && info[4..30] == *want && info[30] == 0xAA,
+                  b"a pipe's name by its handle: what follows \\\\.\\pipe, and nothing to end it", info[0] as u64);
+        let (ok, _, info) = named(b, 64);
+        check_val(ok && info[4..30] == *want, b"  the first one's spelling for the second too", info[5] as u64);
+        let (ok, e, info) = named(a, 10);
+        check_val(!ok && e == 234 && info[..4] == [26, 0, 0, 0] && info[4..10] == want[..6] && info[10] == 0xAA,
+                  b"  too little room: ERROR_MORE_DATA, the length and what fits", e as u64);
+        let (ok, e, info) = named(a, 7);
+        check_val(!ok && e == 24 && info[0] == 0xAA, b"  no room for one letter: ERROR_BAD_LENGTH, nothing written", e as u64);
         set_last_error(0);
         let h = server(NAME, DUPLEX, 0, 2);
         check_val(h == BAD && last_error() == 231, b"one more than there may be: ERROR_PIPE_BUSY", last_error() as u64);
@@ -582,6 +606,15 @@ unsafe fn messages() {
         check_val(ok != 0 && got == 6 && &buf[..6] == b"answer", b"TransactNamedPipe: one out and one back", got as u64);
         WaitForSingleObject(t, 1000);
         CloseHandle(t);
+        // Chromium's crash handler answers and lets its client go at once.
+        let t = CreateThread(null_mut(), 0, answers_and_lets_go as *const () as usize, s, 0, null_mut());
+        let ok = TransactNamedPipe(c, b"ask".as_ptr(), 3, buf.as_mut_ptr(), 32, &mut got, null_mut());
+        check_val(ok != 0 && got == 6 && &buf[..6] == b"answer",
+                  b"  the answer of a server that disconnects straight after it still arrives", last_error() as u64);
+        WaitForSingleObject(t, 1000);
+        CloseHandle(t);
+        let r = read(c, &mut buf);
+        check_val(r == (233, 0), b"  and after it: ERROR_PIPE_NOT_CONNECTED", both(r));
         CloseHandle(c);
         CloseHandle(s);
 
@@ -602,6 +635,16 @@ extern "system" fn answers(s: Handle) -> u32 {
         let mut buf = [0u8; 8];
         read(s, &mut buf);
         write(s, b"answer");
+    }
+    0
+}
+
+extern "system" fn answers_and_lets_go(s: Handle) -> u32 {
+    unsafe {
+        let mut buf = [0u8; 8];
+        read(s, &mut buf);
+        write(s, b"answer");
+        DisconnectNamedPipe(s);
     }
     0
 }

@@ -35,6 +35,8 @@ const OP_FLUSH: u64 = 11;
 const OP_INHERIT: u64 = 12;
 const OP_SIBLING: u64 = 13;
 const OP_IS_OPEN: u64 = 14;
+const OP_NAME: u64 = 15;
+const OP_EXPECT: u64 = 16;
 const FLAG: u64 = 1 << 40;
 
 const SYS_ADDRESS: u64 = 60;
@@ -138,7 +140,9 @@ impl Name {
             (u != 0).then_some(u)
         });
         for c in char::decode_utf16(units) {
-            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER).to_ascii_lowercase();
+            // As it is written: the kernel compares without regard to
+            // case, and tells a handle the name its pipe was made with.
+            let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
             if n + 4 > bytes.len() {
                 return None;
             }
@@ -150,6 +154,13 @@ impl Name {
     fn at(&self) -> u64 {
         self.bytes.as_ptr() as u64
     }
+}
+
+/// The name of a handle's pipe, after `\\.\pipe\`, in UTF-8: how much of
+/// `into` it filled. Nothing for a pipe that was made without a name.
+pub fn name_of(handle: Handle, into: &mut [u8]) -> Result<usize, u32> {
+    let whole = pipes(OP_NAME, own(handle)?, into.as_mut_ptr() as u64, into.len() as u64, 0)?;
+    Ok((whole as usize).min(into.len()))
 }
 
 /// `CreateFile` of a pipe: a client's end. None if the name is not one.
@@ -434,6 +445,11 @@ pub unsafe extern "win64" fn TransactNamedPipe(
             Err(code) => return answer::<()>(Err(code)),
             Ok(a) if a.mode & 2 == 0 => return answer::<()>(Err(ERROR_BAD_PIPE)),
             Ok(_) => {}
+        }
+        // The read is asked for with the write, as on Windows: a server
+        // that answers and lets its client go at once has still answered.
+        if let Err(code) = own(handle).and_then(|h| pipes(OP_EXPECT, h, 0, 0, 0)) {
+            return answer::<()>(Err(code));
         }
         let mut sent = 0;
         if write(handle, send, n, &mut sent, core::ptr::null_mut()) == 0 {

@@ -102,6 +102,13 @@ unsafe extern "system" {
     fn EventWriteString(handle: u64, level: u8, keyword: u64, text: *const u16) -> u32;
     fn EventSetInformation(handle: u64, class: u32, info: *const u8, length: u32) -> u32;
     fn EventActivityIdControl(code: u32, id: *mut u8) -> u32;
+    fn RegisterTraceGuidsW(callback: *const c_void, context: *const c_void, control: *const u8, count: u32,
+                           classes: *mut [u64; 2], image: *const u16, resource: *const u16, handle: *mut u64) -> u32;
+    fn UnregisterTraceGuids(handle: u64) -> u32;
+    fn GetTraceLoggerHandle(buffer: *const u8) -> u64;
+    fn GetTraceEnableLevel(session: u64) -> u8;
+    fn GetTraceEnableFlags(session: u64) -> u32;
+    fn TraceEvent(session: u64, header: *const u8) -> u32;
     fn EnumerateTraceGuidsEx(class: u32, input: *const u8, input_size: u32, out: *mut u8, out_size: u32,
                              returned: *mut u32) -> u32;
     fn GetUserNameW(into: *mut u16, size: *mut u32) -> i32;
@@ -457,6 +464,54 @@ fn apcs() {
 
 // ---- event tracing -------------------------------------------------------------
 
+/// Called by a session that enables the provider, and there is none.
+unsafe extern "system" fn enabled(_code: u32, _context: *const c_void, _size: *mut u32, _buffer: *const c_void) -> u32 {
+    CALLED.store(1, core::sync::atomic::Ordering::Relaxed);
+    0
+}
+static CALLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The calls from before Vista, which Chromium's logging still makes.
+unsafe fn classic() {
+    unsafe {
+        let (control, class) = (*b"muninn-etw-old-1", *b"muninn-etw-old-2");
+        let callback = enabled as *const c_void;
+        let none: *const c_void = core::ptr::null();
+        let wide: *const u16 = core::ptr::null();
+        let mut h = 0xDEADu64;
+        let r = [RegisterTraceGuidsW(none, none, control.as_ptr(), 0, core::ptr::null_mut(), wide, wide, &mut h),
+                 RegisterTraceGuidsW(callback, none, core::ptr::null::<u8>(), 0, core::ptr::null_mut(), wide, wide, &mut h)];
+        check_val(r == [87, 87] && h == 0xDEAD, b"RegisterTraceGuidsW wants a callback and a GUID", r[0] as u64);
+        let mut classes = [[class.as_ptr() as u64, 0]];
+        let r = RegisterTraceGuidsW(callback, none, control.as_ptr(), 1, classes.as_mut_ptr(), wide, wide, &mut h);
+        check_val(r == 0 && h != 0 && h != 0xDEAD && classes[0][1] != 0 && CALLED.load(core::sync::atomic::Ordering::Relaxed) == 0,
+                  b"  and gives a handle, one for the class too, and does not call back", r as u64);
+        let mut header = [0u8; 48];
+        header[0] = 48;
+        let r = [TraceEvent(0, header.as_ptr()), TraceEvent(h, header.as_ptr()), TraceEvent(0, core::ptr::null::<u8>())];
+        check_val(r == [6, 6, 87], b"TraceEvent: no session to send to, ERROR_INVALID_HANDLE", r[1] as u64);
+        set_last_error(0xBEEF);
+        let none = (GetTraceEnableLevel(0), last_error(), GetTraceEnableFlags(h), last_error());
+        check_val(none == (0, 6, 0, 6), b"GetTraceEnableLevel and Flags: a handle that is no session's", none.1 as u64);
+        set_last_error(0xBEEF);
+        let told = (GetTraceEnableLevel(0x7_0003_0001), GetTraceEnableFlags(0x7_0003_0001), last_error());
+        check_val(told == (3, 7, 0xBEEF), b"  and what a session's handle holds: level 3, flags 7", told.0 as u64);
+        let mut buffer = [0u8; 48];
+        buffer[0] = 48;
+        buffer[8..16].copy_from_slice(&0x7_0003_0001u64.to_le_bytes());
+        set_last_error(0xBEEF);
+        let found = (GetTraceLoggerHandle(buffer.as_ptr()), last_error());
+        check_val(found == (0x7_0003_0001, 0xBEEF), b"GetTraceLoggerHandle reads the session out of the buffer", found.0);
+        buffer[0] = 47;
+        let short = (GetTraceLoggerHandle(buffer.as_ptr()), last_error());
+        let nothing = (GetTraceLoggerHandle(core::ptr::null::<u8>()), last_error());
+        check_val(short == (u64::MAX, 24) && nothing == (u64::MAX, 87),
+                  b"  a short buffer is ERROR_BAD_LENGTH, none ERROR_INVALID_PARAMETER", short.1 as u64);
+        let r = [UnregisterTraceGuids(h), UnregisterTraceGuids(h), UnregisterTraceGuids(0)];
+        check_val(r == [0, 6, 6], b"UnregisterTraceGuids, once", r[1] as u64);
+    }
+}
+
 fn tracing() {
     unsafe {
         let provider: [u8; 16] = *b"muninn-etw-test!";
@@ -473,8 +528,10 @@ fn tracing() {
         let mut size = 0u32;
         let mut list = [0u8; 16 * 16];
         let r = EnumerateTraceGuidsEx(0, core::ptr::null(), 0, list.as_mut_ptr(), list.len() as u32, &mut size);
-        let listed = (0..size as usize / 16).any(|i| list[i * 16..i * 16 + 16] == provider);
+        // Windows has more providers than fit here, and says how much it wanted.
+        let listed = list[..list.len().min(size as usize)].chunks_exact(16).any(|guid| guid == provider);
         check(r == 0 && listed, b"EnumerateTraceGuidsEx lists the registered provider");
+        classic();
         let mut id = *b"activity-id-0001";
         check(EventActivityIdControl(2, id.as_mut_ptr()) == 0, b"EventActivityIdControl sets the thread's id");
         let mut back = [0u8; 16];

@@ -20,6 +20,9 @@ unsafe extern "system" {
     fn SHCreateMemStream(bytes: *const u8, count: u32) -> Pointer;
     #[link_ordinal(219)]
     fn QISearch(object: Pointer, table: *const Entry, iid: *const Guid, out: *mut Pointer) -> i32;
+    /// By its number, as Chromium imports it.
+    #[link_ordinal(437)]
+    fn IsOS(kind: u32) -> i32;
 }
 
 #[link(name = "ole32", kind = "raw-dylib")]
@@ -211,6 +214,13 @@ pub fn run() {
     paths();
 
     section(b"shlwapi: a stream on memory, and QISearch");
+    unsafe {
+        // What holds on every Windows since XP, whatever its edition.
+        let is = [1, 3, 7, 18].map(|kind| IsOS(kind));
+        let is_not = [0, 2, 5, 6, 16, 17, 63, 0xFFFF].map(|kind| IsOS(kind));
+        check_val(is == [1; 4] && is_not == [0; 8], b"IsOS, by number 437: of the NT line, XP or later, and not Windows 98",
+                  is.iter().sum::<i32>() as u64);
+    }
     let s = Stream(unsafe { SHCreateMemStream(b"abcdef".as_ptr(), 6) });
     if !check(!s.0.is_null(), b"SHCreateMemStream") {
         return;

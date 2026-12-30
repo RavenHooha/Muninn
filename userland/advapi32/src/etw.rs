@@ -33,6 +33,7 @@ const ERROR_WMI_GUID_NOT_FOUND: u32 = 4200;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
+    fn SetLastError(code: u32);
 }
 
 /// Providers registered at once. Windows allows a couple of thousand per
@@ -88,6 +89,114 @@ pub extern "win64" fn EventUnregister(handle: u64) -> u32 {
         }
         None => ERROR_INVALID_HANDLE,
     }
+}
+
+// ---- the older calls: a provider by its control GUID ---------------------------
+//
+// What a program wrote against before Windows Vista, and Chromium still
+// does. The provider registers a control GUID and a callback; a session
+// that enables it calls the callback with a buffer, out of which
+// `GetTraceLoggerHandle` reads the session's handle, and events go to
+// that handle with `TraceEvent`. No session here, so the callback is
+// never called and no program comes by a session's handle honestly. The
+// answers are Windows 11's for a provider nobody has enabled.
+
+/// TRACE_GUID_REGISTRATION: an event class, and a handle for it.
+#[repr(C)]
+pub struct Class {
+    guid: *const u8,
+    handle: u64,
+}
+
+/// A session's handle holds what it was enabled with: its number in the
+/// low sixteen bits, the level in the next eight, the flags in the high
+/// half. Windows takes one apart without asking whether there is such a
+/// session, unless it has neither level nor flags; then the number has
+/// to be one there is, and here there is none. 0xFFFF it lets through.
+fn level_and_flags(session: u64) -> Option<(u8, u32)> {
+    let known = session >> 16 != 0 || session & 0xFFFF == 0xFFFF;
+    known.then_some(((session >> 16) as u8, (session >> 32) as u32))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn RegisterTraceGuidsW(
+    callback: *const c_void, _context: *const c_void, control: *const u8, count: u32, classes: *mut Class,
+    _image: *const u16, _resource: *const u16, handle: *mut u64,
+) -> u32 {
+    if callback.is_null() || control.is_null() || handle.is_null() || (count != 0 && classes.is_null()) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut registration = 0;
+    let done = unsafe { EventRegister(control, core::ptr::null(), core::ptr::null(), &mut registration) };
+    if done != ERROR_SUCCESS {
+        return done;
+    }
+    unsafe {
+        for i in 0..count as usize {
+            (&raw mut (*classes.add(i)).handle).write_unaligned(registration);
+        }
+        handle.write_unaligned(registration);
+    }
+    ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn UnregisterTraceGuids(handle: u64) -> u32 {
+    EventUnregister(handle)
+}
+
+/// The session's handle out of the buffer a callback was given: a
+/// WNODE_HEADER, forty-eight bytes at least, with the handle in its
+/// second eight.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetTraceLoggerHandle(buffer: *const u8) -> u64 {
+    const HEADER: u32 = 48;
+    const ERROR_BAD_LENGTH: u32 = 24;
+    let refused = |code: u32| {
+        unsafe { SetLastError(code) };
+        u64::MAX
+    };
+    if buffer.is_null() {
+        return refused(ERROR_INVALID_PARAMETER);
+    }
+    unsafe {
+        if (buffer as *const u32).read_unaligned() < HEADER {
+            return refused(ERROR_BAD_LENGTH);
+        }
+        match (buffer.add(8) as *const u64).read_unaligned() {
+            0 => 0,
+            session if level_and_flags(session).is_none() => refused(ERROR_INVALID_HANDLE),
+            session => session,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTraceEnableLevel(session: u64) -> u8 {
+    level_and_flags(session).map_or_else(
+        || {
+            unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+            0
+        },
+        |(level, _)| level,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetTraceEnableFlags(session: u64) -> u32 {
+    level_and_flags(session).map_or_else(
+        || {
+            unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+            0
+        },
+        |(_, flags)| flags,
+    )
+}
+
+/// An event for a session, and there is no session to have a handle of.
+#[unsafe(no_mangle)]
+pub extern "win64" fn TraceEvent(_session: u64, header: *const c_void) -> u32 {
+    if header.is_null() { ERROR_INVALID_PARAMETER } else { ERROR_INVALID_HANDLE }
 }
 
 /// No session has enabled anything.

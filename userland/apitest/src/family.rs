@@ -25,6 +25,9 @@ unsafe extern "system" {
     fn MapViewOfFile(h: Handle, access: u32, high: u32, low: u32, bytes: usize) -> *mut c_void;
     fn UnmapViewOfFile(at: *const c_void) -> i32;
     fn CreatePipe(read: *mut Handle, write: *mut Handle, security: *const Security, size: u32) -> i32;
+    fn CreateNamedPipeW(name: *const u16, open: u32, mode: u32, most: u32, out: u32, inn: u32, ms: u32,
+                        security: *const Security) -> Handle;
+    fn GetFileInformationByHandleEx(h: Handle, class: u32, info: *mut u8, room: u32) -> i32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const Security, how: u32, flags: u32, template: Handle) -> Handle;
     fn ReadFile(h: Handle, into: *mut u8, n: u32, got: *mut u32, overlapped: *mut c_void) -> i32;
     fn WriteFile(h: Handle, from: *const u8, n: u32, put: *mut u32, overlapped: *mut c_void) -> i32;
@@ -94,6 +97,9 @@ const PIPE: u64 = 3;
 const ASKED: usize = 0;
 /// A handle for the child to write a byte to.
 const WRITE: usize = 8;
+/// A named pipe's server end to make another instance of, and how that went.
+const SERVES: usize = 9;
+const SERVED: usize = 10;
 const ANSWERED: usize = 16;
 /// Its standard handles' numbers, then their types.
 const STANDARD: usize = 32;
@@ -151,6 +157,25 @@ pub fn is(word: &[u8]) -> bool {
     (0..n).any(|i| word.iter().enumerate().all(|(k, &b)| unsafe { line.add(i + k).read() } == b as u16))
 }
 
+/// What Chromium's crash handler does with the pipe it is handed: asks its
+/// name and makes one more of it. 1, or the error.
+unsafe fn another_instance(server: Handle) -> u64 {
+    unsafe {
+        let mut info = [0u16; 66];
+        set_last_error(0);
+        if GetFileInformationByHandleEx(server, 2, info.as_mut_ptr() as *mut u8, 128) == 0 {
+            return 0x1000 | last_error() as u64;
+        }
+        let mut name = [0u16; 80];
+        let start = w!("\\\\.\\pipe");
+        name[..8].copy_from_slice(&start[..8]);
+        let units = (info[0] as usize / 2).min(60);
+        name[8..8 + units].copy_from_slice(&info[2..2 + units]);
+        let made = CreateNamedPipeW(name.as_ptr(), 3, 0, 255, 512, 512, 0, null());
+        if made as isize == -1 { 0x2000 | last_error() as u64 } else { 1 }
+    }
+}
+
 /// If this is a program one of these tests started.
 pub fn child() {
     if !is(b" family-child ") {
@@ -165,6 +190,10 @@ pub fn child() {
             let h = GetStdHandle(INPUT - i);
             words.set(STANDARD + i as usize, h as u64);
             words.set(TYPES + i as usize, if h.is_null() { 0 } else { GetFileType(h) as u64 });
+        }
+        let serves = words.get(SERVES);
+        if serves != 0 {
+            words.set(SERVED, another_instance(serves as usize as Handle));
         }
         let to = words.get(WRITE);
         if to != 0 {
@@ -340,6 +369,19 @@ unsafe fn inheriting(words: &Words) {
         check(refused(true, &[write, write]) == 1087, b"with one twice");
         check(refused(true, &[write, 0x0FF0_0000 as Handle]) == 1087, b"with one that is no handle");
         check(refused(false, &[write]) == 1087, b"or without bInheritHandles");
+
+        // A named pipe's server end, given to a child, makes the child one of
+        // the name's servers: Chromium's crash handler serves a pipe its
+        // browser began.
+        let serving = CreateNamedPipeW(w!("\\\\.\\pipe\\muninn.Family").as_ptr(), 3 | 0x8_0000, 0, 255, 512, 512, 0, &GOES);
+        check_val(serving as isize != -1 && flags(serving as u64) == 0x101, b"a named pipe's first instance, for a child",
+                  last_error() as u64);
+        words.clear();
+        words.set(SERVES, serving as u64);
+        let code = run_one(&How { inherit: true, flags: quiet, ..How::USUAL });
+        check_val(code == 7 && words.get(SERVED) == 1, b"the child learns its name and makes another instance of it",
+                  words.get(SERVED));
+        CloseHandle(serving);
 
         // The pipe is broken once every program that had its end has gone.
         CloseHandle(write);

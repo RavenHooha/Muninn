@@ -99,41 +99,50 @@ fn live_threads() -> impl Iterator<Item = u64> {
 
 // ---- the loader lock ---------------------------------------------------
 
-/// Whose it is - a thread block address, zero for nobody - and how many
-/// times that thread has taken it.
+/// The lock is a critical section, and the process block points at it
+/// (`LoaderLock`, at 0x110), because programs look: Chromium asks whether
+/// its own thread holds the loader lock by comparing the section's
+/// `OwningThread` with the thread's id, and reads through that pointer
+/// without asking whether there is one.
 ///
-/// Recursive, because it has to be: a library's `DllMain` may load
-/// another library, and that is the same thread asking again, not a
-/// second thread to wait for.
-static OWNER: AtomicU64 = AtomicU64::new(0);
-static DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// Recursive, as every critical section is, and it has to be: a
+/// library's `DllMain` may load another library, and that is the same
+/// thread asking again, not a second thread to wait for.
+struct Lock(core::cell::UnsafeCell<sync::CriticalSection>);
+
+// Only ever touched through the critical section calls, which are made
+// for several threads.
+unsafe impl Sync for Lock {}
+
+static LOCK: Lock = Lock(core::cell::UnsafeCell::new(sync::CriticalSection {
+    debug: core::ptr::null_mut(),
+    lock_count: 0,
+    recursion_count: 0,
+    owner: core::ptr::null_mut(),
+    semaphore: core::ptr::null_mut(),
+    spin_count: 0,
+}));
+
+/// Where the process block keeps the loader lock's address.
+const PEB_LOADER_LOCK: u64 = 0x110;
+
+/// Tells the process block where the lock is. Once, before any library
+/// or the program runs.
+pub(crate) fn publish_lock() {
+    unsafe { ((machine::peb() + PEB_LOADER_LOCK) as *mut u64).write_volatile(LOCK.0.get() as u64) };
+}
 
 /// The lock, held until the value is dropped.
 pub(crate) struct Held;
 
 pub(crate) fn hold() -> Held {
-    let me = teb() as u64;
-    if OWNER.load(Ordering::Acquire) == me {
-        DEPTH.fetch_add(1, Ordering::Relaxed);
-        return Held;
-    }
-    while OWNER
-        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        // Whoever has it is running a library's entry point, which can
-        // take a while. Giving the core away is what lets it finish.
-        unsafe { call(SYS_YIELD, 0, 0, 0) };
-    }
-    DEPTH.store(1, Ordering::Relaxed);
+    unsafe { sync::EnterCriticalSection(LOCK.0.get()) };
     Held
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if DEPTH.fetch_sub(1, Ordering::Relaxed) == 1 {
-            OWNER.store(0, Ordering::Release);
-        }
+        unsafe { sync::LeaveCriticalSection(LOCK.0.get()) };
     }
 }
 

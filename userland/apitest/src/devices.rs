@@ -19,6 +19,11 @@ unsafe extern "system" {
     fn CreateEnvironmentBlock(out: *mut *mut u16, token: Pointer, inherit: i32) -> i32;
     fn DestroyEnvironmentBlock(block: *mut u16) -> i32;
     fn DeriveAppContainerSidFromAppContainerName(name: *const u16, out: *mut *mut u8) -> u32;
+    fn RegisterGPNotification(event: Pointer, machine: i32) -> i32;
+    fn UnregisterGPNotification(event: Pointer) -> i32;
+    fn EnterCriticalPolicySection(machine: i32) -> Pointer;
+    fn LeaveCriticalPolicySection(section: Pointer) -> i32;
+    fn GetProfileType(flags: *mut u32) -> i32;
 }
 #[link(name = "advapi32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -398,9 +403,49 @@ fn properties() {
     }
 }
 
+/// Group policy, of which none is ever applied here; on Windows none is
+/// applied while this runs.
+fn policy() {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CreateEventW(security: Pointer, manual: i32, set: i32, name: *const u16) -> Pointer;
+        fn WaitForSingleObject(handle: Pointer, ms: u32) -> u32;
+    }
+    unsafe {
+        let none = core::ptr::null_mut();
+        let event = CreateEventW(none, 1, 0, core::ptr::null());
+        let r = [RegisterGPNotification(event, 0), RegisterGPNotification(event, 1)];
+        check_val(r == [1, 1] && WaitForSingleObject(event, 20) == 258,
+                  b"RegisterGPNotification takes an event, twice, and does not set it", r[0] as u64);
+        let r = [UnregisterGPNotification(event), UnregisterGPNotification(event)];
+        set_last_error(0);
+        let third = (UnregisterGPNotification(event), last_error());
+        check_val(r == [1, 1] && third == (0, 2), b"  and gives it back as often, and no more: ERROR_FILE_NOT_FOUND", third.1 as u64);
+        set_last_error(0);
+        let nothing = (RegisterGPNotification(none, 0), last_error());
+        let no_handle = (RegisterGPNotification(0x0FF0_1234 as Pointer, 0), last_error());
+        check_val(nothing == (0, 87) && no_handle == (0, 6), b"  no event, and what is no handle", no_handle.1 as u64);
+        CloseHandle(event);
+
+        let mut kind = 0xAAAAu32;
+        check_val(GetProfileType(&mut kind) != 0 && kind == 0, b"GetProfileType: a profile kept on this machine", kind as u64);
+        set_last_error(0);
+        check_val(GetProfileType(core::ptr::null_mut()) == 0 && last_error() == 87, b"  with nowhere to say so", last_error() as u64);
+
+        let (user, machine) = (EnterCriticalPolicySection(0), EnterCriticalPolicySection(1));
+        check_val(!user.is_null() && !machine.is_null() && user != machine,
+                  b"EnterCriticalPolicySection: the user's and the machine's", last_error() as u64);
+        let r = [LeaveCriticalPolicySection(user), LeaveCriticalPolicySection(machine)];
+        set_last_error(0);
+        let nothing = (LeaveCriticalPolicySection(none), last_error());
+        check_val(r == [1, 1] && nothing == (0, 87), b"  and LeaveCriticalPolicySection", nothing.1 as u64);
+    }
+}
+
 pub fn run() {
     section(b"userenv");
     environment();
+    policy();
     section(b"powrprof and wtsapi32");
     power();
     sessions();

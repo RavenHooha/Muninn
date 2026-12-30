@@ -1869,7 +1869,7 @@ fn pipe_call(op: u64, handle: u64, a: u64, b: u64, c: u64) -> Result<u64, u32> {
             Ok(PIPE_MARK | h as u64 | if others { FLAG } else { 0 })
         }
         // A client's end of one by name; `b` is 1 to read, 2 to write.
-        1 => Ok(PIPE_MARK | pipe::join(&name(handle, a)?, b & 1 != 0, b & 2 != 0)? as u64),
+        1 => Ok(PIPE_MARK | pipe::join(&name(handle, a)?.to_ascii_lowercase(), b & 1 != 0, b & 2 != 0)? as u64),
         // Whether a server has its client; `a` 1 to wait for it, 2 for
         // asking again.
         2 => {
@@ -1914,7 +1914,7 @@ fn pipe_call(op: u64, handle: u64, a: u64, b: u64, c: u64) -> Result<u64, u32> {
         // Waits for an instance of a name to be free. `b` is how long, one
         // past the largest number of milliseconds meaning what its maker
         // said.
-        10 => pipe::wait_free(&name(handle, a)?, u32::try_from(b).ok()).map(|_| 0),
+        10 => pipe::wait_free(&name(handle, a)?.to_ascii_lowercase(), u32::try_from(b).ok()).map(|_| 0),
         // Waits for everything written to have been read.
         11 => {
             let h = slot()?;
@@ -1926,6 +1926,18 @@ fn pipe_call(op: u64, handle: u64, a: u64, b: u64, c: u64) -> Result<u64, u32> {
             .unwrap_or(Err(BROKEN_PIPE))
         }
         13 => pipe::sibling(slot()?).map(|h| PIPE_MARK | h as u64).ok_or(FILE_NOT_FOUND),
+        // A read follows the write that comes next, as one call.
+        16 => pipe::expect(slot()?).map(|_| 0),
+        // The pipe's name as it was made with, into `a`, at most `b`
+        // bytes of it: how long the whole of it is.
+        15 => {
+            let spelled = pipe::spelled(slot()?)?;
+            let fits = &spelled.as_bytes()[..spelled.len().min(b as usize)];
+            if !fits.is_empty() && !crate::vm::copy_to_user(a, fits) {
+                return Err(ERROR_NOACCESS);
+            }
+            Ok(spelled.len() as u64)
+        }
         _ => Err(INVALID_PARAMETER),
     }
 }

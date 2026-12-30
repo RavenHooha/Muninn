@@ -4290,3 +4290,23 @@ nowhere, and the tool tried the port for three and a half minutes and
 then blamed the guest. An empty log from a run that built is the tool
 failing, not the test. The ports are asked of the system now, and what
 the emulator says is kept and shown when it does not answer.
+
+## 2026-12-29: an answer thrown away with the line
+
+A pipe's server answered and disconnected in the next call, and the
+client's `TransactNamedPipe` came back "not connected". Disconnecting
+empties the pipe, which is right for what nobody was reading. But on
+Windows a read that is already waiting has the bytes the moment they are
+written; here they sat in the pipe until the reader ran, and the reader
+ran after the disconnect. Chromium's crash handler talks this way to
+every program it serves. A buffer between two programs is not the same
+as a hand-over: who has the bytes at each moment is part of what the
+call promises.
+
+## 2026-12-29: a test that stopped halfway on Windows
+
+APITEST's event-tracing check listed providers into room for sixteen and
+then looked at as many as it was told there were. Windows has more, so
+there the test ran off its array and ended, and nothing after that line
+in the section had ever been checked against Windows. It read as "run on
+Windows" all the same. A run on Windows counts when it gets to the end.

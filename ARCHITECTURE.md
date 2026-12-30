@@ -495,7 +495,10 @@ imports from — whether placed with the program or loaded later, with
 their TLS callbacks before their `DllMain`. The kernel works the order
 out and appends to the shim's `DLL_TABLE`; the shim calls the entry
 points, and tells every started library about each thread that starts
-and ends.
+and ends. All of it happens under the loader lock, which is a critical
+section the process block points at (`LoaderLock`, 0x110), because
+programs look: Chromium asks whether its own thread holds it by reading
+the section's owner through that pointer.
 
 Images are relocated if they need it. A 140 KiB Rust binary needs 295
 fixups.
@@ -614,7 +617,8 @@ without it: `tbs` (no TPM), `ncrypt` (no key storage provider),
 query, and no object to count), `dhcpcsvc` (no option can be asked for),
 `bthprops.cpl` (no radio), and `powrprof` but for the processors' speed.
 Real are the parts that are data and not devices: Bluetooth's service
-records, `userenv`'s environment blocks and app container SIDs,
+records, `userenv`'s environment blocks, app container SIDs and group
+policy that is never applied,
 `wtsapi32`'s one session, `urlmon`'s zones (from the address alone;
 nobody has named an intranet, so it guesses at none) and `propsys`'s
 property store and order of variants. `apitest only devices nowrite`
@@ -655,9 +659,11 @@ which the emulator writes to a file (`MUNINN_WAV`) and
 SIDs, access-control lists, security descriptors and SDDL are data
 formats, and advapi32 has them whole (`security/`): text into
 descriptors with conditional, object, label and attribute entries,
-validity, and `SetEntriesInAclW`'s merging. `tools/secref.py` loads the
+validity, `SetEntriesInAclW`'s merging and `BuildSecurityDescriptorW`'s
+rebuilding of a descriptor around it. `tools/secref.py` loads the
 built library beside Windows' own and asks both the same generated
-questions; the bytes agree.
+questions; the bytes agree, but where Windows loses a part of the old
+descriptor that Muninn keeps, which is counted apart.
 
 What a descriptor is for is not there. There is one user and no access
 check, so the answer to "how is this protected" is the descriptor that
@@ -928,6 +934,15 @@ in step without either being told to. The waiting is a yield and a retry
 rather than a wait queue, which is the right amount of machinery for a
 scheduler this size and the wrong amount for one with many blocked
 readers.
+
+A named pipe keeps its name as its first instance was made with it, and
+a handle at either end is told it (`GetFileInformationByHandleEx`). A
+program that holds a server's end of a name may make more instances of
+it, which is how a browser's crash handler serves a pipe the browser
+began. And what a server writes to a client whose read is waiting - or
+that asked with `TransactNamedPipe`, where the read comes with the write -
+is that read's even if the server disconnects straight after, as on
+Windows, where it is in the reader's buffer by then.
 
 **The descriptor table is `msvcrt.dll`'s**, and a child's runtime is told
 of its parent's through the reserved field of the startup record

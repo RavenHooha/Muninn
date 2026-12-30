@@ -287,6 +287,28 @@ fn delete_tree(key: usize, subkey: *const u8) -> i32 {
     }
 }
 
+/// Whether the system is of a kind, by the number shlwapi.h gives the
+/// kind. What Muninn says it is everywhere else: a Windows 11
+/// Professional workstation, in no domain, with one user and nothing
+/// that serves other machines.
+///
+/// The answers are Windows 11's, asked for each number to 63 on a
+/// workstation in no domain, but for three. That machine was a Home
+/// edition and this says it is not (19). It can switch between users
+/// without logging one off and be reached as a remote desktop (26, 25),
+/// and here there is one user and one session. Five numbers the header
+/// has no name for are Windows 11's answers as they were given.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsOS(kind: u32) -> i32 {
+    const NT: u32 = 1;
+    const NT4_OR_GREATER: u32 = 3;
+    const WIN2000_OR_GREATER: u32 = 7;
+    const XP_OR_GREATER: u32 = 18;
+    const PROFESSIONAL: u32 = 20;
+    const UNNAMED: [u32; 5] = [4, 37, 40, 41, 43];
+    (matches!(kind, NT | NT4_OR_GREATER | WIN2000_OR_GREATER | XP_OR_GREATER | PROFESSIONAL) || UNNAMED.contains(&kind)) as i32
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn SHDeleteKeyW(key: usize, subkey: *const u16) -> i32 {
     let mut narrow = [0u8; 512];

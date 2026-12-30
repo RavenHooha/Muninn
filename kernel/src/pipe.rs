@@ -102,6 +102,9 @@ enum State {
 struct Pipe {
     /// In small letters, as names are compared. Empty for one without.
     name: String,
+    /// The name as whoever made the pipe wrote it, which is what a
+    /// handle is told its name is.
+    spelled: String,
     message: bool,
     /// By who writes it: `ways[SERVER]` goes to the client.
     ways: [Option<Way>; 2],
@@ -118,6 +121,13 @@ struct Pipe {
     /// How many of the name there may be, and how long to wait for one.
     most: u32,
     patience: u32,
+    /// The client has a read waiting, or has said that one follows what
+    /// it is writing (`TransactNamedPipe`). On Windows what the server
+    /// writes then is in the reader's hands at once.
+    awaited: bool,
+    /// What such a read was owed when the server let the client go: the
+    /// joining it was for, and the bytes. The read still gets them.
+    parting: Option<(u64, Vec<u8>)>,
 }
 
 /// One open handle on one end.
@@ -314,6 +324,7 @@ pub fn make(room: usize) -> Option<(usize, usize)> {
     let turn = all.number();
     let slot = all.add_pipe(Pipe {
         name: String::new(),
+        spelled: String::new(),
         message: false,
         ways: [None, Some(Way::new(room))],
         state: State::Joined,
@@ -324,6 +335,8 @@ pub fn make(room: usize) -> Option<(usize, usize)> {
         known_as: [known_as(); 2],
         most: 1,
         patience: 0,
+        awaited: false,
+        parting: None,
     });
     let mut end = |side: usize| {
         let object = all.number();
@@ -346,6 +359,8 @@ pub fn make(room: usize) -> Option<(usize, usize)> {
 
 /// What `CreateNamedPipe` is asked for.
 pub struct Named {
+    /// As it was written; pipes of one name differ at most in the case
+    /// of its letters.
     pub name: String,
     /// The client writes to it, and the server does.
     pub inbound: bool,
@@ -365,10 +380,19 @@ pub struct Named {
 /// handle, and whether there were others.
 pub fn create(want: Named) -> Result<(usize, bool), u32> {
     let who = me();
+    let name = want.name.to_ascii_lowercase();
     let mut all = ALL.lock();
     let mut others = 0;
-    for p in all.pipes.iter().flatten().filter(|p| p.name == want.name && p.opens[SERVER] > 0) {
+    // The name is the first instance's, however the later ones wrote it.
+    let mut spelled = None;
+    // A program that was given a server's end of the name - a child, as
+    // a rule - is one of its servers.
+    let serves = all.opens.iter().flatten().any(|o| {
+        o.side == SERVER && o.holders.contains(&who) && all.pipes[o.pipe].as_ref().is_some_and(|p| p.name == name)
+    });
+    for p in all.pipes.iter().flatten().filter(|p| p.name == name && p.opens[SERVER] > 0) {
         others += 1;
+        spelled.get_or_insert_with(|| p.spelled.clone());
         let same = p.ways[CLIENT].is_some() == want.inbound
             && p.ways[SERVER].is_some() == want.outbound
             && p.message == want.message;
@@ -381,13 +405,14 @@ pub fn create(want: Named) -> Result<(usize, bool), u32> {
         }
         // And is whose it is: another program adding its own instance
         // would be answering its clients.
-        if p.who[SERVER] != who && who != 0 {
+        if p.who[SERVER] != who && who != 0 && !serves {
             return Err(ACCESS_DENIED);
         }
     }
     let turn = all.number();
     let slot = all.add_pipe(Pipe {
-        name: want.name,
+        name,
+        spelled: spelled.unwrap_or(want.name),
         message: want.message,
         ways: [want.outbound.then(|| Way::new(want.out_room)), want.inbound.then(|| Way::new(want.in_room))],
         state: State::Listening,
@@ -398,6 +423,8 @@ pub fn create(want: Named) -> Result<(usize, bool), u32> {
         known_as: [known_as(), 0],
         most: want.most,
         patience: want.patience,
+        awaited: false,
+        parting: None,
     });
     let object = all.number();
     let made = all.add_open(Open {
@@ -446,6 +473,8 @@ pub fn join(name: &str, read: bool, write: bool) -> Result<usize, u32> {
         p.modes[CLIENT] = 0;
         p.who[CLIENT] = who;
         p.known_as[CLIENT] = known_as();
+        p.awaited = false;
+        p.parting = None;
     }
     all.changed(slot, &mut wakes);
     drop(all);
@@ -496,7 +525,17 @@ pub fn waits_for_client(handle: usize) -> Result<Wait, u32> {
     all.on(handle).map(|(slot, _, _)| data_wait(slot, CLIENT))
 }
 
-/// The server lets its client go, and what neither had read with it.
+/// A client says that a read follows what it is about to write, as one
+/// call: the answer is its own even if the server lets it go at once.
+pub fn expect(handle: usize) -> Result<(), u32> {
+    let mut all = ALL.lock();
+    let (_, side, p) = all.on(handle)?;
+    p.awaited |= side == CLIENT;
+    Ok(())
+}
+
+/// The server lets its client go, and what neither had read with it -
+/// but for what a waiting read of the client's was owed.
 pub fn disconnect(handle: usize) -> Result<(), u32> {
     let mut wakes = Wakes::default();
     let mut all = ALL.lock();
@@ -510,6 +549,16 @@ pub fn disconnect(handle: usize) -> Result<(), u32> {
     }
     p.state = State::Dropped;
     p.opens[CLIENT] = 0;
+    // A read that was waiting when the server wrote has what was written:
+    // the next message, or of bytes all there are.
+    if core::mem::take(&mut p.awaited) {
+        if let Some(way) = p.ways[SERVER].as_mut().filter(|w| !w.empty()) {
+            let n = way.messages.front().copied().unwrap_or(way.bytes.len());
+            let mut owed = Vec::new();
+            way.take(n, &mut owed);
+            p.parting = Some((p.turn, owed));
+        }
+    }
     for w in p.ways.iter_mut().flatten() {
         w.bytes.clear();
         w.messages.clear();
@@ -579,8 +628,24 @@ pub struct Taken {
 pub fn read(handle: usize, most: usize, watch: bool) -> Result<Taken, (u32, Option<Wait>)> {
     let mut wakes = Wakes::default();
     let mut all = ALL.lock();
-    if !all.open(handle).map_err(|e| (e, None))?.read {
+    let (reads, at, joined) = {
+        let o = all.open(handle).map_err(|e| (e, None))?;
+        (o.read, o.pipe, o.turn)
+    };
+    if !reads {
         return Err((ACCESS_DENIED, None));
+    }
+    // Let go by its server: what a waiting read was owed is still its.
+    if let Some(Some(p)) = all.pipes.get_mut(at) {
+        if let Some((_, owed)) = p.parting.as_mut().filter(|(turn, _)| *turn == joined && p.turn != joined) {
+            let n = owed.len().min(most);
+            let bytes: Vec<u8> = owed.drain(..n).collect();
+            let more = !owed.is_empty();
+            if !more && most > 0 {
+                p.parting = None;
+            }
+            return Ok(Taken { bytes, more });
+        }
     }
     let (slot, side, p) = all.on(handle).map_err(|e| (e, None))?;
     let writer = 1 - side;
@@ -597,6 +662,7 @@ pub fn read(handle: usize, most: usize, watch: bool) -> Result<Taken, (u32, Opti
             State::Joined if writers == 0 => BROKEN_PIPE,
             State::Joined if no_wait => NO_DATA,
             State::Joined => {
+                p.awaited |= side == CLIENT;
                 if watch {
                     all.watch(handle);
                 }
@@ -635,6 +701,11 @@ pub fn read(handle: usize, most: usize, watch: bool) -> Result<Taken, (u32, Opti
             if left == 0 {
                 break;
             }
+        }
+    }
+    if side == CLIENT && most > 0 {
+        if let Some(p) = all.pipes[slot].as_mut() {
+            p.awaited = false;
         }
     }
     if most > 0 {
@@ -838,6 +909,14 @@ pub fn duplicate(handle: usize, from: u64, to: u64, access: Option<u32>) -> Resu
         }
     }
     Ok(made)
+}
+
+/// The name of a handle's pipe as its maker wrote it, the same at both
+/// ends; empty for a pipe without one.
+pub fn spelled(handle: usize) -> Result<String, u32> {
+    let mut all = ALL.lock();
+    let (_, _, p) = all.on(handle)?;
+    Ok(p.spelled.clone())
 }
 
 /// Another handle this process holds that is a duplicate of one.

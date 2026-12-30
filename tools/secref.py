@@ -155,6 +155,35 @@ def set_entries(lib, old, changes):
     return data
 
 
+def entries(changes, keep):
+    """EXPLICIT_ACCESS_W records, and how many, for a call to be given."""
+    array = (Access * max(1, len(changes)))()
+    for entry, (mask, mode, inherit, who) in zip(array, changes):
+        entry.mask, entry.mode, entry.inherit = mask, mode, inherit
+        keep.append(buffer(who))
+        entry.trustee.name = C.addressof(keep[-1])
+    return len(changes), array if changes else None
+
+
+def build_descriptor(lib, owner, group, grants, audits, old):
+    keep, who = [], []
+    for given in (owner, group):
+        if given is None:
+            who.append(None)
+            continue
+        keep.append(buffer(given))
+        who.append(C.byref(Trustee(name=C.addressof(keep[-1]))))
+    at, size = PTR(), W.ULONG(0xDEAD)
+    lib.BuildSecurityDescriptorW.restype = W.DWORD
+    error = lib.BuildSecurityDescriptorW(*who, *entries(grants, keep), *entries(audits, keep),
+                                         buffer(old) if old else None, C.byref(size), C.byref(at))
+    if error or not at.value:
+        return error, size.value
+    data = C.string_at(at, size.value)
+    kernel32.LocalFree(at)
+    return data
+
+
 # ---- the input ----------------------------------------------------------------
 
 SIDS = ["WD", "BA", "SY", "LW", "HI", "S-1-5-18", "S-1-16-4096", "S-1-19-512-1024", "S-1-17-1",
@@ -266,7 +295,7 @@ def main():
     real, ours = C.WinDLL("advapi32", use_last_error=True), C.WinDLL(copy, use_last_error=True)
     failed = 0
 
-    def compare(name, question, inputs, same=lambda a, b: a == b):
+    def compare(name, question, inputs, same=lambda a, b: a == b, apart_is="refused otherwise"):
         nonlocal failed
         asked = apart = wrong = 0
         for given in inputs:
@@ -283,7 +312,7 @@ def main():
                 print("DIFFERS", name, *map(ascii, given), "\n  Windows", show(theirs), "\n  Muninn ", show(mine))
         failed += wrong
         print("%-28s %7d asked, %d differ" % (name, asked, wrong)
-              + (", %d refused otherwise" % apart if apart else ""))
+              + (", %d %s" % (apart, apart_is) if apart else ""))
 
     # Refused by Muninn is refused well enough: see above.
     refused = lambda theirs, mine: isinstance(mine, int)
@@ -334,6 +363,35 @@ def main():
                 for _ in range(random.randint(0, 4))]
         return old, what
     compare("SetEntriesInAcl", set_entries, (changes() for _ in range(cases)))
+
+    # Windows loses a part of the old descriptor now and then: the owner
+    # when there is neither a group nor a SACL, an empty DACL when only
+    # audits are added. Nothing documents it. Muninn keeps what the old
+    # one had, and an answer that differs only so is counted apart.
+    def rebuilt():
+        for _ in range(cases):
+            text = "".join(part for part in (pick(["", "O:BA", "O:SY"]), pick(["", "", "G:SY", "G:WD"]),
+                           old_list(False) if chance() < .6 else "", old_list(True) if chance() < .4 else "") if part)
+            old = descriptor(real, text) if text and chance() < .85 else None
+            entry = lambda sacl: (pick([1, 2, 3, 0x10000000]), pick([5, 6] if sacl else [1, 1, 2, 3, 4]),
+                                  pick([0, 0, 1, 3]), pick(known))
+            who = lambda: pick(known) if chance() < .3 else None
+            yield (who(), who(), [entry(False) for _ in range(random.randint(0, 2))],
+                   [entry(True) for _ in range(random.randint(0, 2))], old)
+
+    def parts(data):
+        """Owner, group, SACL and DACL, each its bytes or None."""
+        found = []
+        for index, at in enumerate(struct.unpack_from("<4I", data, 4)):
+            size = (8 + 4 * data[at + 1] if index < 2 else struct.unpack_from("<H", data, at + 2)[0]) if at else 0
+            found.append(data[at:at + size] if at else None)
+        return found
+
+    def kept_more(theirs, mine):
+        if not (isinstance(theirs, bytes) and isinstance(mine, bytes)) or theirs[:4] != mine[:4]:
+            return False
+        return all(t is None or t == m for t, m in zip(parts(theirs), parts(mine)))
+    compare("BuildSecurityDescriptor", build_descriptor, rebuilt(), kept_more, "keep what Windows lost")
 
     kernel32.FreeLibrary.argtypes = [PTR]
     kernel32.FreeLibrary(ours._handle)

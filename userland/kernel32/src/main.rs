@@ -858,10 +858,14 @@ pub extern "win64" fn GetFileInformationByHandleEx(
 ) -> i32 {
     const FILE_BASIC_INFO: u32 = 0;
     const FILE_STANDARD_INFO: u32 = 1;
+    const FILE_NAME_INFO: u32 = 2;
 
     if info.is_null() {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    if class == FILE_NAME_INFO {
+        return unsafe { name_by_handle(file, info, length) };
     }
     let size = unsafe { call(SYS_SIZE, file as u64, 0, 0) };
     if size == REFUSED {
@@ -886,6 +890,62 @@ pub extern "win64" fn GetFileInformationByHandleEx(
             0
         }
     }
+}
+
+/// FILE_NAME_INFO: how long the name is, in bytes, and the name after
+/// it, with no drive and nothing to end it. A file's is the path it was
+/// opened by; a pipe's is what follows `\\.\pipe` in the name it was made
+/// with, at either end, and a pipe without a name has none. Chromium's
+/// crash handler is given a pipe and learns here what to call the next.
+///
+/// As Windows 11 answers: no room for the length and one letter's worth
+/// after it is ERROR_BAD_LENGTH, and nothing is written; less room than
+/// the name needs is ERROR_MORE_DATA, with the whole length and as much
+/// of the name as fits.
+unsafe fn name_by_handle(file: Handle, info: *mut u8, room: u32) -> i32 {
+    const ERROR_BAD_LENGTH: u32 = 24;
+    const ERROR_MORE_DATA: u32 = 234;
+    let mut narrow = [0u8; 1025];
+    let name: &[u8] = if is_pipe(file) {
+        narrow[0] = b'\\';
+        match pipes::name_of(file, &mut narrow[1..]) {
+            Ok(0) => &[],
+            Ok(n) => &narrow[..n + 1],
+            Err(code) => {
+                set_error(code);
+                return 0;
+            }
+        }
+    } else {
+        // As GetFinalPathNameByHandleW: no file, or a file whose name
+        // was not kept.
+        match (files::file_access(file), files::handle_name(file)) {
+            (Some(_), Some(path)) => path,
+            (found, _) => {
+                set_error(if found.is_some() { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_HANDLE });
+                return 0;
+            }
+        }
+    };
+    if room < 8 {
+        set_error(ERROR_BAD_LENGTH);
+        return 0;
+    }
+    let Some(mut wide) = files::Scratch::<u16>::new(name.len().max(1)) else {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    };
+    let bytes = 2 * winpath::utf16_from_utf8(name, wide.get_mut());
+    let fits = bytes.min(room as usize - 4);
+    unsafe {
+        (info as *mut u32).write_unaligned(bytes as u32);
+        core::ptr::copy_nonoverlapping(wide.get().as_ptr() as *const u8, info.add(4), fits);
+    }
+    if fits < bytes {
+        set_error(ERROR_MORE_DATA);
+        return 0;
+    }
+    1
 }
 
 /// The classes that change a file through its handle: deleting it when
@@ -1030,6 +1090,7 @@ pub unsafe extern "sysv64" fn muninn_start(program_entry: u64) -> ! {
     // refuses to start a program whose library said no, and so does
     // this; that happens in there.
     process::begin();
+    loader::publish_lock();
     unsafe { loader::start_process() };
 
     let entry: unsafe extern "win64" fn() -> ! =

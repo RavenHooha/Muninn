@@ -1,14 +1,14 @@
 //! Pins the two functions programs import from shlwapi by number, and
 //! moves the rest out of the way of its numbers.
 //!
-//! `#12` is SHCreateMemStream and `#219` is QISearch: both older as
-//! numbers than as names, and imported by number still.
+//! `#12` is SHCreateMemStream, `#219` is QISearch and `#437` is IsOS: all
+//! older as numbers than as names, and imported by number still.
 //! Checked against `C:\Windows\System32\shlwapi.dll` on Windows 11 (build
 //! 26300). The others are imported by name and numbered past Windows'
 //! last (#931), so that a number this library has not got binds to
 //! nothing.
 
-const PINNED: &[(&str, u16)] = &[("SHCreateMemStream", 12), ("QISearch", 219)];
+const PINNED: &[(&str, u16)] = &[("SHCreateMemStream", 12), ("QISearch", 219), ("IsOS", 437)];
 const BY_NAME: &[&str] = &[
     "DllMain", "PathCanonicalizeW", "PathFindExtensionW", "PathFindFileNameW", "PathMatchSpecW", "PathRemoveExtensionW",
     "SHDeleteKeyW",

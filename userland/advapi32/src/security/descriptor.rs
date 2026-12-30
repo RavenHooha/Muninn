@@ -35,17 +35,17 @@ pub struct Absolute {
 
 /// Either form, with where its parts are. A part that is not there is
 /// null.
-struct View {
-    control: u16,
-    owner: *mut c_void,
-    group: *mut c_void,
-    sacl: *mut c_void,
-    dacl: *mut c_void,
+pub(super) struct View {
+    pub(super) control: u16,
+    pub(super) owner: *mut c_void,
+    pub(super) group: *mut c_void,
+    pub(super) sacl: *mut c_void,
+    pub(super) dacl: *mut c_void,
     /// An offset pointed back into the header, where no part can be.
     folded: bool,
 }
 
-unsafe fn view(sd: *const c_void) -> Result<View, u32> {
+pub(super) unsafe fn view(sd: *const c_void) -> Result<View, u32> {
     if sd.is_null() {
         return Err(ERROR_INVALID_SECURITY_DESCR);
     }
@@ -74,7 +74,7 @@ unsafe fn view(sd: *const c_void) -> Result<View, u32> {
 impl View {
     /// Whether every part that is there is what it should be. A list that
     /// the control bits do not mention is not looked at.
-    unsafe fn valid(&self) -> bool {
+    pub(super) unsafe fn valid(&self) -> bool {
         let sid = |s: *mut c_void| s.is_null() || unsafe { sid::at(s as *const u8) }.is_some();
         let acl = |a: *mut c_void, bit: u16| {
             self.control & bit == 0 || a.is_null() || unsafe { acl::valid_at(a as *const u8) }.is_some()

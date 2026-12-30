@@ -26,6 +26,7 @@ mod heap;
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 type Handle = *mut c_void;
 
@@ -34,7 +35,9 @@ const TRUE: i32 = 1;
 const S_OK: i32 = 0;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_TIMEOUT: u32 = 1460;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -50,6 +53,11 @@ unsafe extern "system" {
     fn GetSystemDirectoryW(into: *mut u16, room: u32) -> u32;
     fn GetComputerNameW(name: *mut u16, room: *mut u32) -> i32;
     fn GetSystemInfo(out: *mut [u32; 12]);
+    fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+    fn CreateMutexW(security: *const c_void, owned: i32, name: *const u16) -> Handle;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn ReleaseMutex(handle: Handle) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
     fn LCMapStringEx(
         locale: *const u16, flags: u32, from: *const u16, length: i32, into: *mut u16, room: i32,
         version: *mut c_void, reserved: *mut c_void, sort: isize,
@@ -67,6 +75,121 @@ unsafe extern "system" {
 fn refuse(error: u32) -> i32 {
     unsafe { SetLastError(error) };
     FALSE
+}
+
+// ---- group policy -------------------------------------------------------
+//
+// Policy comes from a domain or from this machine's own policy files, and
+// Muninn has neither: none is ever applied, so nobody is ever told that
+// it changed. What a program can see is kept as Windows 11 keeps it, asked.
+
+/// The events to set when policy has been applied, each as often as it
+/// was registered. None is ever set.
+static WAITING: [(AtomicUsize, AtomicU32); 64] = [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 64];
+static WAITING_LOCK: AtomicU32 = AtomicU32::new(0);
+
+fn waiting<R>(with: impl FnOnce() -> R) -> R {
+    while WAITING_LOCK.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    let answer = with();
+    WAITING_LOCK.store(0, Ordering::Release);
+    answer
+}
+
+/// Asks for an event to be set whenever policy is applied, for the
+/// machine or the user. As often as wanted for one event.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RegisterGPNotification(event: Handle, _machine: i32) -> i32 {
+    if event.is_null() {
+        return refuse(ERROR_INVALID_PARAMETER);
+    }
+    let mut flags = 0;
+    if unsafe { GetHandleInformation(event, &mut flags) } == 0 {
+        return refuse(ERROR_INVALID_HANDLE);
+    }
+    let kept = waiting(|| {
+        let same = WAITING.iter().find(|(h, n)| n.load(Ordering::Relaxed) != 0 && h.load(Ordering::Relaxed) == event as usize);
+        let Some((handle, count)) = same.or_else(|| WAITING.iter().find(|(_, n)| n.load(Ordering::Relaxed) == 0)) else {
+            return false;
+        };
+        handle.store(event as usize, Ordering::Relaxed);
+        count.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    if kept { TRUE } else { refuse(ERROR_NOT_ENOUGH_MEMORY) }
+}
+
+/// Takes one registration of an event back. One that is not registered
+/// is ERROR_FILE_NOT_FOUND.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UnregisterGPNotification(event: Handle) -> i32 {
+    let found = waiting(|| {
+        WAITING.iter().any(|(h, n)| {
+            let here = n.load(Ordering::Relaxed) != 0 && h.load(Ordering::Relaxed) == event as usize;
+            if here {
+                n.fetch_sub(1, Ordering::Relaxed);
+            }
+            here
+        })
+    });
+    if found { TRUE } else { refuse(ERROR_FILE_NOT_FOUND) }
+}
+
+/// Holds policy still while a program reads it: a lock for the machine's
+/// and one for the user's, between every program, which is all it is on
+/// Windows too. Nothing here applies policy, so only two readers can be
+/// in each other's way. Windows gives up after ten minutes; so does this.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn EnterCriticalPolicySection(machine: i32) -> Handle {
+    const TEN_MINUTES: u32 = 600_000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+    let name: &[u8] = if machine != 0 { b"muninn.policy.machine\0" } else { b"muninn.policy.user\0" };
+    let mut wide = [0u16; 24];
+    for (to, &b) in wide.iter_mut().zip(name) {
+        *to = b as u16;
+    }
+    unsafe {
+        let lock = CreateMutexW(core::ptr::null(), FALSE, wide.as_ptr());
+        if lock.is_null() {
+            return lock;
+        }
+        match WaitForSingleObject(lock, TEN_MINUTES) {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => lock,
+            _ => {
+                CloseHandle(lock);
+                SetLastError(ERROR_TIMEOUT);
+                core::ptr::null_mut()
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LeaveCriticalPolicySection(section: Handle) -> i32 {
+    if section.is_null() {
+        return refuse(ERROR_INVALID_PARAMETER);
+    }
+    unsafe {
+        if ReleaseMutex(section) == 0 {
+            return refuse(ERROR_INVALID_HANDLE);
+        }
+        CloseHandle(section);
+    }
+    TRUE
+}
+
+/// What kind of profile the user has: 0, one that is kept on this
+/// machine, neither roaming nor temporary. There is one user and one
+/// place for what is theirs.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileType(flags: *mut u32) -> i32 {
+    if flags.is_null() {
+        return refuse(ERROR_INVALID_PARAMETER);
+    }
+    unsafe { flags.write_unaligned(0) };
+    TRUE
 }
 
 // ---- environments ------------------------------------------------------

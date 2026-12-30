@@ -274,6 +274,112 @@ pub unsafe extern "win64" fn SetEntriesInAclW(
     }
 }
 
+/// An entry about an account by its name: the caller's own string, not a
+/// copy.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn BuildExplicitAccessWithNameW(
+    access: *mut Access, name: *const u16, rights: u32, mode: u32, inheritance: u32,
+) {
+    if !access.is_null() {
+        let trustee = Trustee { multiple: core::ptr::null(), operation: 0, form: FORM_NAME, kind: 0, name };
+        unsafe { access.write_unaligned(Access { rights, mode, inheritance, trustee }) };
+    }
+}
+
+/// The SID an owner or a group is named by: a SID, copied, or an
+/// account's name. Windows takes those two forms here and no other.
+unsafe fn named(trustee: *const Trustee) -> Result<Option<Vec<u8>>, u32> {
+    if trustee.is_null() {
+        return Ok(None);
+    }
+    let trustee = unsafe { trustee.read_unaligned() };
+    match trustee.form {
+        FORM_SID => unsafe { sid::at(trustee.name as *const u8) }.map(|s| Some(s.to_vec())).ok_or(ERROR_INVALID_SID),
+        FORM_NAME if !trustee.name.is_null() => {
+            account(unsafe { wide(trustee.name) }).map(Some).ok_or(ERROR_NONE_MAPPED)
+        }
+        _ => Err(ERROR_INVALID_PARAMETER),
+    }
+}
+
+/// A list of an old descriptor with changes made to it, as
+/// `SetEntriesInAclW` makes them: no list where there was none and
+/// nothing is changed.
+unsafe fn list_of(old: Option<&[u8]>, count: u32, changes: *const Access) -> Result<Option<Vec<u8>>, u32> {
+    match (count, old) {
+        (0, old) => Ok(old.map(<[u8]>::to_vec)),
+        (_, _) if changes.is_null() => Err(ERROR_INVALID_PARAMETER),
+        (n, old) => changed(old, unsafe { core::slice::from_raw_parts(changes, n as usize) }).map(Some),
+    }
+}
+
+/// A new self-relative descriptor the caller frees with `LocalFree`: the
+/// old one - self-relative too, or null for none - with another owner or
+/// group where one is named, `grants` made to its DACL and `audits` to
+/// its SACL. An error code, not a BOOL.
+///
+/// What Windows 11 builds, asked: the control bits are always "both lists
+/// present", whatever the old ones were and whether there is a list, and
+/// the parts follow the header as SACL, DACL, owner, group. One thing is
+/// not copied from it. Windows loses the old owner when the old
+/// descriptor has neither a group nor a SACL, which nothing documents;
+/// the owner is kept here. tools/secref.py counts those apart.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn BuildSecurityDescriptorW(
+    owner: *const Trustee, group: *const Trustee, grant_count: u32, grants: *const Access,
+    audit_count: u32, audits: *const Access, old: *const c_void, size: *mut u32, out: *mut *mut c_void,
+) -> u32 {
+    use descriptor::{DACL_PRESENT, RELATIVE_HEADER, SACL_PRESENT, SELF_RELATIVE};
+    if size.is_null() || out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let built = (|| unsafe {
+        let (mut parts, mut dacl, mut sacl) = ([None, None], None, None);
+        if !old.is_null() {
+            let v = descriptor::view(old)?;
+            if v.control & SELF_RELATIVE == 0 || !v.valid() {
+                return Err(ERROR_INVALID_SECURITY_DESCR);
+            }
+            let sid = |s: *mut c_void| sid::at(s as *const u8).map(<[u8]>::to_vec);
+            parts = [sid(v.owner), sid(v.group)];
+            let list = |l: *mut c_void, bit: u16| if v.control & bit == 0 { None } else { valid_at(l as *const u8) };
+            (dacl, sacl) = (list(v.dacl, DACL_PRESENT), list(v.sacl, SACL_PRESENT));
+        }
+        let [was_owner, was_group] = parts;
+        let sacl = list_of(sacl, audit_count, audits)?;
+        let dacl = list_of(dacl, grant_count, grants)?;
+        let owner = named(owner)?.or(was_owner);
+        let group = named(group)?.or(was_group);
+
+        let mut bytes = alloc::vec![0u8; RELATIVE_HEADER];
+        bytes[0] = 1;
+        bytes[2..4].copy_from_slice(&(SELF_RELATIVE | DACL_PRESENT | SACL_PRESENT).to_le_bytes());
+        // The header's offsets are owner, group, SACL, DACL.
+        for (field, part) in [(12, sacl), (16, dacl), (4, owner), (8, group)] {
+            if let Some(part) = part {
+                let at = bytes.len() as u32;
+                bytes[field..field + 4].copy_from_slice(&at.to_le_bytes());
+                bytes.extend_from_slice(&part);
+            }
+        }
+        Ok(bytes)
+    })();
+    match built {
+        Ok(bytes) => {
+            let copy = local_copy(&bytes);
+            if copy.is_null() {
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+            unsafe {
+                size.write_unaligned(bytes.len() as u32);
+                out.write_unaligned(copy as *mut c_void);
+            }
+            ERROR_SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
 /// A trustee that is a SID: the caller's own, not a copy.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn BuildTrusteeWithSidW(trustee: *mut Trustee, sid: *const u8) {
