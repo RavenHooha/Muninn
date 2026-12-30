@@ -1542,13 +1542,25 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
                 crate::thread::give_way();
             }
         }
-        // The shim keeps state - the last error, the fibre-local
-        // slots, where the image landed - so it is left writable.
-        // Splitting its code from its data would be right and needs
-        // the build tool to say where the boundary is; until then this
-        // is one region that is both, and that is a weaker position
-        // than the program's own sections get.
-        //
+        // The shim the same: its headers and its export directory to be
+        // read, its code to be run and not written, and what it keeps - the
+        // last error, the fibre-local slots - to be written and not run.
+        crate::win32::with(|shim| {
+            let read = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            let headers = (PE_SHIM, PE_SHIM + 0x1000, read | PageTableFlags::NO_EXECUTE);
+            let sections = shim.sections.iter().map(|s| {
+                let mut flags = read;
+                flags.set(PageTableFlags::WRITABLE, s.writable());
+                flags.set(PageTableFlags::NO_EXECUTE, !s.executable());
+                (PE_SHIM + s.rva as u64, PE_SHIM + s.rva as u64 + s.virtual_size as u64, flags)
+            });
+            for (from, to, flags) in core::iter::once(headers).chain(sections) {
+                for at in (from..to).step_by(0x1000) {
+                    unsafe { m.update_flags(Page::<Size4KiB>::containing_address(VirtAddr::new(at)), flags).ok()?.flush() };
+                }
+            }
+            Some(())
+        })??;
         // The heap is data and never executable. The thread slots were
         // mapped that way to begin with.
         let data = PageTableFlags::PRESENT
@@ -2853,6 +2865,19 @@ pub fn load_library_now(asked: &str) -> Option<u64> {
     };
     let mut room = |span: u64| -> Option<u64> { library_room(span) };
     let mut libs = gather_libraries_with(core::slice::from_ref(&want), &already, &mut room);
+    // One of Microsoft's own, out of the Windows that is on the disk, is made
+    // for what is under Windows. It is had if everything it asks for is
+    // there, and otherwise is not there itself, which is what a program is
+    // ready for: Windows as well loads no library that wants a function
+    // nobody has. Chromium found `wlanapi.dll` that way, 67 functions short,
+    // and was stopped at the first of them.
+    if let Some(lib) = libs.iter().find(|l| crate::dllpath::in_system32(&l.path)) {
+        let short = lib.image.imports.iter().filter(|i| function_for(&libs, true, i).is_none()).count();
+        if short != 0 {
+            crate::log_println!("  {}: Windows' own, and {} function(s) it wants are not here - not loaded", lib.path, short);
+            return None;
+        }
+    }
     if !libs.iter_mut().all(map_library) {
         crate::log_println!("  {}: no memory for it", name);
         return None;

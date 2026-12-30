@@ -101,7 +101,7 @@ const FINDS: usize = 18;
 static mut LEFT: u64 = 1;
 
 pub fn child() {
-    if ![b" task-child ".as_slice(), b" task-leaver ", b" task-holder "].iter().any(|&what| is(what)) {
+    if ![b" task-child ".as_slice(), b" task-leaver ", b" task-holder ", b" task-faller "].iter().any(|&what| is(what)) {
         return;
     }
     unsafe {
@@ -116,6 +116,10 @@ pub fn child() {
         if is(b" task-leaver ") {
             CreateThread(null(), 0, stays, 0, 0, null_mut());
             ExitThread(5);
+        }
+        if is(b" task-faller ") {
+            CreateThread(null(), 0, falls, 0, 0, null_mut());
+            stays(0);
         }
         while words.get(GO) == 0 {
             words.set(BEATS, words.get(BEATS) + 1);
@@ -488,6 +492,32 @@ unsafe fn leaves(words: &Words) {
     }
 }
 
+unsafe extern "system" fn falls(_: usize) -> u32 {
+    unsafe { core::arch::asm!("int 0x29", in("ecx") 7, options(noreturn)) }
+}
+
+/// Not its first, which the kernel puts back into order another way. What
+/// is wrong afterwards is so for whoever has that core next, so there is
+/// something to have it.
+unsafe fn fallen(words: &Words) {
+    unsafe {
+        let mut good = 0;
+        for _ in 0..8 {
+            let Some(made) = begin(words, b" task-faller ", 0) else { return };
+            let mut code = 0;
+            WaitForSingleObject(made.process, 10_000);
+            GetExitCodeProcess(made.process, &mut code);
+            good += (code == 0xC000_0409) as u64;
+            for _ in 0..20 {
+                Sleep(1);
+            }
+            CloseHandle(made.thread);
+            CloseHandle(made.process);
+        }
+        check_val(good == 8, b"a second thread's fault ends it, with what it was", good);
+    }
+}
+
 unsafe fn adopted(words: &Words) {
     unsafe {
         let Some(parent) = begin(words, b" task-child ", CREATE_SUSPENDED) else { return };
@@ -528,6 +558,8 @@ pub fn run() {
         }
         section(b"a program whose first thread leaves");
         leaves(&words);
+        section(b"a program whose second thread falls");
+        fallen(&words);
         section(b"handles between processes");
         between(&words);
         section(b"a child of another's");

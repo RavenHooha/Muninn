@@ -1,16 +1,16 @@
 """Builds the kernel32 shim and writes its export table into it.
 
 The table has to say where each function ended up, and only the linker
-knows that. So the linker script leaves two kilobytes empty at the
+knows that. So the linker script leaves sixty-four kilobytes empty at the
 front of the image and this fills them in from the symbols the link
 actually produced. Nothing has to agree with anything by hand, and
 adding a function to the shim is one line in one place.
 
-  magic    4   "SHIM"
-  count    4
-then, per export:
-  name    64   NUL-padded
-  address  8   where it is, once mapped
+What goes there is what a Windows library starts with: the headers, the
+sections, and an export directory. The kernel reads it, the shim's own
+GetProcAddress reads it, and so may a program: Chromium looks ntdll's
+functions up in ntdll's own directory rather than asking for them. It was a
+table of our own shape until 2026-12-30, and Chromium found nothing in it.
 """
 import io
 import os
@@ -263,7 +263,8 @@ WANTED = [
     "lstrcmpiA", "FoldStringW", "GetNumberFormatEx", "GetCurrencyFormatEx",
     "RegisterWaitForSingleObject", "UnregisterWaitEx", "UnregisterWait", "NtOpenKeyEx",
     "NtCreateKey", "NtDeleteKey", "NtQueryValueKey", "NtSetValueKey",
-    "NtClose", "NtQueryObject", "NtQuerySection", "RtlFormatCurrentUserKeyPath", "RtlGetLastNtStatus",
+    "NtClose", "NtQueryObject", "NtQuerySection",
+    "NtMapViewOfSection", "NtUnmapViewOfSection", "RtlFormatCurrentUserKeyPath", "RtlGetLastNtStatus",
     # Pipes by name (pipes.rs), 2026-12-29.
     "CreateNamedPipeW", "DisconnectNamedPipe", "WaitNamedPipeW",
     "GetNamedPipeInfo", "GetNamedPipeHandleStateW", "SetNamedPipeHandleState",
@@ -273,10 +274,61 @@ WANTED = [
     "muninn_iocp_forget",
 ]
 
-TABLE_AT = 0
 TABLE_SIZE = 0x10000  # must match link.ld
-HEADER = struct.Struct("<4sI")
-ENTRY = struct.Struct("<64sQ")
+PAGE = 0x1000
+R, W, X = 0x4000_0000, 0x8000_0000, 0x2000_0000
+CODE, DATA = 0x20, 0x40
+
+
+def front(symbols, wanted, base, file_size):
+    """The image's first TABLE_SIZE bytes, as a Windows library has them.
+    Offsets in the file are addresses in memory: the image is laid out flat.
+    """
+    out = bytearray(TABLE_SIZE)
+    # Sorted by their bytes, which a reader is entitled to search by halves.
+    names = sorted((n.encode(), symbols[sym] - base) for n, sym in wanted)
+    n = len(names)
+    directory = PAGE
+    functions = directory + 40
+    name_list = functions + 4 * n
+    ordinals = name_list + 4 * n
+    at = ordinals + 2 * n
+    texts = []
+    for text in [b"KERNEL32.dll"] + [t for t, _ in names]:
+        texts.append(at)
+        at += len(text) + 1
+    if at > TABLE_SIZE:
+        sys.exit(f"{n} exports need {at} bytes, link.ld reserves {TABLE_SIZE}")
+    struct.pack_into("<IIHHIIIIIII", out, directory, 0, 0, 0, 0, texts[0], 1, n, n,
+                     functions, name_list, ordinals)
+    out[texts[0]:texts[0] + 12] = b"KERNEL32.dll"
+    for i, (text, rva) in enumerate(names):
+        struct.pack_into("<I", out, functions + 4 * i, rva)
+        struct.pack_into("<I", out, name_list + 4 * i, texts[i + 1])
+        struct.pack_into("<H", out, ordinals + 2 * i, i)
+        out[texts[i + 1]:texts[i + 1] + len(text)] = text
+
+    rodata, data, end = (symbols[s] - base for s in ("__shim_rodata", "__shim_data", "__shim_end"))
+    # Name, where, how long in memory, how long in the file, what it may do.
+    sections = [
+        (b".edata", PAGE, at - PAGE, at - PAGE, DATA | R),
+        (b".text", TABLE_SIZE, rodata - TABLE_SIZE, rodata - TABLE_SIZE, CODE | R | X),
+        (b".rdata", rodata, data - rodata, data - rodata, DATA | R),
+        (b".data", data, end - data, file_size - data, DATA | R | W),
+    ]
+    out[0:2] = b"MZ"
+    pe = 0x80
+    struct.pack_into("<I", out, 0x3C, pe)
+    # A library, for 64 bits, that is where it was linked for and stays there.
+    struct.pack_into("<4sHHIIIHH", out, pe, b"PE\0\0", 0x8664, len(sections), 0, 0, 0, 240, 0x2023)
+    opt = pe + 24
+    struct.pack_into("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", out, opt, 0x20B, 14, 0, rodata - TABLE_SIZE,
+                     end - rodata, 0, 0, TABLE_SIZE, base, PAGE, PAGE, 10, 0, 10, 0, 10, 0, 0,
+                     (end + PAGE - 1) & -PAGE, PAGE, 0, 3, 0x100, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    struct.pack_into("<II", out, opt + 112, directory, at - directory)
+    for i, (name, rva, size, held, may) in enumerate(sections):
+        struct.pack_into("<8sIIIIIIHHI", out, opt + 240 + 40 * i, name, size, rva, held, rva, 0, 0, 0, 0, may)
+    return out
 
 
 def agree_on_the_names():
@@ -359,17 +411,12 @@ def main():
     # reserves a name for its own use.
     wanted = [(w, w) if isinstance(w, str) else w for w in WANTED]
 
-    too_long = [n for n, _ in wanted if len(n) >= 64]
-    if too_long:
-        sys.exit(f"names too long for the table: {', '.join(too_long)}")
-
     missing = [sym for _, sym in wanted if sym not in symbols]
     if missing:
         sys.exit(f"the shim does not export: {', '.join(missing)}")
-    if "__shim_table" not in symbols:
-        sys.exit("link.ld reserved no room for the table")
-    if "__shim_end" not in symbols:
-        sys.exit("link.ld does not say where the image ends")
+    for mark in ("__shim_table", "__shim_rodata", "__shim_data", "__shim_end"):
+        if mark not in symbols:
+            sys.exit(f"link.ld does not say where {mark} is")
 
     flat = os.path.join(ROOT, "target", "kernel32.bin")
     subprocess.run([OBJCOPY, "-O", "binary", elf, flat], check=True)
@@ -382,21 +429,12 @@ def main():
     # the first call into the shim executes it.
     image = bytearray(b"\0" * TABLE_SIZE) + bytearray(io.open(flat, "rb").read())
 
-    need = HEADER.size + len(wanted) * ENTRY.size
-    if need > TABLE_SIZE:
-        sys.exit(f"{len(wanted)} exports need {need} bytes, link.ld reserves {TABLE_SIZE}")
-
-    HEADER.pack_into(image, TABLE_AT, b"SHIM", len(wanted))
-    at = TABLE_AT + HEADER.size
-    for name_, sym in wanted:
-        ENTRY.pack_into(image, at, name_.encode(), symbols[sym])
-        at += ENTRY.size
-
     base = symbols["__shim_table"]
     first = min(symbols[sym] for _, sym in wanted)
     if first < base + TABLE_SIZE:
         sys.exit(f"a function at {first:#x} is inside the table space at {base:#x}")
 
+    image[:TABLE_SIZE] = front(symbols, wanted, base, len(image))
     io.open(OUT, "wb").write(image)
     extent = symbols["__shim_end"] - base
     if extent > len(image):

@@ -924,62 +924,145 @@ pub fn write_back_all() {
     }
 }
 
+/// Maps a view of the kernel's mapping `index`: where it went, or a Win32
+/// error. What a view may be is the kernel's to say.
+unsafe fn map_view(index: usize, protect: u32, offset: u64, bytes: u64, at: u64) -> Result<u64, u32> {
+    // One inherited from the parent has nothing noted here, and is the
+    // same region.
+    let m = if index < MAX_MAPPINGS { with_mappings(|t| t[index]) } else { NO_MAPPING };
+    let writes_file = m.file && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+    // A file's mapping with nothing to write back through: its changes
+    // could never reach the file. One that may not be written at all
+    // is left for the kernel to refuse, which it does with the reason.
+    if writes_file && m.handle == 0 && section::writable(index) {
+        return Err(ERROR_NOT_SUPPORTED);
+    }
+    // Zero is the rest of the region from the offset, which the
+    // kernel works out from the region itself.
+    let args = ViewArgs { at, size: bytes, protect, pad: 0, section: index as u64, offset };
+    let base = vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0)?;
+    if writes_file {
+        let size = if bytes == 0 { m.size.saturating_sub(offset) } else { bytes };
+        let own = crate::handles::second(m.handle);
+        let placed = own.is_some_and(|own| with_views(|t| {
+            match t.iter_mut().find(|v| v.base == 0) {
+                Some(v) => {
+                    *v = View { base, size, handle: own, offset, limit: m.size };
+                    true
+                }
+                None => false,
+            }
+        }));
+        if !placed {
+            if let Some(own) = own {
+                unsafe { call(SYS_CLOSE, own, 0, 0) };
+            }
+            let _ = vm(OP_UNVIEW, base, 0, 0, 0);
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+    }
+    Ok(base)
+}
+
+/// Unmaps the view that holds `at`, wherever in it that is. A writable
+/// view of a file is written back before it goes.
+fn unmap_view(at: u64) -> Result<(), u32> {
+    let view = with_views(|t| t.iter_mut().find(|v| v.base != 0 && (v.base..v.base + v.size).contains(&at))
+        .map(|v| core::mem::replace(v, NO_VIEW)));
+    if let Some(v) = view {
+        write_back(&v, 0, v.size);
+        unsafe { call(SYS_CLOSE, v.handle, 0, 0) };
+    }
+    vm(OP_UNVIEW, at, 0, 0, 0).map(|_| ())
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn MapViewOfFileEx(
     mapping: Handle, access: u32, high: u32, low: u32, bytes: usize, at: *mut c_void,
 ) -> *mut c_void {
-    unsafe {
-        let h = mapping as usize;
-        let offset = (high as u64) << 32 | low as u64;
-        if offset % 0x1_0000 != 0 {
-            return fail(ERROR_MAPPED_ALIGNMENT, core::ptr::null_mut());
-        }
-        if h & 0xFF00_0000 != MAPPING_MARK {
-            return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
-        }
-        let index = h & 0x00FF_FFFF;
-        // One inherited from the parent has nothing noted here, and is the
-        // same region. What a view may be is the kernel's to say.
-        let m = if index < MAX_MAPPINGS { with_mappings(|t| t[index]) } else { NO_MAPPING };
-        let Some(protect) = view_protect(access) else {
-            return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
-        };
-        let writes_file = m.file && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
-        // A file's mapping with nothing to write back through: its changes
-        // could never reach the file. One that may not be written at all
-        // is left for the kernel to refuse, which it does with the reason.
-        if writes_file && m.handle == 0 && section::writable(index) {
-            return fail(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
-        }
-        // Zero is the rest of the region from the offset, which the
-        // kernel works out from the region itself.
-        let args = ViewArgs { at: at as u64, size: bytes as u64, protect, pad: 0, section: index as u64, offset };
-        let base = match vm(OP_VIEW, &args as *const ViewArgs as u64, 0, 0, 0) {
-            Ok(a) => a,
-            Err(e) => return fail(e, core::ptr::null_mut()),
-        };
-        if writes_file {
-            let size = if bytes == 0 { m.size.saturating_sub(offset) } else { bytes as u64 };
-            let own = crate::handles::second(m.handle);
-            let placed = own.is_some_and(|own| with_views(|t| {
-                match t.iter_mut().find(|v| v.base == 0) {
-                    Some(v) => {
-                        *v = View { base, size, handle: own, offset, limit: m.size };
-                        true
-                    }
-                    None => false,
-                }
-            }));
-            if !placed {
-                if let Some(own) = own {
-                    call(SYS_CLOSE, own, 0, 0);
-                }
-                let _ = vm(OP_UNVIEW, base, 0, 0, 0);
-                return fail(ERROR_NOT_ENOUGH_MEMORY, core::ptr::null_mut());
-            }
-        }
-        base as *mut c_void
+    let offset = (high as u64) << 32 | low as u64;
+    if offset % 0x1_0000 != 0 {
+        return fail(ERROR_MAPPED_ALIGNMENT, core::ptr::null_mut());
     }
+    let Some(index) = section::index_of(mapping) else {
+        return fail(ERROR_INVALID_HANDLE, core::ptr::null_mut());
+    };
+    let Some(protect) = view_protect(access) else {
+        return fail(ERROR_ACCESS_DENIED, core::ptr::null_mut());
+    };
+    match unsafe { map_view(index, protect, offset, bytes as u64, at as u64) } {
+        Ok(base) => base as *mut c_void,
+        Err(e) => fail(e, core::ptr::null_mut()),
+    }
+}
+
+/// The call under `MapViewOfFile`, by the page protection itself and with
+/// a status for an answer. What came of it goes back through the pointers:
+/// where, from where in the section, and how much, in whole pages.
+///
+/// Chromium looks this one up in ntdll to put its own in front of it, and
+/// stops the program if it is not there at all. It does that only to a
+/// function whose first bytes are Windows' own way into its kernel, which
+/// these are not; it sees that, leaves it be, and goes on.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn NtMapViewOfSection(
+    handle: Handle, process: Handle, base: *mut *mut c_void, _zero_bits: usize, _commit: usize,
+    offset: *mut i64, size: *mut usize, inherit: u32, _kind: u32, protect: u32,
+) -> i32 {
+    const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
+    let status = |s: u32| s as i32;
+    unsafe {
+        if base.is_null() || size.is_null() {
+            return status(0xC000_0005);
+        }
+        // ViewShare or ViewUnmap.
+        if !matches!(inherit, 1 | 2) {
+            return status(0xC000_000D);
+        }
+        if !matches!(protect & 0xFF, 1 | PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | 0x10 | PAGE_EXECUTE_READ
+                     | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) {
+            return status(0xC000_0045);
+        }
+        let from = if offset.is_null() { 0 } else { offset.read_unaligned() } as u64;
+        if from % 0x1_0000 != 0 {
+            return status(0xC000_0220);
+        }
+        if !tasks::is_this_process(process) {
+            return status(if handles::kind_of(process).is_some() { STATUS_NOT_SUPPORTED } else { 0xC000_0008 });
+        }
+        let Some(index) = section::index_of(handle) else {
+            return status(if handles::kind_of(handle).is_some() { 0xC000_0024 } else { 0xC000_0008 });
+        };
+        let Some(is) = section::is(index) else { return status(0xC000_0008) };
+        let bytes = size.read_unaligned() as u64;
+        let whole = is.size.next_multiple_of(0x1000);
+        if from >= whole || bytes > whole - from {
+            return status(0xC000_001F);
+        }
+        match map_view(index, protect, from, bytes, base.read_unaligned() as u64) {
+            Ok(at) => {
+                base.write_unaligned(at as *mut c_void);
+                size.write_unaligned(if bytes == 0 { whole - from } else { bytes.next_multiple_of(0x1000) } as usize);
+                0
+            }
+            Err(ERROR_ACCESS_DENIED) => status(0xC000_0022),
+            // STATUS_SECTION_PROTECTION: it was not made for that.
+            Err(ERROR_INVALID_PARAMETER) => status(0xC000_004E),
+            // STATUS_CONFLICTING_ADDRESSES
+            Err(ERROR_INVALID_ADDRESS) => status(0xC000_0018),
+            Err(ERROR_NOT_SUPPORTED) => status(STATUS_NOT_SUPPORTED),
+            Err(_) => status(0xC000_0017),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn NtUnmapViewOfSection(process: Handle, at: *mut c_void) -> i32 {
+    if !tasks::is_this_process(process) {
+        return if handles::kind_of(process).is_some() { 0xC000_00BBu32 } else { 0xC000_0008 } as i32;
+    }
+    // STATUS_NOT_MAPPED_VIEW
+    unmap_view(at as u64).map_or(0xC000_0019u32 as i32, |_| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -989,17 +1072,10 @@ pub unsafe extern "win64" fn MapViewOfFile(
     unsafe { MapViewOfFileEx(mapping, access, high, low, bytes, core::ptr::null_mut()) }
 }
 
-/// A writable view of a file is written back before it goes.
 #[unsafe(no_mangle)]
 pub extern "win64" fn UnmapViewOfFile(at: *mut c_void) -> i32 {
-    let view = with_views(|t| t.iter_mut().find(|v| v.base != 0 && v.base == at as u64)
-        .map(|v| core::mem::replace(v, NO_VIEW)));
-    if let Some(v) = view {
-        write_back(&v, 0, v.size);
-        unsafe { call(SYS_CLOSE, v.handle, 0, 0) };
-    }
-    match vm(OP_UNVIEW, at as u64, 0, 0, 0) {
-        Ok(_) => 1,
+    match unmap_view(at as u64) {
+        Ok(()) => 1,
         Err(e) => fail(e, 0),
     }
 }

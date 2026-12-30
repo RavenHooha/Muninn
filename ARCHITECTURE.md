@@ -538,12 +538,14 @@ exception handlers are asked. `IMPTEST.EXE` is the check.
 
 ### The shim
 
-`userland/kernel32` is about two hundred and forty functions of kernel32
+`userland/kernel32` is seven hundred and fifty functions of kernel32
 and ntdll, **compiled separately**, linked for the address it is
-mapped at, and read off a disk. The loader reads a table at the front of
-the image — written by `tools/mkshim.py` from the symbols the linker
-actually produced — so the kernel does not know the list and does not get
-rebuilt when it changes.
+mapped at, and read off a disk. It starts as any Windows library does, with
+headers, sections and an export directory, written by `tools/mkshim.py` from
+the symbols the linker actually produced. The loader reads that, so the
+kernel does not know the list and does not get rebuilt when it changes; the
+shim's own `GetProcAddress` reads it; and so may a program, as Chromium does
+to ntdll. Its code cannot be written and its data cannot be run.
 
 Three things about it are not obvious:
 
@@ -631,7 +633,9 @@ no controller is connected.
 Chromium delay-loads a library for each kind of hardware and service it
 might meet, and a name missing from one ends it. For what Muninn has none
 of, each of these says so in the words Windows has for a machine
-without it: `tbs` (no TPM), `netapi32` (a machine that stands alone in
+without it: `tbs` (no TPM), `wevtapi` (an event log whose service is
+stopped), `wintrust` (nobody who could judge a signature, which is never
+"signed"), `netapi32` (a machine that stands alone in
 WORKGROUP, joined to no domain and no directory), `ncrypt` (no key
 storage provider),
 `winusb`, `cfgmgr32` (a device tree that is only its root), `pdh` (a

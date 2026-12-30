@@ -1030,8 +1030,8 @@ pub extern "win64" fn Beep(_frequency: u32, duration: u32) -> i32 {
 // kernel32 itself is this shim, so its names are answered from the
 // shim's own table rather than from any file.
 
-/// The shim's export table, which the kernel resolves against: at the
-/// start of the shim's image, as link.ld and mkshim.py lay it out.
+/// Where the shim is: its headers, and in them the way to its export
+/// directory, as link.ld and mkshim.py lay it out.
 const SHIM_TABLE: usize = 0x8_0000_400000;
 
 /// What stands for kernel32 when a program asks for it by name.
@@ -1171,29 +1171,30 @@ unsafe fn load_named(name: *const u8, len: usize) -> Handle {
     }
 }
 
-/// A name in the shim's own table.
+/// A name in the shim's own export directory, which is sorted.
 unsafe fn shim_export(name: *const u8) -> *mut c_void {
     unsafe {
-        let table = SHIM_TABLE as *const u8;
-        if u32_at(table, 0) != u32::from_le_bytes(*b"SHIM") {
-            return core::ptr::null_mut();
-        }
-        let count = u32_at(table, 4) as usize;
-        let n = narrow_len(name);
-        for i in 0..count {
-            let entry = table.add(8 + i * 72);
-            let mut same = n < 64;
-            if same {
-                for k in 0..n {
-                    if entry.add(k).read() != name.add(k).read() {
-                        same = false;
-                        break;
-                    }
+        let base = SHIM_TABLE as *const u8;
+        let name = core::slice::from_raw_parts(name, narrow_len(name));
+        let headers = u32_at(base, 0x3C) as usize;
+        // The first data directory, 112 into the optional header.
+        let directory = u32_at(base, headers + 24 + 112) as usize;
+        let (functions, names, ordinals) = (
+            u32_at(base, directory + 28) as usize,
+            u32_at(base, directory + 32) as usize,
+            u32_at(base, directory + 36) as usize,
+        );
+        let (mut low, mut high) = (0, u32_at(base, directory + 24) as usize);
+        while low < high {
+            let middle = (low + high) / 2;
+            let here = base.add(u32_at(base, names + middle * 4) as usize);
+            match core::slice::from_raw_parts(here, narrow_len(here)).cmp(name) {
+                core::cmp::Ordering::Less => low = middle + 1,
+                core::cmp::Ordering::Greater => high = middle,
+                core::cmp::Ordering::Equal => {
+                    let index = (base.add(ordinals + middle * 2) as *const u16).read_unaligned() as usize;
+                    return base.wrapping_add(u32_at(base, functions + index * 4) as usize) as *mut c_void;
                 }
-                same = same && entry.add(n).read() == 0;
-            }
-            if same {
-                return (entry.add(64) as *const u64).read_unaligned() as *mut c_void;
             }
         }
         core::ptr::null_mut()

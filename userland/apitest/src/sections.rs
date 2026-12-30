@@ -17,6 +17,9 @@ unsafe extern "system" {
     fn UnmapViewOfFile(at: *const u8) -> i32;
     fn DuplicateHandle(from: Handle, h: Handle, to: Handle, out: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
     fn GetCurrentProcess() -> Handle;
+    fn GetModuleHandleW(name: *const u16) -> *const u8;
+    fn GetProcAddress(module: *const u8, name: *const u8) -> *const u8;
+    fn VirtualQuery(at: *const u8, into: *mut Region, room: usize) -> usize;
     fn CloseHandle(h: Handle) -> i32;
     fn CreateEventW(security: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
 }
@@ -24,6 +27,9 @@ unsafe extern "system" {
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtQuerySection(h: Handle, class: u32, into: *mut Basic, room: usize, needed: *mut usize) -> i32;
+    fn NtMapViewOfSection(h: Handle, process: Handle, base: *mut *mut u8, zero_bits: usize, commit: usize,
+                          offset: *mut i64, size: *mut usize, inherit: u32, kind: u32, protect: u32) -> i32;
+    fn NtUnmapViewOfSection(process: Handle, at: *const u8) -> i32;
 }
 
 #[repr(C)]
@@ -94,6 +100,8 @@ pub fn run() {
     descriptors();
     names();
     questions();
+    mapped_by_ntdll();
+    read_by_hand();
 }
 
 fn views_by_protection() {
@@ -220,5 +228,100 @@ fn questions() {
         let s = query(event, 0, 24).0;
         check_val(b"  an event: STATUS_OBJECT_TYPE_MISMATCH", s == 0xC000_0024, s as u64);
         for h in [event, read, h] { CloseHandle(h); }
+    }
+}
+
+/// The call under MapViewOfFile, which a program that wants to know what is
+/// loaded into it asks ntdll for by name.
+fn mapped_by_ntdll() {
+    let h = make(4, 0x3_0000);
+    let map = |h: Handle, offset: i64, size: usize, protect: u32| {
+        let (mut base, mut offset, mut size) = (null_mut::<u8>(), offset, size);
+        let status = unsafe {
+            NtMapViewOfSection(h, GetCurrentProcess(), &mut base, 0, 0, &mut offset, &mut size, 2, 0, protect)
+        };
+        (status as u32, base, size)
+    };
+    unsafe {
+        let (status, all, size) = map(h, 0, 0, 4);
+        check_val(b"NtMapViewOfSection: all of it, and says how much", status == 0 && !all.is_null() && size == 0x3_0000, size as u64);
+        let (status, part, size) = map(h, 0x1_0000, 100, 2);
+        check_val(b"  100 bytes from 64 KiB on: a page", status == 0 && size == 0x1000, (status as u64) << 32 | size as u64);
+        if !all.is_null() && !part.is_null() {
+            all.add(0x1_0000).write_volatile(0x5A);
+            check(b"  and the same memory", part.read_volatile() == 0x5A);
+        }
+        let status = map(h, 0x1000, 0, 4).0;
+        check_val(b"  from 4 KiB on: STATUS_MAPPED_ALIGNMENT", status == 0xC000_0220, status as u64);
+        let status = map(h, 0, 0, 3).0;
+        check_val(b"  a protection there is not: STATUS_INVALID_PAGE_PROTECTION", status == 0xC000_0045, status as u64);
+        let status = map(h, 0, 0x5_0000, 4).0;
+        check_val(b"  more than there is: STATUS_INVALID_VIEW_SIZE", status == 0xC000_001F, status as u64);
+        let status = map(0x7F1C as Handle, 0, 0, 4).0;
+        check_val(b"  of no handle: STATUS_INVALID_HANDLE", status == 0xC000_0008, status as u64);
+        let event = CreateEventW(null(), 0, 0, null());
+        let status = map(event, 0, 0, 4).0;
+        check_val(b"  of an event: STATUS_OBJECT_TYPE_MISMATCH", status == 0xC000_0024, status as u64);
+        CloseHandle(event);
+        let read = make(2, 100);
+        let status = map(read, 0, 0, 4).0;
+        check_val(b"  to write one that may only be read: STATUS_ACCESS_DENIED", status == 0xC000_0022, status as u64);
+        CloseHandle(read);
+        set_last_error(77);
+        map(h, 0, 0, 3);
+        // By an address inside it, which is as good as its first.
+        let (one, two) = (NtUnmapViewOfSection(GetCurrentProcess(), all.wrapping_add(0x2345)) as u32, NtUnmapViewOfSection(GetCurrentProcess(), part) as u32);
+        check(b"NtUnmapViewOfSection: both go", one == 0 && two == 0);
+        let status = NtUnmapViewOfSection(GetCurrentProcess(), all) as u32;
+        check_val(b"  and once only: STATUS_NOT_MAPPED_VIEW", status == 0xC000_0019, status as u64);
+        check_val(b"  none of these touching GetLastError", last_error() == 77, last_error() as u64);
+        CloseHandle(h);
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Region { base: usize, allocation: usize, first: u32, partition: u32, size: usize, state: u32, protect: u32, kind: u32, pad: u32 }
+
+/// A program may look a function up in a library's own export directory,
+/// where it lies in memory, and Chromium does it to ntdll.
+fn read_by_hand() {
+    for (library, text, function) in [
+        (w!("ntdll.dll").as_ptr(), &b"ntdll's own directory, read by hand: the function GetProcAddress gives"[..], &b"NtMapViewOfSection\0"[..]),
+        (w!("kernel32.dll").as_ptr(), b"  and kernel32's", b"GetTickCount64\0"),
+    ] {
+        unsafe {
+            let m = GetModuleHandleW(library);
+            let u32_at = |at: usize| m.add(at).cast::<u32>().read_unaligned() as usize;
+            let mut found = 0usize;
+            let mut sorted = true;
+            if m.cast::<[u8; 2]>().read() == *b"MZ" {
+                let headers = u32_at(0x3C);
+                let directory = u32_at(headers + 24 + 112);
+                let (functions, names, ordinals) = (u32_at(directory + 28), u32_at(directory + 32), u32_at(directory + 36));
+                let text = |i: usize| {
+                    let at = m.add(u32_at(names + i * 4));
+                    let mut n = 0;
+                    while at.add(n).read_volatile() != 0 {
+                        n += 1;
+                    }
+                    core::slice::from_raw_parts(at, n + 1)
+                };
+                for i in 0..u32_at(directory + 24) {
+                    sorted &= i == 0 || text(i - 1) < text(i);
+                    if text(i) == function {
+                        let index = m.add(ordinals + i * 2).cast::<u16>().read_unaligned() as usize;
+                        found = m as usize + u32_at(functions + index * 4);
+                    }
+                }
+            }
+            let given = GetProcAddress(m, function.as_ptr());
+            check_val(text, found != 0 && found == given as usize && sorted, found as u64);
+            let (mut code, mut head) = (Region::default(), Region::default());
+            VirtualQuery(given, &mut code, 48);
+            VirtualQuery(m, &mut head, 48);
+            check_val(b"  its code is to be run and not written, its front only to be read",
+                      code.protect == 0x20 && head.protect == 2, (code.protect as u64) << 32 | head.protect as u64);
+        }
     }
 }

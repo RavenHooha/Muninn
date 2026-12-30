@@ -16,14 +16,15 @@
 //!
 //! So the shim is `userland/kernel32`, compiled, linked for the
 //! address it is mapped at, and read off a disk like anything else.
-//! What is left here is reading the table at the front of that image,
-//! which says where each function ended up. The kernel does not know
-//! the list and does not need rebuilding when it changes.
+//! What is left here is reading the export directory at the front of that
+//! image - it starts as any Windows library does - which says where each
+//! function ended up. The kernel does not know the list and does not need
+//! rebuilding when it changes.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// One function the shim provides, as its table says.
+/// One function the shim provides, as its export directory says.
 pub struct Export {
     pub name: String,
     pub address: u64,
@@ -31,7 +32,10 @@ pub struct Export {
 
 /// The shim image, as read off a disk.
 pub struct Shim {
+    /// By name, in the order of their bytes.
     pub exports: Vec<Export>,
+    /// Which parts of it are code and which are data.
+    pub sections: Vec<crate::pe::Section>,
     pub bytes: Vec<u8>,
 }
 
@@ -41,56 +45,33 @@ impl Shim {
         if name.is_empty() {
             return None;
         }
-        self.exports
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
-            .map(|e| e.address)
+        match self.exports.binary_search_by(|e| e.name.as_str().cmp(name)) {
+            Ok(i) => Some(self.exports[i].address),
+            Err(_) => self.exports.iter().find(|e| e.name.eq_ignore_ascii_case(name)).map(|e| e.address),
+        }
     }
 }
 
-const MAGIC: &[u8; 4] = b"SHIM";
-const HEADER: usize = 8;
-/// A name and an address. Sixty-four bytes for the name, because the
-/// C runtime exports `_register_thread_local_exe_atexit_callback` and
-/// thirty-two silently truncated it into an import that never matched
-/// anything.
-const ENTRY: usize = 72;
-
-/// Reads the table at the front of the image.
+/// Reads the front of the image.
 ///
-/// The table says where each function ended up, because only the
-/// linker knows that and it is written in by the build tool from the
-/// symbols the link actually produced. Reading it here rather than
-/// compiling the addresses into the kernel means a function can be
-/// added to the shim without the kernel knowing it happened.
+/// It says where each function ended up, because only the linker knows that
+/// and `tools/mkshim.py` writes it in from the symbols the link actually
+/// produced. Reading it here rather than compiling the addresses into the
+/// kernel means a function can be added to the shim without the kernel
+/// knowing it happened.
 pub fn parse(bytes: Vec<u8>) -> Option<Shim> {
-    if bytes.len() < HEADER || &bytes[0..4] != MAGIC {
+    let image = crate::pe::parse(&bytes[..]).ok()?;
+    // Laid out for one address, and laid out in the file as it is there.
+    if image.preferred_base != crate::user::PE_SHIM || image.exports.is_empty()
+        || image.sections.iter().any(|s| s.rva != s.file_offset)
+    {
         return None;
     }
-    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    // As many as the table the shim's linker script reserves can hold:
-    // 0x10000 bytes, the same number as TABLE_SIZE in tools/mkshim.py
-    // and `. += 0x10000` in userland/kernel32/link.ld. It was a bare 256
-    // here, which the shim passed the day it learned what PuTTY asks
-    // for, and the only symptom was "no kernel32 shim".
-    const TABLE_SIZE: usize = 0x10000;
-    if count == 0 || HEADER + count * ENTRY > TABLE_SIZE || bytes.len() < HEADER + count * ENTRY {
-        return None;
-    }
-    let mut exports = Vec::new();
-    for i in 0..count {
-        let at = HEADER + i * ENTRY;
-        let raw = &bytes[at..at + 64];
-        let end = raw.iter().position(|c| *c == 0).unwrap_or(64);
-        let name = core::str::from_utf8(&raw[..end]).ok()?;
-        let mut addr = [0u8; 8];
-        addr.copy_from_slice(&bytes[at + 64..at + 72]);
-        exports.push(Export {
-            name: String::from(name),
-            address: u64::from_le_bytes(addr),
-        });
-    }
-    Some(Shim { exports, bytes })
+    let mut exports: Vec<Export> = image.exports.into_iter()
+        .map(|e| Export { name: e.name, address: crate::user::PE_SHIM + e.rva as u64 })
+        .collect();
+    exports.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Some(Shim { exports, sections: image.sections, bytes })
 }
 
 /// The one loaded this boot.
@@ -108,8 +89,8 @@ pub fn load() -> bool {
         }
         None => {
             crate::serial_println!(
-                "  KERNEL32.SHM is there ({} bytes) but its table was refused - \
-                 bad magic, no exports, or more than the table can hold", size);
+                "  KERNEL32.SHM is there ({} bytes) but its front was refused - \
+                 not a library, not for that address, or with no exports", size);
             false
         }
     }

@@ -781,8 +781,7 @@ fn describe(e: u64, image: bool, guard: Option<u32>) -> (u32, u32, u32) {
 /// its allocation, and the unmapped parts as reserved - they are, by the
 /// loader, and nothing may be put there.
 /// The image an address is in: the program, a library, or the kernel32
-/// shim - which is a flat image rather than a PE, and is kernel32 as far
-/// as the program can tell, so it is reported as an image too.
+/// shim, which is kernel32 as far as the program can tell.
 fn image_at(p: &Process, at: u64) -> Option<crate::process::Module> {
     p.module_at(at).or_else(|| {
         let shim = crate::user::PE_SHIM;

@@ -733,6 +733,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     // which exist for a thread now that the kernel enables AVX.
     ymm_registers();
     input_reached_while_a_file_is_written();
+    check::record("every core has kept its own block", watch::strays() == 0,
+        "GS was a program's in the kernel, whose next call would run on that program's stack");
 
     diag::report();
 

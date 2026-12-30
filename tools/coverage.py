@@ -104,24 +104,12 @@ def dll_exports(path):
     return out
 
 
-def shim_exports(path):
-    b = io.open(path, "rb").read()
-    magic, count = struct.unpack_from("<4sI", b, 0)
-    if magic != b"SHIM":
-        sys.exit(f"{path} is not a shim image")
-    out = set()
-    for i in range(count):
-        name, _ = struct.unpack_from("<64sQ", b, 8 + i * 72)
-        out.add(name.rstrip(b"\0").decode("latin-1"))
-    return out
-
-
 def have():
     """Everything the image can resolve, by library."""
     out = {}
     shim = os.path.join(TARGET, "KERNEL32.SHM")
     if os.path.exists(shim):
-        out["kernel32.dll"] = shim_exports(shim)
+        out["kernel32.dll"] = dll_exports(shim)
     # Each DLL is a cargo crate of its own, so its build output stays
     # in that crate's target directory - the same paths xtask copies
     # from when it packs the image.

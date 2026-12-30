@@ -71,6 +71,26 @@ pub fn beat() {
         c.longest_rip.store(if c.found.load(Ordering::Relaxed) == last { c.rip.load(Ordering::Relaxed) } else { 0 },
             Ordering::Relaxed);
     }
+    let block = crate::percpu::block_address();
+    if block != 0 && x86_64::registers::model_specific::GsBase::read().as_u64() != block {
+        stray(block);
+    }
+}
+
+/// How often a tick found something else than this core's block in GS.
+static STRAY: AtomicU32 = AtomicU32::new(0);
+pub fn strays() -> u32 {
+    STRAY.load(Ordering::Relaxed)
+}
+
+/// The kernel on this core has a program's block for its own: the next
+/// system call would take the stack it is to run on out of it, which is the
+/// top of a program's. Nothing may ever let it come to this, a check fails
+/// if it has, and it is put right all the same.
+#[cold]
+fn stray(block: u64) {
+    x86_64::registers::model_specific::GsBase::write(x86_64::VirtAddr::new(block));
+    STRAY.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Forgets the longest silences, to measure from here.
@@ -337,6 +357,11 @@ fn look() {
                 if v == 2 { "is STUCK: it has waited" } else { "has waited" }, ms / 1000,
                 s.lock.load(Ordering::Relaxed), at.file(), at.line());
         }
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let strays = strays();
+    if SAID.swap(strays, Ordering::Relaxed) != strays {
+        crate::log_println!("  watch: a core had a program's block in GS, {} time(s) so far - put right", strays);
     }
     crate::commands::look_at_the_desktop();
 }

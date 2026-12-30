@@ -4472,3 +4472,44 @@ none of twelve, and it was said to be at fault. With sixty-four of each it was
 The kind: *a conclusion from too few*. Before comparing two builds by how often
 something fails, measure how much the thing varies on one, and take the
 number of samples from that.
+
+## 2026-12-30: a thread that died between two rules
+
+Chrome's second window on the laptop took the whole machine. A function
+missing for one of Windows' own libraries ended a thread that was not the
+program's first. A fault did not swap GS on the way into the kernel, because
+a fault never gave its core up: whatever was in GS when it came was there
+when it went. The night before, a lock had learnt to give the core up after
+2 ms, and ending a thread takes locks. So the core went on to other work with
+the dead thread's block in GS, and took its kernel stack from there.
+
+The thread the program starts with leaves by another road, which put GS
+right. Every test of a program that faults had only that thread.
+
+Faults swap GS as the other ways in do. Every core checks its own once a
+beat, puts it right if it is not, and says so; a boot check wants none.
+Before the fix it counted 8 for 8 threads.
+
+The second fault then hid the first. It came while the first was being
+written down, and a second end stopped neither the other cores nor said what
+the first had been. It does both now, and `crash twice` tries it.
+
+The kind: *a rule nobody wrote down, broken from far away*. "A fault never
+gives up the core" was in no comment and no check. When something is safe
+only because another thing never happens, write that where the other thing is.
+
+## 2026-12-30: tried once, called working
+
+Chrome opened, drew its page and was counted as working. It could not be
+opened a second time. Once it has been run it looks up a function of ntdll's,
+and not by asking: it reads ntdll's own export directory in memory. What
+stood for ntdll began with a table of our own shape, and it found nothing.
+Past that, after a session that ended badly it asks the event log whether the
+machine went down, and there was no library to ask. Every run in the emulator
+had started from an empty disk, so every run was a first run.
+
+The function was missing as well, and adding it was taken for the repair
+until the same three starts were tried again.
+
+The kind: *only ever the first time*. A program that keeps things is to be
+started twice on the same disk before it is said to run.

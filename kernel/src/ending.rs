@@ -154,6 +154,19 @@ static TIMES: AtomicUsize = AtomicUsize::new(0);
 /// That it has begun. Only `finish` can be done with it.
 pub struct Ending(());
 
+/// It is to go wrong once more on the way (`crash twice`).
+pub static TWICE: AtomicBool = AtomicBool::new(false);
+
+/// Where the first fault was: instruction, stack, and what CR2 held. Kept
+/// before anything else is tried, for the end that goes wrong itself.
+static FIRST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub fn fault_at(rip: u64, rsp: u64) {
+    if !begun() && FIRST[0].compare_exchange(0, rip, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        FIRST[1].store(rsp, Ordering::Relaxed);
+        FIRST[2].store(x86_64::registers::control::Cr2::read_raw(), Ordering::Relaxed);
+    }
+}
+
 /// Steps 1 to 4. Everything printed after this is part of why. A second end
 /// on the same core - a fault while saying why - says so where nothing can
 /// go wrong and goes straight to writing it down; on another core, it does
@@ -176,7 +189,23 @@ pub fn begin(how: crate::song::Chord, waits: bool) -> Ending {
             match TIMES.fetch_add(1, Ordering::Relaxed) {
                 1 => {
                     crate::heap::ending();
+                    // The first may not have come as far as stopping the
+                    // others, and they went on with this one gone
+                    // (2026-12-30).
+                    if !STOP.swap(true, Ordering::AcqRel) {
+                        crate::commands::desktop_halt();
+                        let means = unsafe { &mut *MEANS.0.get() };
+                        (means.sent, means.stopped) = ask(|_| true, 100);
+                        crate::screen::abandon_window();
+                        means.from = crate::blackbox::upto();
+                        if means.stick.is_none() {
+                            means.stick = crate::usb::STACK.try_lock();
+                        }
+                    }
                     ALONE.store(true, Ordering::Release);
+                    let [rip, rsp, touching] = [0, 1, 2].map(|i| FIRST[i].load(Ordering::Relaxed));
+                    crate::serial_println!("\n  This went wrong while saying what went wrong before it: {} at {:#x}, stack {:#x}, touching {:#x}",
+                        if rip == 0 { "a panic" } else { "a fault" }, rip, rsp, touching);
                     return Ending(());
                 }
                 // And again while writing it down: that is all there is.
@@ -187,6 +216,9 @@ pub fn begin(how: crate::song::Chord, waits: bool) -> Ending {
     }
     TIMES.store(1, Ordering::Relaxed);
     let means = unsafe { &mut *MEANS.0.get() };
+    if TWICE.load(Ordering::Relaxed) {
+        panic!("asked for, before the others were stopped");
+    }
     crate::song::last(how);
     let began = crate::time::cycles();
     while means.stick.is_none() && crate::time::cycles() - began < crate::time::ms(300) {

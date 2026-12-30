@@ -310,6 +310,10 @@ macro_rules! fault_stub {
         #[unsafe(naked)]
         unsafe extern "C" fn $stub() {
             core::arch::naked_asm!(
+                "test byte ptr [rsp + 8], 3",
+                "jz 2f",
+                "swapgs",
+                "2:",
                 "push 0",
                 "push rax", "push rbx", "push rcx", "push rdx",
                 "push rsi", "push rdi", "push rbp",
@@ -330,6 +334,11 @@ macro_rules! fault_stub {
         #[unsafe(naked)]
         unsafe extern "C" fn $stub() {
             core::arch::naked_asm!(
+                // The processor's error code is on top of what it pushed.
+                "test byte ptr [rsp + 16], 3",
+                "jz 2f",
+                "swapgs",
+                "2:",
                 "push rax", "push rbx", "push rcx", "push rdx",
                 "push rsi", "push rdi", "push rbp",
                 "push r8", "push r9", "push r10", "push r11",
@@ -438,6 +447,8 @@ fault_stub!(stub_simd -> on_simd, no_error);
 /// The processor has found something wrong in itself that it could not put
 /// right (`mca.rs`). Whatever ran, a program or the kernel, may be wrong now.
 extern "C" fn on_machine_check(f: *mut Frame) -> ! {
+    let frame = unsafe { &*f };
+    crate::ending::fault_at(frame.rip, frame.rsp);
     let end = crate::ending::begin(crate::song::Chord::Faulted, false);
     serial_println!("");
     serial_println!("  === MACHINE CHECK ===");
@@ -475,6 +486,7 @@ extern "C" fn on_general_protection(f: *mut Frame) -> ! {
     if frame.cs & 3 == 0 && frame.rflags & 1 << 9 == 0 {
         crate::fence::catch_fault(format_args!("a general protection fault at {:#x}", frame.rip));
     }
+    crate::ending::fault_at(frame.rip, frame.rsp);
     let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     serial_println!("");
     serial_println!("  === GENERAL PROTECTION FAULT ===");
@@ -500,6 +512,7 @@ extern "C" fn on_general_protection(f: *mut Frame) -> ! {
 
 extern "C" fn on_double_fault(f: *mut Frame) -> ! {
     let frame = unsafe { &*f };
+    crate::ending::fault_at(frame.rip, frame.rsp);
     let end = crate::ending::begin(crate::song::Chord::Faulted, false);
     serial_println!("");
     serial_println!("  === DOUBLE FAULT ===");
@@ -575,6 +588,7 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
         crate::fence::catch_fault(format_args!("a page fault at {:#x}, touching {:#x}", frame.rip,
             x86_64::registers::control::Cr2::read_raw()));
     }
+    crate::ending::fault_at(frame.rip, frame.rsp);
     let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     let code = PageFaultErrorCode::from_bits_truncate(frame.error);
     serial_println!("");
@@ -760,8 +774,13 @@ fn open_the_output() {
 /// struct lists them in, so the two cannot drift without the struct
 /// changing.
 ///
-/// No `swapgs`, because the stubs do not do one on the way in: a fault
-/// handler here runs with whatever GS base ring 3 had.
+/// `swapgs` on the way back to ring 3, as the stubs do on the way in from
+/// it. They did not until 2026-12-30: a fault was handled with the program's
+/// block in GS, which was well for as long as nothing in it ever gave up the
+/// core and every way out put GS right. Waiting for a lock gives up the core
+/// since that day, and a thread that was not its program's first was let go
+/// without; the next to have the core took a program's stack for the
+/// kernel's.
 #[unsafe(naked)]
 unsafe extern "C" fn resume(_frame: *mut Frame) -> ! {
     core::arch::naked_asm!(
@@ -772,6 +791,10 @@ unsafe extern "C" fn resume(_frame: *mut Frame) -> ! {
         "pop rcx", "pop rbx", "pop rax",
         // The error code, which the processor pushed or a stub faked.
         "add rsp, 8",
+        "test byte ptr [rsp + 8], 3",
+        "jz 3f",
+        "swapgs",
+        "3:",
         "iretq",
     )
 }
@@ -1038,6 +1061,7 @@ fn unimported(f: *mut Frame) {
 fn fault(what: &str, vector: u8, f: *mut Frame, has_error: bool) -> ! {
     user_fault_returns(what, vector, f);
     let frame = unsafe { &*f };
+    crate::ending::fault_at(frame.rip, frame.rsp);
     let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     serial_println!("");
     serial_println!("  === {} ===", what.to_uppercase());

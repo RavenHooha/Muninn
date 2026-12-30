@@ -9,6 +9,7 @@
 
 use core::ffi::c_void;
 use core::mem::transmute;
+use core::ptr::null_mut;
 
 use crate::common::{Guid, IID_IUNKNOWN, add_ref, guid, release, slot};
 use crate::shell::Pointer;
@@ -65,6 +66,16 @@ unsafe extern "system" {
     fn NetGetAadJoinInformation(tenant: *const u16, info: *mut *mut u8) -> i32;
     fn NetFreeAadJoinInformation(info: *mut u8);
     fn NetUserGetInfo(server: *const u16, user: *const u16, level: u32, buffer: *mut *mut u8) -> u32;
+}
+#[link(name = "wevtapi", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn EvtQuery(session: Pointer, path: *const u16, query: *const u16, flags: u32) -> Pointer;
+    fn EvtNext(results: Pointer, room: u32, events: *mut Pointer, timeout: u32, flags: u32, returned: *mut u32) -> i32;
+    fn EvtClose(object: Pointer) -> i32;
+}
+#[link(name = "wintrust", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WinVerifyTrust(window: Pointer, action: *const [u32; 4], data: *mut [u64; 12]) -> i32;
 }
 #[link(name = "tbs", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -509,10 +520,33 @@ pub fn run() {
     section(b"cfgmgr32, dhcpcsvc, tbs, ncrypt, winusb, bthprops.cpl");
     devices();
     records();
+    section(b"wevtapi and wintrust");
+    asked_and_answered();
     section(b"pdh");
     counters();
     section(b"urlmon");
     zones();
     section(b"propsys");
     properties();
+}
+
+/// The log and the signatures. Windows has both, so only what is the same
+/// there is asked for but for one: that a log that is not there is no query.
+fn asked_and_answered() {
+    unsafe {
+        set_last_error(0);
+        let query = EvtQuery(null_mut(), w!("NoSuchLog").as_ptr(), w!("*").as_ptr(), 1);
+        // RPC_S_SERVER_UNAVAILABLE here, ERROR_EVT_CHANNEL_NOT_FOUND there.
+        let e = last_error();
+        check_val(query.is_null() && matches!(e, 1722 | 15007), b"EvtQuery of a log there is not: none, and why", e as u64);
+        let mut events = [null_mut(); 1];
+        let mut n = 0;
+        let more = EvtNext(null_mut(), 1, events.as_mut_ptr(), 0, 0, &mut n);
+        check(more == 0 && last_error() == 6, b"  whose events cannot be had: ERROR_INVALID_HANDLE");
+        check(EvtClose(null_mut()) == 0 && last_error() == 6, b"  nor can it be closed");
+        let mut data = [0u64; 12];
+        data[0] = 88;
+        let answer = WinVerifyTrust(usize::MAX as Pointer, &[0; 4], &mut data);
+        check_val(answer as u32 == 0x800B_0001, b"WinVerifyTrust by nobody: TRUST_E_PROVIDER_UNKNOWN", answer as u32 as u64);
+    }
 }

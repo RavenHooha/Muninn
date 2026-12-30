@@ -206,7 +206,7 @@ pub fn search_order(name: &str) -> Vec<String> {
 /// Windows directory being the root of a volume or `\Windows` on one.
 /// Chromium asks for `avrt.dll` that way. Where a Windows partition is
 /// there, that file is Microsoft's, which cannot run here.
-fn in_system32(path: &str) -> bool {
+pub fn in_system32(path: &str) -> bool {
     let dir = directory_of(path);
     let dir = dir.split_once(':').map_or(dir, |(_, rest)| rest);
     ["\\system32", "\\windows\\system32"].iter().any(|s| {

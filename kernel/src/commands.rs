@@ -1126,6 +1126,10 @@ fn crash(args: &[&str], _: &mut Ctx) {
             _ => panic!("asked for at the prompt"),
         },
         "locks" | "deaf" => stick_fast(which),
+        "twice" => {
+            crate::ending::TWICE.store(true, core::sync::atomic::Ordering::Relaxed);
+            unsafe { (8 as *mut u64).write_volatile(0) };
+        }
         // Not the machine's end: the next so many times that something
         // comes for a connection, or goes.
         "frame" => crate::net::MISREAD.store(true, core::sync::atomic::Ordering::Relaxed),

@@ -760,6 +760,8 @@ rustflags = [
     "-C", "link-arg=--undefined=NtClose",
     "-C", "link-arg=--undefined=NtQueryObject",
     "-C", "link-arg=--undefined=NtQuerySection",
+    "-C", "link-arg=--undefined=NtMapViewOfSection",
+    "-C", "link-arg=--undefined=NtUnmapViewOfSection",
     "-C", "link-arg=--undefined=RtlFormatCurrentUserKeyPath",
     "-C", "link-arg=--undefined=RtlGetLastNtStatus",
     "-C", "link-arg=--undefined=CreateNamedPipeW",

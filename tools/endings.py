@@ -24,6 +24,9 @@ WAYS = {
     "busy": ("crash panic busy", "with every core busy", True),
     "pf": ("crash pf", "PAGE FAULT", True),
     "gp": ("crash gp", "GENERAL PROTECTION FAULT", True),
+    # And again before it has stopped the others: that there was a first, and
+    # where, is said by the second.
+    "twice": ("crash twice", "This went wrong while saying what went wrong before it: a fault", True),
     "killed": ("ls", "ls took", False),
     # Not an end at all: the machine goes on.
     "frame": ("crash frame", "was thrown away", False),
