@@ -2121,7 +2121,7 @@ fn notice_loss(ch: &mut Channel) -> Option<Lost> {
 /// program's was refused because its channel is lost, so the log says
 /// it whether or not the program asks: nothing to do once asked.
 pub fn fault_after(owner: u64) {
-    let (slot, gen) = {
+    let (slot, stamp) = {
         let mut all = crate::thread::hold(&CHANNELS);
         let Some(ch) = all.iter_mut().flatten().find(|c| c.owner == owner) else { return };
         match ch.lost.as_mut() {
@@ -2146,7 +2146,7 @@ pub fn fault_after(owner: u64) {
         l.exception
     };
     if exception == RC_GR_EXCEPTION {
-        shader_fault_after(owner, slot, gen);
+        shader_fault_after(owner, slot, stamp);
     }
     let mut all = crate::thread::hold(&CHANNELS);
     if let Some(l) = all.iter_mut().flatten().find(|c| c.owner == owner).and_then(|c| c.lost.as_mut()) {
@@ -2161,7 +2161,7 @@ pub fn fault_after(owner: u64) {
 /// placed in the code the program registered, with the bytes found
 /// there. Kept in the loss for `sm_fault`. Never before the RC: a
 /// debugger that exists when the fault happens defers the recovery.
-fn shader_fault_after(owner: u64, slot: usize, gen: u32) {
+fn shader_fault_after(owner: u64, slot: usize, stamp: u32) {
     use crate::smfault;
     let (_, chan, _, gr) = handles(slot);
     let seen = smfault::take_seen();
@@ -2169,7 +2169,7 @@ fn shader_fault_after(owner: u64, slot: usize, gen: u32) {
     // the conversation, which `close` needs to free the objects, after
     // bumping the generation (SLOT_GEN).
     let asked = crate::commands::with_firmware(|fw| {
-        if SLOT_GEN[slot].load(Ordering::Acquire) != gen {
+        if SLOT_GEN[slot].load(Ordering::Acquire) != stamp {
             return (Vec::new(), alloc::vec![alloc::string::String::from(
                 "the channel was closed before the firmware could be asked about it")]);
         }

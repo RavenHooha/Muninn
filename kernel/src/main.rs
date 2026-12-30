@@ -722,6 +722,7 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if full {
     contention(percpu::installed() as u32);
     a_lock_held_on_another_core();
+    no_lock_is_held_once_a_switch_may_come();
     a_stopped_core_is_started_at_once();
     polling_lets_interrupts_in();
     waiting_cores_answer();
@@ -7605,6 +7606,70 @@ fn a_stopped_core_is_started_at_once() {
         if !whole { "a word handed over was never answered" }
         else if !both { "a core did not stop, so nothing was started" }
         else { "thousands of wakes, both cores stopping between them; the times are above" });
+}
+
+/// What is locked in the last expression of a function lives, before Rust's
+/// edition of 2024, past the function's own variables: a `NoPreempt` made
+/// before it was gone while the lock was still held, and the switch it had
+/// kept off came right then. On 2026-12-30 the shell lost its core that way
+/// with the network card locked, and the card's keeper, which waits with
+/// switches off, waited on the same core for good. There were 22 like it.
+fn no_lock_is_held_once_a_switch_may_come() {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    const NAME: &str = "a switch held off comes after the lock is let go";
+    struct Thing;
+    impl Thing {
+        /// The timer comes round meanwhile.
+        fn used(&mut self) -> bool {
+            thread::preempt()
+        }
+    }
+    static LOCK: crate::lock::Mutex<Thing> = crate::lock::Mutex::new(Thing);
+    static RAN: AtomicU32 = AtomicU32::new(0);
+    static FOUND_HELD: AtomicU32 = AtomicU32::new(0);
+    static ENOUGH: AtomicBool = AtomicBool::new(false);
+    static GONE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn other() -> ! {
+        while !ENOUGH.load(Ordering::Acquire) {
+            RAN.fetch_add(1, Ordering::Relaxed);
+            if LOCK.try_lock().is_none() {
+                FOUND_HELD.fetch_add(1, Ordering::Relaxed);
+            }
+            thread::yield_now();
+        }
+        GONE.store(true, Ordering::Release);
+        thread::finish()
+    }
+    /// Written as `net::with_card` is.
+    #[inline(never)]
+    fn with_it() -> bool {
+        let _np = thread::NoPreempt::new();
+        LOCK.lock().used()
+    }
+
+    thread::spawn("lock looker", other);
+    // A switch that is owed is only made with interrupts on.
+    let (were_on, raised) = (x86_64::instructions::interrupts::are_enabled(), thread::held_off());
+    x86_64::instructions::interrupts::enable();
+    let before = thread::paid();
+    for _ in 0..200 {
+        with_it();
+    }
+    let paid = thread::paid() - before;
+    if !were_on {
+        x86_64::instructions::interrupts::disable();
+    }
+    ENOUGH.store(true, Ordering::Release);
+    let began = time::cycles();
+    while !GONE.load(Ordering::Acquire) && time::ms_since(began) < 2000 {
+        thread::yield_now();
+    }
+    let (ran, held) = (RAN.load(Ordering::Relaxed), FOUND_HELD.load(Ordering::Relaxed));
+    serial_println!("  {} switches owed and made, the other thread ran {} times, {} of them with the lock held (interrupts were {}, {} other reason(s) not to switch)",
+        paid, ran, held, if were_on { "on" } else { "off" }, raised);
+    check::record(NAME, paid > 0 && ran > 0 && held == 0,
+        "whoever ran next would have waited for it on the same core");
 }
 
 /// A core waiting for a lock without being preemptible must not stop

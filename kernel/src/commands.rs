@@ -13186,7 +13186,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // Frames the card has finished since the last pass, shown:
         // their presents returned before the card drew them.
         crate::gpu::settle_presents();
-        let gen = crate::screen::GENERATION.load(Ordering::Acquire);
+        let stamp = crate::screen::GENERATION.load(Ordering::Acquire);
         let pgen = PANES_GEN.load(Ordering::Acquire);
         let sgen = crate::terminal::GEN.iter()
             .chain(crate::window::WIN_GEN.iter())
@@ -13366,7 +13366,7 @@ fn the_resident_desktop(rig: &mut Rig) {
 
         let pulse = crate::time::ms_since(beat) > 900;
         let slow = crate::cardpower::slow();
-        if gen == last_gen && pgen == last_pgen && sgen == last_sgen
+        if stamp == last_gen && pgen == last_pgen && sgen == last_sgen
             && !moved && !dragged && !pulse && !WHOLE_WANTED.load(Ordering::Acquire)
         {
             step(4);
@@ -13389,7 +13389,7 @@ fn the_resident_desktop(rig: &mut Rig) {
             beats = beats.wrapping_add(1) & 0xFFFF;
             beat_phase ^= !slow || beats % 2 == 0;
         }
-        last_gen = gen;
+        last_gen = stamp;
         last_pgen = pgen;
         last_sgen = sgen;
         frame = frame.wrapping_add(1);

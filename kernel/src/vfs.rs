@@ -95,7 +95,7 @@ enum Backing {
     /// again from the name before the next read or write. Changes made
     /// through a handle keep these up to date themselves and do not
     /// count.
-    Fat { first: u32, runs: Vec<(u32, u32)>, gen: u64 },
+    Fat { first: u32, runs: Vec<(u32, u32)>, stamp: u64 },
     /// A file on the Windows volume, which nothing can change while
     /// Muninn runs.
     Ntfs { file: u64, stream: crate::ntfs::Stream },
@@ -292,7 +292,7 @@ struct Cached {
     volume: usize,
     file: u64,
     index: u64,
-    gen: u64,
+    stamp: u64,
     used: u64,
     data: Vec<u8>,
 }
@@ -309,10 +309,10 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache { blocks: Vec::new(), clock: 0, hi
 impl Cache {
     /// Copies `into.len()` bytes from `skip` into a cached block, if it
     /// is there and current.
-    fn copy(&mut self, volume: usize, file: u64, index: u64, gen: u64, skip: usize, into: &mut [u8]) -> bool {
+    fn copy(&mut self, volume: usize, file: u64, index: u64, stamp: u64, skip: usize, into: &mut [u8]) -> bool {
         self.clock += 1;
         let clock = self.clock;
-        match self.blocks.iter_mut().find(|b| b.volume == volume && b.file == file && b.index == index && b.gen == gen) {
+        match self.blocks.iter_mut().find(|b| b.volume == volume && b.file == file && b.index == index && b.stamp == stamp) {
             Some(b) if b.data.len() >= skip + into.len() => {
                 b.used = clock;
                 into.copy_from_slice(&b.data[skip..skip + into.len()]);
@@ -326,21 +326,21 @@ impl Cache {
         }
     }
 
-    fn put(&mut self, volume: usize, file: u64, index: u64, gen: u64, data: Vec<u8>) {
+    fn put(&mut self, volume: usize, file: u64, index: u64, stamp: u64, data: Vec<u8>) {
         self.clock += 1;
         let used = self.clock;
         // The same block again (two readers missed at once), or a stale
         // copy of it: replaced in place.
         if let Some(b) = self.blocks.iter_mut().find(|b| b.volume == volume && b.file == file && b.index == index) {
-            *b = Cached { volume, file, index, gen, used, data };
+            *b = Cached { volume, file, index, stamp, used, data };
             return;
         }
         if self.blocks.len() < CACHE_BLOCKS {
-            self.blocks.push(Cached { volume, file, index, gen, used, data });
+            self.blocks.push(Cached { volume, file, index, stamp, used, data });
             return;
         }
         if let Some(oldest) = self.blocks.iter_mut().min_by_key(|b| b.used) {
-            *oldest = Cached { volume, file, index, gen, used, data };
+            *oldest = Cached { volume, file, index, stamp, used, data };
         }
     }
 }
@@ -1076,7 +1076,7 @@ fn file_for(open: &Tables, found: Found, name: &str) -> Arc<File> {
     let backing = if found.entry.directory {
         Backing::Nothing
     } else {
-        Backing::Fat { first: found.body.first, runs: found.body.runs, gen: FAT_GEN.load(Ordering::Acquire) }
+        Backing::Fat { first: found.body.first, runs: found.body.runs, stamp: FAT_GEN.load(Ordering::Acquire) }
     };
     Arc::new(File {
         volume: found.volume,
@@ -1470,7 +1470,7 @@ fn forget_blocks(file: &File, inner: &FileInner, from: u64, to: u64) {
 fn in_place(file: &File, inner: &mut FileInner, grows: u64,
             change: impl FnOnce(&Fat, &mut dyn crate::fat::Blocks, &mut crate::fat::Place,
                                 &mut crate::fat::Body) -> bool) -> Result<(), Error> {
-    let Backing::Fat { first, runs, gen } = &mut inner.backing else { return Err(Error::Denied) };
+    let Backing::Fat { first, runs, stamp } = &mut inner.backing else { return Err(Error::Denied) };
     let mut place = file.place.lock().ok_or(Error::Denied)?;
     let mut body = crate::fat::Body { first: *first, size: inner.size, runs: core::mem::take(runs) };
     let old_first = body.first;
@@ -1488,7 +1488,7 @@ fn in_place(file: &File, inner: &mut FileInner, grows: u64,
     }
     *first = body.first;
     *runs = body.runs;
-    let _ = gen; // unchanged: a change through a handle moves nothing else
+    let _ = stamp; // unchanged: a change through a handle moves nothing else
     inner.size = body.size;
     *file.place.lock() = Some(place);
     if done {
@@ -1508,9 +1508,9 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
         return Some(0);
     }
     let n = ((inner.size - offset) as usize).min(into.len());
-    let (key, gen) = match &inner.backing {
+    let (key, stamp) = match &inner.backing {
         Backing::Nothing => return Some(0),
-        Backing::Fat { first, gen, .. } => (*first as u64, *gen),
+        Backing::Fat { first, stamp, .. } => (*first as u64, *stamp),
         Backing::Ntfs { file, .. } => (*file, 0),
     };
     let mut done = 0usize;
@@ -1534,7 +1534,7 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
         }
         let take = (BLOCK - skip).min(n - done);
         let out = &mut into[done..done + take];
-        if !CACHE.lock().copy(file.volume, key, index, gen, skip, out) {
+        if !CACHE.lock().copy(file.volume, key, index, stamp, skip, out) {
             // Not cached: read the whole block - or what of it the file
             // has - and keep it.
             let start = index * BLOCK as u64;
@@ -1544,7 +1544,7 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
                 return if done > 0 { Some(done) } else { None };
             }
             out.copy_from_slice(&block[skip..skip + take]);
-            CACHE.lock().put(file.volume, key, index, gen, block);
+            CACHE.lock().put(file.volume, key, index, stamp, block);
         }
         done += take;
     }
@@ -1555,9 +1555,9 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
 /// since they were made - it may have been rewritten elsewhere on its
 /// volume, or removed. None if it no longer exists.
 fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
-    let Backing::Fat { gen, .. } = &inner.backing else { return Some(()) };
+    let Backing::Fat { stamp, .. } = &inner.backing else { return Some(()) };
     let now = FAT_GEN.load(Ordering::Acquire);
-    if *gen == now {
+    if *stamp == now {
         return Some(());
     }
     let name = file.name.lock().clone();
@@ -1571,7 +1571,7 @@ fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
         Some((place, crate::fat::Body::of(&m.fs, b, &e)))
     })??;
     inner.size = body.size;
-    inner.backing = Backing::Fat { first: body.first, runs: body.runs, gen: now };
+    inner.backing = Backing::Fat { first: body.first, runs: body.runs, stamp: now };
     *file.place.lock() = Some(place);
     Some(())
 }

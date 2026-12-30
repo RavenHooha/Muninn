@@ -4431,3 +4431,44 @@ still refused its sixty-fifth thread on a core, by a different table; and
 after that one, by a third. Each had a comment saying it was no real limit.
 The change was tested by making threads one after another, never by having
 that many alive. A limit that has been raised is tested at the new number.
+
+
+## 2026-12-30: the switch that waited for exactly the wrong moment
+
+`with_card` holds off thread switches, locks the network card on its last
+line, and returns. In Rust before the edition of 2024 what is made in a
+function's last expression outlives the function's own variables, so the
+switches were allowed again while the card was still locked. That had been so
+from the start, in 22 places, the frame allocator and the screen among them,
+and had never been seen: the timer had to come between two instructions.
+
+Then "the timer that came back later", above, was fixed by making an owed
+switch at the moment they are allowed again. The change was right, and it
+turned one chance in millions into every time: 200 of 200 in a check. On the
+laptop `nic` lost its core with the card locked, and the card's keeper waited
+for it on that core for good.
+
+The kernel is built with the edition of 2024 now, where the order is the one
+the code looks as if it has, and a boot check fails if it is ever the other.
+
+The first version of that check failed as it should have, before the fix, and
+for the wrong reason: no switch had happened at all. Only the numbers it
+printed said so.
+
+The kind: *a rare fault made regular by a repair next to it*. Before making
+something happen at a precise moment, look at what is still held there.
+
+## 2026-12-30: a limit narrower than what it measured
+
+The sound's timing check failed now and then: the middle one of fifty periods
+had to be within 200 us of ten milliseconds. The periods themselves wander by
+1.2 ms in the emulator, so the middle one of fifty does by some 270.
+
+What it led to was worse than the check. Twelve samples without a failure, and
+the new kernel was said to be cleared. Then four failures of twelve against
+none of twelve, and it was said to be at fault. With sixty-four of each it was
+17 and 17. Both had been told to Sean as found out.
+
+The kind: *a conclusion from too few*. Before comparing two builds by how often
+something fails, measure how much the thing varies on one, and take the
+number of samples from that.

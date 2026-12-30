@@ -256,6 +256,50 @@ impl Controller {
         true
     }
 
+    /// Whether a codec says who it is.
+    fn anybody(&mut self) -> bool {
+        self.codecs().into_iter().any(|codec| {
+            matches!(self.parameter(codec, 0, VENDOR_ID), Some(id) if id != 0 && id != u32::MAX)
+        })
+    }
+
+    /// A reset after all, for a controller found running behind which
+    /// nobody answers. Twice in some two hundred boots the laptop's codec
+    /// did not, on 2026-12-28 and 2026-12-30, and there was no sound for as
+    /// long as the machine was on. What `reset` keeps by leaving the
+    /// controller alone is worth nothing then.
+    fn start_over(&mut self) -> bool {
+        // Nothing may be under way: neither the rings nor a stream.
+        self.w8(CORBCTL, 0);
+        self.w8(RIRBCTL, 0);
+        let (o, i, b) = self.streams();
+        for s in 0..o + i + b {
+            self.engine(s).run(false);
+        }
+        self.w16(STATESTS, 0x7FFF);
+        self.w32(GCTL, self.r32(GCTL) & !1);
+        if !self.wait(|c| c.r32(GCTL) & 1 == 0) {
+            return false;
+        }
+        // The link's clock has to have been off for a hundred microseconds.
+        crate::time::spin_ms(1);
+        self.w32(GCTL, self.r32(GCTL) | 1);
+        if !self.wait(|c| c.r32(GCTL) & 1 == 1) {
+            return false;
+        }
+        // They have 521 microseconds to say that they are there, and are
+        // given longer.
+        crate::time::spin_ms(1);
+        self.wait(|c| c.r16(STATESTS) != 0);
+        self.present = self.r16(STATESTS);
+        self.fresh = true;
+        let good = self.rings();
+        let anybody = good && self.anybody();
+        crate::serial_println!("  hda: no codec answered on a controller found running; reset, codecs {:#06x}: {}",
+            self.present, if anybody { "one does now" } else { "still none" });
+        good
+    }
+
     fn wait(&self, done: impl Fn(&Controller) -> bool) -> bool {
         let until = crate::time::cycles() + crate::time::hz() / 10;
         while crate::time::cycles() < until {
@@ -684,6 +728,9 @@ where
         return None;
     }
     if !c.rings() {
+        return None;
+    }
+    if !c.fresh && !c.anybody() && !c.start_over() {
         return None;
     }
     Some(c)

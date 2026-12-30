@@ -497,7 +497,7 @@ pub fn check_list(from: &Process, list: &[u32]) -> Result<(), u32> {
 pub fn pass_on(from: &Process, to: &Process, list: Option<&[u32]>) {
     let marked: Vec<u32> = match list {
         Some(list) => list.to_vec(),
-        None => with(from, |t| t.flags.iter().filter(|(_, &f)| f & INHERIT != 0).map(|(&h, _)| h).collect::<Vec<_>>())
+        None => with(from, |t| t.flags.iter().filter(|(_, f)| **f & INHERIT != 0).map(|(&h, _)| h).collect::<Vec<_>>())
             .into_iter()
             .chain(from.signals.marked())
             .collect(),

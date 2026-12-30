@@ -783,9 +783,14 @@ unsafe fn by_events(device: Pointer) {
             // The one in the middle, and not the mean: a thread let run
             // more than a period late finds two settings of the event as
             // one, and each period lost so is 200 us of the mean.
+            //
+            // To a millisecond: in the emulator single periods come 1.2 ms
+            // from where they should on average, and the middle one of fifty
+            // was more than 200 us off in 34 of 128 streams, on two kernels
+            // alike. How long a period is to a hundredth is for the mean.
             gaps.sort_unstable();
             let middle = gaps[25] * 1_000_000 / hz;
-            check_val((9_800..=10_200).contains(&middle), b"every ten milliseconds", middle);
+            check_val((9_000..=11_000).contains(&middle), b"every ten milliseconds", middle);
             check_val((9_800..=10_700).contains(&mean), b"and no more than three of fifty lost", mean);
             say(b"        (");
             say_dec(mean);
