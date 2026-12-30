@@ -1046,3 +1046,15 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     // here left it running with nothing said.
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
+
+/// A process written to a file, for a debugger. There is no such writer here,
+/// and it says so: Chromium's second crash handler takes that for an answer,
+/// and one that cannot be found for the end of the world.
+#[unsafe(no_mangle)]
+pub extern "system" fn MiniDumpWriteDump(
+    _process: Handle, _id: u32, _file: Handle, _kind: u32, _exception: *const u8, _streams: *const u8, _callback: *const u8,
+) -> i32 {
+    // An HRESULT, as this one function has it: ERROR_NOT_SUPPORTED.
+    set_error(0x8007_0032);
+    0
+}

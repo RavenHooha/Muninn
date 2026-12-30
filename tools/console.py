@@ -79,6 +79,9 @@ args = [
     "-device", "nvme,serial=muninn0,drive=nvm",
     "-device", "qemu-xhci,id=xhci",
     "-device", "usb-kbd,bus=xhci.0",
+    # MUNINN_MOUSE=1: a mouse as well, moved with mon:mouse_move and
+    # mon:mouse_button.
+    *(["-device", "usb-mouse,bus=xhci.0"] if os.environ.get("MUNINN_MOUSE") else []),
     "-drive", f"file={STICK},if=none,id=stick,format=raw",
     "-device", "usb-storage,bus=xhci.0,drive=stick",
     # A network card, and a network behind it. `user` mode gives the

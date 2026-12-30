@@ -4409,3 +4409,25 @@ found holding it nearly every time, and the others on its core wait for luck.
 It was found by a test for something else, a panic with every core busy, whose
 own thread was never woken. The kind: *a refusal that nobody remembers*. What
 is put off has to be written down where the one who caused it will see it.
+
+## 2026-12-30: writing the stick's pages back in the order of their numbers
+
+The first page cache wrote what had changed back lowest block first, which is
+quick, and passed every test there was. FAT is safe against the power going
+only because of the order its writes are made in: the data, then the chain,
+then the name. A cache that sorts them undoes that, and no test took the
+power away. An agent asked for ideas, not for a review, proposed replaying
+the writes with a cut after each one, and doing that lost something at 1,594
+places. There is a journal now, and none.
+
+The kind: *a layer slipped in under a promise somebody else had made*. Before
+putting something between two parts, ask what the upper one relies on that
+nothing says out loud. For anything under a filesystem, that is order.
+
+## 2026-12-30: a limit taken away, and the next one behind it
+
+The thread slots of a process went from 64 to 1,024, and the browser was
+still refused its sixty-fifth thread on a core, by a different table; and
+after that one, by a third. Each had a comment saying it was no real limit.
+The change was tested by making threads one after another, never by having
+that many alive. A limit that has been raised is tested at the new number.

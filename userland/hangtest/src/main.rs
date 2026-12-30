@@ -328,8 +328,9 @@ extern "win64" fn starts_and_waits(_: u64) -> u32 {
 }
 
 /// Threads until there is no room for another: the refusal has to be a
-/// refusal, and every thread handed back has to be real.
-const MOST: usize = 160;
+/// refusal, and every thread handed back has to be real. More than a
+/// process may have, which is 1,024, and than one core holds, which is 512.
+const MOST: usize = 1200;
 
 fn running_out_of_threads() {
     // A static rather than a local: there is no C runtime to clear a
@@ -357,14 +358,14 @@ fn running_out_of_threads() {
         count += 1;
     }
     if !refused {
-        fail(b"160 threads at once and never a refusal", 81);
+        fail(b"1,200 threads at once and never a refusal", 81);
     }
     // Every handle it gave is a thread that runs.
     let mut waited = 0;
     while (STARTED.load(Ordering::Acquire) as usize) < count {
         unsafe { Sleep(10) };
         waited += 10;
-        if waited > 5000 {
+        if waited > 20000 {
             say_number(b"  threads handed back: ", count as u64);
             say_number(b"  threads that started: ", STARTED.load(Ordering::Acquire) as u64);
             fail(b"CreateThread handed back a thread that never ran", 82);

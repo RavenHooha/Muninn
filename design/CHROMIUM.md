@@ -168,3 +168,53 @@ the program and not in this repository.
 What it asks for, does without and says so in its log: Media Foundation
 (`mf.dll`), for decoding with the card, and a watch on `drivers\etc\hosts` in the system directory,
 which is `C:\` here and has no such folder.
+
+## The browser itself (2026-12-30)
+
+`chrome.exe`, version 162, with its window. On the emulator, four
+processors and 4 GB: a page of ours after about half a minute, and
+Wikipedia's article on ravens over the internet, laid out and complete.
+
+    chrome-win\chrome.exe --no-sandbox --no-first-run --user-data-dir=C:\chrome-data
+        --in-process-gpu --disable-gpu https://en.wikipedia.org/wiki/Raven
+
+It is eleven processes and more than two hundred threads. What stood in its
+way, in the order it was met:
+
+1. **Every process had its own `chrome.dll`,** 363 MB laid out and relocated
+   afresh, and the machine ran out of memory. A library is laid out once now
+   (`imgcache.rs`): a template in the kernel's frames, relocated for one
+   base, that every process maps. Pages that are only read are the template's
+   own. A page that can be written, or that holds imports, is copied when
+   the library is mapped, and any other the moment `VirtualProtect` makes it
+   writable - so there is no fault to take later. What one process writes
+   there no other sees; APITEST starts another to be sure. A template nobody
+   uses is kept, up to an eighth of memory in all, and goes when a file is
+   changed or memory is short.
+2. **Sixty-four threads on a core.** The rest were refused, which Chromium
+   takes for having no memory. The slots come in blocks now, up to 512 a
+   core. A block is never moved or freed, so a waker still walks them without
+   a lock; finished ones at the end are let go of, or every wake would look
+   through the most there ever were (`Threads::trim`).
+3. **Sixty-four threads starting at once**, a table in kernel32. A thread's
+   start is a record on the heap now.
+4. **The crash handler** wants `NtSuspendProcess`, and `MiniDumpWriteDump`
+   to be there, which says that it cannot.
+5. **A black window.** Chromium draws from its graphics process onto the
+   browser process' window. A window here is known to its own process alone,
+   so `GetDC` said there is none. `--in-process-gpu` draws from the browser
+   process.
+
+What is wrong still:
+
+- **It hears neither keys nor the mouse.** A program is given characters and
+  not keys going down and up, and no window is ever told that it has the
+  focus or is active. A game needs the same.
+- **Windows are one process' own.** They have to be the machine's, for the
+  graphics process to have its own again, and for anything that looks for
+  another program's window.
+- **The labels of its tabs and menus are twice the size.** They are in the
+  system's font, whose height it asks of `GetTextMetrics`; gdi32 has one
+  font, the console's, at one size.
+- `PEB->Ldr`, the list of libraries that crashpad reads from outside, is
+  empty.

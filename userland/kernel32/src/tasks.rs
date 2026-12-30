@@ -27,6 +27,8 @@ const RESUME: u64 = 8;
 const CONTEXT: u64 = 9;
 const PAGES: u64 = 10;
 const HOW_SOON: u64 = 11;
+const SUSPEND_ALL: u64 = 13;
+const RESUME_ALL: u64 = 14;
 
 const THIS_PROCESS: isize = -1;
 const THIS_THREAD: isize = -2;
@@ -266,6 +268,27 @@ pub extern "win64" fn SuspendThread(handle: Handle) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "win64" fn ResumeThread(handle: Handle) -> u32 {
     ask(RESUME, handle as u64, 0, 0).map_or_else(|code| (no(code) - 1) as u32, |was| was as u32)
+}
+
+fn whole_process(op: u64, handle: Handle) -> i32 {
+    let handle = if handle as isize == THIS_PROCESS { OpenProcess(0x800, 0, GetCurrentProcessId()) } else { handle };
+    match ask(op, handle as u64, 0, 0) {
+        Ok(_) => 0,
+        Err(ERROR_ACCESS_DENIED_CODE) => 0xC000_0022u32 as i32,
+        Err(_) => 0xC000_0008u32 as i32,
+    }
+}
+
+/// Every thread of a process: what a crash handler does to it before it
+/// looks.
+#[unsafe(no_mangle)]
+pub extern "win64" fn NtSuspendProcess(handle: Handle) -> i32 {
+    whole_process(SUSPEND_ALL, handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn NtResumeProcess(handle: Handle) -> i32 {
+    whole_process(RESUME_ALL, handle)
 }
 
 /// Another thread's registers, for context.rs: read into a CONTEXT, or

@@ -46,6 +46,15 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     fn ExitProcess(code: u32) -> !;
+    fn CreateEventW(security: *mut c_void, manual: i32, set: i32, name: *const u16) -> Handle;
+    fn SetEvent(h: Handle) -> i32;
+    fn CreateThread(security: *mut c_void, stack: usize, start: usize, param: *mut c_void, flags: u32, id: *mut u32) -> Handle;
+    fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
+    fn GetThreadId(thread: Handle) -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn VirtualProtect(at: *mut c_void, bytes: usize, protect: u32, was: *mut u32) -> i32;
+    fn VirtualQuery(at: *const c_void, into: *mut c_void, size: usize) -> usize;
 }
 
 #[repr(C)]
@@ -352,6 +361,101 @@ fn own_line(rest: &str) -> Text {
     t
 }
 
+/// Where shell32.dll's code is, and what the start of it is while nobody has
+/// written there.
+unsafe fn a_library() -> (*mut u8, u8) {
+    unsafe {
+        let base = LoadLibraryW(w!("shell32.dll").as_ptr()) as *mut u8;
+        if base.is_null() {
+            return (base, 0);
+        }
+        // The first section is the code.
+        let at = base.add(0x1000);
+        (at, at.read_volatile())
+    }
+}
+
+/// One copy of a library's pages is everybody's, until somebody asks to write
+/// to one.
+#[inline(never)]
+fn a_library_is_everybodys() {
+    section(b"a library's pages, and another program's");
+    unsafe {
+        let (at, was) = a_library();
+        if at.is_null() {
+            check(false, b"shell32.dll is there");
+            return;
+        }
+        let mut old = 0u32;
+        let mut about = [0u64; 6];
+        VirtualQuery(at as *const c_void, about.as_mut_ptr() as *mut c_void, 48);
+        check_val(about[4] as u32 == 0x1000 && about[4] >> 32 == 0x20 && about[5] as u32 == 0x100_0000,
+            b"its code is MEM_IMAGE, and to be read and run", about[4]);
+        let ok = VirtualProtect(at as *mut c_void, 1, 0x40, &mut old);
+        check(ok == 1 && old == 0x20, b"VirtualProtect makes a page of it writable");
+        at.write_volatile(was ^ 0xFF);
+        check(at.read_volatile() == was ^ 0xFF, b"and it is written");
+        let mut made = NONE;
+        let mut line = own_line(" start-child library ");
+        let text = [was as u16 / 100 + 48, was as u16 / 10 % 10 + 48, was as u16 % 10 + 48, 0];
+        line.wide(text.as_ptr());
+        let ok = CreateProcessW(null(), line.end(), null_mut(), null_mut(), 0, CREATE_NO_WINDOW, null(), null(), &NOTHING, &mut made);
+        let got = if ok == 1 { wait(&made) } else { 0xBAD };
+        check_val(got == 0, b"another program has what the file has, writes there too, and is not heard here", got as u64);
+        check(at.read_volatile() == was ^ 0xFF, b"and here is what was written here");
+        at.write_volatile(was);
+        VirtualProtect(at as *mut c_void, 1, old, &mut old);
+    }
+}
+
+static CAME: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn one_of_many(gate: *mut c_void) -> u32 {
+    CAME.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        WaitForSingleObject(gate, 60_000);
+        GetCurrentThreadId()
+    }
+}
+
+/// More than a core here had room for, all alive at once. At boot one core
+/// takes them all, and holds 512.
+#[inline(never)]
+fn many_threads() {
+    section(b"four hundred and fifty threads at once");
+    const MANY: usize = 450;
+    static mut ALL: [(Handle, u32); MANY] = [(null_mut(), 0); MANY];
+    unsafe {
+        let all = &mut *(&raw mut ALL);
+        let gate = CreateEventW(null_mut(), 1, 0, null());
+        for one in all.iter_mut() {
+            one.0 = CreateThread(null_mut(), 0x10000, one_of_many as usize, gate, 0x10000, &mut one.1);
+        }
+        let made = all.iter().filter(|one| !one.0.is_null()).count();
+        check_val(made == MANY, b"CreateThread makes them all", made as u64);
+        let mut waited = 0;
+        while CAME.load(Ordering::SeqCst) < made && waited < 1000 {
+            WaitForSingleObject(gate, 10);
+            waited += 1;
+        }
+        let came = CAME.load(Ordering::SeqCst);
+        check_val(came == made, b"and every one of them runs before any has ended", came as u64);
+        let named = (0..made).filter(|&i| GetThreadId(all[i].0) == all[i].1 && all[..i].iter().all(|o| o.1 != all[i].1)).count();
+        check_val(named == made, b"each with a number of its own", named as u64);
+        SetEvent(gate);
+        let right = all.iter().filter(|one| {
+            let mut code = 0u32;
+            !one.0.is_null() && WaitForSingleObject(one.0, 10_000) == 0
+                && GetExitCodeThread(one.0, &mut code) == 1 && code == one.1
+        }).count();
+        check_val(right == made, b"and each ends with its own answer", right as u64);
+        for one in all.iter().filter(|one| !one.0.is_null()) {
+            CloseHandle(one.0);
+        }
+        CloseHandle(gate);
+    }
+}
+
 #[inline(never)]
 fn starting() {
     section(b"what a program is started with");
@@ -470,6 +574,17 @@ pub fn child() {
     } else if has(b" narrow") {
         must(2, variable(w!("St").as_ptr(), 9).2[0] == 0xE9);
         must(3, wide_eq(here().end(), "C:\\"));
+    } else if has(b" library ") {
+        let n = length(line);
+        let was = (n - 3..n).fold(0, |a, i| a * 10 + unsafe { line.add(i).read() } as u32 - 48);
+        unsafe {
+            let (at, is) = a_library();
+            must(2, !at.is_null() && is as u32 == was);
+            let mut old = 0;
+            must(3, VirtualProtect(at as *mut c_void, 1, 0x40, &mut old) == 1 && old == 0x20);
+            at.write_volatile(is ^ 0x0F);
+            must(4, at.read_volatile() == is ^ 0x0F);
+        }
     } else {
         must(2, same(info.title, own.as_ptr()));
         must(3, info.numbers == [0; 7] && info.show == 0 && info.runtime_bytes == 0 && info.runtime.is_null());
@@ -488,4 +603,6 @@ pub fn run() {
     environment();
     directory();
     starting();
+    a_library_is_everybodys();
+    many_threads();
 }

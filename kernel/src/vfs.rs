@@ -559,6 +559,20 @@ pub fn protected(path: &str) -> bool {
     matches!(windows_stat(parent), Some((true, _)))
 }
 
+/// The same, asked by whoever is about to change it: a library read from
+/// there is not to be had from memory any more.
+fn refused(path: &str) -> bool {
+    crate::imgcache::changed(path);
+    protected(path)
+}
+
+/// Whether somebody has this file open to write to it.
+pub fn open_for_writing(path: &str) -> bool {
+    let Some(found) = find_fat(path) else { return false };
+    let Some(file) = opened(&found) else { return false };
+    OPEN.lock().objects().any(|o| Arc::ptr_eq(&o.file, &file) && o.access & (WRITE | APPEND) != 0)
+}
+
 /// Whether a path can be changed: `Some(true)` if it is (or would be)
 /// on a volume of Muninn's own, `Some(false)` if it is on the read-only
 /// Windows volume, `None` if neither has it or its directory. The system
@@ -754,6 +768,8 @@ pub fn mount_new_sticks() -> usize {
         }
         if let Some(m) = mount_stick(i) {
             crate::serial_println!("  mounted {} - a usb disk that arrived after the scan", m.label);
+            // What is on it comes before what is on others.
+            crate::imgcache::changed("");
             crate::thread::hold(&MOUNTS).push(m);
             n += 1;
         }
@@ -854,7 +870,7 @@ fn read_windows_whole(name: &str) -> Option<Vec<u8>> {
 pub fn mkdir(path: &str) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
-    if protected(path) {
+    if refused(path) {
         return None;
     }
     let mounts = crate::thread::hold(&MOUNTS);
@@ -942,7 +958,7 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
 pub fn write(name: &str, data: &[u8]) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
-    if protected(name) {
+    if refused(name) {
         return None;
     }
     let mounts = crate::thread::hold(&MOUNTS);
@@ -1126,6 +1142,9 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
         if disposition == CREATE_NEW {
             return Err(Error::Exists);
         }
+        if writes || empties || access & DELETE != 0 {
+            crate::imgcache::changed(name);
+        }
         if found.entry.directory && (writes || empties) {
             return Err(Error::Denied);
         }
@@ -1182,7 +1201,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
     if matches!(disposition, OPEN_EXISTING | TRUNCATE_EXISTING) {
         return Err(missing(name));
     }
-    if protected(name) {
+    if refused(name) {
         return Err(Error::WriteProtect);
     }
     if missing(name) == Error::PathNotFound {
@@ -1750,7 +1769,7 @@ pub fn remove(path: &str) -> Option<String> {
 pub fn remove_ex(path: &str) -> Result<String, Error> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
-    if protected(path) {
+    if refused(path) {
         return Err(Error::WriteProtect);
     }
     if let Some(found) = find_fat(path) {
@@ -1793,7 +1812,7 @@ pub fn rename(from: &str, to: &str) -> Option<String> {
 /// is removed and the rename made with the volume held throughout, so
 /// nothing sees the moment between.
 pub fn rename_ex(from: &str, to: &str, replace: bool) -> Result<String, Error> {
-    if protected(from) || protected(to) {
+    if refused(from) | refused(to) {
         return Err(Error::WriteProtect);
     }
     let source = find_fat(from).ok_or_else(|| missing(from))?;
@@ -1862,7 +1881,7 @@ pub fn rename_ex(from: &str, to: &str, replace: bool) -> Result<String, Error> {
 /// that is not there, because `CREATE_ALWAYS` means "make it, or empty
 /// it".
 pub fn truncate(path: &str) -> Option<String> {
-    if protected(path) {
+    if refused(path) {
         return None;
     }
     if let Some(found) = find_fat(path) {
@@ -1892,7 +1911,7 @@ pub fn truncate(path: &str) -> Option<String> {
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
-    if protected(path) {
+    if refused(path) {
         return None;
     }
     match find_fat(path) {

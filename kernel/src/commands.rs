@@ -38,6 +38,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "box", help: "box - the black box: whether there is one, and what it costs", run: box_cmd },
     Command { name: "watch", help: "watch [clear] - how long each core has been silent, and what has waited for which lock", run: watch_cmd },
     Command { name: "sync", help: "sync - puts everything written so far on the sticks, and says what of them is in memory", run: sync_cmd },
+    Command { name: "libs", help: "libs - how much of the libraries is in memory once for every program", run: libs_cmd },
     Command { name: "crash", help: "crash <pf|gp|ud|div|panic|freeze> - go down on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
     Command { name: "reg", help: "reg <path> [: <name> [= <text>]] - the registry", run: reg_cmd },
@@ -1006,6 +1007,13 @@ fn sync_cmd(_: &[&str], _: &mut Ctx) {
         crate::serial_println!("  stick {}: {} KiB of it in memory; {} read(s) out of memory, {} from the stick; {} KiB written in {} go(es)",
             i, kept / 1024, hits, misses, bytes / 1024, writes);
     }
+}
+
+/// The libraries that are in memory once for everybody.
+fn libs_cmd(_: &[&str], _: &mut Ctx) {
+    let (n, all, idle, made, found) = crate::imgcache::state();
+    crate::serial_println!("  {} librar{} in memory once for every program: {} KiB, {} KiB of it nobody's just now; {} made, {} times one was there already",
+        n, if n == 1 { "y" } else { "ies" }, all * 4, idle * 4, made, found);
 }
 
 fn watch_cmd(args: &[&str], _: &mut Ctx) {

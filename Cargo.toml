@@ -14,3 +14,6 @@ exclude = ["kernel", "userland/hello", "userland/win", "userland/kernel32", "use
 # It draws a few hundred thousand glyphs. The checks on arithmetic stay on.
 [profile.dev.package.dwritecheck]
 opt-level = 2
+
+[profile.dev.package.fatcheck]
+opt-level = 2

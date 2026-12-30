@@ -68,6 +68,7 @@ pub mod may {
         pub const DUP_HANDLE: u32 = 0x40;
         pub const CREATE_PROCESS: u32 = 0x80;
         pub const SET_QUOTA: u32 = 0x100;
+        pub const SUSPEND_RESUME: u32 = 0x800;
         pub const QUERY_INFORMATION: u32 = 0x400;
         pub const QUERY_LIMITED: u32 = 0x1000;
     }
@@ -393,6 +394,35 @@ fn suspend(s: &Strand, more: bool) -> Result<u64, u32> {
     }
 }
 
+/// Operations 13 and 14: every thread of a process stops, or goes on, one
+/// that asks for itself among them. Each has a count, as if they had been
+/// stopped one by one.
+fn suspend_all(body: &Body, more: bool) -> Result<u64, u32> {
+    let target = crate::process::pin(body).ok_or(ERROR_ACCESS_DENIED)?;
+    let me = crate::thread::current_handle();
+    let mut done: Vec<crate::thread::Handle> = Vec::new();
+    // One of them may make another before it is stopped.
+    loop {
+        let new: Vec<_> = crate::thread::threads_of(&*target).iter().map(|t| t.handle)
+            .filter(|h| *h != me && !done.contains(h)).collect();
+        for h in &new {
+            crate::thread::suspend(*h, more);
+        }
+        if more {
+            new.iter().for_each(|h| { crate::thread::wait_until_stopped(*h); });
+        }
+        done.extend(&new);
+        if new.is_empty() || !more {
+            break;
+        }
+    }
+    // This one last: it stops on its way out of the call.
+    if crate::thread::threads_of(&*target).iter().any(|t| t.handle == me) {
+        crate::thread::suspend(me, more);
+    }
+    Ok(0)
+}
+
 /// Operation 11.
 fn how_soon(s: &Strand, what: u64, value: u64) -> Result<u64, u32> {
     use crate::thread::{PRO_AUDIO, TIME_CRITICAL};
@@ -646,6 +676,7 @@ pub fn call(op: u64, handle: u64, a: u64, b: u64) -> Result<u64, u32> {
         // A token of the process `handle` is on: who it runs as. `a` is
         // what the new handle is to allow, `b` whether a child gets it.
         12 => open(Object::Token(process(may::process::QUERY_LIMITED)?), a as u32, b != 0),
+        13 | 14 => suspend_all(&*process(may::process::SUSPEND_RESUME)?, op == 13),
         11 => {
             // Either of the two rights will do.
             let (object, access) = either(0, 0)?;

@@ -1702,53 +1702,6 @@ pub struct ThreadStart {
     pub parameter: u64,
 }
 
-/// Room for the starting points. Fixed, because the shim has no heap.
-///
-/// Sixty-four, and - the part that actually mattered - reused. This was
-/// four and counted upwards for ever, so a program could create four
-/// threads in its whole life however many of them it joined. The slot is
-/// only needed between asking for a thread and that thread reading where
-/// to begin, which is microseconds, so a table this size is not a limit
-/// on how many threads a program may have at once but on how many may be
-/// starting at the same instant.
-///
-/// The kernel's own list of threads is not bounded at all; this was the
-/// only limit there was.
-pub const MAX_THREADS: usize = 64;
-
-#[unsafe(no_mangle)]
-pub static mut THREAD_STARTS: [ThreadStart; MAX_THREADS] =
-    [ThreadStart { routine: 0, parameter: 0 }; MAX_THREADS];
-
-/// Which slots are in use, one bit each - which is why there are
-/// sixty-four of them.
-static TAKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Takes a free slot, or nothing if every one is mid-start.
-fn claim_start() -> Option<usize> {
-    loop {
-        let held = TAKEN.load(Ordering::Relaxed);
-        let free = (!held).trailing_zeros() as usize;
-        if free >= MAX_THREADS {
-            return None;
-        }
-        let bit = 1u64 << free;
-        if TAKEN
-            .compare_exchange(held, held | bit, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Some(free);
-        }
-    }
-}
-
-/// Gives one back, once the thread it describes has read it.
-fn release_start(which: usize) {
-    if which < MAX_THREADS {
-        TAKEN.fetch_and(!(1u64 << which), Ordering::Release);
-    }
-}
-
 type ThreadProc = unsafe extern "win64" fn(parameter: u64) -> u32;
 
 /// Where a program's thread begins, on this side of the boundary.
@@ -1757,13 +1710,13 @@ type ThreadProc = unsafe extern "win64" fn(parameter: u64) -> u32;
 /// leaves its one argument in rdi.
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn muninn_thread(which: u64) -> ! {
-    let i = (which as usize).min(MAX_THREADS - 1);
-    let start = unsafe { (&raw const THREAD_STARTS[i]).read() };
-    // Read, so the slot is free. Released here rather than when the
-    // thread ends, because that is when it stops being needed - holding
-    // it for the life of the thread is what made four threads a lifetime
-    // limit instead of a simultaneous-start one.
-    release_start(i);
+    // From the heap, and given back as soon as it is read. It came from a
+    // table of sixty-four, which was no limit while a new thread started
+    // within microseconds and was one for a busy machine or a program that
+    // makes its threads suspended: the sixty-fifth was refused.
+    let at = which as *mut ThreadStart;
+    let start = unsafe { at.read() };
+    heap::free(at as *mut u8);
     // Every library that has started is told about the thread before
     // the thread runs anything of the program's, and told it is ending
     // after - which is when DXVK's runtime and winpthreads set up and
@@ -1811,15 +1764,12 @@ unsafe fn create_thread(
     if routine.is_null() {
         return core::ptr::null_mut();
     }
-    let Some(slot) = claim_start() else {
+    let start = heap::alloc(heap::process_heap(), 0, size_of::<ThreadStart>()) as *mut ThreadStart;
+    if start.is_null() {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return core::ptr::null_mut();
-    };
-    unsafe {
-        let at = &raw mut THREAD_STARTS[slot];
-        (*at).routine = routine as u64;
-        (*at).parameter = parameter as u64;
     }
+    unsafe { start.write(ThreadStart { routine: routine as u64, parameter: parameter as u64 }) };
 
     // How much stack, as Windows reads the request. With
     // STACK_SIZE_PARAM_IS_A_RESERVATION the number is the stack. Without
@@ -1846,16 +1796,15 @@ unsafe fn create_thread(
     // creator's (the kernel's `SYS_SPAWN`).
     let placed = suspended | inherited << 1 | core.map_or(0, |c| (c as u64 + 1) << 8);
 
-    // The kernel starts it at `muninn_thread` with the slot, not at the
+    // The kernel starts it at `muninn_thread` with the record, not at the
     // program's routine with its parameter, because of the argument
     // register mismatch described above.
     let made = unsafe {
-        call_four(SYS_SPAWN, muninn_thread as usize as u64, slot as u64, stack, placed)
+        call_four(SYS_SPAWN, muninn_thread as usize as u64, start as u64, stack, placed)
     };
     if made == REFUSED {
-        // Nothing will ever read that slot, so nothing else would ever
-        // give it back.
-        release_start(slot);
+        // Nothing will ever read it, so nothing else would give it back.
+        heap::free(start as *mut u8);
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return core::ptr::null_mut();
     }
@@ -2320,6 +2269,9 @@ unsafe fn write_file(
                 let _ = l.write_str(")");
                 l.error(code);
             });
+            if code == ERROR_INVALID_HANDLE {
+                lost(core::slice::from_raw_parts(buffer, to_write as usize));
+            }
             set_error(code);
             return 0;
         }
@@ -2328,6 +2280,24 @@ unsafe fn write_file(
         }
         1
     }
+}
+
+/// What a program says to an error output it was not given. On Windows that
+/// is lost; here it is in the log, for it is often why the program ends.
+fn lost(said: &[u8]) {
+    static LOST: AtomicU32 = AtomicU32::new(0);
+    if LOST.fetch_add(1, Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let said = &said[..said.len().min(280)];
+    if said.iter().any(|&b| b < 9 || b == 127) {
+        return;
+    }
+    let Ok(said) = core::str::from_utf8(said) else { return };
+    let mut line = Text { buf: [0; 300], n: 0 };
+    let _ = core::fmt::Write::write_str(&mut line, "  it said: ");
+    let _ = core::fmt::Write::write_str(&mut line, said.trim_end());
+    unsafe { call(SYS_LOG, line.buf.as_ptr() as u64, line.n as u64, 0) };
 }
 
 /// Writes `len` bytes at `at` (an offset, `AT_END` or `AT_POSITION`) in
@@ -2641,6 +2611,30 @@ pub unsafe extern "win64" fn GetVolumeInformationW(
         if !flags.is_null() { *flags = 0 };
     }
     1
+}
+
+/// The same, asked by way of any file on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetVolumeInformationByHandleW(
+    file: Handle, name: *mut u16, name_size: u32, serial: *mut u32,
+    max_component: *mut u32, flags: *mut u32, fs: *mut u16, fs_size: u32,
+) -> i32 {
+    if file_access(file).is_none() {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    for (into, room, text) in [(name, name_size, "MUNINN\0"), (fs, fs_size, "FAT32\0")] {
+        if !into.is_null() {
+            if (room as usize) < text.len() {
+                set_error(234); // ERROR_MORE_DATA
+                return 0;
+            }
+            for (i, b) in text.bytes().enumerate() {
+                unsafe { into.add(i).write(b as u16) };
+            }
+        }
+    }
+    unsafe { GetVolumeInformationW(core::ptr::null(), core::ptr::null_mut(), 0, serial, max_component, flags, core::ptr::null_mut(), 0) }
 }
 
 /// Volume enumeration, which is a different thing from drive letters and

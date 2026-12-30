@@ -152,8 +152,10 @@ fn free_pages() -> u64 {
 }
 
 fn charge(p: &Process, pages: u64) -> bool {
-    // What the kernel's heap grew by and does not use is everybody's.
+    // What the kernel's heap grew by and does not use is everybody's, and so
+    // are the libraries that are kept for nobody.
     promise(p, pages) || crate::heap::trim(pages) > 0 && promise(p, pages)
+        || crate::imgcache::tidy(0) > 0 && promise(p, pages)
 }
 
 fn promise(p: &Process, pages: u64) -> bool {
@@ -321,6 +323,88 @@ fn map_shared(at: u64, frame: PhysFrame<Size4KiB>, flags: F) -> bool {
     }
 }
 
+/// A page of an image that others have too (`imgcache.rs`): never written,
+/// and replaced by one of the process's own before it is made writable. With
+/// `SHARED`, whose meaning it has as well.
+const IMAGE: F = F::BIT_10;
+
+/// Puts an image into the process at `base`: what nobody writes as it is, and
+/// a copy of the rest, as is every page in `own`, which is sorted. The pages
+/// of its own can be written and run until the loader is done with them.
+pub fn attach(p: &Process, base: u64, t: &crate::imgcache::Template, own: &[u32]) -> bool {
+    use crate::imgcache::{AT, RUNS, WRITABLE as WRITES};
+    if !live(p) {
+        return false;
+    }
+    let off = crate::memory::phys_offset().as_u64();
+    let mut own = own.iter().copied().peekable();
+    for (i, some) in t.pages.chunks(512).enumerate() {
+        let _vm = hold(p);
+        for (k, &page) in some.iter().enumerate() {
+            let n = i * 512 + k;
+            let at = base + n as u64 * PAGE;
+            while own.peek().is_some_and(|o| (*o as usize) < n) {
+                own.next();
+            }
+            let all = F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE;
+            let ok = if page != 0 && page & WRITES == 0 && own.peek() != Some(&(n as u32)) {
+                let runs = if page & RUNS != 0 { F::empty() } else { F::NO_EXECUTE };
+                map_shared(at, PhysFrame::containing_address(PhysAddr::new(page & AT)), F::PRESENT | F::USER_ACCESSIBLE | IMAGE | runs)
+            } else {
+                map_fresh(at, all) && {
+                    if page != 0 {
+                        let to = entry(at) & ADDRESS;
+                        unsafe { core::ptr::copy_nonoverlapping((off + (page & AT)) as *const u8, (off + to) as *mut u8, PAGE as usize) };
+                    }
+                    true
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Gives the process its own of every page of an image in `[from, to)` that
+/// it shares. False when there is no memory for that. The caller tells the
+/// other cores.
+fn own(from: u64, to: u64) -> bool {
+    let off = crate::memory::phys_offset().as_u64();
+    let mut at = from;
+    while at < to {
+        match leaf(at) {
+            Err(next) => at = next,
+            Ok(ptr) => {
+                let e = unsafe { core::ptr::read_volatile(ptr) };
+                if e & PRESENT != 0 && e & IMAGE.bits() != 0 {
+                    let Some(frame) = crate::memory::GlobalFrames.allocate_frame() else { return false };
+                    let f = frame.start_address().as_u64();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping((off + (e & ADDRESS)) as *const u8, (off + f) as *mut u8, PAGE as usize);
+                        core::ptr::write_volatile(ptr, e & !(ADDRESS | SHARED.bits() | IMAGE.bits()) | f);
+                    }
+                }
+                at += PAGE;
+            }
+        }
+    }
+    true
+}
+
+/// What the loader says a part of an image may do, once it is done with it,
+/// before anybody else runs in the process: no other core has to be told.
+pub fn settle(p: &Process, from: u64, to: u64, protect: u32) -> bool {
+    let _vm = hold(p);
+    if vad::can_write(protect) && !own(from, to) {
+        return false;
+    }
+    reflag(from, to, flags_for(protect));
+    x86_64::instructions::tlb::flush_all();
+    true
+}
+
 /// Takes away every mapping in `[from, to)`. Frames that were the
 /// process's own are added to `freed`, to go back once every core has
 /// been told; shared ones are left to their owner. Returns how many
@@ -354,7 +438,7 @@ fn reflag(from: u64, to: u64, flags: F) -> u64 {
     // The memory type the page was mapped with stays: write-through,
     // cache-disable and the attribute-table bit are how it was made, not
     // part of a protection. A protection asking for no-cache adds to it.
-    let keep = ADDRESS | ACCESSED | DIRTY | SHARED.bits() | WRITE_THROUGH | CACHE_DISABLE | PAT;
+    let keep = ADDRESS | ACCESSED | DIRTY | SHARED.bits() | WRITE_THROUGH | CACHE_DISABLE | PAT | IMAGE.bits();
     let mut at = from;
     let mut n = 0;
     while at < to {
@@ -641,6 +725,11 @@ pub fn protect(p: &Process, at: u64, size: u64, protect: u32) -> Result<u32, u32
                 Some(base) => base | vad::PAGE_GUARD,
                 None => protect_of(first),
             };
+            if vad::can_write(protect) && !own(from, to) {
+                drop(vm);
+                tell_everyone(p, from, to, false);
+                return Err(ERROR_COMMITMENT_LIMIT);
+            }
             let guard = (protect & vad::PAGE_GUARD != 0).then_some(protect & !vad::PAGE_GUARD);
             vm.vm.guards.set(from, to, guard);
             changed = reflag(from, to, flags_for(protect));
@@ -677,10 +766,10 @@ fn describe(e: u64, image: bool, guard: Option<u32>) -> (u32, u32, u32) {
         Some(base) => base | vad::PAGE_GUARD,
         None => protect_of(e),
     };
-    let kind = if e & SHARED.bits() != 0 {
-        vad::MEM_MAPPED
-    } else if image {
+    let kind = if image {
         vad::MEM_IMAGE
+    } else if e & SHARED.bits() != 0 {
+        vad::MEM_MAPPED
     } else {
         vad::MEM_PRIVATE
     };

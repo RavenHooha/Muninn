@@ -140,6 +140,7 @@ mod ending;
 mod blackbox;
 mod pages;
 mod journal;
+mod imgcache;
 mod stick;
 mod fence;
 mod watch;

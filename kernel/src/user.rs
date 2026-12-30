@@ -1119,7 +1119,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     // much of the library region to map depends on the answer and there
     // is no process yet to be careful about.
     let program_span = (image.size_in_memory as u64).next_multiple_of(crate::vad::GRANULE);
-    let libraries = gather_libraries(&image.imports, PE_PROGRAM + program_span);
+    let mut libraries = gather_libraries(&image.imports, PE_PROGRAM + program_span);
     // The program and the libraries it starts with: one run.
     let dll_span = library_span(&libraries).max(program_span);
 
@@ -1168,7 +1168,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
             (PE_SHIM, shim_pages),
             (HEAP, HEAP_SIZE),
             (PE_TEB, PE_BLOCKS),
-            (PE_DLLS, dll_span),
+            (PE_PROGRAM, program_span),
         ];
         for (start, len) in regions {
             let mut at = start;
@@ -1275,7 +1275,7 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
             (HEAP, HEAP_SIZE),
             (PE_TEB, PE_BLOCKS),
             (PE_SHIM, shim_pages),
-            (PE_DLLS, dll_span),
+            (PE_PROGRAM, program_span),
         ] {
             for at in (start..start + len).step_by(1 << 20) {
                 core::ptr::write_bytes(at as *mut u8, 0, (start + len - at).min(1 << 20) as usize);
@@ -1305,6 +1305,16 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
     let mut missing: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     // Libraries go in before the program's imports are resolved, since
     // resolving them means reading where each export landed.
+    if !libraries.iter_mut().all(map_library) {
+        crate::serial_println!("  no memory for the program's libraries");
+        unsafe {
+            AddressSpace::restore(kernel_space);
+            crate::process::become_current(was_current);
+            crate::thread::swap_process(was_attached);
+            release(process as u64, frames);
+        }
+        return None;
+    }
     unsafe { place_libraries(&libraries) };
 
     crate::win32::with(|shim| unsafe {
@@ -1528,22 +1538,8 @@ pub fn prepare_pe<B: crate::pe::Bytes + ?Sized>(
         // running yet, so the tables are changed where they stand.
         for lib in libraries.iter() {
             for (from, to, protect) in section_protections(lib.base, &lib.image) {
-                let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-                if protect & (crate::vad::PAGE_READWRITE | crate::vad::PAGE_EXECUTE_READWRITE) != 0 {
-                    flags |= PageTableFlags::WRITABLE;
-                }
-                if protect & (crate::vad::PAGE_EXECUTE_READ | crate::vad::PAGE_EXECUTE_READWRITE) == 0 {
-                    flags |= PageTableFlags::NO_EXECUTE;
-                }
-                let mut at = from;
-                while at < to {
-                    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(at));
-                    unsafe { m.update_flags(page, flags).ok()?.flush() };
-                    at += 0x1000;
-                    if at % (1 << 20) == 0 {
-                        crate::thread::give_way();
-                    }
-                }
+                crate::vm::settle(unsafe { &*process }, from, to, protect);
+                crate::thread::give_way();
             }
         }
         // The shim keeps state - the last error, the fibre-local
@@ -1900,8 +1896,9 @@ pub unsafe fn release(
     // that is not released is a process that is not dropped.
     // What it committed and never touched is no longer promised.
     crate::vm::forget(&process);
-    let crate::process::Process { space, .. } = *process;
+    let crate::process::Process { space, image_holds, .. } = *process;
     unsafe { space.release(frames) };
+    drop(image_holds);
     // The last of it, so that whoever waits for its end finds its files
     // closed and its memory free.
     strand.end(code, first_ran);
@@ -2325,6 +2322,38 @@ pub struct Library {
     pub image: crate::pe::Image,
     /// Where it will sit in the process.
     pub base: u64,
+    /// The copy every process has, once this one has it too (`map_library`).
+    pub shared: Option<alloc::sync::Arc<crate::imgcache::Template>>,
+}
+
+/// Gives a library its pages in the process whose tables are loaded: those of
+/// the copy everybody has, or empty ones that `place_libraries` fills.
+pub fn map_library(lib: &mut Library) -> bool {
+    let Some(p) = crate::process::current() else { return false };
+    let to = lib.base + (lib.image.size_in_memory as u64).next_multiple_of(0x1000);
+    if let Some(t) = crate::imgcache::of(&lib.path, &lib.source, &lib.image, lib.base) {
+        // What the loader is about to write into.
+        let mut own: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let mut page = |rva: u32| if own.last() != Some(&(rva >> 12)) { own.push(rva >> 12) };
+        for i in lib.image.imports.iter() {
+            page(i.slot_rva);
+            page(i.slot_rva + 7);
+        }
+        own.sort_unstable();
+        own.dedup();
+        // First, so that they are let go only after the tables are.
+        p.image_holds.lock().push(t.clone());
+        let ok = crate::vm::attach(p, lib.base, &t, &own);
+        lib.shared = Some(t);
+        return ok;
+    }
+    // Writable and executable while the loader writes relocations and
+    // import slots into pages that are code; each section gets its own
+    // protection when that is done.
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE;
+    unsafe { map_fresh(crate::process::current_ptr(), lib.base, to, flags, &mut crate::memory::GlobalFrames) }
 }
 
 impl Library {
@@ -2592,6 +2621,7 @@ pub fn gather_libraries_with(
             source,
             image,
             base,
+            shared: None,
         });
         // Once more, now that it can be asked whether it has the function
         // or passes it on.
@@ -2686,14 +2716,15 @@ pub unsafe fn place_libraries(libs: &[Library]) {
             // Headers first, because a library is entitled to read its
             // own, and then each section where its own header says - read
             // from the file into the process a megabyte at a time.
-            if !crate::image::place_sections(&lib.source, &lib.image, lib.base) {
+            // Unless all that was done once for everybody.
+            if lib.shared.is_none() && !crate::image::place_sections(&lib.source, &lib.image, lib.base) {
                 crate::log_println!("  {} could not be read whole into place", lib.name);
             }
 
             // Then every address inside it, because it was linked for
             // somewhere else and is now somewhere else again.
             let moved = lib.base.wrapping_sub(lib.image.preferred_base);
-            let (fixed, _) = crate::pe::relocations(&lib.source, &lib.image, |rva| {
+            let put_right = || crate::pe::relocations(&lib.source, &lib.image, |rva| {
                 // Inside the library, or not at all. The table comes from
                 // the file, and an entry past the image's end would be the
                 // kernel writing into whatever is placed after it - the
@@ -2705,6 +2736,10 @@ pub unsafe fn place_libraries(libs: &[Library]) {
                 let was = at.read_unaligned();
                 at.write_unaligned(was.wrapping_add(moved));
             });
+            let fixed = match &lib.shared {
+                Some(t) => t.fixed,
+                None => put_right().0,
+            };
 
             // A library has imports of its own - usually on kernel32,
             // which the shim provides, and sometimes on another library.
@@ -2817,7 +2852,11 @@ pub fn load_library_now(asked: &str) -> Option<u64> {
         slot_rva: 0,
     };
     let mut room = |span: u64| -> Option<u64> { library_room(span) };
-    let libs = gather_libraries_with(core::slice::from_ref(&want), &already, &mut room);
+    let mut libs = gather_libraries_with(core::slice::from_ref(&want), &already, &mut room);
+    if !libs.iter_mut().all(map_library) {
+        crate::log_println!("  {}: no memory for it", name);
+        return None;
+    }
     let base = libs.iter().find(|l| l.name.eq_ignore_ascii_case(&name))?.base;
     unsafe { place_libraries(&libs) };
 
@@ -2887,7 +2926,7 @@ fn section_protections(base: u64, image: &crate::pe::Image) -> alloc::vec::Vec<(
 fn library_room(span: u64) -> Option<u64> {
     let process = crate::process::current()?;
     let mut used = process.dll_used.load(core::sync::atomic::Ordering::Relaxed);
-    let at = loop {
+    loop {
         let end = used.checked_add(span)?;
         if end > PE_DLL_WINDOW {
             return None;
@@ -2898,20 +2937,10 @@ fn library_room(span: u64) -> Option<u64> {
             core::sync::atomic::Ordering::AcqRel,
             core::sync::atomic::Ordering::Relaxed,
         ) {
-            Ok(_) => break PE_DLLS + used,
+            Ok(_) => return Some(PE_DLLS + used),
             Err(now) => used = now,
         }
-    };
-    // Writable and executable while the loader writes relocations and
-    // import slots into pages that are code; `load_library_now` gives
-    // each section its own protection when that is done.
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE;
-    let mapped = unsafe {
-        map_fresh(crate::process::current_ptr(), at, at + span, flags, &mut crate::memory::GlobalFrames)
-    };
-    if mapped { Some(at) } else { None }
+    }
 }
 
 /// The order a set of libraries has to be started in: every library
@@ -3875,9 +3904,9 @@ pub unsafe fn spawn_process_on(
     //
     // A handle now carries the core with the slot, so there is no longer
     // a bare number to use in the wrong place.
-    let (body, strand) = unsafe {
+    let (body, strand, role) = unsafe {
         let p = &*(process as *const crate::process::Process);
-        (p.body.clone(), p.strand.clone())
+        (p.body.clone(), p.strand.clone(), p.command_line.clone())
     };
     let cpu = core.unwrap_or_else(crate::thread::which_core);
     let which = crate::thread::spawn_held_on(cpu, "program", process_runner, process, given.suspended);
@@ -3890,7 +3919,10 @@ pub unsafe fn spawn_process_on(
         return Err(crate::start::NO_MEMORY);
     }
     strand.placed(which);
-    crate::serial_println!("  started {} as thread {}", name, which);
+    // What a program of many processes calls this one.
+    let role = role.split(' ').filter(|w| w.starts_with("--type=") || w.starts_with("--utility-sub-type=")).fold(
+        alloc::string::String::new(), |a, w| a + " " + w);
+    crate::serial_println!("  started {}{} as thread {}", name, role, which);
     Ok(Started { thread: which, body, strand })
 }
 

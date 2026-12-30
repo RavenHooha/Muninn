@@ -922,6 +922,9 @@ pub struct Process {
     /// A view keeps its region alive after the handle closes, as on
     /// Windows; these go when the views are unmapped or the process ends.
     pub view_holds: crate::lock::Mutex<alloc::vec::Vec<u64>>,
+    /// The images it has pages of that are not its own (`imgcache.rs`): they
+    /// go after its tables do.
+    pub image_holds: crate::lock::Mutex<alloc::vec::Vec<alloc::sync::Arc<crate::imgcache::Template>>>,
     /// How deep each thread is in delivering an exception to itself:
     /// (thread handle, depth). Per thread, because two threads of one
     /// program faulting at once are two deliveries, not one nested in
@@ -1083,6 +1086,7 @@ impl Process {
             std_err: 0,
             mappings: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             view_holds: crate::lock::Mutex::new(alloc::vec::Vec::new()),
+            image_holds: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             dispatching_threads: crate::lock::Mutex::new(alloc::vec::Vec::new()),
             handles: crate::lock::Mutex::new(crate::handles::Table::default()),
             signals: crate::signals::Tables::none(),

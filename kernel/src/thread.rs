@@ -554,13 +554,68 @@ unsafe fn first_frame(top: usize, entry: extern "C" fn() -> !) -> u64 {
 /// a thread, and so is every thread those programs make - ran out
 /// partway through and started the rest "as thread none", which exited
 /// with nothing printed.
-pub const PER_CORE: usize = 64;
+///
+/// Sixty-four at once was not enough either: the full browser is two
+/// hundred and more threads on four cores, and took the refusal for
+/// having no memory. So the slots come in blocks of that many, and a core
+/// gets another block when every slot it has holds a live thread. A block
+/// never moves or goes away, so a waker walks them as before, and a core
+/// with few threads has as few slots to look through as it had.
+pub const PER_CORE: usize = BLOCK * BLOCKS;
+const BLOCK: usize = 64;
+const BLOCKS: usize = 8;
+
+/// A core's slots, by number.
+pub struct Slots([core::sync::atomic::AtomicPtr<Option<Thread>>; BLOCKS]);
+
+impl Slots {
+    fn new() -> Slots {
+        let slots = Slots([const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; BLOCKS]);
+        slots.add(0);
+        slots
+    }
+
+    /// The block slot `first` is the first of. Made on the heap from the
+    /// start: sixty-four threads' worth is more than a stack here holds.
+    fn add(&self, first: usize) {
+        let block: Vec<Option<Thread>> = (0..BLOCK).map(|_| None).collect();
+        let at = Box::leak(block.into_boxed_slice()).as_mut_ptr();
+        self.0[first / BLOCK].store(at, core::sync::atomic::Ordering::Release);
+    }
+
+    /// The first `n`, in order. `n` is at most what `used` said.
+    fn first(&self, n: usize) -> impl Iterator<Item = &Option<Thread>> {
+        (0..n.div_ceil(BLOCK)).flat_map(move |b| {
+            let at = self.0[b].load(core::sync::atomic::Ordering::Acquire);
+            unsafe { core::slice::from_raw_parts(at, BLOCK.min(n - b * BLOCK)) }
+        })
+    }
+}
+
+impl core::ops::Index<usize> for Slots {
+    type Output = Option<Thread>;
+    fn index(&self, slot: usize) -> &Option<Thread> {
+        let at = self.0[slot / BLOCK].load(core::sync::atomic::Ordering::Acquire);
+        assert!(!at.is_null(), "a thread slot nothing has used");
+        unsafe { &*at.add(slot % BLOCK) }
+    }
+}
+
+impl core::ops::IndexMut<usize> for Slots {
+    fn index_mut(&mut self, slot: usize) -> &mut Option<Thread> {
+        let at = self.0[slot / BLOCK].load(core::sync::atomic::Ordering::Acquire);
+        assert!(!at.is_null(), "a thread slot nothing has used");
+        unsafe { &mut *at.add(slot % BLOCK) }
+    }
+}
 
 pub struct Threads {
-    pub list: [Option<Thread>; PER_CORE],
-    /// How many slots have ever been used. Only grows, and only the
-    /// owning core writes it - with release ordering, so a waker that
-    /// reads it with acquire sees a fully written slot or no slot.
+    pub list: Slots,
+    cpu: usize,
+    /// How many slots are used. Written under `FILLING` only - with
+    /// release ordering, so a waker that reads it with acquire sees fully
+    /// written slots. It falls again past the first block (`trim`), which
+    /// takes nothing from under a reader: what is let go of stays there.
     pub used: core::sync::atomic::AtomicUsize,
     pub current: usize,
     pub switches: u64,
@@ -654,12 +709,13 @@ pub fn ready() -> bool {
 /// core can switch away from it and back.
 pub fn init() {
     let cpu = which_core();
-    let mut list: [Option<Thread>; PER_CORE] = [const { None }; PER_CORE];
+    let mut list = Slots::new();
     list[0] = Some(Thread::current("main"));
     // Leaked on purpose. Other cores hold a pointer to this and walk it
     // without a lock, so it must outlive everything and never move.
     let held = Box::leak(Box::new(Threads {
         list,
+        cpu,
         used: core::sync::atomic::AtomicUsize::new(1),
         current: 0,
         switches: 0,
@@ -728,10 +784,11 @@ static FILLING: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
 /// a thread that is entirely there or no thread at all. It never sees
 /// half of one.
 ///
-/// A slot never used comes first. Once there are none, the slot of a
-/// thread that has finished is given to the new one - which is what
-/// keeps a core's sixty-four from being a lifetime's. Reusing only when
-/// the list is full leaves a finished thread's handle answering its own
+/// A slot never used comes first. Once the first block has none, the slot
+/// of a thread that has finished is given to the new one - which is what
+/// keeps a core's sixty-four from being a lifetime's - and when every
+/// thread there is alive, one more slot is used. Reusing only when that
+/// block is full leaves a finished thread's handle answering its own
 /// status for as long as possible; once reused, the generation in the
 /// handle no longer matches, and the handle reads as finished.
 ///
@@ -752,16 +809,10 @@ fn place_on(
     }
     let t = unsafe { &mut *at };
     let used = t.used.load(Ordering::Relaxed);
-    if used < PER_CORE {
-        let mut th = Thread::new(name, entry);
-        th.start_arg = arg;
-        th.suspended.reset(0, suspended);
-        t.list[used] = Some(th);
-        t.used.store(used + 1, Ordering::Release);
-        crate::idle::kick(cpu);
-        return Some((used, 0));
+    if used < BLOCK {
+        return t.fresh(name, entry, arg, suspended);
     }
-    for slot in 1..PER_CORE {
+    for slot in 1..used {
         let Some(th) = t.list[slot].as_mut() else { continue };
         // Claimed, so the owning core's next switch cannot be deciding
         // about it at the same moment - it only ever sets `free`, and a
@@ -777,7 +828,7 @@ fn place_on(
             return Some((slot, generation));
         }
     }
-    None
+    t.fresh(name, entry, arg, suspended)
 }
 
 /// Starts a thread on a named core.
@@ -815,7 +866,7 @@ pub fn quietest_core() -> usize {
         }
         let t = unsafe { &*at };
         let used = t.used.load(Ordering::Acquire).min(PER_CORE);
-        let n = t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| {
+        let n = t.list.first(used).filter(|th| th.as_ref().is_some_and(|th| {
             !th.done.load(Ordering::Acquire) && !unsafe { core::ptr::read_volatile(&raw const th.process) }.is_null()
         })).count();
         if n < best.0 {
@@ -1614,6 +1665,8 @@ impl core::fmt::Display for Handle {
     }
 }
 
+const _: () = assert!(PER_CORE <= 1 << 9 && crate::percpu::MAX_CPUS < 1 << 7);
+
 impl Handle {
     /// No thread. What a failed spawn gives back.
     pub const NONE: Handle = Handle { core: u16::MAX, slot: u16::MAX, generation: u8::MAX };
@@ -1635,12 +1688,12 @@ impl Handle {
     /// this and hands it to `wait` and `status`; what is inside it is
     /// the kernel's business.
     ///
-    /// Slot, core and generation a byte each, and nothing above the
-    /// low twenty-four bits: Windows promises a handle fits in thirty-two
+    /// Nine bits of slot, seven of core and eight of generation, and
+    /// nothing above the low twenty-four: Windows promises a handle fits in thirty-two
     /// (programs truncate them), and the shim keeps its own kinds of
     /// handle apart by a mark in the top byte of those thirty-two.
     pub fn as_u64(self) -> u64 {
-        ((self.generation as u64) << 16) | ((self.core as u64 & 0xFF) << 8) | (self.slot as u64 & 0xFF)
+        ((self.generation as u64) << 16) | ((self.core as u64 & 0x7F) << 9) | (self.slot as u64 & 0x1FF)
     }
 
     pub fn from_u64(value: u64) -> Handle {
@@ -1648,8 +1701,8 @@ impl Handle {
             return Handle::NONE;
         }
         Handle {
-            core: ((value >> 8) & 0xFF) as u16,
-            slot: (value & 0xFF) as u16,
+            core: ((value >> 9) & 0x7F) as u16,
+            slot: (value & 0x1FF) as u16,
             generation: ((value >> 16) & 0xFF) as u8,
         }
     }
@@ -2098,6 +2151,62 @@ pub fn hold_for<T>(lock: &crate::lock::Mutex<T>, ms: u64) -> Option<crate::lock:
 }
 
 impl Threads {
+    /// A thread in the slot past the last. The caller has `FILLING`.
+    fn fresh(&mut self, name: &'static str, entry: extern "C" fn() -> !, arg: u64, suspended: u32)
+        -> Option<(usize, u32)>
+    {
+        use core::sync::atomic::Ordering;
+        let slot = self.used.load(Ordering::Relaxed);
+        if slot == PER_CORE {
+            return None;
+        }
+        if self.list.0[slot / BLOCK].load(Ordering::Relaxed).is_null() {
+            self.list.add(slot);
+        }
+        // One that `trim` let go of has a finished thread in it still.
+        let generation = match self.list[slot].as_mut() {
+            Some(th) => {
+                th.free.store(false, Ordering::Relaxed);
+                unsafe { th.renew(name, entry, arg, suspended) }
+            }
+            None => {
+                let mut th = Thread::new(name, entry);
+                th.start_arg = arg;
+                th.suspended.reset(0, suspended);
+                self.list[slot] = Some(th);
+                0
+            }
+        };
+        self.used.store(slot + 1, Ordering::Release);
+        crate::idle::kick(self.cpu);
+        Some((slot, generation))
+    }
+
+    /// Lets go of finished threads at the end of the slots, past the first
+    /// block: every switch looks through all that are used, and every wake
+    /// through all that every core has. After eight hundred threads had
+    /// come and gone, setting an event took eight times what it had.
+    ///
+    /// By the owning core with interrupts off, so none of these is running.
+    /// Another core may be reading one, and finds it as it was: finished.
+    fn trim(&mut self) {
+        use core::sync::atomic::Ordering;
+        let gone = |t: &Threads, n: usize| {
+            n > BLOCK && t.list[n - 1].as_ref().is_some_and(|th| th.free.load(Ordering::Acquire))
+        };
+        if !gone(self, self.used.load(Ordering::Relaxed)) {
+            return;
+        }
+        // Whoever has it is giving some core a thread. There is always a
+        // next time.
+        let Some(_filling) = FILLING.try_lock() else { return };
+        let mut n = self.used.load(Ordering::Relaxed);
+        while gone(self, n) {
+            n -= 1;
+        }
+        self.used.store(n, Ordering::Release);
+    }
+
     /// Gives away the slot of the finished thread the last switch left.
     /// Called with interrupts off, by whatever is running since.
     fn retire(&mut self) {
@@ -2111,6 +2220,7 @@ impl Threads {
                 th.free.store(true, Ordering::Release);
             }
         }
+        self.trim();
     }
 
     /// The next thread along that can be given the core, other than
@@ -2161,8 +2271,8 @@ impl Threads {
     /// The first moment any thread here waits for.
     fn first_deadline(&self, n: usize) -> u64 {
         use core::sync::atomic::Ordering;
-        self.list[..n]
-            .iter()
+        self.list
+            .first(n)
             .flatten()
             .filter(|th| !th.done.load(Ordering::Acquire) && th.asleep.load(Ordering::Acquire))
             .map(|th| th.waiting_until)
@@ -2201,6 +2311,7 @@ pub fn idle_once(wanted: impl Fn() -> bool) {
         let until = unsafe {
             let t = threads();
             t.retire();
+            t.trim();
             let n = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
             if t.another(t.current, n).is_some() || wanted() { 0 } else { t.first_deadline(n) }
         };
@@ -2842,7 +2953,7 @@ pub fn runnable() -> usize {
     unsafe {
         let t = threads();
         let used = t.used.load(core::sync::atomic::Ordering::Acquire).min(PER_CORE);
-        t.list[..used].iter().filter(|th| th.as_ref().is_some_and(|th| !th.done.load(core::sync::atomic::Ordering::Acquire))).count()
+        t.list.first(used).filter(|th| th.as_ref().is_some_and(|th| !th.done.load(core::sync::atomic::Ordering::Acquire))).count()
     }
 }
 
@@ -3082,7 +3193,7 @@ pub fn switches() -> u64 {
 }
 
 pub fn count() -> usize {
-    unsafe { threads().list.len() }
+    unsafe { threads().used.load(core::sync::atomic::Ordering::Relaxed) }
 }
 
 /// Which slot the running thread occupies. For the trace, which wants a
