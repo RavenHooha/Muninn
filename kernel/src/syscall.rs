@@ -971,6 +971,7 @@ fn serve(r: &mut Regs) {
                     REFUSED
                 } else {
                     // Copied in first: writing the disk waits for it.
+                    // At most MOST.
                     let mut data = alloc::vec![0u8; r.r10 as usize];
                     if !crate::vm::copy_from_user(&mut data, r.rdx) {
                         REFUSED
@@ -1198,6 +1199,7 @@ fn serve(r: &mut Regs) {
         SYS_SENDTO if !sendable(r.rsi, r.rdx) => REFUSED,
         SYS_SENDTO if r.rdx as usize > crate::socket::LONGEST => crate::socket::Fault::TooLong.code(),
         SYS_SENDTO => {
+            // At most LONGEST.
             let mut data = alloc::vec![0u8; r.rdx as usize];
             let to = (r.r8 >> 16 & 1 != 0).then(|| ((r.r10 as u32).to_be_bytes(), r.r8 as u16));
             if crate::vm::copy_from_user(&mut data, r.rsi) {
@@ -1804,7 +1806,8 @@ fn pipe_write(handle: usize, ptr: u64, len: u64, wait: bool) -> Result<(usize, b
     let piece: &mut [u8] = if len <= small.len() {
         &mut small[..len]
     } else {
-        large.resize(if whole { len } else { len.min(PIECE) }, 0);
+        // A message is taken whole, and may be sixteen megabytes.
+        large = crate::heap::zeroed(if whole { len } else { len.min(PIECE) }).ok_or(crate::vfs::Error::Memory.win32())?;
         &mut large
     };
     let mut done = 0;
@@ -1834,6 +1837,7 @@ fn pipe_call(op: u64, handle: u64, a: u64, b: u64, c: u64) -> Result<u64, u32> {
     use crate::pipe::{self, error::*};
     const FLAG: u64 = 1 << 40;
     let name = |at: u64, len: u64| -> Result<alloc::string::String, u32> {
+        // At most 1,024.
         let mut bytes = alloc::vec![0u8; if len <= 1024 { len as usize } else { return Err(INVALID_PARAMETER) }];
         if !crate::vm::copy_from_user(&mut bytes, at) {
             return Err(ERROR_NOACCESS);
@@ -2326,6 +2330,7 @@ fn library_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             let Some(lib) = held.get(a as usize) else { return 0 };
             if b != 0 && c > 0 {
                 let n = lib.name.len().min(c as usize - 1);
+                // At most a path.
                 let mut bytes = alloc::vec::Vec::with_capacity(n + 1);
                 bytes.extend_from_slice(&lib.name.as_bytes()[..n]);
                 bytes.push(0);

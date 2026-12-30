@@ -2579,8 +2579,26 @@ fn install(t: &Thread) {
 /// every other core that gave its thread up lost it to its own loop the
 /// same way. `a_lock_held_on_another_core` in the boot checks does
 /// exactly this, and failed every time until the count was per core.
-static PREEMPT_OFF: [core::sync::atomic::AtomicUsize; crate::percpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::percpu::MAX_CPUS];
+///
+/// Each on a cache line of its own. They lay side by side, and every lock
+/// that is held with preemption off - the heap's, the frames', the
+/// screen's - writes to its core's twice: with four cores allocating at
+/// once an allocation cost fourteen times what it does alone, most of it
+/// waiting for a line another core had just written (`bench`, 2026-12-30).
+#[repr(align(64))]
+struct Alone(core::sync::atomic::AtomicUsize);
+static PREEMPT_OFF: [Alone; crate::percpu::MAX_CPUS] =
+    [const { Alone(core::sync::atomic::AtomicUsize::new(0)) }; crate::percpu::MAX_CPUS];
+
+/// Adds to one of them without the bus: only its own core ever writes it,
+/// and an interrupt between two instructions of one core cannot come into
+/// the middle of one. Nothing is moved past it by the compiler, and on this
+/// processor nothing by the machine that would matter to the same core.
+#[inline(always)]
+fn count_here(slot: usize, by: isize) {
+    let at = PREEMPT_OFF[slot].0.as_ptr();
+    unsafe { core::arch::asm!("add qword ptr [{}], {}", in(reg) at, in(reg) by, options(nostack)) };
+}
 
 /// This core's count. Found without GS, which an interrupt handler
 /// cannot trust - see `which_core`. Clamped, because the earliest
@@ -2593,7 +2611,7 @@ fn preempt_off_slot() -> usize {
 }
 
 fn preempt_off_here() -> usize {
-    PREEMPT_OFF[preempt_off_slot()].load(core::sync::atomic::Ordering::Acquire)
+    PREEMPT_OFF[preempt_off_slot()].0.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Set once the scheduler is ready to be interrupted into. Until then
@@ -2609,8 +2627,14 @@ pub struct NoPreempt(usize);
 impl NoPreempt {
     pub fn new() -> Self {
         let slot = preempt_off_slot();
-        PREEMPT_OFF[slot].fetch_add(1, core::sync::atomic::Ordering::Acquire);
+        count_here(slot, 1);
         Self(slot)
+    }
+
+    /// The core it is held off on, which is this one.
+    #[inline(always)]
+    pub fn core(&self) -> usize {
+        self.0
     }
 }
 
@@ -2622,7 +2646,7 @@ impl Default for NoPreempt {
 
 impl Drop for NoPreempt {
     fn drop(&mut self) {
-        PREEMPT_OFF[self.0].fetch_sub(1, core::sync::atomic::Ordering::Release);
+        count_here(self.0, -1);
     }
 }
 

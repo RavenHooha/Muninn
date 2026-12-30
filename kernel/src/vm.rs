@@ -152,6 +152,11 @@ fn free_pages() -> u64 {
 }
 
 fn charge(p: &Process, pages: u64) -> bool {
+    // What the kernel's heap grew by and does not use is everybody's.
+    promise(p, pages) || crate::heap::trim(pages) > 0 && promise(p, pages)
+}
+
+fn promise(p: &Process, pages: u64) -> bool {
     if pages == 0 {
         return true;
     }

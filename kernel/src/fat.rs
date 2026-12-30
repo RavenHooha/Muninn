@@ -925,6 +925,7 @@ impl Fat {
                 break;
             }
             let at = d.bytes.len();
+            // At most the 65,536 records a directory may have.
             d.bytes.resize(at + cb, 0);
             if !self.read_cluster(dev, c, &mut d.bytes[at..]) {
                 return None;
@@ -1056,6 +1057,7 @@ impl Fat {
         }
         d.chain.push(c);
         let len = d.bytes.len();
+        // At most a cluster more.
         d.bytes.resize(len + self.cluster_bytes(), 0);
         true
     }
@@ -1167,6 +1169,7 @@ impl Fat {
                 }
             } else {
                 let sectors = (skip + n).div_ceil(sector as usize);
+                // At most what is wanted and a sector.
                 let mut tmp = alloc::vec![0u8; sectors * sector as usize];
                 if !dev.read_many(lba, &mut tmp) {
                     return false;
@@ -1209,6 +1212,7 @@ impl Fat {
             let sectors = want.div_ceil(self.bytes_per_sector as usize);
             let more = (sectors * self.bytes_per_sector as usize).saturating_sub(buf.len());
             buf.try_reserve_exact(more).ok()?;
+            // At most a megabyte, which is how much of a run is read at once.
             buf.resize(sectors * self.bytes_per_sector as usize, 0);
             if !dev.read_many(self.cluster_lba(start), &mut buf) {
                 return None;
@@ -1402,6 +1406,7 @@ impl Fat {
         }
         for i in whole_end.max(first)..last {
             let at = i * per;
+            // At most a sector.
             let mut sec = alloc::vec![0u8; per];
             let n = buf.len().saturating_sub(at).min(per);
             sec[..n].copy_from_slice(&buf[at..at + n]);
@@ -1419,7 +1424,8 @@ impl Fat {
     /// else claims them in between.
     fn find_free_run(&self, dev: &mut (impl Blocks + ?Sized), n: usize) -> Option<Vec<u32>> {
         let per_sector = self.bytes_per_sector / 4;
-        let mut found = Vec::with_capacity(n);
+        let mut found = Vec::new();
+        found.try_reserve_exact(n).ok()?;
         if n == 0 {
             return Some(found);
         }
@@ -1501,6 +1507,7 @@ impl Fat {
         }
         let lba = self.cluster_lba(cluster);
         let per = self.bytes_per_sector as usize;
+        // At most a sector.
         let mut sec = alloc::vec![0u8; per];
         for i in 0..self.sectors_per_cluster as usize {
             let at = i * per;
@@ -1830,6 +1837,7 @@ impl Fat {
         // matters - a zero first byte is what tells a reader the
         // directory ends here, and a cluster left holding whatever the
         // last file put there would be read as entries.
+        // At most a cluster, 64 KiB.
         let mut buf = alloc::vec![0u8; self.cluster_bytes()];
         let dotdot_cluster = if parent == self.root_cluster { 0 } else { parent };
         for (i, (nm, cl)) in [(b".          ", c), (b"..         ", dotdot_cluster)]
@@ -2173,7 +2181,8 @@ impl Fat {
         }
         let per = self.bytes_per_sector / 4;
         let start = self.free_hint();
-        let mut got: Vec<u32> = Vec::with_capacity(n);
+        let mut got: Vec<u32> = Vec::new();
+        got.try_reserve_exact(n).ok()?;
         let mut b = [0u8; 512];
         let mut held = u64::MAX;
         // From the hint to the end, then from the start to the hint.

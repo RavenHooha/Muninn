@@ -1287,6 +1287,7 @@ pub struct Shim<'a> {
 
 /// A buffer of whole blocks, aligned for the controller.
 fn aligned(bytes: usize) -> alloc::vec::Vec<u64> {
+    // At most what one transfer moves.
     alloc::vec![0u64; bytes.div_ceil(8)]
 }
 

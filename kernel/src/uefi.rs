@@ -391,6 +391,12 @@ pub unsafe fn read(
     // EFI_BUFFER_TOO_SMALL comes back with the size it wanted, so one
     // retry is always enough.
     if status == 0x8000_0000_0000_0005 {
+        // What the firmware says, so not to be believed without a limit.
+        const MOST: usize = 1 << 20;
+        if size > MOST {
+            return Err(status);
+        }
+        // At most MOST.
         data = alloc::vec![0u8; size];
         let mut again = size;
         let status = x86_64::instructions::interrupts::without_interrupts(|| unsafe {

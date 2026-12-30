@@ -2570,6 +2570,7 @@ pub fn gather_libraries_with(
 /// is opened as its bare name - and `GetModuleFileName` must not hand a
 /// program a name without its directory.
 pub fn rooted(path: &str) -> alloc::string::String {
+    // At most a path.
     let mut out = alloc::string::String::with_capacity(path.len() + 1);
     if !path.starts_with(['\\', '/']) {
         out.push('\\');

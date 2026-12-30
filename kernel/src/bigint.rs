@@ -238,6 +238,7 @@ pub fn to_mont(out: &mut [u32], a: &[u32], m: &Modulus) {
 
 /// out = a * R^-1 mod m - back out of it.
 pub fn from_mont(out: &mut [u32], a: &[u32], m: &Modulus) {
+    // At most the longest number there is room for, 4096 bits.
     let mut one = alloc::vec![0u32; m.length];
     one[0] = 1;
     mont_mul(out, a, &one, m);
@@ -327,6 +328,7 @@ pub fn mod_inverse(out: &mut [u32], a: &[u32], m: &Modulus) -> bool {
         return false;
     }
     let width = m.length * 4;
+    // At most the same, in bytes.
     let mut exponent = alloc::vec![0u8; width];
     bytes_from_limbs(&m.limbs[..m.length], &mut exponent);
     // m - 2. The low byte cannot borrow, since every modulus here is odd.

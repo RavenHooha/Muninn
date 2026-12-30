@@ -119,6 +119,7 @@ pub fn read_at(at: u64) -> Option<Rom> {
         return None;
     }
 
+    // At most SHADOW_SPAN.
     let mut bytes = Vec::with_capacity(len);
     for i in 0..len as u64 {
         bytes.push(byte(at + i));

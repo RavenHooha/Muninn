@@ -51,7 +51,7 @@ not because they were cut, but because nothing has justified being added.
 
 ---
 
-## Memory (`memory.rs`, `heap.rs`)
+## Memory (`memory.rs`, `heap.rs`, `pool.rs`)
 
 A physical frame allocator over the bootloader's memory map, able to hand
 out 4 KiB frames and 2 MiB huge pages. Page tables are managed through
@@ -59,8 +59,23 @@ the `x86_64` crate's `OffsetPageTable`, which works because the
 bootloader maps all of physical memory at a known offset — so a page
 table at physical address P is readable at `phys_offset + P`.
 
-The heap is a free-list allocator. It had one memorable bug: `take()`
-skipped any block whose alignment padding was non-zero but smaller than
+The kernel's heap is three things, each filled from the one after it and
+each letting go of its lock before it asks: cells of 16 to 2048 bytes, a
+stack for each size on each core, so that taking one is a load and a store;
+a sorted free list for up to a megabyte; and another for what is larger,
+which grows by runs from the frame allocator, joins them, and gives them up
+again when a program is refused memory (`heap::trim`). Nothing is mapped or
+unmapped for it: it is all seen through the view of physical memory. It
+begins with 256 MiB. It was that and no more until 2026-12-30, one list for
+everything, and every free walked it.
+
+What the kernel asks for whose size a file, a program or the screen decides
+is asked for with `heap::zeroed` or `try_reserve`, which can say no;
+`tools/polite.py` refuses anything else. `bench` at the prompt says what an
+allocation costs, alone and with every core at it, and `SYSBENCH.EXE` the
+same of a system call and a wake.
+
+The list had one memorable bug: `take()` skipped any block whose alignment padding was non-zero but smaller than
 the minimum block size. Once the free list collapsed to a single large
 block, every 64-byte-aligned allocation failed with 128 MiB free, and SMP
 died on a 320-byte `Box`. It now advances to the next boundary leaving a

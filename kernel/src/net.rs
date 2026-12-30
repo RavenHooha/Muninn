@@ -1026,6 +1026,7 @@ pub fn resolve_name(name: &str, ms: u64) -> Option<[u8; 4]> {
     let socket = crate::socket::kernel_datagrams(0)?;
 
     let id = next_id();
+    // At most a name and a header.
     let mut query = alloc::vec::Vec::with_capacity(32 + name.len());
     query.extend_from_slice(&id.to_be_bytes());
     // Recursion desired: we want the answer, not a referral we cannot

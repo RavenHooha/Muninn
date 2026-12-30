@@ -249,6 +249,7 @@ fn piece<B: Bytes + ?Sized>(b: &B, at: usize, max: usize) -> Option<Vec<u8>> {
         return None;
     }
     let n = max.min(b.len() - at);
+    // At most `max`, for which every caller has a number.
     let mut v = alloc::vec![0u8; n];
     b.read(at, &mut v).then_some(v)
 }
@@ -483,6 +484,7 @@ pub fn long_import_list(count: u32, ended: bool) -> Option<(usize, bool)> {
     // The descriptors, the library's name, one function's name that every
     // entry but the last uses, the last one's, and the list.
     const LIST: usize = 128;
+    // At most what the check asks for.
     let mut file = alloc::vec![0u8; LIST + 8 * count as usize + if ended { 8 } else { 0 }];
     file[0..4].copy_from_slice(&(LIST as u32).to_le_bytes());
     file[12..16].copy_from_slice(&48u32.to_le_bytes());
@@ -527,31 +529,38 @@ pub fn relocations<B: Bytes + ?Sized>(src: &B, image: &Image, mut f: impl FnMut(
     let Some(start) = file_offset(&image.sections, image.relocations_rva) else {
         return (0, 0);
     };
-    // The table in one read, then walked in memory: thousands of small
-    // reads of a file a piece at a time would cost more than the table.
-    // Sixty-four megabytes is far past any real one.
-    let size = image.relocations_size as usize;
-    if size > 64 << 20 {
-        return (0, 0);
-    }
-    let mut table = alloc::vec![0u8; size];
-    if !src.read(start, &mut table) {
-        return (0, 0);
-    }
-    let b: &[u8] = &table;
-    let start = 0usize;
-    let end = size;
+    // A quarter of a megabyte at a time: thousands of small reads of a file
+    // would cost more than the table, and the whole of it can be more than
+    // there is one block of memory for - the size is the file's to say.
+    const PIECE: usize = 1 << 18;
+    let end = start.saturating_add(image.relocations_size as usize);
+    let mut table = alloc::vec![0u8; PIECE.min(image.relocations_size as usize)];
+    // Where in the file what is in `table` begins, and how much there is.
+    let (mut from, mut have) = (start, 0);
+    let mut word = |at: usize| -> Option<u16> {
+        if at < from || at + 2 > from + have {
+            if at.checked_add(2)? > end {
+                return None;
+            }
+            (from, have) = (at, table.len().min(end - at));
+            if !src.read(from, &mut table[..have]) {
+                have = 0;
+                return None;
+            }
+        }
+        u16_at(&table, at - from)
+    };
 
     let mut at = start;
     while at + 8 <= end {
-        let Some(page) = u32_at(b, at) else { break };
-        let Some(size) = u32_at(b, at + 4) else { break };
+        let mut two = |at: usize| Some(word(at)? as u32 | (word(at + 2)? as u32) << 16);
+        let (Some(page), Some(size)) = (two(at), two(at + 4)) else { break };
         if size < 8 {
             break;
         }
         let entries = (size as usize - 8) / 2;
         for i in 0..entries {
-            let Some(e) = u16_at(b, at + 8 + i * 2) else { break };
+            let Some(e) = word(at + 8 + i * 2) else { break };
             let kind = e >> 12;
             let offset = (e & 0xFFF) as u32;
             match kind {
@@ -630,6 +639,7 @@ fn read_exports<B: Bytes + ?Sized>(
     }
 
     // Name for each ordinal index, where there is one.
+    // At most 65,535.
     let mut named: Vec<Option<alloc::string::String>> = alloc::vec![None; func_count as usize];
     if let (Some(names_at), Some(ords_at)) =
         (file_offset(sections, names_rva), file_offset(sections, ords_rva))

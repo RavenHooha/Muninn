@@ -993,6 +993,7 @@ pub fn stopping() {
 /// The test card: a green border with straight edges, a slope of grey, and
 /// words. Red, green and blue bars say the colours are in their order.
 fn draw(to: u64, pitch: u64, w: u64, h: u64) {
+    // At most a line of the screen.
     let mut row = alloc::vec![0u32; w as usize];
     let put = |y: u64, row: &[u32]| unsafe {
         ::core::ptr::copy_nonoverlapping(row.as_ptr(), (to + y * pitch) as *mut u32, row.len());
@@ -1019,6 +1020,7 @@ fn draw(to: u64, pitch: u64, w: u64, h: u64) {
         let Some((gw, gh)) = crate::screen::glyph('M', &mut ink) else { return };
         let left = (w - line.len() as u64 * gw as u64 * scale) / 2;
         for gy in 0..gh as u64 * scale {
+            // At most a line of the screen.
             let mut part = alloc::vec![0xff10_1828u32; line.len() * gw * scale as usize];
             for (i, c) in line.chars().enumerate() {
                 crate::screen::glyph(c, &mut ink);

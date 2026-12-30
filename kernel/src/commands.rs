@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering;
 
 pub const TABLE: &[Command] = &[
     Command { name: "mem", help: "memory and the heap", run: mem },
+    Command { name: "bench", help: "bench - what the kernel's own small acts cost here, in cycles: an allocation, a lock", run: bench_cmd },
     Command { name: "cpus", help: "cores, and who holds them", run: cpus },
     Command { name: "lease", help: "lease <cores> [ways] [quiet]", run: lease_cmd },
     Command { name: "free", help: "release every lease", run: free_cmd },
@@ -1038,13 +1039,140 @@ fn trace(args: &[&str], _: &mut Ctx) {
 
 fn mem(_: &[&str], _: &mut Ctx) {
     let (live, peak) = crate::heap::used();
-    let (free, largest) = crate::heap::room();
-    crate::serial_println!("  heap   {} KiB live, {} KiB peak, {} KiB total; {} KiB free, {} KiB of it in one piece",
-        live / 1024, peak / 1024, crate::heap::HEAP_SIZE / 1024, free / 1024, largest / 1024);
+    let s = crate::heap::standing();
+    let (_, largest) = crate::heap::room();
+    crate::serial_println!("  heap   {} KiB live, {} KiB peak; {} KiB of it frames it grew by", live / 1024, peak / 1024, s.grown / 1024);
+    crate::serial_println!("    to 2 KiB   {} KiB live in {} KiB of slabs", s.small / 1024, s.slabs / 1024);
+    crate::serial_println!("    to 1 MiB   {} KiB live of {} KiB, {} free block(s), {} walked past at most",
+        s.middle / 1024, s.middle_has / 1024, s.middle_blocks, s.middle_walked);
+    crate::serial_println!("    above      {} KiB live of {} KiB, {} free block(s), {} walked past at most",
+        s.large / 1024, s.large_has / 1024, s.large_blocks, s.large_walked);
+    crate::serial_println!("    the largest free block {} KiB; the largest ever asked for {} KiB{}{}",
+        largest / 1024, s.largest / 1024,
+        if s.kept_back { "" } else { "; WHAT WAS KEPT BACK IS IN USE" },
+        if s.nested > 0 { alloc::format!("; {} by interrupts inside another", s.nested) } else { alloc::string::String::new() });
     crate::serial_println!("  frames {} MiB free of {} MiB, {} huge pages left",
         crate::memory::frame_stats().0 / (1024 * 1024),
         crate::memory::frame_stats().1 / (1024 * 1024),
         crate::memory::frame_stats().2);
+}
+
+/// The acts everything else is made of. The best of several goes each, since
+/// what is asked is what they cost and not what else is running; and the
+/// middle one beside it, which says how far to trust it.
+fn bench_cmd(_: &[&str], _: &mut Ctx) {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::hint::black_box;
+    fn say(what: &str, each: u64, mut f: impl FnMut()) {
+        let mut took: Vec<u64> = (0..15).map(|_| {
+            let _still = crate::thread::NoPreempt::new();
+            let began = crate::time::cycles();
+            f();
+            crate::time::cycles() - began
+        }).collect();
+        took.sort_unstable();
+        crate::serial_println!("  {:<58} {:>8} {:>8}", what,
+            alloc::format!("{}.{}", took[0] / each, took[0] % each * 10 / each), took[took.len() / 2] / each);
+    }
+    crate::serial_println!("  {:<58} {:>8} {:>8}", "cycles each", "best", "middle");
+    say("nothing, held off from preemption", 1000, || for _ in 0..1000 {
+        black_box(crate::thread::NoPreempt::new());
+    });
+    let lock = crate::lock::Mutex::new(0u64);
+    say("a lock nobody else wants", 1000, || for _ in 0..1000 {
+        *black_box(&lock).lock() += 1;
+    });
+    say("64 bytes taken and given back", 1000, || for _ in 0..1000 {
+        black_box(Box::new([0u8; 64]));
+    });
+    say("the same, 500 of them held", 1000, || {
+        let mut held: Vec<Box<[u8; 64]>> = Vec::with_capacity(500);
+        for i in 0..1000 {
+            let b = Box::new([0u8; 64]);
+            if i % 2 == 0 {
+                held.push(b);
+            }
+        }
+        black_box(&held);
+    });
+    say("a vector pushed to 10,000 from nothing", 10_000, || {
+        let mut v: Vec<u64> = Vec::new();
+        for i in 0..10_000u64 {
+            v.push(i);
+        }
+        black_box(&v);
+    });
+    // As it is after a day: thirty thousand things of all sizes, and every
+    // second one gone.
+    let mut dice = 0x9E37_79B9_7F4A_7C15u64;
+    let mut roll = |n: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % n
+    };
+    let mut held: Vec<Option<Vec<u8>>> = (0..30_000).map(|_| {
+        let n = if roll(10) == 0 { 2_000 + roll(6_000) } else { 16 + roll(500) };
+        // At most 8,000.
+        Some(Vec::with_capacity(n as usize))
+    }).collect();
+    for h in held.iter_mut().step_by(2) {
+        *h = None;
+    }
+    say("64 bytes, among 15,000 holes", 1000, || for _ in 0..1000 {
+        black_box(Box::new([0u8; 64]));
+    });
+    let sizes: Vec<usize> = (0..1000).map(|_| 16 + roll(500) as usize).collect();
+    say("16 to 516 bytes, among them, a thousand at once", 1000, || {
+        // At most 516.
+        let all: Vec<Vec<u8>> = sizes.iter().map(|n| Vec::with_capacity(*n)).collect();
+        black_box(&all);
+    });
+    say("8 KiB, among them", 100, || for _ in 0..100 {
+        black_box(Vec::<u8>::with_capacity(8192));
+    });
+    drop(held);
+    say("22 MiB, not touched", 10, || for _ in 0..10 {
+        // At most a screen, to see what it costs.
+        black_box(Vec::<u8>::with_capacity(22 << 20));
+    });
+    crowd();
+}
+
+/// Every core allocating at once, a hundred thousand each.
+fn crowd() {
+    use core::sync::atomic::{AtomicU64, AtomicUsize};
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    static GO: AtomicU64 = AtomicU64::new(0);
+    static SPENT: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    const EACH: u64 = 100_000;
+    extern "C" fn one() -> ! {
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        while crate::time::cycles() < GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let began = crate::time::cycles();
+        for _ in 0..EACH {
+            core::hint::black_box(alloc::boxed::Box::new([0u8; 64]));
+        }
+        SPENT.fetch_add(crate::time::cycles() - began, Ordering::AcqRel);
+        DONE.fetch_add(1, Ordering::AcqRel);
+        crate::thread::finish()
+    }
+    let cores = crate::thread::cores_ready();
+    WAITING.store(0, Ordering::Release);
+    DONE.store(0, Ordering::Release);
+    SPENT.store(0, Ordering::Release);
+    GO.store(crate::time::cycles() + crate::time::ms(50), Ordering::Release);
+    let made = (0..cores).filter(|c| crate::thread::spawn_on(*c, "bench", one).is_some()).count();
+    let began = crate::time::cycles();
+    while DONE.load(Ordering::Acquire) < made && crate::time::ms_since(began) < 20_000 {
+        crate::thread::yield_now();
+    }
+    crate::serial_println!("  {:<58} {:>8}", alloc::format!("64 bytes, {} cores at once", made),
+        SPENT.load(Ordering::Acquire) / (EACH * made.max(1) as u64));
 }
 
 fn cpus(_: &[&str], _ctx: &mut Ctx) {
@@ -1087,14 +1215,20 @@ fn free_cmd(_: &[&str], _ctx: &mut Ctx) {
 
 fn chase(args: &[&str], _ctx: &mut Ctx) {
     let kib = args.first().and_then(|s| number(s)).unwrap_or(4096) as usize;
-    let mut buf: Vec<usize> = vec![0; kib * 1024 / core::mem::size_of::<usize>()];
+    let Some(mut buf) = crate::heap::filled(kib * 1024 / core::mem::size_of::<usize>(), 0usize) else {
+        crate::serial_println!("  no memory for {} KiB", kib);
+        return;
+    };
     let c = crate::bench::chase(&mut buf);
     crate::serial_println!("  {} KiB   {} cycles per access", kib, c);
 }
 
 fn contend(args: &[&str], ctx: &mut Ctx) {
     let kib = args.first().and_then(|s| number(s)).unwrap_or(4096) as usize;
-    let mut buf: Vec<usize> = vec![0; kib * 1024 / core::mem::size_of::<usize>()];
+    let Some(mut buf) = crate::heap::filled(kib * 1024 / core::mem::size_of::<usize>(), 0usize) else {
+        crate::serial_println!("  no memory for {} KiB", kib);
+        return;
+    };
 
     // Give every other core something to thrash.
     let mut held: Vec<Vec<u8>> = Vec::new();
@@ -1102,6 +1236,7 @@ fn contend(args: &[&str], ctx: &mut Ctx) {
         if c.index == 0 {
             continue;
         }
+        // At most what the measurement needs, a constant.
         let mut b = vec![0u8; crate::noise::BUF];
         c.noise_buf.store(b.as_mut_ptr() as u64, Ordering::Relaxed);
         held.push(b);
@@ -8054,6 +8189,7 @@ fn ask_about_compression(card: &crate::nvidia::Card, block_at: u64,
         return;
     }
     crate::println!("  asking how the memory system is set up, for compression:");
+    // At most a control call's body.
     let mut call = alloc::vec![0u8; control::BYTES + cz::BYTES];
     let Some(len) = control::build(&mut call, client, subdevice, cz::GET_STATIC_CONFIG,
                                    &[0u8; cz::BYTES]) else { return };
@@ -8109,6 +8245,7 @@ fn ask_for_the_context_sizes(card: &crate::nvidia::Card, block_at: u64,
     }
 
     crate::println!("  asking what a graphics context is made of:");
+    // At most a control call's body.
     let mut call = alloc::vec![0u8; control::BYTES + gr::INFO_BYTES];
     let params = alloc::vec![0u8; gr::INFO_BYTES];
     let len = control::build(&mut call, client, subdevice,
@@ -8205,7 +8342,9 @@ fn what_a_channel_needs_to_know(card: &crate::nvidia::Card, block_at: u64,
     // A control call with a body of `n` zero bytes, answered or not.
     let mut ask = |what: &str, cmd: u32, params_len: usize,
                    link: &mut Link| -> Option<alloc::vec::Vec<u8>> {
+        // At most a control call's body.
         let mut call = alloc::vec![0u8; control::BYTES + params_len];
+        // At most a control call's body.
         let params = alloc::vec![0u8; params_len];
         let len = control::build(&mut call, client, subdevice, cmd, &params)?;
         let (_, reply) = ask_the_firmware(card, block_at, plan, link,
@@ -9266,6 +9405,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     && raw.len() >= 16 + body
                 {
                     use x86_64::structures::paging::Translate;
+                    // At most a screen, checked above.
                     let mut held =
                         crate::screen::Pages::zeroed(body);
                     held[..body]
@@ -9346,7 +9486,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
             use x86_64::structures::paging::Translate;
             for i in 0..crate::terminal::EXTRA {
                 let bytes = pitch as usize * sh as usize;
-                let Some(mut held) = crate::screen::Pages::frames(bytes) else {
+                let Some(mut held) = crate::screen::Pages::if_there_is_room(bytes) else {
                     crate::println!("    session {} has no memory for a \
                         canvas; its pane will refuse.", i + 1);
                     continue;
@@ -9419,7 +9559,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
             use x86_64::structures::paging::Translate;
             for i in 0..crate::window::SURFACES {
                 let bytes = pitch as usize * sh as usize;
-                let Some(held) = crate::screen::Pages::frames(bytes) else {
+                let Some(held) = crate::screen::Pages::if_there_is_room(bytes) else {
                     crate::println!("    window surface {} has no memory; \
                         a program's window will stay in the console.", i);
                     continue;
@@ -9481,7 +9621,7 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     // The images are counted up to the first missing
                     // one, so none is carved past it: a window with
                     // fewer still presents, only with less overlap.
-                    let Some(more) = crate::screen::Pages::frames(bytes) else {
+                    let Some(more) = crate::screen::Pages::if_there_is_room(bytes) else {
                         crate::println!("    window surface {} has no memory for \
                             image {}; its programs present from {}.", i, j, j);
                         break;
@@ -14669,6 +14809,7 @@ fn build_a_channel(card: &crate::nvidia::Card, block_at: u64,
                 {
                     gr::entry(&mut p, n, *id, *phys, *virt, *size, *init);
                 }
+                // At most a control call's body.
                 let mut call = ::alloc::vec![0u8; control::BYTES
                     + gr::PROMOTE_BYTES];
                 if let Some(len) = control::build(&mut call,
@@ -17447,6 +17588,7 @@ fn ask_for_the_interrupt_table(card: &crate::nvidia::Card, block_at: u64,
     use crate::gsp::send;
     use crate::nvintr;
 
+    // At most a control call's body.
     let mut call = alloc::vec![0u8; control::BYTES + it::BYTES];
     let params = alloc::vec![0u8; it::BYTES];
     let Some(len) = control::build(&mut call, client, subdevice,

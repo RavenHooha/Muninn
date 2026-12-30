@@ -129,6 +129,7 @@ impl Segment {
             }
         }
         let header = 20 + options.len();
+        // At most a segment.
         let mut b = Vec::with_capacity(header + self.data.len());
         b.extend_from_slice(&self.from.1.to_be_bytes());
         b.extend_from_slice(&self.to.1.to_be_bytes());

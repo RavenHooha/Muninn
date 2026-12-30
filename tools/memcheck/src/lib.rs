@@ -769,3 +769,178 @@ mod compressed {
         }
     }
 }
+
+#[path = "../../../kernel/src/pool.rs"]
+#[allow(dead_code)]
+pub mod pool;
+
+/// The kernel's allocator (`kernel/src/pool.rs`), over a piece of this
+/// computer's memory, against a record of who has what.
+#[cfg(test)]
+mod pool_tests {
+    use super::pool::*;
+    use std::collections::BTreeMap;
+
+    struct Memory(*mut u8, std::alloc::Layout);
+    impl Memory {
+        fn new(bytes: usize) -> (Self, usize) {
+            let l = std::alloc::Layout::from_size_align(bytes, 1 << 21).unwrap();
+            let p = unsafe { std::alloc::alloc(l) };
+            (Memory(p, l), p as usize)
+        }
+    }
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.0, self.1) }
+        }
+    }
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Whoever has a block writes its own address all over it, and finds it
+    /// there when it gives it back.
+    fn mark(at: usize, len: usize) {
+        for w in 0..len / 8 {
+            unsafe { ((at + w * 8) as *mut u64).write((at ^ w) as u64) };
+        }
+    }
+    fn unharmed(at: usize, len: usize) -> bool {
+        (0..len / 8).all(|w| unsafe { ((at + w * 8) as *const u64).read() } == (at ^ w) as u64)
+    }
+
+    #[test]
+    fn classes_hold_what_is_put_in_them() {
+        for align in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+            for size in 0..=2100 {
+                match class_of(size, align) {
+                    Some(c) => {
+                        let s = size_of_class(c);
+                        assert!(s >= size && s % align == 0, "{size} at {align} in {s}");
+                        assert!(c == 0 || size_of_class(c - 1) < size.max(align), "{size} at {align} wastes");
+                    }
+                    None => assert!(size.max(align) > LARGEST),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_neither_loses_nor_overlaps() {
+        const ALL: usize = 32 << 20;
+        let (_m, base) = Memory::new(ALL);
+        let mut l = List::new();
+        unsafe { l.add(base, ALL) };
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        let mut held: BTreeMap<usize, usize> = BTreeMap::new();
+        for _ in 0..200_000 {
+            if dice.roll(100) < 52 || held.is_empty() {
+                let most = if dice.roll(20) == 0 { 2 << 20 } else { 40_000 };
+                let size = align_up(1 + dice.roll(most), 64);
+                let align = 64 << dice.roll(8);
+                let Some(at) = l.take(size, align) else { continue };
+                assert!(at % align == 0 && at >= base && at + size <= base + ALL);
+                let before = held.range(..=at).next_back();
+                assert!(before.is_none_or(|(a, s)| a + s <= at), "over the one before");
+                assert!(held.range(at..).next().is_none_or(|(a, _)| at + size <= *a), "over the one after");
+                mark(at, size.min(256));
+                held.insert(at, size);
+            } else {
+                let n = dice.roll(held.len());
+                let (&at, &size) = held.iter().nth(n).unwrap();
+                assert!(unharmed(at, size.min(256)));
+                held.remove(&at);
+                unsafe { l.add(at, size) };
+            }
+            assert_eq!(l.free + held.values().sum::<usize>(), ALL);
+        }
+        for (at, size) in held {
+            unsafe { l.add(at, size) };
+        }
+        assert_eq!((l.free, l.blocks, l.largest()), (ALL, 1, ALL), "all of it back in one piece");
+    }
+
+    #[test]
+    fn a_block_a_few_bytes_off_is_not_refused() {
+        let (_m, base) = Memory::new(1 << 21);
+        let mut l = List::new();
+        unsafe { l.add(base + 8, (1 << 21) - 8) };
+        assert_eq!(l.take(320, 64), Some(base + 64));
+        assert_eq!(l.free, (1 << 21) - 8 - 320);
+        // Nor one that asks for more than an address can hold.
+        assert_eq!(l.take(usize::MAX - 100, 64), None);
+    }
+
+    #[test]
+    fn what_is_given_up_is_gone_and_the_rest_is_not() {
+        let (_m, base) = Memory::new(8 << 20);
+        let mut l = List::new();
+        unsafe { l.add(base, 8 << 20) };
+        let a = l.take(5000, 64).unwrap();
+        let mut pages = std::collections::BTreeSet::new();
+        let given = l.give_up(base + (2 << 20)..usize::MAX, 4096, 3 << 20, |p| assert!(pages.insert(p)));
+        assert_eq!((given, pages.len()), (3 << 20, 768));
+        assert!(pages.iter().all(|p| p % 4096 == 0 && *p >= base + (2 << 20)));
+        assert_eq!(l.free, (8 << 20) - 5000 - given);
+        // All that is left above, and no more; and nothing below.
+        let rest = l.give_up(base + (2 << 20)..usize::MAX, 4096, usize::MAX, |p| assert!(pages.insert(p)));
+        assert_eq!(rest, 3 << 20);
+        assert_eq!(l.give_up(base + (2 << 20)..usize::MAX, 4096, 4096, |_| panic!()), 0);
+        // Nor of what lies above, though it would do.
+        assert_eq!(l.give_up(base..base + 4096, 4096, usize::MAX, |_| panic!()), 0);
+        assert_eq!(l.give_up(0..base, 4096, usize::MAX, |_| panic!()), 0);
+        unsafe { l.add(a, 5000) };
+        assert_eq!((l.free, l.blocks), (2 << 20, 1));
+    }
+
+    /// Four cores that take and give back what they and the others took.
+    #[test]
+    fn cells_are_one_owners_at_a_time() {
+        const ALL: usize = 64 << 20;
+        let (_m, base) = Memory::new(ALL);
+        let mut l = List::new();
+        unsafe { l.add(base, ALL) };
+        let mut shared = Shared::new();
+        let mut cores = [const { Cells::new() }; 4];
+        let mut dice = Dice(88172645463325252);
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        let mut out = std::collections::HashSet::new();
+        for turn in 0..400_000 {
+            let core = dice.roll(4);
+            // Now one that mostly takes, now one that mostly gives.
+            if dice.roll(100) < if turn / 50_000 % 2 == 0 { 60 } else { 40 } || held.is_empty() {
+                let class = dice.roll(CLASSES);
+                let cell = cores[core].pop(class).unwrap_or_else(|| {
+                    if !cores[core].fill(class, &mut shared) {
+                        let slab = l.take(1 << 16, 1 << 16).unwrap();
+                        unsafe { shared.slab(class, slab, 1 << 16) };
+                        assert!(cores[core].fill(class, &mut shared));
+                    }
+                    cores[core].pop(class).unwrap()
+                }) as usize;
+                assert_eq!(cell % size_of_class(class), 0);
+                assert!(out.insert(cell), "handed out twice");
+                mark(cell, size_of_class(class));
+                held.push((cell, class));
+            } else {
+                let (cell, class) = held.swap_remove(dice.roll(held.len()));
+                assert!(unharmed(cell, size_of_class(class)), "somebody wrote in it");
+                out.remove(&cell);
+                if unsafe { cores[core].push(class, cell as *mut u8) } {
+                    cores[core].spill(class, &mut shared);
+                }
+                assert!(cores[core].count(class) <= 2 * batch(class));
+            }
+        }
+        let live: usize = held.iter().map(|(_, c)| size_of_class(*c)).sum();
+        assert_eq!(cores.iter().map(|c| c.live).sum::<isize>(), live as isize);
+        let kept: usize = cores.iter().map(|c| (0..CLASSES).map(|k| c.count(k) * size_of_class(k)).sum::<usize>()).sum();
+        assert_eq!(shared.slabs, live + kept + shared.spare(), "every byte of slab accounted for");
+    }
+}

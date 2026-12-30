@@ -1,14 +1,28 @@
 //! The kernel heap, and the allocator behind it.
 //!
-//! The allocator is a sorted free list with coalescing. The plan names this
-//! as a shortcut that gets replaced by slab once allocation patterns are
-//! visible, so it is deliberately small and sits behind `GlobalAlloc` —
-//! swapping it touches one file.
+//! It was one sorted free list of a fixed 256 MiB, and stopped the machine
+//! three times in five days for want of one large block of it, on a laptop
+//! with 15 GB (`MISTAKES.md`, 2026-12-25 to 12-29). Every free walked that
+//! list to its place. Now (`pool.rs` has the two kinds of list):
+//!
+//! ```text
+//!   up to 2 KiB   a stack of cells for each size, a set for each core
+//!   up to 1 MiB   MIDDLE, a sorted list, 32 MiB and more by steps of 2
+//!   above that    LARGE, the same, the rest of the 256 and more from the
+//!                 frame allocator for as long as there is any
+//! ```
+//!
+//! In that order, and each lets go of its lock before it asks the next.
+//! Handlers of interrupts are not to allocate; one that does while it has
+//! interrupted an allocation gets something anyway, or nothing, and never
+//! waits.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::mem::{align_of, size_of};
-use core::ptr;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 use crate::lock::Mutex;
+use crate::pool::{align_up, class_of, size_of_class, Cells, List, Shared, MIN};
+use crate::thread::NoPreempt;
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size2MiB, Size4KiB,
@@ -37,10 +51,7 @@ pub const HEAP_START: usize = 0x_4444_4440_0000;
 /// than the reservation falls back to four kilobyte pages and quietly
 /// costs translation entries it does not need to.
 ///
-/// What is the size of a screen does not come from here any more, except
-/// the console's own shadow and the wallpaper: a desktop's sessions and
-/// windows take their surfaces from the frame allocator
-/// (`screen::Pages::frames`), after a third image a window filled this.
+/// It is what the heap begins with, and no longer all it can have.
 pub const HEAP_SIZE: usize = 256 * 1024 * 1024;
 
 pub fn init(mapper: &mut OffsetPageTable<'static>, frames: &mut FrameAlloc) -> Result<bool, &'static str> {
@@ -81,166 +92,291 @@ pub fn init(mapper: &mut OffsetPageTable<'static>, frames: &mut FrameAlloc) -> R
         done += 4096;
     }
 
-    unsafe { ALLOCATOR.0.lock().add(HEAP_START, HEAP_SIZE) };
+    unsafe {
+        MIDDLE.lock().add(HEAP_START, MIDDLE_FIRST);
+        KEPT_BACK.store(HEAP_START + MIDDLE_FIRST, Ordering::Release);
+        LARGE.lock().add(HEAP_START + MIDDLE_FIRST + STEP, HEAP_SIZE - MIDDLE_FIRST - STEP);
+    }
     Ok(used_huge)
 }
 
 // ---------------------------------------------------------------------
 
-/// A free block. Lives inside the free memory it describes, so the list
-/// costs nothing of its own.
-struct Free {
-    size: usize,
-    next: *mut Free,
-}
-
-const MIN: usize = size_of::<Free>();
-
-pub struct Heap {
-    head: *mut Free,
-    pub live: usize,
-    pub peak: usize,
-}
-
-// The pointers only ever refer to heap memory, and every path through them
-// is behind the global lock.
-unsafe impl Send for Heap {}
-
-const fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) & !(a - 1)
-}
-
-/// Every block is at least large enough to become a free-list node again,
-/// and aligned enough to hold one.
-fn adjust(l: Layout) -> (usize, usize) {
-    let align = l.align().max(align_of::<Free>());
-    let size = align_up(l.size(), align).max(MIN);
-    (size, align)
-}
-
-impl Heap {
-    pub const fn new() -> Self {
-        Self { head: ptr::null_mut(), live: 0, peak: 0 }
-    }
-
-    /// Returns a region to the list, keeping it sorted by address and
-    /// merging with either neighbour it touches. Without the merge the
-    /// list fragments into unusable dust within minutes.
-    pub unsafe fn add(&mut self, addr: usize, size: usize) {
-        if size < MIN {
-            return;
-        }
-        let node = addr as *mut Free;
-        unsafe {
-            (*node).size = size;
-            (*node).next = ptr::null_mut();
-        }
-
-        let mut prev: *mut Free = ptr::null_mut();
-        let mut cur = self.head;
-        while !cur.is_null() && (cur as usize) < addr {
-            prev = cur;
-            cur = unsafe { (*cur).next };
-        }
-
-        unsafe {
-            (*node).next = cur;
-            if prev.is_null() {
-                self.head = node;
-            } else {
-                (*prev).next = node;
-            }
-
-            if !cur.is_null() && addr + size == cur as usize {
-                (*node).size += (*cur).size;
-                (*node).next = (*cur).next;
-            }
-            if !prev.is_null() && prev as usize + (*prev).size == addr {
-                (*prev).size += (*node).size;
-                (*prev).next = (*node).next;
-            }
-        }
-    }
-
-    unsafe fn take(&mut self, layout: Layout) -> *mut u8 {
-        let (size, align) = adjust(layout);
-        let mut prev: *mut Free = ptr::null_mut();
-        let mut cur = self.head;
-
-        while !cur.is_null() {
-            let base = cur as usize;
-            let avail = unsafe { (*cur).size };
-            // A gap too small to become a free block would be lost for
-            // good. The first version of this skipped such a region
-            // rather than leak it, which is correct about the leak and
-            // catastrophic as a policy: once the list collapses to one
-            // large block, if that block's base sits a few bytes off the
-            // requested boundary, every aligned allocation is refused
-            // while the whole heap stands free. That is what it did -
-            // 320 bytes aligned to 64 failed with 128 MiB available,
-            // because the one free block began 8 bytes off and 8 is too
-            // small to be a node.
-            //
-            // So move forward to the next boundary that leaves a gap big
-            // enough to return. That wastes up to one alignment of a
-            // block instead of refusing the block.
-            let mut start = align_up(base, align);
-            let mut pad = start - base;
-            if pad != 0 && pad < MIN {
-                start = align_up(base + MIN, align);
-                pad = start - base;
-            }
-
-            if avail >= pad + size {
-                let next = unsafe { (*cur).next };
-                if prev.is_null() {
-                    self.head = next;
-                } else {
-                    unsafe { (*prev).next = next };
-                }
-                let tail = avail - pad - size;
-                if pad >= MIN {
-                    unsafe { self.add(base, pad) };
-                }
-                if tail >= MIN {
-                    unsafe { self.add(start + size, tail) };
-                }
-                self.live += size;
-                self.peak = self.peak.max(self.live);
-                return start as *mut u8;
-            }
-            prev = cur;
-            cur = unsafe { (*cur).next };
-        }
-        ptr::null_mut()
-    }
-}
-
-pub struct Locked(Mutex<Heap>);
-
-unsafe impl GlobalAlloc for Locked {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // Not preemptible. A thread switched out mid-allocation leaves
-        // the free list locked, and the next thread to allocate - which
-        // on this kernel is the next thread to do almost anything -
-        // spins on it forever.
-        let _np = crate::thread::NoPreempt::new();
-        unsafe { self.0.lock().take(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let _np = crate::thread::NoPreempt::new();
-        let (size, _) = adjust(layout);
-        let mut h = self.0.lock();
-        h.live -= size;
-        unsafe { h.add(ptr as usize, size) };
-    }
-}
+/// What the kernel allocates from. Small things from the core's own cells,
+/// most of the time without a lock; what is larger from `MIDDLE`; and what
+/// is larger than a megabyte from `LARGE`, which grows. Each is filled from
+/// the one below it.
+pub struct Allocator;
 
 #[global_allocator]
-pub static ALLOCATOR: Locked = Locked(Mutex::new(Heap::new()));
+pub static ALLOCATOR: Allocator = Allocator;
 
-/// `len` zeroed bytes, or None when the heap has no block that large.
+/// The start of what is mapped in `init`; the rest is reached through the
+/// kernel's view of all of physical memory, so nothing is ever mapped or
+/// taken out again, and no other core has to be told.
+static MIDDLE: Mutex<List> = Mutex::new(List::new());
+static LARGE: Mutex<List> = Mutex::new(List::new());
+static SHARED: Mutex<Shared> = Mutex::new(Shared::new());
+
+/// What `MIDDLE` has to begin with, and what it takes more of at a time.
+const MIDDLE_FIRST: usize = 32 << 20;
+const STEP: usize = HUGE as usize;
+/// From here on it is `LARGE`'s.
+const BIG: usize = 1 << 20;
+/// How finely the two are cut.
+const GRAIN: usize = 64;
+const BIG_GRAIN: usize = 4096;
+const SLAB: usize = 1 << 16;
+
+/// One step of memory for the day there is no more: where it is, until it
+/// has been used.
+static KEPT_BACK: AtomicUsize = AtomicUsize::new(0);
+/// Bytes taken from the frame allocator and not given back.
+static GROWN: AtomicUsize = AtomicUsize::new(0);
+/// Whether it may grow. A check that fills the heap says no.
+static MAY_GROW: AtomicBool = AtomicBool::new(true);
+static MIDDLE_LIVE: AtomicUsize = AtomicUsize::new(0);
+static LARGE_LIVE: AtomicUsize = AtomicUsize::new(0);
+static MIDDLE_HAS: AtomicUsize = AtomicUsize::new(MIDDLE_FIRST);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The largest single request there has been.
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+/// Allocations and frees by a handler that interrupted one.
+static NESTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Each core's cells, and whether it is in the middle of using them.
+struct PerCore {
+    cells: UnsafeCell<Cells>,
+    busy: AtomicBool,
+}
+unsafe impl Sync for PerCore {}
+static CORES: [PerCore; crate::percpu::MAX_CPUS] =
+    [const { PerCore { cells: UnsafeCell::new(Cells::new()), busy: AtomicBool::new(false) } }; crate::percpu::MAX_CPUS];
+
+impl PerCore {
+    /// This core's cells, for as long as `f` runs. Not to be preempted
+    /// meanwhile, so nobody else is in here - but for a handler that
+    /// interrupted it, which gets None. No handler is supposed to allocate;
+    /// one that prints does.
+    #[inline(always)]
+    fn with<T>(&self, f: impl FnOnce(&mut Cells) -> T) -> Option<T> {
+        if self.busy.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.busy.store(true, Ordering::Relaxed);
+        compiler_fence(Ordering::Acquire);
+        let t = f(unsafe { &mut *self.cells.get() });
+        compiler_fence(Ordering::Release);
+        self.busy.store(false, Ordering::Relaxed);
+        Some(t)
+    }
+}
+
+/// Size and alignment as `MIDDLE` and `LARGE` know them.
+#[inline]
+fn adjust(l: Layout) -> (usize, usize) {
+    let grain = if l.size() > BIG { BIG_GRAIN } else { GRAIN };
+    (align_up(l.size().max(MIN), grain), l.align().max(GRAIN))
+}
+
+unsafe impl GlobalAlloc for Allocator {
+    // Not preemptible. A thread switched out mid-allocation leaves a list
+    // locked, and the next thread to allocate - which on this kernel is the
+    // next thread to do almost anything - spins on it forever.
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let np = NoPreempt::new();
+        let Some(class) = class_of(layout.size(), layout.align()) else { return other(layout) };
+        match CORES[np.core()].with(|c| c.pop(class)) {
+            Some(Some(cell)) => cell,
+            Some(None) => refill(np.core(), class),
+            None => nested(class),
+        }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let np = NoPreempt::new();
+        let Some(class) = class_of(layout.size(), layout.align()) else { return give_back(ptr, layout) };
+        match CORES[np.core()].with(|c| unsafe { c.push(class, ptr) }) {
+            Some(false) => {}
+            Some(true) => spill(np.core(), class),
+            // Lost rather than waited for: whoever was interrupted has what
+            // this needs.
+            None => { NESTED.fetch_add(1, Ordering::Relaxed); }
+        }
+    }
+
+    /// In place where the block it has is already of the new size.
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let new = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
+        let same = match (class_of(layout.size(), layout.align()), class_of(size, layout.align())) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => adjust(layout) == adjust(new) && (size > BIG) == (layout.size() > BIG),
+            _ => false,
+        };
+        if same {
+            return ptr;
+        }
+        unsafe {
+            let to = self.alloc(new);
+            if !to.is_null() {
+                core::ptr::copy_nonoverlapping(ptr, to, layout.size().min(size));
+                self.dealloc(ptr, layout);
+            }
+            to
+        }
+    }
+}
+
+/// This core has no cell of the class: a batch from the rest, a new slab if
+/// they have none, a single page if there is no slab.
+#[cold]
+fn refill(core: usize, class: usize) -> *mut u8 {
+    // The lock for as long as the batch takes and no longer; the slab is
+    // got without it. `None` is a handler's, which does not come here.
+    let filled = |core: usize| {
+        let mut shared = SHARED.lock();
+        CORES[core].with(|c| c.fill(class, &mut shared) .then(|| c.pop(class)).flatten()).flatten()
+    };
+    if let Some(cell) = filled(core) {
+        return cell;
+    }
+    let slab = middle(SLAB, SLAB).map(|at| (at, SLAB)).or_else(|| {
+        use x86_64::structures::paging::FrameAllocator;
+        let f = crate::memory::GlobalFrames.allocate_frame()?;
+        GROWN.fetch_add(4096, Ordering::Relaxed);
+        Some(((crate::memory::phys_offset() + f.start_address().as_u64()).as_u64() as usize, 4096))
+    });
+    let Some((at, bytes)) = slab else { return core::ptr::null_mut() };
+    unsafe { SHARED.lock().slab(class, at, bytes) };
+    filled(core).unwrap_or(core::ptr::null_mut())
+}
+
+#[cold]
+fn spill(core: usize, class: usize) {
+    let mut shared = SHARED.lock();
+    CORES[core].with(|c| c.spill(class, &mut shared));
+}
+
+/// For a handler that interrupted an allocation: a block of its own from
+/// `MIDDLE`, if that is not what it interrupted. It comes back as a cell.
+#[cold]
+fn nested(class: usize) -> *mut u8 {
+    NESTED.fetch_add(1, Ordering::Relaxed);
+    let size = size_of_class(class);
+    MIDDLE.try_lock().and_then(|mut m| m.take(size.max(GRAIN), size.max(GRAIN)))
+        .map_or(core::ptr::null_mut(), |at| at as *mut u8)
+}
+
+/// What is not small.
+#[cold]
+fn other(layout: Layout) -> *mut u8 {
+    LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+    let (size, align) = adjust(layout);
+    let got = if layout.size() > BIG {
+        let got = large(size, align);
+        if got.is_some() {
+            LARGE_LIVE.fetch_add(size, Ordering::Relaxed);
+            // Counting everybody's is a walk over all the cores, so the
+            // most there has been is looked at here and when it is asked.
+            used();
+        }
+        got
+    } else {
+        let got = middle(size, align);
+        if got.is_some() {
+            MIDDLE_LIVE.fetch_add(size, Ordering::Relaxed);
+        }
+        got
+    };
+    got.map_or(core::ptr::null_mut(), |at| at as *mut u8)
+}
+
+#[cold]
+fn give_back(ptr: *mut u8, layout: Layout) {
+    let (size, _) = adjust(layout);
+    if layout.size() > BIG {
+        LARGE_LIVE.fetch_sub(size, Ordering::Relaxed);
+        unsafe { LARGE.lock().add(ptr as usize, size) };
+    } else {
+        MIDDLE_LIVE.fetch_sub(size, Ordering::Relaxed);
+        unsafe { MIDDLE.lock().add(ptr as usize, size) };
+    }
+}
+
+fn middle(size: usize, align: usize) -> Option<usize> {
+    if let Some(at) = MIDDLE.lock().take(size, align) {
+        return Some(at);
+    }
+    // More of it, in pieces that are never given back: what is in them is
+    // small and would not all go at once.
+    let more = align_up(size + align, STEP);
+    if let Some(at) = large(more, STEP) {
+        MIDDLE_HAS.fetch_add(more, Ordering::Relaxed);
+        let mut m = MIDDLE.lock();
+        unsafe { m.add(at, more) };
+        return m.take(size, align);
+    }
+    // The last there is.
+    let kept = KEPT_BACK.swap(0, Ordering::AcqRel);
+    if kept == 0 {
+        return None;
+    }
+    MIDDLE_HAS.fetch_add(STEP, Ordering::Relaxed);
+    let mut m = MIDDLE.lock();
+    unsafe { m.add(kept, STEP) };
+    m.take(size, align)
+}
+
+fn large(size: usize, align: usize) -> Option<usize> {
+    if let Some(at) = LARGE.lock().take(size, align) {
+        return Some(at);
+    }
+    // A run from memory nobody has had yet. Runs follow one another, so the
+    // new one joins the last. Not what programs have been promised.
+    let more = align_up(size.checked_add(if align > STEP { align } else { 0 })?, STEP);
+    let pages = (more / 4096) as u64;
+    if !MAY_GROW.load(Ordering::Relaxed) || !crate::vm::take(pages) {
+        return None;
+    }
+    let run = crate::memory::allocate_run(pages, HUGE)?;
+    let at = (crate::memory::phys_offset() + run.start_address().as_u64()).as_u64() as usize;
+    GROWN.fetch_add(more, Ordering::Relaxed);
+    let mut l = LARGE.lock();
+    unsafe { l.add(at, more) };
+    l.take(size, align)
+}
+
+/// Gives pages it grew by and does not use back to everybody, `pages` of
+/// them or what there are. How many.
+pub fn trim(pages: u64) -> u64 {
+    use x86_64::structures::paging::{FrameDeallocator, PhysFrame, Size4KiB};
+    let offset = crate::memory::phys_offset().as_u64() as usize;
+    if GROWN.load(Ordering::Relaxed) == 0 || offset == 0 {
+        return 0;
+    }
+    let _np = NoPreempt::new();
+    let mut list = LARGE.lock();
+    // What `init` mapped lies elsewhere, and stays.
+    let grown = if HEAP_START > offset { offset..HEAP_START } else { offset..usize::MAX };
+    let given = list.give_up(grown, 4096, (pages as usize).saturating_mul(4096), |at| {
+        let f: PhysFrame<Size4KiB> =
+            PhysFrame::containing_address(x86_64::PhysAddr::new((at - offset) as u64));
+        unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+    });
+    GROWN.fetch_sub(given.min(GROWN.load(Ordering::Relaxed)), Ordering::Relaxed);
+    given as u64 / 4096
+}
+
+/// Whether it may take more from the frame allocator, for a check that
+/// wants to see it full. What it was.
+pub fn may_grow(yes: bool) -> bool {
+    MAY_GROW.swap(yes, Ordering::AcqRel)
+}
+
+/// `len` zeroed bytes, or None when there is no memory for them.
 ///
 /// `vec!` stops the machine there. That is right for the few bytes the
 /// kernel cannot go on without, and wrong for a buffer whose size a file
@@ -257,18 +393,68 @@ pub fn filled<T: Clone>(len: usize, with: T) -> Option<alloc::vec::Vec<T>> {
     Some(v)
 }
 
-/// Bytes in use, and the most there have been at once.
-///
-/// Copied out, so that nobody prints with the heap locked: printing
-/// allocates, and `mem` at the prompt stopped the machine that way.
-pub fn used() -> (usize, usize) {
-    let _np = crate::thread::NoPreempt::new();
-    let h = ALLOCATOR.0.lock();
-    (h.live, h.peak)
+/// Takes `len` bytes, writes to the first page and the last, and gives them
+/// back. For a check that wants to do it a thousand times.
+pub fn zeroed_page_at_least(len: usize) -> bool {
+    let mut v = alloc::vec::Vec::<u8>::new();
+    if v.try_reserve_exact(len).is_err() || len == 0 {
+        return false;
+    }
+    let at = v.as_mut_ptr();
+    unsafe {
+        at.write_volatile(1);
+        at.add(len - 1).write_volatile(2);
+        at.read_volatile() == 1
+    }
 }
 
-/// What the heap has left: bytes free in total, and the largest single
-/// block.
+/// Bytes in use, and the most there have been when somebody looked, which is
+/// here and at every large allocation.
+///
+/// Exact when nobody else allocates meanwhile: each core counts its own.
+pub fn used() -> (usize, usize) {
+    let small: isize = CORES.iter().map(|c| unsafe { (*c.cells.get()).live }).sum();
+    let live = MIDDLE_LIVE.load(Ordering::Relaxed) + LARGE_LIVE.load(Ordering::Relaxed) + small.max(0) as usize;
+    let peak = PEAK.fetch_max(live, Ordering::Relaxed).max(live);
+    (live, peak)
+}
+
+/// How it stands, for `mem` and the checks.
+pub struct Standing {
+    pub small: usize,
+    pub slabs: usize,
+    pub middle: usize,
+    pub middle_has: usize,
+    pub middle_blocks: usize,
+    pub middle_walked: usize,
+    pub large: usize,
+    pub large_has: usize,
+    pub large_blocks: usize,
+    pub large_walked: usize,
+    pub grown: usize,
+    pub largest: usize,
+    pub nested: usize,
+    pub kept_back: bool,
+}
+
+pub fn standing() -> Standing {
+    let _np = NoPreempt::new();
+    let small: isize = CORES.iter().map(|c| unsafe { (*c.cells.get()).live }).sum();
+    let slabs = SHARED.lock().slabs;
+    let (middle_blocks, middle_walked) = { let m = MIDDLE.lock(); (m.blocks, m.walked) };
+    let (free, large_blocks, large_walked) = { let l = LARGE.lock(); (l.free, l.blocks, l.walked) };
+    let large = LARGE_LIVE.load(Ordering::Relaxed);
+    Standing {
+        small: small.max(0) as usize, slabs,
+        middle: MIDDLE_LIVE.load(Ordering::Relaxed), middle_has: MIDDLE_HAS.load(Ordering::Relaxed),
+        middle_blocks, middle_walked, large, large_has: large + free, large_blocks, large_walked,
+        grown: GROWN.load(Ordering::Relaxed), largest: LARGEST.load(Ordering::Relaxed),
+        nested: NESTED.load(Ordering::Relaxed), kept_back: KEPT_BACK.load(Ordering::Relaxed) != 0,
+    }
+}
+
+/// What there is without growing: bytes free in total, and the largest
+/// single block.
 ///
 /// The two are not the same number and the difference is the whole
 /// story when an allocation fails. A free list holding sixty megabytes
@@ -276,20 +462,8 @@ pub fn used() -> (usize, usize) {
 /// and "allocation of 25165824 bytes failed" says nothing about which
 /// of the two it ran into. This is what makes that message answerable.
 pub fn room() -> (usize, usize) {
-    let _np = crate::thread::NoPreempt::new();
-    let held = ALLOCATOR.0.lock();
-    let mut total = 0usize;
-    let mut largest = 0usize;
-    let mut at = held.head;
-    // Bounded: a corrupt list must not make reporting the heap hang.
-    for _ in 0..100_000 {
-        if at.is_null() {
-            break;
-        }
-        let block = unsafe { &*at };
-        total += block.size;
-        largest = largest.max(block.size);
-        at = block.next;
-    }
-    (total, largest)
+    let _np = NoPreempt::new();
+    let (a, b) = { let m = MIDDLE.lock(); (m.free, m.largest()) };
+    let (c, d) = { let l = LARGE.lock(); (l.free, l.largest()) };
+    (a + c, b.max(d))
 }

@@ -120,6 +120,7 @@ pub mod pe;
 pub mod pipe;
 mod percpu;
 pub mod pmu;
+mod pool;
 pub mod roots;
 pub mod rsa;
 pub mod rtl8125;
@@ -4170,16 +4171,13 @@ fn memory_a_device_can_reach(
 
     // A desktop's surface at the laptop's size, as the desktop carves
     // them - QEMU has no card, so nothing else here ever asks for one.
-    // Zeroed, one run to the device, not a byte of it from the kernel's
-    // heap, and given back.
+    // Zeroed, one run to the device, and given back.
     {
         use x86_64::structures::paging::Translate;
         const SURFACE: usize = 16384 * 1440;
-        let live = || heap::used().0;
-        let (heap_before, free_before) = (live(), memory::frame_stats().0);
-        let (mut zero, mut one_run, mut off_heap) = (false, false, false);
-        if let Some(held) = screen::Pages::frames(SURFACE) {
-            off_heap = live() < heap_before + 1024 * 1024;
+        let before = heap::used().0;
+        let (mut zero, mut one_run) = (false, false);
+        if let Some(held) = screen::Pages::if_there_is_room(SURFACE) {
             zero = held.len() == SURFACE
                 && held.iter().step_by(4096).all(|b| *b == 0) && held[SURFACE - 1] == 0;
             let at = |p: usize| mapper.translate_addr(
@@ -4187,13 +4185,54 @@ fn memory_a_device_can_reach(
             one_run = at(0).is_some_and(|first| (0..SURFACE / 4096)
                 .all(|p| at(p) == Some(first + p as u64 * 4096)));
         }
-        // Less what lining the run up to 2 MiB skipped.
-        let back = memory::frame_stats().0 + memory::HUGE >= free_before;
-        serial_println!("  a screen-sized surface: zeroed {}, one run {}, none of it the heap's {}, \
-            given back {}", zero, one_run, off_heap, back);
-        check::record("a screen-sized surface outside the heap", zero && one_run && off_heap && back,
-            "22 MiB of frames, zeroed and in one run, the heap no fuller for it, and the frames given back");
+        let back = heap::used().0 == before;
+        serial_println!("  a screen-sized surface: zeroed {}, one run {}, given back {}", zero, one_run, back);
+        check::record("a screen-sized surface", zero && one_run && back,
+            "22 MiB, zeroed, in one run for a device, and given back");
     }
+    the_heap_grows();
+}
+
+/// More than the heap begins with, in pieces the size of a screen: it takes
+/// frames nobody has, uses them again when they come back, and gives them
+/// up when a program could have them.
+///
+/// It could not. It was 256 MiB, and the laptop's last three panics were
+/// one more large block of it (2026-12-25 to 12-29).
+fn the_heap_grows() {
+    const NAME: &str = "the kernel's heap grows, and gives back";
+    const PIECE: usize = 22 << 20;
+    let free = || memory::frame_stats().0;
+    let (live, start) = (heap::used().0, free());
+    let mut held = alloc::vec::Vec::with_capacity(20);
+    // Every page of each says whose it is.
+    for n in 0..20u8 {
+        let Some(mut v) = heap::zeroed(PIECE) else { break };
+        v.iter_mut().step_by(4096).for_each(|b| *b = n + 1);
+        held.push(v);
+    }
+    let took = held.len();
+    let whole = held.iter().enumerate().all(|(n, v)| v.iter().step_by(4096).all(|b| *b == n as u8 + 1));
+    let full = free();
+    held.truncate(3);
+    // The same again and again out of what came back, and nothing new.
+    let mut again = 0;
+    for n in 0..1000 {
+        let len = PIECE / 2 + (n * 7919 % 100) * 64 * 1024;
+        again += heap::zeroed_page_at_least(len) as usize;
+    }
+    let settled = free();
+    drop(held);
+    let back = heap::trim(u64::MAX >> 13);
+    let end = free();
+    let same = heap::used().0 == live;
+    serial_println!("  heap: {} MiB held in {} pieces, each whole {}; {} MiB of frames taken for it; \
+        1,000 more took {} KiB and {} were had; {} MiB given back, {} KiB short of the start",
+        (took * PIECE) >> 20, took, whole, start.saturating_sub(full) >> 20,
+        full.saturating_sub(settled) >> 10, again, back >> 8, start.saturating_sub(end) >> 10);
+    check::record(NAME, took == 20 && whole && start > full && settled == full && again == 1000 && same
+        && back > 0 && end + (32 << 20) >= start,
+        "440 MiB held at once, a thousand more out of the same frames, and the frames given up again");
 }
 
 /// Reads the firmware's bytecode and checks the walk was real.
@@ -5998,19 +6037,12 @@ fn too_large_to_hold() {
         return;
     }
     let mut held = alloc::vec::Vec::with_capacity(4096);
-    loop {
-        let (_, largest) = heap::room();
-        if largest < SIZE || held.len() == held.capacity() {
-            break;
-        }
-        // A little less than all of it: a block has a header's worth of
-        // rounding, and somebody else may take from it meanwhile.
-        match heap::zeroed((largest - 4096).max(SIZE - 4096)) {
-            Some(v) => held.push(v),
-            None => break,
-        }
+    let grew = heap::may_grow(false);
+    while held.len() < held.capacity() {
+        let Some(v) = heap::filled(SIZE, 1u8) else { break };
+        held.push(v);
     }
-    let full = heap::room().1 < SIZE;
+    let full = held.len() < held.capacity();
     let refused = vfs::read(NAME).is_none();
     // Read where it lies, it needs no such block.
     let mut start = [0u8; 4096];
@@ -6018,6 +6050,7 @@ fn too_large_to_hold() {
         .is_some_and(|s| pe::Bytes::read(&s, SIZE - 4096, &mut start) && start[..] == data[SIZE - 4096..]);
     let blocks = held.len();
     drop(held);
+    heap::may_grow(grew);
     let after = vfs::read(NAME).is_some_and(|b| b == data);
     let _ = vfs::remove(NAME);
     serial_println!("  {} block(s) taken, full {}; refused whole {}, read in pieces {}, whole afterwards {}",

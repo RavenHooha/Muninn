@@ -208,6 +208,7 @@ pub fn hkdf_expand(key: &[u8], info: &[u8], out: &mut [u8]) {
 /// secret cannot produce the same key. Getting the structure wrong gives
 /// keys of the right length that decrypt nothing.
 pub fn expand_label(secret: &[u8], label: &str, context: &[u8], out: &mut [u8]) {
+    // At most three short names together.
     let mut info = alloc::vec::Vec::with_capacity(label.len() + context.len() + 16);
     info.extend_from_slice(&(out.len() as u16).to_be_bytes());
     info.push((6 + label.len()) as u8);

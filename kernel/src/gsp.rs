@@ -5099,6 +5099,7 @@ pub fn check_the_layouts() {
             RELEASE ordered behind the whole pipeline, one word");
     {
         use alloc::{channel as _, *};
+        // At most a control call's body.
         let mut p = ::alloc::vec![0u8; control::gr::PROMOTE_BYTES];
         let ok = control::gr::begin(&mut p, 0x4d55_0001, 0x4d55_0030, 9)
             .is_some();

@@ -241,6 +241,7 @@ impl Tables {
         let Some(slot) = slot_of(h) else { return false };
         let table = self.0.entry(who).or_default();
         if table.len() <= slot {
+            // At most a number the parent's own table goes up to.
             table.resize(slot + 1, None);
         }
         if table[slot].is_some() {

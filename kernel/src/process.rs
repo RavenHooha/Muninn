@@ -404,6 +404,7 @@ impl Process {
         {
             let mut table = self.mappings.lock();
             if table.len() <= i {
+                // At most a number the parent's own table goes up to.
                 table.resize(i + 1, Held::default());
             }
             if table[i].region == 0 {

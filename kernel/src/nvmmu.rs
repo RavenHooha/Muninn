@@ -511,6 +511,7 @@ impl Builder {
             // half the table - the guard below then silently dropped
             // any dual write past the halfway index while map()
             // reported success.
+            // At most one table.
             entries: alloc::vec![INVALID;
                 walk[level].entries() * (walk[level].entry / 8)],
             covers,
@@ -588,6 +589,7 @@ impl Builder {
         // Allocate the whole chain first. Any failure leaves the
         // tables that were made in place - they are still correct,
         // merely unreferenced - and reports rather than half-maps.
+        // At most five levels.
         let mut chain = Vec::with_capacity(depth);
         for level in 0..depth {
             match self.table_for(level, va, place) {

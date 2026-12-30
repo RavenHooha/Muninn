@@ -159,6 +159,7 @@ impl PublicKey {
         ) {
             return None;
         }
+        // At most a key's length.
         let mut block = alloc::vec![0u8; width];
         bigint::bytes_from_limbs(&out[..self.modulus.length], &mut block);
         Some(block)
@@ -269,8 +270,10 @@ pub fn verify_pss(
         return false;
     }
 
+    // At most a key's length.
     let mut mask = alloc::vec![0u8; masked_length];
     mgf1(hash, their_hash, &mut mask);
+    // At most a key's length.
     let mut db = alloc::vec![0u8; masked_length];
     for i in 0..masked_length {
         db[i] = masked[i] ^ mask[i];

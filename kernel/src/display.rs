@@ -430,6 +430,7 @@ pub fn complains(status: u32) -> bool {
 
 /// Parameters of a call: so many bytes of 0, but for these words.
 pub fn params(bytes: usize, words: &[(usize, u32)]) -> Vec<u8> {
+    // At most a control call's body.
     let mut p = alloc::vec![0u8; bytes];
     for &(at, v) in words {
         p[at..at + 4].copy_from_slice(&v.to_le_bytes());

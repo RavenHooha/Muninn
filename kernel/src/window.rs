@@ -827,7 +827,7 @@ fn paint(handle: usize) -> bool {
         };
         let stride = width * 4;
         let dst_stride = stride_px * 4;
-        let mut row = alloc::vec![0u8; stride];
+        let Some(mut row) = crate::heap::zeroed(stride) else { return false };
         for line in 0..height {
             let mut filled = 0usize;
             while filled < stride {
@@ -868,7 +868,7 @@ fn paint(handle: usize) -> bool {
     // into a temporary and blitting that - would double the traffic for
     // no benefit.
     let stride = width * 4;
-    let mut row = alloc::vec![0u8; stride];
+    let Some(mut row) = crate::heap::zeroed(stride) else { return false };
     // One lock and no send for the whole window. It was a lock and a
     // flush per row, which meant a window of a thousand lines made a
     // thousand separate trips across the video bus; the caller sends

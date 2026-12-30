@@ -131,6 +131,7 @@ pub fn read(
     if !(512..=4096).contains(&bs) || !bs.is_power_of_two() {
         return Err("block size the table can't be laid out in");
     }
+    // At most 4,096.
     let mut h = alloc::vec![0u8; bs];
     if !read(1, &mut h) {
         return Err("could not read block 1");
@@ -174,6 +175,7 @@ pub fn read(
     if entries_lba < 2 || entries_lba.checked_add(array_blocks).is_none_or(|end| end > blocks) {
         return Err("entry array outside the disk");
     }
+    // At most 1,024 entries of 1,024 bytes.
     let mut array = alloc::vec![0u8; array_blocks as usize * bs];
     if !read(entries_lba, &mut array) {
         return Err("could not read the entry array");

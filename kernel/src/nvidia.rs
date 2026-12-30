@@ -301,6 +301,7 @@ impl Card {
     /// return the containing dword regardless of the size asked for,
     /// which turns a byte-wise copy into every fourth byte repeated.
     pub fn rom(&self, want: usize) -> alloc::vec::Vec<u8> {
+        // At most the card's ROM, which its caller knows.
         let mut out = alloc::vec::Vec::with_capacity(want);
         let mut at = 0u64;
         while out.len() < want && ROM_WINDOW + at + 4 <= self.regs.len {

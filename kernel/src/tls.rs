@@ -137,6 +137,7 @@ impl Session {
         buffer.extend_from_slice(payload);
         buffer.push(kind);
         let plain = buffer.len();
+        // At most a record.
         buffer.resize(plain + 16, 0);
         let mut header = [APPLICATION, 0x03, 0x03, 0, 0];
         header[3..5].copy_from_slice(&((plain + 16) as u16).to_be_bytes());

@@ -278,6 +278,7 @@ fn text<T: Copy + Default>(ptr: u64, len: u64, most: u64) -> Result<Vec<T>, u32>
     if len > most {
         return Err(ERROR_FILENAME_EXCED_RANGE);
     }
+    // At most `most`, which every caller has a number for.
     let mut out = vec![T::default(); len as usize];
     let bytes = unsafe {
         core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, core::mem::size_of_val(&out[..]))

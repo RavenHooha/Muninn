@@ -842,6 +842,7 @@ fn read_bytes(dev: &mut dyn Sectors, volume: u64, addr: u64, out: &mut [u8]) -> 
             a += whole as u64;
         } else {
             if bounce.is_empty() {
+                // At most a sector.
                 bounce = vec![0u8; ss as usize];
             }
             if !dev.read(a / ss, &mut bounce) {
@@ -1094,6 +1095,7 @@ impl Ntfs {
             return Err(unsupported("device sector size"));
         }
         let volume = dev.sectors().checked_mul(ss as u64).ok_or(Error::Io)?;
+        // At most a sector.
         let mut first = vec![0u8; ss as usize];
         if !dev.read(0, &mut first) {
             return Err(Error::Io);
@@ -1244,6 +1246,7 @@ impl Ntfs {
         }
         let rs = self.boot.record_size as usize;
         let cluster = self.boot.cluster_size as u64;
+        // At most a record, whose size `Boot` limits.
         let mut buf = vec![0u8; rs];
         let at = n.checked_mul(rs as u64).ok_or(Error::NotFound)?;
         if stream_read(dev, self.volume, cluster, &self.mft, at, &mut buf)? != rs {
@@ -1314,6 +1317,7 @@ impl Ntfs {
                 if s.size > MAX_LIST_BYTES {
                     return Err(corrupt(format!("record {}: attribute list of {} bytes", n, s.size)));
                 }
+                // At most what is checked above.
                 let mut v = vec![0u8; s.size as usize];
                 let got = stream_read(dev, self.volume, self.boot.cluster_size as u64, &s, 0, &mut v)?;
                 v.truncate(got);
@@ -1395,6 +1399,7 @@ impl Ntfs {
                 if s.size > cap {
                     return Err(corrupt(format!("record {}: attribute 0x{:x} of {} bytes", rec, a.ty, s.size)));
                 }
+                // At most what is checked above.
                 let mut v = vec![0u8; s.size as usize];
                 let got = stream_read(dev, self.volume, self.boot.cluster_size as u64, &s, 0, &mut v)?;
                 v.truncate(got);
@@ -1464,6 +1469,7 @@ impl Ntfs {
         if !live {
             return Err(corrupt(format!("record {}: index VCN {} not in the bitmap", n, vcn)));
         }
+        // At most an index block, whose size `Boot` limits.
         let mut buf = vec![0u8; block as usize];
         if stream_read(dev, self.volume, cluster, alloc, at, &mut buf)? != buf.len() {
             return Err(corrupt(format!("record {}: index VCN {} outside the allocation", n, vcn)));
@@ -1896,6 +1902,7 @@ impl Ntfs {
             Some(p) if p.is_power_of_two() && (512..=65536).contains(&p) && &head[0..4] != b"\xFF\xFF\xFF\xFF" => p as usize,
             _ => 4096,
         };
+        // At most 128 KiB.
         let mut pages = vec![0u8; 2 * page];
         if stream_read(dev, self.volume, cluster, &s, 0, &mut pages).ok()? != pages.len() {
             return None;

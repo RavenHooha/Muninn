@@ -163,6 +163,7 @@ fn get_descriptor(kind: u8, index: u8, length: u16) -> [u8; 8] {
 fn fetch(c: &mut Xhci, dev: &mut Device, kind: u8, index: u8, length: u16) -> Option<Vec<u8>> {
     let got = c.control(dev, get_descriptor(kind, index, length), length)?;
     let n = got.min(length as u32) as usize;
+    // At most 65,535, which is what a descriptor can say.
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         out.push(unsafe { core::ptr::read_volatile((dev.buf.as_u64() as usize + i) as *const u8) });

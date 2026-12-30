@@ -111,7 +111,7 @@ fn gather(ctx: &mut Ctx) -> Snapshot {
         cores,
         heap_live,
         heap_peak,
-        heap_total: crate::heap::HEAP_SIZE,
+        heap_total: crate::heap::HEAP_SIZE + crate::heap::standing().grown,
         frames_free: crate::memory::frame_stats().0,
         frames_total: crate::memory::frame_stats().1,
         huge: crate::memory::frame_stats().2,

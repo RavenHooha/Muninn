@@ -180,6 +180,7 @@ pub fn inflate(stream: &[u8], want: usize) -> Result<(Vec<u8>, bool), Broken> {
     // rather than as something to handle differently.
     let _version = bits.take(16).swap_bytes() >> 16;
 
+    // At most what is checked above.
     let mut out: Vec<u8> = Vec::with_capacity(want);
     while out.len() < want {
         if bits.spent() {
@@ -550,6 +551,7 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 /// Wrap compressed data in a `FOMB` container.
 pub fn pack(data: &[u8]) -> Vec<u8> {
     let stream = deflate(data);
+    // At most a header more than there is.
     let mut out = Vec::with_capacity(stream.len() + 16);
     out.extend_from_slice(b"FOMB");
     out.extend_from_slice(&1u32.to_le_bytes());

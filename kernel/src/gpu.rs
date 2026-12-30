@@ -2594,7 +2594,11 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
             MEMORY_SPAN >> 20, ch.window.largest_gap() >> 20);
         return Err(Refusal::NoMemory);
     };
-    let mut frames = Vec::with_capacity(pages as usize);
+    let mut frames = Vec::new();
+    if frames.try_reserve_exact(pages as usize).is_err() {
+        ch.window.release(cpu);
+        return Err(Refusal::NoMemory);
+    }
     for _ in 0..pages {
         match crate::memory::GlobalFrames.allocate_frame() {
             Some(f) => {

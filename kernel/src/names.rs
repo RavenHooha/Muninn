@@ -99,6 +99,7 @@ pub fn from_user(at: u64, length: u32) -> Result<Vec<u16>, u32> {
     if length > LONGEST {
         return Err(87);
     }
+    // At most LONGEST.
     let mut name = alloc::vec![0u16; length as usize];
     let bytes = unsafe { core::slice::from_raw_parts_mut(name.as_mut_ptr() as *mut u8, name.len() * 2) };
     if crate::vm::copy_from_user(bytes, at) { Ok(name) } else { Err(998) }

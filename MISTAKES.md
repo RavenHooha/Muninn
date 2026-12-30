@@ -4362,3 +4362,26 @@ instruction but one, and the quick tests, which run none of it, were
 clean; the suite said so. A thing that only works because something
 else is too loose is found when the other thing is tightened, and the
 full suite is what runs the programs nobody thought of.
+
+## 2026-12-30: the same fix three times
+
+The kernel asked for a large block in a way that could not be refused, had
+none, and stopped: a screenshot on the 25th, a third image for the desktop
+on the 27th, a browser at the prompt on the 29th. Each was mended where it
+happened, each with a line here saying that what a file or a program
+decides must be able to fail. Nobody counted until Sean asked how many of
+the crashes a better kernel would have lived through. A lesson written down
+is not a check: `tools/polite.py` reads every such place now, and found a
+seventeenth, where a program could name sixteen megabytes.
+
+The other half was that there was no block to be had: a heap of 256 MiB on
+a machine with 15 GB. It grows now.
+
+## 2026-12-30: sixty-four counters in eight cache lines
+
+Preemption is held off by a counter for each core, so that no core waits for
+another. They lay side by side, eight to a line, and every lock that is held
+that way writes to its core's twice. Alone, taking 64 bytes and giving them
+back cost 53 cycles; with four cores at it, 4,406. The benchmarks at boot
+had always been run by one core. What is made so that cores need not share
+has to be measured with all of them at it.
