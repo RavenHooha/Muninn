@@ -643,6 +643,9 @@ pub fn call(op: u64, handle: u64, a: u64, b: u64) -> Result<u64, u32> {
             let (object, access) = either(0, 0)?;
             vm_there(&object, access, a)
         }
+        // A token of the process `handle` is on: who it runs as. `a` is
+        // what the new handle is to allow, `b` whether a child gets it.
+        12 => open(Object::Token(process(may::process::QUERY_LIMITED)?), a as u32, b != 0),
         11 => {
             // Either of the two rights will do.
             let (object, access) = either(0, 0)?;

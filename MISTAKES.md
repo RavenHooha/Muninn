@@ -4319,3 +4319,13 @@ and never look at it. A browser reads back what it put in. The list of
 missing functions said seven were missing; what was missing was the
 menu. When a family of calls is half there, look at what the half that
 is there keeps before adding the other half on top of it.
+
+## 2026-12-29: "who are you" refused along with "be less"
+
+There were no tokens, on purpose: nothing here withholds a right, so no
+program was to be handed something that says rights are held back. But
+a token answers two questions, and only one of them is about holding
+back. The other is who the user is, and advapi32 already knew - it had
+the user's SID for every other call. Refusing both made a browser that
+only asks its user's name stop dead. A refusal is owed to the thing that
+cannot be done, not to the whole object it would be done with.

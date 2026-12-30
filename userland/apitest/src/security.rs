@@ -77,6 +77,8 @@ unsafe extern "system" {
     fn SetSecurityInfo(handle: Handle, kind: u32, what: u32, owner: *const u8, group: *const u8, dacl: *const u8,
                        sacl: *const u8) -> u32;
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(token: Handle, class: u32, info: Pointer, room: u32, needed: *mut u32) -> i32;
+    fn CheckTokenMembership(token: Handle, sid: *const u8, member: *mut i32) -> i32;
     fn OpenThreadToken(thread: Handle, access: u32, as_self: i32, token: *mut Handle) -> i32;
     fn RevertToSelf() -> i32;
     fn SetThreadToken(thread: *const Handle, token: Handle) -> i32;
@@ -582,24 +584,95 @@ fn tokens() {
                 b"CreateProcessAsUserW as no token starts nothing");
         check(information == [0; 3], b"  and gives no process");
 
-        // A token there is, or the news that there are none.
+        // This process's token: who it runs as.
         token = NULL;
         set_last_error(0);
-        if OpenProcessToken(THIS_PROCESS, 8, &mut token) == 1 {
-            check(!token.is_null() && CloseHandle(token) == 1, b"OpenProcessToken gives this process's token");
+        let opened = OpenProcessToken(THIS_PROCESS, 8, &mut token);
+        check_val(opened == 1 && !token.is_null(), b"OpenProcessToken gives this process's token", last_error() as u64);
+        let mut none: Handle = NULL;
+        refused(OpenProcessToken(THIS_PROCESS, 0, &mut none), 5, b"  asked for nothing, it gives nothing: ERROR_ACCESS_DENIED");
+        refused(OpenProcessToken(BOGUS, 8, &mut none), ERROR_INVALID_HANDLE, b"  and of no process");
+        let asked = |class: u32, room: u32| {
+            let (mut info, mut needed) = ([0xAAAA_AAAA_AAAA_AAAAu64; 64], 0xDEADu32);
+            set_last_error(0);
+            let ok = GetTokenInformation(token, class, info.as_mut_ptr() as Pointer, room, &mut needed);
+            (ok, last_error(), needed, info)
+        };
+        let (ok, e, needed, _) = asked(1, 0);
+        // Where it is to stay: the record points into itself.
+        let (mut user, mut needed2) = ([0u64; 16], 0u32);
+        let ok2 = GetTokenInformation(token, 1, user.as_mut_ptr() as Pointer, 128, &mut needed2);
+        let sid_at = user.as_ptr().add(2) as *const u8;
+        check_val(ok == 0 && e == 122 && ok2 == 1 && needed == needed2 && user[0] == sid_at as u64 && IsValidSid(sid_at) == 1
+                  && needed == 16 + GetLengthSid(sid_at) && user[1] as u32 == 0,
+                  b"GetTokenInformation, the user: how much room it wants, then a SID after its own record", needed as u64);
+        let (ok, _, needed, owner) = asked(4, 512);
+        // A copy of the record: its SID is still in it, after the pointer.
+        check_val(ok == 1 && needed == 8 + GetLengthSid(sid_at) && EqualSid(owner.as_ptr().add(1) as *const u8, sid_at) == 1,
+                  b"  the owner of what it makes is the user", needed as u64);
+        let (mut groups, mut room) = ([0u64; 128], 0u32);
+        let ok = GetTokenInformation(token, 2, groups.as_mut_ptr() as Pointer, 1024, &mut room);
+        let count = groups[0] as u32 as usize;
+        let everyone = sid("WD");
+        let among = (0..count.min(24)).any(|i| EqualSid(groups[1 + 2 * i] as *const u8, everyone) == 1 && groups[2 + 2 * i] as u32 == 7);
+        check_val(ok == 1 && among, b"  its groups, Everyone among them: mandatory, on by default, on", count as u64);
+        let (ok, _, needed, kind) = asked(8, 512);
+        check_val(ok == 1 && needed == 4 && kind[0] as u32 == 1, b"  a primary token", kind[0]);
+        let level = asked(9, 512);
+        check_val((level.0, level.1) == (0, 87), b"  which has no level of impersonation: ERROR_INVALID_PARAMETER", level.1 as u64);
+        let elevation = (asked(20, 0), asked(20, 4), asked(18, 4));
+        check_val((elevation.0.0, elevation.0.1, elevation.0.2) == (0, 24, 4) && elevation.1.0 == 1 && elevation.1.3[0] as u32 <= 1
+                  && elevation.2.0 == 1 && (1..=3).contains(&(elevation.2.3[0] as u32)),
+                  b"  elevation: ERROR_BAD_LENGTH for no room, then whether, and of which kind", elevation.0.1 as u64);
+        let (ok, _, needed, label) = asked(25, 512);
+        check_val(ok == 1 && needed == 28 && label[1] as u32 == 0x60 && (label[2] >> 56) as u8 == 16,
+                  b"  an integrity level, as a SID of authority 16", needed as u64);
+        let small = (asked(12, 4), asked(29, 4), asked(40, 4), asked(11, 8), asked(31, 8));
+        check_val(small.0.0 == 1 && small.1.0 == 1 && small.1.3[0] as u32 == 0 && small.4.0 == 1 && small.4.3[0] == 0,
+                  b"  a session, and no app container", small.1.3[0]);
+        check_val(small.2.0 == 1 && small.2.3[0] as u32 == 0 && small.3.0 == 1 && small.3.3[0] as u32 == 0,
+                  b"  no restriction, and no restricting list", small.2.1 as u64 | (small.3.1 as u64) << 32);
+        let odd = (asked(0, 512), asked(49, 512), asked(16, 512), asked(7, 512));
+        check_val((odd.0.1, odd.1.1, odd.2.1, odd.3.1) == (87, 87, 1314, 5),
+                  b"  no such class; one that wants a privilege; one the handle was not opened for", odd.2.1 as u64);
+        set_last_error(0);
+        check_val(GetTokenInformation(token, 1, NULL, 0, core::ptr::null_mut()) == 0 && last_error() == 998,
+                  b"  nowhere to say how much: ERROR_NOACCESS", last_error() as u64);
+
+        let mut member = 7;
+        check_val(CheckTokenMembership(NULL, everyone, &mut member) == 1 && member == 1,
+                  b"CheckTokenMembership with no token: this thread's, which is in Everyone", member as u64);
+        refused(CheckTokenMembership(token, everyone, &mut member), 1309,
+                b"  a process's own token is not one for acting with: ERROR_NO_IMPERSONATION_TOKEN");
+        free(everyone);
+
+        let mut copy: Handle = NULL;
+        refused(DuplicateTokenEx(token, 0, NULL, 2, 1, &mut copy), 5, b"DuplicateTokenEx of one not opened for it: ERROR_ACCESS_DENIED");
+        let mut whole: Handle = NULL;
+        check(OpenProcessToken(THIS_PROCESS, 0x0200_0000, &mut whole) == 1, b"OpenProcessToken for everything it may have");
+        check_val(DuplicateTokenEx(whole, 0, NULL, 2, 1, &mut copy) == 1 && !copy.is_null() && copy != whole,
+                  b"DuplicateTokenEx: another primary token", last_error() as u64);
+        CloseHandle(copy);
+
+        // Windows makes a lesser token of this one, and a sandbox of
+        // that. Muninn makes none, and says so.
+        let mut less: Handle = NULL;
+        set_last_error(0);
+        if CreateRestrictedToken(whole, 1, 0, NULL, 0, NULL, 0, NULL, &mut less) == 1 {
+            check(!less.is_null() && CloseHandle(less) == 1, b"CreateRestrictedToken makes a lesser token");
         } else {
-            check_val(last_error() == ERROR_NOT_SUPPORTED && token.is_null(),
-                      b"OpenProcessToken: there are no tokens here, ERROR_NOT_SUPPORTED", last_error() as u64);
-            // The pseudo-handle for this process's token, so that none of
-            // these can blame the handle.
-            let mine = -4isize as Handle;
-            refused(CreateRestrictedToken(mine, 1, 0, NULL, 0, NULL, 0, NULL, &mut token), ERROR_NOT_SUPPORTED,
-                    b"  nor can a restricted one be made: no sandbox is promised");
-            check(token.is_null(), b"  and no handle comes back");
-            refused(CreateProcessAsUserW(mine, core::ptr::null(), command.as_mut_ptr(), NULL, NULL, 0, 0, NULL,
+            check_val(last_error() == ERROR_NOT_SUPPORTED && less.is_null(),
+                      b"CreateRestrictedToken: no lesser token is made, ERROR_NOT_SUPPORTED - no sandbox is promised",
+                      last_error() as u64);
+            refused(CreateProcessAsUserW(whole, core::ptr::null(), command.as_mut_ptr(), NULL, NULL, 0, 0, NULL,
                                          core::ptr::null(), startup.as_mut_ptr(), &mut information), ERROR_NOT_SUPPORTED,
-                    b"  nor a program started with one");
+                    b"  nor a program started with a token");
         }
+        check(CloseHandle(whole) == 1 && CloseHandle(token) == 1, b"a token is closed like any handle");
+        set_last_error(0);
+        let mut needed = 0;
+        check_val(GetTokenInformation(token, 1, NULL, 0, &mut needed) == 0 && last_error() == ERROR_INVALID_HANDLE,
+                  b"  and is then no token", last_error() as u64);
 
         let mut luid = [7; 2];
         check(LookupPrivilegeValueW(core::ptr::null(), w!("SeDebugPrivilege").as_ptr(), &mut luid) == 1 && luid == [20, 0],

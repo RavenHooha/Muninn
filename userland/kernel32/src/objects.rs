@@ -29,6 +29,7 @@ const fn a_type(name: &'static str, index: u8, not_with: u32, general: [u32; 4],
 static PROCESS: Type = a_type("Process", 8, 0xB0, [0x20410, 0x20BEA, 0x12_1001, 0x1F_FFFF], 0x1F_FFFF);
 static THREAD: Type = a_type("Thread", 9, 0xB0, [0x20048, 0x20437, 0x12_1800, 0x1F_FFFF], 0x1F_FFFF);
 static JOB: Type = a_type("Job", 7, 0, [0x20004, 0x2000B, 0x12_0000, 0x1F_003F], 0x1F_003F);
+static TOKEN: Type = a_type("Token", 5, 0x100, [0x2001A, 0x201E0, 0x20005, 0xF_01FF], 0x1F_01FF);
 static EVENT: Type = a_type("Event", 0x15, 0x100, [0x20001, 0x20002, 0x12_0000, 0x1F_0003], 0x1F_0003);
 static MUTANT: Type = a_type("Mutant", 0x16, 0x100, [0x20001, 0x20000, 0x12_0000, 0x1F_0001], 0x1F_0001);
 static SEMAPHORE: Type = a_type("Semaphore", 0x18, 0x100, [0x20001, 0x20002, 0x12_0000, 0x1F_0003], 0x1F_0003);
@@ -57,11 +58,12 @@ fn known(handle: Handle) -> Option<(&'static Type, u32)> {
         means.iter().enumerate().fold(0, |so_far, (i, m)| if access >> i & 1 != 0 { so_far | m } else { so_far })
     };
     Some(match kind {
-        Kind::Process | Kind::Thread | Kind::Job | Kind::Mapping => {
+        Kind::Process | Kind::Thread | Kind::Job | Kind::Mapping | Kind::Token => {
             let what = match kind {
                 Kind::Process => &PROCESS,
                 Kind::Thread => &THREAD,
                 Kind::Job => &JOB,
+                Kind::Token => &TOKEN,
                 _ => &SECTION,
             };
             (what, handles::access_of(handle)?)

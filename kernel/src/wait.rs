@@ -67,7 +67,7 @@ impl Object {
     /// for what cannot be waited for.
     pub fn waited(&self) -> Option<(bool, Wait)> {
         match self {
-            Object::Console => None,
+            Object::Console | Object::Token(_) => None,
             Object::Process(body) => Some((body.life.over(), body.life.reason())),
             Object::Thread(strand) => Some((strand.life.over(), strand.life.reason())),
             Object::Signal(signal) => Some(signal.waited()),

@@ -18,10 +18,11 @@
 //!   DACL, which grants everyone everything.
 //! - Asked to protect one, the call fails with ERROR_NOT_SUPPORTED,
 //!   unless what is asked for is what is already true.
-//! - There are no access tokens (`token.rs`). A program cannot be given
-//!   fewer rights than it has, so making a restricted token, starting a
-//!   process with one, or taking on another identity fails. A program
-//!   that wants a sandbox is told it has not got one.
+//! - A token says who a process is - the one user, with everything
+//!   allowed - and that is all one is (`token.rs`). A program cannot be
+//!   given fewer rights than it has, so making a restricted token,
+//!   starting a process with one, or taking on another identity fails.
+//!   A program that wants a sandbox is told it has not got one.
 
 pub mod accounts;
 pub mod acl;

@@ -656,7 +656,7 @@ mixer, and `avrt` makes a thread urgent. `PLAYTEST.EXE` plays known tones,
 which the emulator writes to a file (`MUNINN_WAV`) and
 `tools/wavcheck.py` compares.
 
-### Security descriptors, and no tokens (`userland/advapi32`)
+### Security descriptors, and a token that says one thing (`userland/advapi32`)
 
 SIDs, access-control lists, security descriptors and SDDL are data
 formats, and advapi32 has them whole (`security/`): text into
@@ -675,10 +675,17 @@ is the machine's, as there.
 What a descriptor is for is not there. There is one user and no access
 check, so the answer to "how is this protected" is the descriptor that
 means not at all - owned by Everyone, a NULL DACL - and setting any other
-fails with `ERROR_NOT_SUPPORTED`. There are no access tokens either:
-`OpenProcessToken`, `CreateRestrictedToken` and `CreateProcessAsUserW`
-with a token fail, so a program that would build a sandbox from them
-hears that it has none.
+fails with `ERROR_NOT_SUPPORTED`.
+
+A token says who a process runs as, and it says the same of every
+process: the one user, in the groups of one who may do everything, with
+no privileges, no restrictions and no app container. It is the kernel's
+object (`handles::Object::Token`), opened, held and closed like any
+other, because programs ask - Chromium's browser will not start without
+its user's SID. What a token cannot do is be made less:
+`CreateRestrictedToken` and `CreateProcessAsUserW` with a token fail,
+so a program that would build a sandbox from them hears that it has
+none.
 
 ### Sockets (`kernel/src/tcp.rs`, `kernel/src/socket.rs`, `userland/ws2_32`)
 

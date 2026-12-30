@@ -58,6 +58,8 @@ const CONSOLE_MARK: u32 = 0x4400_0000;
 /// A process or a thread.
 const LIFE_MARK: u32 = 0x5400_0000;
 const JOB_MARK: u32 = 0x5500_0000;
+/// A token: who a process runs as.
+const TOKEN_MARK: u32 = 0x5600_0000;
 const SOCKET_MARK: u32 = 0x6000_0000;
 /// An event, a semaphore or a mutex: one with a place in the program's own
 /// table, and one of the kernel's. A child is given the first sort too, at
@@ -78,6 +80,7 @@ pub enum Kind {
     Thread = 7,
     Signal = 8,
     Job = 9,
+    Token = 10,
 }
 
 /// Whose table a number would be in. Not that there is such a handle.
@@ -97,7 +100,7 @@ fn place(p: &Process, h: u32) -> Option<Place> {
     Some(match h & 0xFF00_0000 {
         0 if h > 2 => Place::File,
         SECTION_MARK => Place::Section,
-        CONSOLE_MARK | LIFE_MARK | JOB_MARK | SIGNAL_MARK => Place::Here,
+        CONSOLE_MARK | LIFE_MARK | JOB_MARK | TOKEN_MARK | SIGNAL_MARK => Place::Here,
         OWN_SIGNAL_MARK if with(p, |t| t.entries.contains_key(&h)) => Place::Here,
         OWN_SIGNAL_MARK => Place::Own,
         m if m == crate::syscall::PIPE_MARK as u32 => Place::Pipe(crate::syscall::pipe_slot(h as u64)?),
@@ -130,7 +133,15 @@ pub enum Object {
     Thread(Arc<Strand>),
     Signal(Arc<Signal>),
     Job(Arc<Holder>),
+    /// Who a process runs as. There is one user and nothing is kept from
+    /// them, so a token says the same of every process; it is an object
+    /// so that a program can hold one, pass it on and let it go.
+    Token(Arc<Body>),
 }
+
+/// What reading, writing, executing and everything mean of a token, as
+/// Windows' own type for one says.
+pub const TOKEN_GENERAL: [u32; 4] = [0x0002_001A, 0x0002_01E0, 0x0002_0005, 0x000F_01FF];
 
 impl Object {
     fn kind(&self) -> Kind {
@@ -140,6 +151,7 @@ impl Object {
             Object::Thread(_) => Kind::Thread,
             Object::Signal(_) => Kind::Signal,
             Object::Job(_) => Kind::Job,
+            Object::Token(_) => Kind::Token,
         }
     }
 
@@ -151,6 +163,7 @@ impl Object {
             Object::Thread(s) => Arc::as_ptr(s) as u64,
             Object::Signal(s) => Arc::as_ptr(s) as u64,
             Object::Job(j) => Arc::as_ptr(j) as u64,
+            Object::Token(b) => Arc::as_ptr(b) as u64,
         }
     }
 
@@ -161,6 +174,7 @@ impl Object {
             Object::Process(_) | Object::Thread(_) => (LIFE_MARK | 4, 4),
             Object::Signal(_) => (SIGNAL_MARK | 4, 4),
             Object::Job(_) => (JOB_MARK | 4, 4),
+            Object::Token(_) => (TOKEN_MARK | 4, 4),
         }
     }
 
@@ -172,6 +186,7 @@ impl Object {
         let all = match self {
             Object::Signal(s) => crate::signals::general(s.what)[3],
             Object::Job(_) => crate::job::GENERAL[3],
+            Object::Token(_) => TOKEN_GENERAL[3],
             _ => may::ALL,
         };
         if access & (ALL | MAXIMUM) != 0 {
@@ -194,6 +209,7 @@ impl Object {
                 let [read, write, execute, _] = crate::job::GENERAL;
                 (read, write, execute, 0, 0)
             }
+            Object::Token(_) => (TOKEN_GENERAL[0], TOKEN_GENERAL[1], TOKEN_GENERAL[2], 0, 0),
         };
         let own = [(31, read), (30, write), (29, execute)].iter()
             .fold(own, |own, &(bit, means)| if access >> bit & 1 != 0 { own | means } else { own });

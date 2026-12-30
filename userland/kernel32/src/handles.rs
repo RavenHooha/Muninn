@@ -72,7 +72,7 @@ fn kernel(op: u64, a: u64, b: u64) -> Result<u64, u32> {
 fn is_kernels(handle: Handle) -> bool {
     let h = handle as usize;
     is_file(handle)
-        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK | LIFE_MARK | JOB_MARK)
+        || matches!(h & 0xFF00_0000, crate::mem::MAPPING_MARK | CONSOLE_MARK | PIPE_MARK | LIFE_MARK | JOB_MARK | TOKEN_MARK)
         || h & 0xFFFF_0000 == SOCKET_MARK
         || crate::sync::is_kernels(handle)
 }
@@ -182,6 +182,8 @@ const PIPE_MARK: usize = 0x5000_0000;
 /// A process or a thread.
 const LIFE_MARK: usize = 0x5400_0000;
 const JOB_MARK: usize = 0x5500_0000;
+/// A token: who a process runs as. advapi32's to make and to ask.
+const TOKEN_MARK: usize = 0x5600_0000;
 const SOCKET_MARK: usize = 0x6000_0000;
 pub const AUDIO_MARK: usize = 0x6800_0000;
 
@@ -198,6 +200,7 @@ pub enum Kind {
     Job,
     Port,
     Console,
+    Token,
 }
 
 /// What an open handle names, or None for a number that is not one of
@@ -215,6 +218,7 @@ pub fn kind_of(handle: Handle) -> Option<Kind> {
             6 => Kind::Process,
             7 => Kind::Thread,
             9 => Kind::Job,
+            10 => Kind::Token,
             _ => Kind::Sync,
         });
     }
