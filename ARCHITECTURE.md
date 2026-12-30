@@ -634,7 +634,12 @@ strictly as Windows' shell takes one, and comes back as the disk spells
 it. An item list is checked in full before it is used, since it comes
 back from the program it was given to. `ShellExecuteEx` starts programs
 and says ERROR_NO_ASSOCIATION for everything else; no call here opens a
-window. `oleacc` has the standard accessible object for a window - its
+window. A window has a property store of its own, and the program's
+name for itself is kept; the desktop's furniture - a notification area,
+a taskbar, a file manager, icons for files - is not there, and its
+calls say so (`wanted_by_chromium.rs`). The functions programs import by
+number have Windows' numbers and every other export is numbered past
+them (`build.rs`). `oleacc` has the standard accessible object for a window - its
 frame parts, which no window here has, are invisible - and hands an
 object of a window's own to whoever asks, inside one process. `dxcore`
 lists adapters with a Direct3D 12 or compute driver, and there are none.
@@ -644,7 +649,11 @@ the ends of clipboard media. Classes are Muninn's own, of which there is
 one so far, and those a program registered with a library to be in; none
 that would run in another process. A new compound file
 (`docfile/`) is a tree in memory, written whole to its byte array when it
-is committed or let go; an old one is not opened.
+is committed or let go; an old one is not opened. A thread is told the
+apartment it asked for - its own, the shared one, or none - because
+programs check, though nothing is ever marshalled between threads here.
+A window can be made a place to drop on (`drag.rs`), and its object is
+held and never called: nothing is dragged.
 
 `mmdevapi` is the sound device and WASAPI, for FMOD, Wwise and Chromium:
 one endpoint when the codec has a way out, none otherwise, and no

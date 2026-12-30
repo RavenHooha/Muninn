@@ -109,6 +109,7 @@ fn checks() {
     check_val(r == 0x8007_0057, b"in the longer form: E_INVALIDARG", r as u64);
     dropped();
     folders_and_icons();
+    asked_by_a_browser();
     let mut own = [0u16; 300];
     let n = unsafe { GetModuleFileNameW(NULL, own.as_mut_ptr(), 300) } as usize;
     if check(n > 3 && n < 299 && own[1] == b':' as u16, b"this program has a path to ask about") {
@@ -252,6 +253,123 @@ const FILE_SYSTEM_PATH: u32 = 0x8005_8000;
 const URL: u32 = 0x8006_8000;
 const FILE_SYSTEM: u32 = 0x4000_0000;
 const FOLDER: u32 = 0x2000_0000;
+
+/// The older calls about item lists, a window's properties, and the
+/// desktop's furniture, which Chromium's browser asks after.
+fn asked_by_a_browser() {
+    #[link(name = "shell32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        #[link_ordinal(190)]
+        fn ILCreateFromPathW(path: *const u16) -> *mut u8;
+        #[link_ordinal(155)]
+        fn ILFree(list: *mut u8);
+        #[link_ordinal(680)]
+        fn IsUserAnAdmin() -> i32;
+        fn SHParseDisplayName(name: *const u16, context: Pointer, list: *mut *mut u8, asked: u32, has: *mut u32) -> u32;
+        fn SHGetPathFromIDListW(list: *const u8, path: *mut u16) -> i32;
+        fn SHGetSpecialFolderLocation(window: Pointer, csidl: i32, list: *mut *mut u8) -> u32;
+        fn SHGetSpecialFolderPathW(window: Pointer, into: *mut u16, csidl: i32, create: i32) -> i32;
+        fn SHQueryUserNotificationState(state: *mut u32) -> u32;
+        fn SetCurrentProcessExplicitAppUserModelID(name: *const u16) -> u32;
+        fn GetCurrentProcessExplicitAppUserModelID(name: *mut *mut u16) -> u32;
+        fn SHGetPropertyStoreForWindow(window: Pointer, iid: *const Guid, out: *mut Pointer) -> u32;
+        fn SHGetMalloc(out: *mut Pointer) -> u32;
+        fn SHGetFileInfoW(path: *const u16, attributes: u32, info: *mut u8, size: u32, flags: u32) -> usize;
+        fn Shell_NotifyIconW(message: u32, data: *const u8) -> i32;
+    }
+    #[link(name = "advapi32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CheckTokenMembership(token: Pointer, sid: *const u8, member: *mut i32) -> i32;
+    }
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+                           parent: Pointer, menu: Pointer, instance: Pointer, param: Pointer) -> Pointer;
+        fn DestroyWindow(window: Pointer) -> i32;
+    }
+    const WINDOWS: i32 = 0x24;
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    const IID_IPROPERTYSTORE: Guid = guid(0x886D_8EEB, 0x8CF2, 0x4446, [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]);
+    let null = core::ptr::null_mut::<c_void>();
+    section(b"shell32: what a browser asks");
+    unsafe {
+        let mut windows = [0u16; 260];
+        SHGetSpecialFolderPathW(null, windows.as_mut_ptr(), WINDOWS, 0);
+        let n = windows.iter().position(|&c| c == 0).unwrap_or(0);
+        let same = |path: &[u16; 260]| {
+            let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
+            path[..=n].iter().zip(&windows[..=n]).all(|(&a, &b)| lower(a) == lower(b))
+        };
+        let list = ILCreateFromPathW(windows.as_ptr());
+        let mut back = [0xAAu16; 260];
+        let named = !list.is_null() && SHGetPathFromIDListW(list, back.as_mut_ptr()) == 1;
+        check(n > 2 && named && same(&back), b"ILCreateFromPathW, by number 190, and SHGetPathFromIDListW back to the path");
+        ILFree(list);
+        check(ILCreateFromPathW(w!("C:\\no-such-folder-zz\\nothing").as_ptr()).is_null(), b"  no list for a path that names nothing");
+        let (mut list, mut has) = (core::ptr::null_mut(), 0x2000_0000u32);
+        let r = SHParseDisplayName(windows.as_ptr(), null, &mut list, 0x2000_0000, &mut has);
+        let mut back = [0xAAu16; 260];
+        check_val(r == 0 && !list.is_null() && has & 0x2000_0000 != 0 && SHGetPathFromIDListW(list, back.as_mut_ptr()) == 1 && same(&back),
+                  b"SHParseDisplayName: the same list, and that it is a folder", r as u64);
+        ILFree(list);
+        let mut list = core::ptr::null_mut();
+        let r = SHGetSpecialFolderLocation(null, WINDOWS, &mut list);
+        let mut back = [0xAAu16; 260];
+        check_val(r == 0 && !list.is_null() && SHGetPathFromIDListW(list, back.as_mut_ptr()) == 1 && same(&back),
+                  b"SHGetSpecialFolderLocation: a numbered folder as a list", r as u64);
+        ILFree(list);
+        let mut list = core::ptr::null_mut();
+        let r = SHGetSpecialFolderLocation(null, 0, &mut list);
+        check_val(r == 0 && !list.is_null() && (list as *const u16).read_unaligned() == 0, b"  the desktop's is the list of nothing", r as u64);
+        ILFree(list);
+
+        // S-1-5-32-544.
+        let administrators = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        let mut member = 7;
+        CheckTokenMembership(null, administrators.as_ptr(), &mut member);
+        check_val(IsUserAnAdmin() == member, b"IsUserAnAdmin, by number 680, is what the token says of Administrators", member as u64);
+        let mut state = 0;
+        let r = [SHQueryUserNotificationState(&mut state), SHQueryUserNotificationState(core::ptr::null_mut())];
+        check_val(r == [0, E_INVALIDARG] && (1..=7).contains(&state), b"SHQueryUserNotificationState", state as u64);
+
+        let mut called = core::ptr::null_mut();
+        let r = [SetCurrentProcessExplicitAppUserModelID(w!("Muninn.Apitest").as_ptr()),
+                 GetCurrentProcessExplicitAppUserModelID(&mut called), SetCurrentProcessExplicitAppUserModelID(core::ptr::null())];
+        check_val(r == [0, 0, E_INVALIDARG] && wide_eq(called, "Muninn.Apitest"),
+                  b"SetCurrentProcessExplicitAppUserModelID: the program's name for itself, kept", r[1] as u64);
+        free(called as Pointer);
+
+        let window = CreateWindowExW(0, w!("STATIC").as_ptr(), w!("probe").as_ptr(), 0x8000_0000, 0, 0, 50, 50, null, null, null, null);
+        let (mut store, mut other) = (null, 7 as Pointer);
+        let r = [SHGetPropertyStoreForWindow(window, &IID_IPROPERTYSTORE, &mut store),
+                 SHGetPropertyStoreForWindow(window, &guid(1, 2, 3, [4; 8]), &mut other),
+                 SHGetPropertyStoreForWindow(null, &IID_IPROPERTYSTORE, &mut other)];
+        check_val(r == [0, 0x8000_4002, E_INVALIDARG] && !store.is_null(),
+                  b"SHGetPropertyStoreForWindow: a store for a window; E_NOINTERFACE; and none for no window", r[1] as u64);
+        if !store.is_null() {
+            release(store);
+        }
+        DestroyWindow(window);
+
+        let mut malloc = null;
+        let r = SHGetMalloc(&mut malloc);
+        let ok = r == 0 && !malloc.is_null() && {
+            let alloc: unsafe extern "system" fn(Pointer, usize) -> Pointer = transmute(slot(malloc, 3));
+            let size: unsafe extern "system" fn(Pointer, Pointer) -> usize = transmute(slot(malloc, 6));
+            let give_back: unsafe extern "system" fn(Pointer, Pointer) = transmute(slot(malloc, 5));
+            let block = alloc(malloc, 40);
+            let enough = !block.is_null() && size(malloc, block) >= 40;
+            give_back(malloc, block);
+            enough
+        };
+        check_val(ok, b"SHGetMalloc: the allocator, which allocates, measures and frees", r as u64);
+        let mut info = [0u8; 700];
+        check(SHGetFileInfoW(w!("C:\\no-such-folder-zz\\nothing.txt").as_ptr(), 0, info.as_mut_ptr(), 692, 0x100) == 0,
+              b"SHGetFileInfoW of what is not there: nothing");
+        let none = [0u8; 8];
+        check(Shell_NotifyIconW(2, none.as_ptr()) == 0, b"Shell_NotifyIconW with a record of no size: FALSE");
+    }
+}
 
 /// Where the last part of a path starts.
 fn last_part(path: &[u16]) -> usize {

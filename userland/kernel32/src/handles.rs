@@ -523,7 +523,8 @@ pub unsafe extern "win64" fn DuplicateHandle(
                 use core::fmt::Write;
                 let _ = l.write_str("DuplicateHandle ");
                 l.handle(source);
-                let _ = write!(l, " (options {:#x})", options);
+                let has = access_of(source).unwrap_or(0);
+                let _ = write!(l, " asking {:#x} of one that allows {:#x} (options {:#x})", access, has, options);
                 l.error(code);
             });
             set_error(code);

@@ -49,7 +49,7 @@ const SFGAO_HASSUBFOLDER: u32 = 0x8000_0000;
 
 /// Those of the attributes asked for that a place has. Whether there is
 /// a folder in it takes a look inside, so that is only done if asked.
-fn attributes(of: &Place, asked: u32) -> u32 {
+pub(crate) fn attributes(of: &Place, asked: u32) -> u32 {
     let mut has = 0;
     if !of.is_desktop() {
         has |= SFGAO_FILESYSTEM;
@@ -120,6 +120,17 @@ fn list_given_away(records: &[u8]) -> *mut u8 {
         }
     }
     at
+}
+
+/// A place's whole list, from the desktop down, for the caller to free;
+/// null when there is no memory for it.
+pub(crate) fn whole_list(place: &Place) -> *mut u8 {
+    list_given_away(&list(place, 0))
+}
+
+/// The place a whole list means.
+pub(crate) unsafe fn place_of(list: *const u8) -> Result<Place, i32> {
+    unsafe { below(&Place::DESKTOP, list) }
 }
 
 /// The place a list means below a folder, from the list alone: the disk

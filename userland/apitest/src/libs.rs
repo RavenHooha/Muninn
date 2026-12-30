@@ -621,8 +621,11 @@ fn ole32() {
               b"CoCreateFreeThreadedMarshaler is refused with E_NOTIMPL and a null object");
 
         let (mut kind, mut qualifier) = (-1, -1);
-        check(CoGetApartmentType(&mut kind, &mut qualifier) == 0 && kind == 1 && qualifier == 0,
-              b"CoGetApartmentType: the multithreaded apartment");
+        let r = CoGetApartmentType(&mut kind, &mut qualifier);
+        // This thread asked for none, and is in none unless another keeps
+        // the shared one there.
+        check_val((r as u32 == 0x8004_01F0 && kind == -1 && qualifier == 0) || (r == 0 && kind == 1 && qualifier == 1),
+                  b"CoGetApartmentType: a thread that asked for no apartment", (kind as u32 as u64) << 32 | r as u32 as u64);
     }
 }
 

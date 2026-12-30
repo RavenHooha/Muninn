@@ -4329,3 +4329,23 @@ back. The other is who the user is, and advapi32 already knew - it had
 the user's SID for every other call. Refusing both made a browser that
 only asks its user's name stop dead. A refusal is owed to the thing that
 cannot be done, not to the whole object it would be done with.
+
+## 2026-12-29: two imports that bound to whatever was second and fourth
+
+Chromium imports `SHChangeNotifyRegister` and `SHChangeNotifyDeregister`
+from shell32 by number, 2 and 4. shell32 had no numbers of its own, so
+the linker gave its exports 1, 2, 3 and on in its own order, and the tool
+that lists what is missing saw a 2 and a 4 and said they were there.
+They were other functions. Nothing had called them yet. A library that
+is imported from by number pins Windows' numbers and moves the rest out
+of their way, or a number means whatever the linker made of it - and a
+check that an import "resolves" says nothing about to what.
+
+## 2026-12-29: every thread in one apartment, whatever it asked
+
+`CoGetApartmentType` said "the multithreaded apartment" to every thread,
+with a comment explaining why that was the truth here, and a test that
+agreed. Windows tells a thread what it asked to be, and says so to a
+thread that asked for nothing. The test had never been made to hold on
+Windows. A comment that argues an answer is right is where to look for
+one that was not asked of anything.

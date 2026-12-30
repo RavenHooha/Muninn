@@ -32,6 +32,7 @@ mod heap;
 mod items;
 mod places;
 mod run;
+mod wanted_by_chromium;
 
 type Handle = *mut c_void;
 

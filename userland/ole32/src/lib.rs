@@ -34,6 +34,7 @@ mod com;
 mod heap;
 mod class;
 mod docfile;
+mod drag;
 mod init;
 mod lockbytes;
 mod marshal;
@@ -78,22 +79,24 @@ const IID_INOMARSHAL: Guid =
 
 // ---- apartments, and making objects -------------------------------------
 
-/// Which kind of apartment the calling thread is in: the multithreaded
-/// one, with no qualifier, because the one apartment here is shared by
-/// every thread and nothing is ever marshalled between threads - which
-/// is what the MTA means.
+/// Which kind of apartment the calling thread is in. There is one
+/// apartment here in that nothing is ever marshalled between threads;
+/// what a thread is told is what it asked to be, as on Windows, because
+/// programs check.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn CoGetApartmentType(kind: *mut i32, qualifier: *mut i32) -> i32 {
-    const APTTYPE_MTA: i32 = 1;
-    const APTTYPEQUALIFIER_NONE: i32 = 0;
+    const APTTYPE_CURRENT: i32 = -1;
+    const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0u32 as i32;
     if kind.is_null() || qualifier.is_null() {
         return E_INVALIDARG;
     }
+    let found = init::apartment();
     unsafe {
-        *kind = APTTYPE_MTA;
-        *qualifier = APTTYPEQUALIFIER_NONE;
+        let (is, how) = found.unwrap_or((APTTYPE_CURRENT, 0));
+        *kind = is;
+        *qualifier = how;
     }
-    S_OK
+    if found.is_some() { S_OK } else { CO_E_NOTINITIALIZED }
 }
 
 // ---- the task allocator ---------------------------------------------------
@@ -192,6 +195,23 @@ fn put_hex(text: &mut [u16; 39], at: &mut usize, v: u64, digits: u32) {
 
 /// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` in capitals, the spelling
 /// the registry uses. Returns the characters written including the
+/// A class's GUID as text, in memory the caller frees.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn StringFromCLSID(id: *const Guid, out: *mut *mut u16) -> i32 {
+    if id.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let text = CoTaskMemAlloc(39 * 2) as *mut u16;
+    unsafe {
+        out.write_unaligned(text);
+        if text.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        StringFromGUID2(id, text, 39);
+    }
+    S_OK
+}
+
 /// terminator - always 39 - or 0 when the buffer cannot hold them, in
 /// which case nothing is written.
 #[unsafe(no_mangle)]

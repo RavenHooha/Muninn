@@ -26,6 +26,16 @@ unsafe extern "system" {
     fn OleInitialize(reserved: Pointer) -> u32;
     fn OleUninitialize();
     fn CoRegisterInitializeSpy(spy: Pointer, cookie: *mut u64) -> u32;
+    fn RegisterDragDrop(window: Pointer, target: Pointer) -> u32;
+    fn RevokeDragDrop(window: Pointer) -> u32;
+    fn DoDragDrop(data: Pointer, source: Pointer, allowed: u32, effect: *mut u32) -> u32;
+    fn CoAllowSetForegroundWindow(object: Pointer, reserved: Pointer) -> u32;
+    fn CoRegisterMessageFilter(filter: Pointer, old: *mut Pointer) -> u32;
+    fn CoIncrementMTAUsage(cookie: *mut Pointer) -> u32;
+    fn CoDecrementMTAUsage(cookie: Pointer) -> u32;
+    fn CoGetApartmentType(kind: *mut i32, qualifier: *mut i32) -> u32;
+    fn StringFromCLSID(id: *const Guid, out: *mut *mut u16) -> u32;
+    fn CoTaskMemFree(at: Pointer);
     fn CoRevokeInitializeSpy(cookie: u64) -> u32;
     fn CLSIDFromString(text: *const u16, out: *mut Guid) -> u32;
     fn CreateStreamOnHGlobal(block: Pointer, delete: i32, out: *mut Pointer) -> u32;
@@ -192,6 +202,93 @@ unsafe extern "system" fn initialising(_: Pointer) -> u32 {
         CoInitialize(NULL);
         CoUninitialize();
         check((*at).count == 4, b"and is told no more");
+        0
+    }
+}
+
+/// What a browser asks as it makes its window: a place to drop on, and
+/// a few things about its apartment.
+unsafe extern "system" fn dragging(_: Pointer) -> u32 {
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+                           parent: Pointer, menu: Pointer, instance: Pointer, param: Pointer) -> Pointer;
+        fn DestroyWindow(window: Pointer) -> i32;
+    }
+    const NOT_REGISTERED: u32 = 0x8004_0100;
+    const ALREADY_REGISTERED: u32 = 0x8004_0101;
+    const INVALID_WINDOW: u32 = 0x8004_0102;
+    const E_OUTOFMEMORY: u32 = 0x8007_000E;
+    const BOGUS: Pointer = 0x7F7F_7F00usize as Pointer;
+    unsafe {
+        // Any object will do: it is held, and here never called.
+        let table: [*const c_void; 7] = [spy_query as *const c_void, spy_add as *const c_void, spy_release as *const c_void,
+                                         NULL, NULL, NULL, NULL];
+        let mut object = Spy { table: &table, references: 1, told: [(0, 0); 8], count: 0 };
+        let at = &raw mut object;
+        let window = CreateWindowExW(0, w!("STATIC").as_ptr(), w!("drop").as_ptr(), 0x8000_0000, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+
+        let mut cookies = [NULL; 2];
+        let (mut kind, mut qualifier) = (7, 7);
+        let r = [CoIncrementMTAUsage(&mut cookies[0]), CoIncrementMTAUsage(&mut cookies[1]), CoGetApartmentType(&mut kind, &mut qualifier)];
+        check_val(r == [S_OK; 3] && !cookies[0].is_null() && cookies[0] != cookies[1] && (kind, qualifier) == (1, 1),
+                  b"CoIncrementMTAUsage: the multithreaded apartment is there, and this thread in it unasked", kind as u64);
+        let r = [CoDecrementMTAUsage(cookies[0]), CoDecrementMTAUsage(cookies[1]), CoGetApartmentType(&mut kind, &mut qualifier)];
+        check_val(r == [S_OK, S_OK, 0x8004_01F0], b"  until every cookie is given back", r[2] as u64);
+
+        // Without OLE set up on the thread it fails; how, on Windows,
+        // depends on what other threads have done before.
+        let before = CreateWindowExW(0, w!("STATIC").as_ptr(), w!("early").as_ptr(), 0x8000_0000, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+        let r = RegisterDragDrop(before, at as Pointer);
+        check_val(r >= 0x8000_0000, b"RegisterDragDrop on a thread that has not set OLE up is refused", r as u64);
+        DestroyWindow(before);
+        CoInitialize(NULL);
+        let (mut kind, mut qualifier) = (7, 7);
+        let r = CoGetApartmentType(&mut kind, &mut qualifier);
+        check_val(r == S_OK && matches!(kind, 0 | 3) && qualifier == 0, b"CoGetApartmentType: an apartment of the thread's own", kind as u64);
+        CoUninitialize();
+        OleInitialize(NULL);
+        let r = [RegisterDragDrop(window, NULL), RegisterDragDrop(NULL, at as Pointer), RegisterDragDrop(BOGUS, at as Pointer)];
+        check_val(r == [E_INVALIDARG, INVALID_WINDOW, INVALID_WINDOW], b"  no object, and no window", r[1] as u64);
+        let r = [RegisterDragDrop(window, at as Pointer), (*at).references as u32, RegisterDragDrop(window, at as Pointer),
+                 (*at).references as u32];
+        check_val(r == [S_OK, 2, ALREADY_REGISTERED, 2], b"  a window has one object, which is held", r[2] as u64);
+        let r = [RevokeDragDrop(window), (*at).references as u32, RevokeDragDrop(window), RevokeDragDrop(BOGUS)];
+        check_val(r == [S_OK, 1, NOT_REGISTERED, INVALID_WINDOW], b"RevokeDragDrop lets it go, once", r[2] as u64);
+
+        let mut effect = 77;
+        let r = [DoDragDrop(NULL, NULL, 1, &mut effect), DoDragDrop(at as Pointer, NULL, 1, &mut effect), effect];
+        check_val(r == [E_INVALIDARG, E_INVALIDARG, 77], b"DoDragDrop of nothing, or from nobody", r[0] as u64);
+
+        let mut old = 77 as Pointer;
+        let r = [CoRegisterMessageFilter(at as Pointer, &mut old), old as usize as u32, (*at).references as u32];
+        check_val(r == [S_OK, 0, 2], b"CoRegisterMessageFilter: kept, with none before it", r[1] as u64);
+        let r = [CoRegisterMessageFilter(NULL, &mut old), (old == at as Pointer) as u32, (*at).references as u32];
+        check_val(r == [S_OK, 1, 2], b"  and handed back with the hold on it", r[2] as u64);
+        (*at).references -= 1;
+
+        let r = [CoAllowSetForegroundWindow(NULL, NULL), CoAllowSetForegroundWindow(at as Pointer, NULL)];
+        check_val(r == [E_INVALIDARG, E_NOINTERFACE], b"CoAllowSetForegroundWindow for an object of this program's own", r[1] as u64);
+        let id = Guid { data1: 0x0403_0201, data2: 0x0605, data3: 0x0807, data4: [9, 10, 11, 12, 13, 14, 15, 16] };
+        let mut text = core::ptr::null_mut();
+        let r = [StringFromCLSID(&id, &mut text), StringFromCLSID(&id, core::ptr::null_mut())];
+        check_val(r == [S_OK, E_INVALIDARG] && crate::wide_eq(text, "{04030201-0605-0807-090A-0B0C0D0E0F10}"),
+                  b"StringFromCLSID: a class's number in braces", r[0] as u64);
+        CoTaskMemFree(text as Pointer);
+        OleUninitialize();
+        DestroyWindow(window);
+        0
+    }
+}
+
+/// A thread in the apartment many share has no filter of its own.
+unsafe extern "system" fn shared(_: Pointer) -> u32 {
+    unsafe {
+        CoInitializeEx(NULL, 0);
+        let mut old = 77 as Pointer;
+        let r = CoRegisterMessageFilter(NULL, &mut old);
+        check_val(r == 0x8000_4021 && old as usize == 77, b"  a thread of the shared apartment has none: CO_E_NOT_SUPPORTED", r as u64);
+        CoUninitialize();
         0
     }
 }
@@ -582,6 +679,9 @@ fn random() {
 pub fn run() {
     section(b"ole32: initialising");
     on_a_thread(initialising, NULL);
+    section(b"ole32: a window to drop on, and the apartment's odds and ends");
+    on_a_thread(dragging, NULL);
+    on_a_thread(shared, NULL);
     unsafe { CoInitializeEx(NULL, 0) };
     section(b"ole32: class ids");
     class_ids();

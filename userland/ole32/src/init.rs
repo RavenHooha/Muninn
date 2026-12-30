@@ -45,6 +45,8 @@ struct Thread {
     /// With their cookies.
     spies: Vec<(u64, *mut c_void)>,
     next_cookie: u32,
+    /// The message filter of the thread's apartment, if it has one.
+    filter: *mut c_void,
 }
 
 static SLOT: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
@@ -52,6 +54,56 @@ static SLOT: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
 /// How many threads have made the multithreaded apartment. While one has,
 /// a thread that never initialised is in it too.
 static FREE: AtomicU32 = AtomicU32::new(0);
+
+/// The thread that first made an apartment of its own, while it has it:
+/// the main one of that kind, as Windows counts them.
+static MAIN: AtomicU32 = AtomicU32::new(0);
+
+/// Which apartment the calling thread is in, as APTTYPE and its
+/// qualifier; none for a thread in no apartment. One of its own is the
+/// main one (3) for the first thread to have made such, and plain (0)
+/// for the rest. The shared one (1) is a thread's by its own asking, or
+/// unasked (qualifier 1) while any thread or `CoIncrementMTAUsage` keeps
+/// it there.
+pub fn apartment() -> Option<(i32, i32)> {
+    let thread = this_thread();
+    unsafe {
+        if (*thread).count == 0 {
+            return (FREE.load(Ordering::Acquire) != 0).then_some((1, 1));
+        }
+        if (*thread).model != COINIT_APARTMENTTHREADED {
+            return Some((1, 0));
+        }
+        Some((if MAIN.load(Ordering::Acquire) == GetCurrentThreadId() { 3 } else { 0 }, 0))
+    }
+}
+
+/// Whether the calling thread has set OLE up, which dragging wants.
+pub fn ole_is_up() -> bool {
+    unsafe { (*this_thread()).ole != 0 }
+}
+
+/// Puts a message filter in the calling thread's apartment and gives
+/// back the one that was there. None for a thread that has no apartment
+/// of its own - it is in the multithreaded one, or in none.
+pub fn swap_filter(new: *mut c_void) -> Option<*mut c_void> {
+    unsafe {
+        let thread = this_thread();
+        if (*thread).count == 0 || (*thread).model != COINIT_APARTMENTTHREADED {
+            return None;
+        }
+        Some(core::mem::replace(&mut (*thread).filter, new))
+    }
+}
+
+/// Keeps the multithreaded apartment there, or stops keeping it.
+pub fn hold_free(more: bool) {
+    if more {
+        FREE.fetch_add(1, Ordering::AcqRel);
+    } else {
+        let _ = FREE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+}
 
 /// Whether the calling thread is in an apartment, which it has to be to
 /// make an object.
@@ -93,7 +145,7 @@ fn this_thread() -> *mut Thread {
         let slot = SLOT.load(Ordering::Acquire);
         let mut thread = TlsGetValue(slot) as *mut Thread;
         if thread.is_null() {
-            thread = Box::into_raw(Box::new(Thread { count: 0, ole: 0, model: 0, spies: Vec::new(), next_cookie: 0 }));
+            thread = Box::into_raw(Box::new(Thread { count: 0, ole: 0, model: 0, spies: Vec::new(), next_cookie: 0, filter: core::ptr::null_mut() }));
             TlsSetValue(slot, thread as *mut c_void);
         }
         SetLastError(error);
@@ -135,6 +187,8 @@ unsafe fn initialise(model: u32) -> i32 {
                 (*thread).model = kind;
                 if kind == 0 {
                     FREE.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    let _ = MAIN.compare_exchange(0, GetCurrentThreadId(), Ordering::AcqRel, Ordering::Acquire);
                 }
                 S_OK
             }
@@ -162,6 +216,9 @@ unsafe fn uninitialise() {
         });
         if (*thread).count == 1 && (*thread).model == 0 {
             FREE.fetch_sub(1, Ordering::AcqRel);
+        }
+        if (*thread).count == 1 && (*thread).model != 0 {
+            let _ = MAIN.compare_exchange(GetCurrentThreadId(), 0, Ordering::AcqRel, Ordering::Acquire);
         }
         (*thread).count = (*thread).count.saturating_sub(1);
         tell(thread, |spy| {
