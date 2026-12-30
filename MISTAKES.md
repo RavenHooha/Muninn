@@ -4270,3 +4270,23 @@ run, it had not, and the machine stopped where it should have said no.
 Two lessons in one line of code. A rule kept in one place is not kept
 until everything on the way there has been looked at. And a size that
 comes from a file or a program is asked for in a way that can be refused.
+
+## 2026-12-29: a limit that was read off a neighbour
+
+winmm refused a timer period over 1,000,000 ms and counted every one up
+to a second. The million is what `timeGetDevCaps` reports, and it was
+taken for what `timeBeginPeriod` checks. Windows, asked, takes any period
+at all but 0 and counts only 1 to 15, the ones shorter than its own tick:
+ending a period of 16 that was never begun is no error there. The test
+asked 1 and 0 and nothing between. A limit one function reports is not
+another function's rule until that one is asked.
+
+## 2026-12-29: two port numbers, and an emulator nobody listened to
+
+console.py gave the emulator ports 4555 and 4556. Windows sets ranges of
+ports aside at each start, a different set each time, and today's held
+both. The emulator said so in one line and ended; its output went
+nowhere, and the tool tried the port for three and a half minutes and
+then blamed the guest. An empty log from a run that built is the tool
+failing, not the test. The ports are asked of the system now, and what
+the emulator says is kept and shown when it does not answer.

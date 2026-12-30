@@ -432,6 +432,19 @@ pub extern "win64" fn lstrlenW(s: *const u16) -> i32 {
     wcslen(s) as i32
 }
 
+/// The length of a narrow string, and 0 for no string at all.
+#[unsafe(no_mangle)]
+pub extern "win64" fn lstrlenA(s: *const u8) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    let mut i = 0usize;
+    while unsafe { s.add(i).read() } != 0 {
+        i += 1;
+    }
+    i as i32
+}
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn wcslen(s: *const u16) -> usize {
     if s.is_null() {

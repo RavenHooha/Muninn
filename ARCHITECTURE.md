@@ -577,8 +577,9 @@ go to `combase.dll` as Windows' API set schema sends them, and
 `api-ms-win-shcore-scaling-*`, which goes to `shcore.dll`.
 
 What Unity's player imports beyond those has a library each, under the
-name Windows gives it: `winmm` (the timer, on the same clock as
-`GetTickCount64`, and `waveOut`; nothing records, and no MIDI), `hid` (no devices), `UIAutomationCore`
+name Windows gives it: `winmm` (`waveOut`; nothing records, and no MIDI;
+its timer is kernel32's, on the same clock as `GetTickCount64`, and
+winmm's five names are forwards to it, as on Windows), `hid` (no devices), `UIAutomationCore`
 (no clients), `oleaut32` (BSTR, VARIANT and SAFEARRAY, real, at Windows'
 ordinals), `crypt32` (stores, chains and the SSL policy, real - see
 "Trusting a server" below),

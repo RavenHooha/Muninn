@@ -56,6 +56,13 @@ unsafe extern "system" {
     fn GetActiveProcessorCount(group: u16) -> u32;
     fn GetMaximumProcessorGroupCount() -> u16;
     fn GetCurrentProcessorNumber() -> u32;
+    fn GetCurrentProcessorNumberEx(number: *mut u8);
+    fn GetSystemDefaultLCID() -> u32;
+    fn GetUserDefaultLCID() -> u32;
+    fn lstrlenA(s: *const u8) -> i32;
+    fn timeGetTime() -> u32;
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
     fn GetLogicalProcessorInformation(into: *mut u8, length: *mut u32) -> i32;
     fn GetPriorityClass(process: Handle) -> u32;
     fn SetPriorityClass(process: Handle, class: u32) -> i32;
@@ -198,6 +205,28 @@ unsafe fn processors() {
         let n = GetActiveProcessorCount(0xFFFF);
         check_val(n >= 1 && n <= 256 && GetMaximumProcessorGroupCount() >= 1 && GetCurrentProcessorNumber() < n,
                   b"this thread's processor is one of those there are", n as u64);
+        // A thread may be moved between the two questions: ask until they agree.
+        let mut number = [0xAAu8; 8];
+        let mut same = false;
+        for _ in 0..100 {
+            let before = GetCurrentProcessorNumber();
+            GetCurrentProcessorNumberEx(number.as_mut_ptr());
+            if before == GetCurrentProcessorNumber() {
+                same = number[2] as u32 == before;
+                break;
+            }
+        }
+        check_val(same && number[0] == 0 && number[1] == 0 && number[3] == 0 && number[4..] == [0xAA; 4],
+                  b"GetCurrentProcessorNumberEx: group 0, the same processor, four bytes written", number[2] as u64);
+        check_val(GetSystemDefaultLCID() == GetUserDefaultLCID(), b"the system's locale is the user's",
+                  GetSystemDefaultLCID() as u64);
+        check_val(lstrlenA(b"raven\0".as_ptr()) == 5 && lstrlenA(b"\0".as_ptr()) == 0 && lstrlenA(null()) == 0,
+                  b"lstrlenA counts bytes, and no string is 0 long", lstrlenA(b"raven\0".as_ptr()) as u64);
+        // kernel32's own timer, which the API set api-ms-win-mm-time names.
+        let apart = (GetTickCount64() as u32).wrapping_sub(timeGetTime());
+        check_val(apart <= 2 || apart >= u32::MAX - 2, b"kernel32's timeGetTime is GetTickCount64's clock", apart as u64);
+        let r = [timeBeginPeriod(0), timeEndPeriod(2), timeBeginPeriod(2), timeEndPeriod(2), timeEndPeriod(2), timeEndPeriod(16)];
+        check_val(r == [97, 97, 0, 0, 97, 0], b"timer periods: 0 refused, 1 to 15 counted, longer ones taken", r[1] as u64);
         let mut size = 0;
         set_last_error(0);
         let refused = GetLogicalProcessorInformation(null_mut(), &mut size) == 0 && last_error() == 122;

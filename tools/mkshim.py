@@ -237,6 +237,8 @@ WANTED = [
     "CreateJobObjectW", "CreateJobObjectA", "OpenJobObjectW", "AssignProcessToJobObject", "TerminateJobObject",
     "IsProcessInJob", "SetInformationJobObject", "QueryInformationJobObject", "CompareObjectHandles",
     "QueryUnbiasedInterruptTime", "QueryUnbiasedInterruptTimePrecise",
+    "lstrlenA", "GetSystemDefaultLCID", "GetCurrentProcessorNumberEx", "timeGetTime",
+    "timeGetSystemTime", "timeGetDevCaps", "timeBeginPeriod", "timeEndPeriod",
     "GetThreadPriorityBoost", "SetThreadPriorityBoost", "SetThreadInformation", "GetThreadGroupAffinity",
     "GetActiveProcessorCount", "GetMaximumProcessorCount", "GetMaximumProcessorGroupCount", "GetCurrentProcessorNumber",
     "GetLogicalProcessorInformation", "SetPriorityClass", "GetPriorityClass", "SetProcessInformation",

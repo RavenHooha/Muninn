@@ -9,8 +9,20 @@ import socket, subprocess, sys, time, os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
-PORT = 4555
-MONITOR = 4556
+def free_port():
+    """A local port nobody has, asked of the system.
+
+    Not a fixed number: Windows sets ranges of ports aside for itself at
+    each start (`netsh int ipv4 show excludedportrange protocol=tcp`),
+    a different set each time, and the emulator cannot have one of those.
+    """
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+PORT = free_port()
+MONITOR = free_port()
 
 # A command of the form key:a,b,enter is typed on the emulated USB
 # keyboard through QEMU's monitor instead of sent down the serial line.
@@ -177,18 +189,27 @@ def refuse_if_stale():
 
 
 refuse_if_stale()
-qemu = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# What the emulator says for itself is kept, and shown if it never
+# answers: it is the only one that knows why it could not start.
+SAID = f"{ROOT}/target/qemu-console.err"
+with open(SAID, "wb") as said:
+    qemu = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=said)
 
 s = None
 for _ in range(100):
+    if qemu.poll() is not None:
+        break
     try:
         s = socket.create_connection(("127.0.0.1", PORT), timeout=2)
         break
     except OSError:
         time.sleep(0.1)
 if s is None:
+    how = "is running" if qemu.poll() is None else f"ended with {qemu.returncode}"
     qemu.kill()
-    sys.exit("could not reach the guest's serial port")
+    qemu.wait()
+    with open(SAID, encoding="utf-8", errors="replace") as said:
+        sys.exit(f"could not reach the guest's serial port; the emulator {how} and said:\n{said.read()}")
 
 s.settimeout(0.5)
 out = bytearray()

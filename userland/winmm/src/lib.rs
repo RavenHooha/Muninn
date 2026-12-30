@@ -1,22 +1,10 @@
 //! `winmm.dll`: the multimedia timer, and playing by the buffer.
 //!
-//! Unity imports 23 functions from here (read off UnityPlayer.dll's
-//! import table). Three are on its start-up path and are real:
-//!
-//! - `timeGetTime` is milliseconds since boot, from the same clock as
-//!   `GetTickCount64` - the shim's, the TSC divided by its measured rate.
-//!   The same clock and not a second one, because anti-cheat code
-//!   compares Unity's time against the system's clocks and reads any
-//!   drift between them as a speed hack (design/MNM-GAPS.md §6). It wraps
-//!   at 2^32 ms, about 49.7 days, as Windows' does.
-//! - `timeBeginPeriod` and `timeEndPeriod` ask Windows to run its timer
-//!   interrupt faster. Muninn's kernel has no periodic tick to speed up:
-//!   it is tickless and sets each wake-up at its own deadline, so every
-//!   period is already as fine as it gets and there is nothing to change.
-//!   What is real is the bookkeeping a caller can see: a period outside
-//!   what `timeGetDevCaps` reports is TIMERR_NOCANDO, and an end with no
-//!   begin before it for that period is TIMERR_NOCANDO too.
-//! - `timeGetDevCaps` reports 1 ms to 1,000,000 ms, Windows' own range.
+//! The timer (`timeGetTime`, `timeBeginPeriod`, `timeEndPeriod`,
+//! `timeGetDevCaps`, `timeGetSystemTime`) is kernel32's, as it is on
+//! Windows, and the five names here are forwards to it (build.rs). Unity
+//! imports them from here and Chromium from the API set, and both reach
+//! one clock and one count of periods.
 //!
 //! `waveOut`, FMOD's oldest output path and every old program's only one, is
 //! in `wave.rs` and goes to the same mixer as everything else. Its device is
@@ -63,22 +51,11 @@ mod sync;
 mod wave;
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering};
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetTickCount64() -> u64;
-}
 
 const MMSYSERR_BADDEVICEID: u32 = 2;
 const MMSYSERR_INVALHANDLE: u32 = 5;
 const MMSYSERR_NODRIVER: u32 = 6;
 const MIDIERR_NODEVICE: u32 = 68;
-const TIMERR_NOERROR: u32 = 0;
-const TIMERR_NOCANDO: u32 = 97;
-
-const PERIOD_MIN: u32 = 1;
-const PERIOD_MAX: u32 = 1_000_000;
 
 /// The handler named by the unwinding tables of Rust's own `alloc`, which
 /// is built to unwind. This library stops at a panic, so it is never
@@ -86,69 +63,6 @@ const PERIOD_MAX: u32 = 1_000_000;
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __CxxFrameHandler3() -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
-}
-
-// ---- the timer -------------------------------------------------------
-
-#[unsafe(no_mangle)]
-pub extern "system" fn timeGetTime() -> u32 {
-    unsafe { GetTickCount64() as u32 }
-}
-
-#[repr(C)]
-pub struct TimeCaps {
-    period_min: u32,
-    period_max: u32,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn timeGetDevCaps(caps: *mut TimeCaps, size: u32) -> u32 {
-    if caps.is_null() || (size as usize) < core::mem::size_of::<TimeCaps>() {
-        return TIMERR_NOCANDO;
-    }
-    unsafe {
-        (&raw mut (*caps).period_min).write_unaligned(PERIOD_MIN);
-        (&raw mut (*caps).period_max).write_unaligned(PERIOD_MAX);
-    }
-    TIMERR_NOERROR
-}
-
-/// Outstanding begins for each period up to a second, which covers what
-/// programs ask for (1 ms, overwhelmingly). Longer periods are accepted
-/// and not counted: a period that long asks for less than the clock
-/// already gives.
-const COUNTED: usize = 1000;
-static BEGUN: [AtomicU32; COUNTED] = [const { AtomicU32::new(0) }; COUNTED];
-
-#[unsafe(no_mangle)]
-pub extern "system" fn timeBeginPeriod(period: u32) -> u32 {
-    if !(PERIOD_MIN..=PERIOD_MAX).contains(&period) {
-        return TIMERR_NOCANDO;
-    }
-    if let Some(count) = BEGUN.get(period as usize - 1) {
-        count.fetch_add(1, Ordering::Relaxed);
-    }
-    TIMERR_NOERROR
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn timeEndPeriod(period: u32) -> u32 {
-    if !(PERIOD_MIN..=PERIOD_MAX).contains(&period) {
-        return TIMERR_NOCANDO;
-    }
-    if let Some(count) = BEGUN.get(period as usize - 1) {
-        let mut n = count.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return TIMERR_NOCANDO;
-            }
-            match count.compare_exchange_weak(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(now) => n = now,
-            }
-        }
-    }
-    TIMERR_NOERROR
 }
 
 // ---- recording: no devices ----------------------------------------------

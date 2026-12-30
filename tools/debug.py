@@ -26,7 +26,21 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = r"C:\Program Files\qemu\qemu-system-x86_64.exe"
-PORT = 4555
+
+
+def free_port():
+    """A local port nobody has, asked of the system.
+
+    Not a fixed number: Windows sets ranges of ports aside for itself at
+    each start (`netsh int ipv4 show excludedportrange protocol=tcp`),
+    a different set each time, and the emulator cannot have one of those.
+    """
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+PORT = free_port()
 LOG = os.path.join(ROOT, "target", "qemu-trace.log")
 
 

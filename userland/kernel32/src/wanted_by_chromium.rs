@@ -153,6 +153,14 @@ pub extern "win64" fn GetCurrentProcessorNumber() -> u32 {
     core_of(this_thread())
 }
 
+/// The same as a PROCESSOR_NUMBER: the group, of which there is one, and
+/// the processor's number in it.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetCurrentProcessorNumberEx(number: *mut u8) {
+    let core = core_of(this_thread()) as u8;
+    unsafe { (number as *mut [u8; 4]).write_unaligned([0, 0, core, 0]) };
+}
+
 /// `GetLogicalProcessorInformationEx`'s answer in the older, shorter
 /// records: a mask, what it is a mask of, and sixteen bytes about it.
 #[unsafe(no_mangle)]
@@ -1606,4 +1614,88 @@ pub unsafe extern "win64" fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn QueryUnbiasedInterruptTimePrecise(time: *mut u64) {
     unsafe { time.write_unaligned(unbiased()) };
+}
+
+// ---- the multimedia timer ------------------------------------------------------
+//
+// Windows keeps these five in kernel32 (the API set
+// `api-ms-win-mm-time-l1-1` names it) and winmm's are forwards to them,
+// here as there. The answers below are Windows 11's, asked of it.
+
+const TIMERR_NOERROR: u32 = 0;
+const TIMERR_NOCANDO: u32 = 97;
+const TIMERR_STRUCT: u32 = 129;
+
+/// Milliseconds since boot, from `GetTickCount64`'s clock and not a
+/// second one: anti-cheat code compares a game's time against the
+/// system's clocks and reads any drift between them as a speed hack
+/// (design/MNM-GAPS.md, section 6). It wraps at 2^32 ms, as Windows' does.
+#[unsafe(no_mangle)]
+pub extern "win64" fn timeGetTime() -> u32 {
+    wanted_by_dxvk::GetTickCount64() as u32
+}
+
+/// The same as an MMTIME: its kind, TIME_MS, and the milliseconds. The
+/// third word of the twelve is left as it was.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn timeGetSystemTime(time: *mut u32, size: u32) -> u32 {
+    const TIME_MS: u32 = 1;
+    if time.is_null() || size < 12 {
+        return TIMERR_STRUCT;
+    }
+    unsafe {
+        time.write_unaligned(TIME_MS);
+        time.add(1).write_unaligned(timeGetTime());
+    }
+    TIMERR_NOERROR
+}
+
+/// The periods a program may ask for: 1 ms to 1,000,000 ms.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn timeGetDevCaps(caps: *mut u32, size: u32) -> u32 {
+    if caps.is_null() || size < 8 {
+        return TIMERR_NOCANDO;
+    }
+    unsafe {
+        caps.write_unaligned(1);
+        caps.add(1).write_unaligned(1_000_000);
+    }
+    TIMERR_NOERROR
+}
+
+/// The longest period Windows keeps count of. Its timer runs every
+/// 15.6 ms when nobody has asked for better, so a longer one asks for
+/// nothing: it is accepted and not counted, whatever its size.
+const COUNTED: usize = 15;
+static BEGUN: [AtomicU32; COUNTED] = [const { AtomicU32::new(0) }; COUNTED];
+
+/// Asks Windows to run its timer interrupt faster. There is no periodic
+/// tick here to speed up: each wake-up is set at its own deadline, so
+/// every period is already as fine as it gets. What is real is the
+/// bookkeeping a caller can see, in `timeEndPeriod`.
+#[unsafe(no_mangle)]
+pub extern "win64" fn timeBeginPeriod(period: u32) -> u32 {
+    if period == 0 {
+        return TIMERR_NOCANDO;
+    }
+    if let Some(count) = BEGUN.get(period as usize - 1) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+    TIMERR_NOERROR
+}
+
+/// Ends one `timeBeginPeriod` of the same period, and is refused when
+/// there is none left to end.
+#[unsafe(no_mangle)]
+pub extern "win64" fn timeEndPeriod(period: u32) -> u32 {
+    if period == 0 {
+        return TIMERR_NOCANDO;
+    }
+    if let Some(count) = BEGUN.get(period as usize - 1) {
+        let ended = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if ended.is_err() {
+            return TIMERR_NOCANDO;
+        }
+    }
+    TIMERR_NOERROR
 }

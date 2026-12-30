@@ -83,6 +83,7 @@ unsafe extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
     fn timeEndPeriod(period: u32) -> u32;
     fn timeGetDevCaps(caps: *mut u32, size: u32) -> u32;
+    fn timeGetSystemTime(time: *mut u32, size: u32) -> u32;
     fn waveOutGetNumDevs() -> u32;
     fn waveInGetNumDevs() -> u32;
     fn waveOutGetDevCapsA(device: usize, caps: *mut u8, size: u32) -> u32;
@@ -442,6 +443,18 @@ unsafe fn winmm() {
         check(r == 0 && caps == [1, 1_000_000], b"timeGetDevCaps: 1 ms to 1,000,000 ms", caps[0] as u64);
         let r = timeGetDevCaps(caps.as_mut_ptr(), 4);
         check(r == 97, b"timeGetDevCaps with a short buffer is TIMERR_NOCANDO", r as u64);
+        // Windows counts the periods its own tick is longer than, 1 to 15.
+        let r = timeEndPeriod(15);
+        check(r == 97, b"timeEndPeriod(15) with none begun is TIMERR_NOCANDO", r as u64);
+        let r = [timeEndPeriod(16), timeBeginPeriod(1_000_001), timeEndPeriod(u32::MAX)];
+        check(r == [0; 3], b"a period over 15 ms is taken and not counted, whatever its size", r[0] as u64);
+        let mut time = [0xAAAA_AAAAu32; 3];
+        let r = timeGetSystemTime(time.as_mut_ptr(), 12);
+        let now = timeGetTime();
+        check(r == 0 && time[0] == 1 && now.wrapping_sub(time[1]) <= 2 && time[2] == 0xAAAA_AAAA,
+              b"timeGetSystemTime is TIME_MS and timeGetTime's milliseconds", time[1] as u64);
+        let r = timeGetSystemTime(time.as_mut_ptr(), 8);
+        check(r == 129, b"timeGetSystemTime with a short MMTIME is TIMERR_STRUCT", r as u64);
 
         // With a sound chip there is a device to play on, which apitest's
         // group `audio` tries. Without one there is none, either way.

@@ -769,6 +769,10 @@ const LCID_US: u32 = 0x0409;
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetUserDefaultLCID() -> u32 { LCID_US }
 
+/// The system's locale is the user's: there is one.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetSystemDefaultLCID() -> u32 { LCID_US }
+
 #[unsafe(no_mangle)]
 pub extern "win64" fn IsValidLocale(lcid: u32, _flags: u32) -> i32 {
     // The invariant locale (0x007F) is valid too, as it is on Windows.
