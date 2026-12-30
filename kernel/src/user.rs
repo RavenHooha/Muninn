@@ -1853,11 +1853,11 @@ pub fn run_pe(
 /// Separate rather than a fifth argument on `run_pe`, because most
 /// callers have nothing to say and an empty string threaded through
 /// every one of them is noise that hides the one place it matters.
-pub fn run_pe_with(
+pub fn run_pe_with<B: crate::pe::Bytes + ?Sized>(
     phys_offset: VirtAddr,
     frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     image: &crate::pe::Image,
-    bytes: &[u8],
+    bytes: &B,
     command_line: &str,
 ) -> Option<u64> {
     let process = prepare_pe(phys_offset, frames, image, bytes)?;

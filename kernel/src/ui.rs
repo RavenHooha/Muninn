@@ -74,10 +74,7 @@ fn gather(ctx: &mut Ctx) -> Snapshot {
         .filter(|c| c.owner != crate::lease::FREE_POOL)
         .count();
 
-    let (heap_live, heap_peak) = {
-        let h = crate::heap::ALLOCATOR.0.lock();
-        (h.live, h.peak)
-    };
+    let (heap_live, heap_peak) = crate::heap::used();
 
     // No lock: the disk is set once and read here without waiting.
     let disk = crate::nvme::disk().map(|n| {

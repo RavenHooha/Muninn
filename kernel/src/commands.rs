@@ -1030,11 +1030,11 @@ fn trace(args: &[&str], _: &mut Ctx) {
     crate::trace::dump(n);
 }
 
-fn mem(_: &[&str], ctx: &mut Ctx) {
-    let h = crate::heap::ALLOCATOR.0.lock();
-    crate::serial_println!("  heap   {} KiB live, {} KiB peak, {} KiB total",
-        h.live / 1024, h.peak / 1024, crate::heap::HEAP_SIZE / 1024);
-    drop(h);
+fn mem(_: &[&str], _: &mut Ctx) {
+    let (live, peak) = crate::heap::used();
+    let (free, largest) = crate::heap::room();
+    crate::serial_println!("  heap   {} KiB live, {} KiB peak, {} KiB total; {} KiB free, {} KiB of it in one piece",
+        live / 1024, peak / 1024, crate::heap::HEAP_SIZE / 1024, free / 1024, largest / 1024);
     crate::serial_println!("  frames {} MiB free of {} MiB, {} huge pages left",
         crate::memory::frame_stats().0 / (1024 * 1024),
         crate::memory::frame_stats().1 / (1024 * 1024),

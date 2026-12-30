@@ -4258,3 +4258,15 @@ waited seven seconds for a pin that does not fall there before a count is
 loaded, and gave up. Thirty of them stood for minutes at the start of each
 boot, and the next one still came out at 4.5 GHz. What the three windows
 had measured was one line of output away.
+
+## 2026-12-29: the loader was careful, and the prompt in front of it was not
+
+Programs have been read where they lie for a while, a megabyte at a time,
+because one can be larger than the kernel's heap. The prompt still read
+the whole file first, to see from its first four bytes which loader it
+was for, and threw it away. In the emulator, minutes into a boot, the
+heap had room for a browser of 227 MB. On the laptop, after a game had
+run, it had not, and the machine stopped where it should have said no.
+Two lessons in one line of code. A rule kept in one place is not kept
+until everything on the way there has been looked at. And a size that
+comes from a file or a program is asked for in a way that can be refused.

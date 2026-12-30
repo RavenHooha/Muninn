@@ -216,7 +216,7 @@ impl Heap {
     }
 }
 
-pub struct Locked(pub Mutex<Heap>);
+pub struct Locked(Mutex<Heap>);
 
 unsafe impl GlobalAlloc for Locked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -240,6 +240,28 @@ unsafe impl GlobalAlloc for Locked {
 #[global_allocator]
 pub static ALLOCATOR: Locked = Locked(Mutex::new(Heap::new()));
 
+/// `len` zeroed bytes, or None when the heap has no block that large.
+///
+/// `vec!` stops the machine there. That is right for the few bytes the
+/// kernel cannot go on without, and wrong for a buffer whose size a file
+/// or a program chose: those are refused instead.
+pub fn zeroed(len: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(len).ok()?;
+    v.resize(len, 0);
+    Some(v)
+}
+
+/// Bytes in use, and the most there have been at once.
+///
+/// Copied out, so that nobody prints with the heap locked: printing
+/// allocates, and `mem` at the prompt stopped the machine that way.
+pub fn used() -> (usize, usize) {
+    let _np = crate::thread::NoPreempt::new();
+    let h = ALLOCATOR.0.lock();
+    (h.live, h.peak)
+}
+
 /// What the heap has left: bytes free in total, and the largest single
 /// block.
 ///
@@ -249,6 +271,7 @@ pub static ALLOCATOR: Locked = Locked(Mutex::new(Heap::new()));
 /// and "allocation of 25165824 bytes failed" says nothing about which
 /// of the two it ran into. This is what makes that message answerable.
 pub fn room() -> (usize, usize) {
+    let _np = crate::thread::NoPreempt::new();
     let held = ALLOCATOR.0.lock();
     let mut total = 0usize;
     let mut largest = 0usize;

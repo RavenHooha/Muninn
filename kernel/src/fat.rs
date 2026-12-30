@@ -1182,11 +1182,13 @@ impl Fat {
     /// A file's bytes, read as runs of consecutive clusters - a file the
     /// stick was given in one copy is usually one run - with the table
     /// sector that says where the chain goes kept between steps rather
-    /// than read again for every cluster.
-    pub fn read_file(&self, dev: &mut (impl Blocks + ?Sized), e: &Entry) -> Vec<u8> {
+    /// than read again for every cluster. None if the chain ends or the
+    /// device fails before the file does, or there is no memory for it.
+    pub fn read_file(&self, dev: &mut (impl Blocks + ?Sized), e: &Entry) -> Option<Vec<u8>> {
         let size = e.size as usize;
         let cluster = self.cluster_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(size);
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(size).ok()?;
         let mut table = [0u8; 512];
         let mut table_at = u64::MAX;
         let mut c = e.cluster;
@@ -1205,9 +1207,11 @@ impl Fat {
             }
             let want = (run * cluster).min(still);
             let sectors = want.div_ceil(self.bytes_per_sector as usize);
+            let more = (sectors * self.bytes_per_sector as usize).saturating_sub(buf.len());
+            buf.try_reserve_exact(more).ok()?;
             buf.resize(sectors * self.bytes_per_sector as usize, 0);
             if !dev.read_many(self.cluster_lba(start), &mut buf) {
-                break;
+                return None;
             }
             out.extend_from_slice(&buf[..want]);
             match after {
@@ -1215,7 +1219,7 @@ impl Fat {
                 None => break,
             }
         }
-        out
+        (out.len() == size).then_some(out)
     }
 }
 

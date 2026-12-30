@@ -1414,7 +1414,9 @@ fn usb_bringup(
                         root.iter().find(|e| e.name.eq_ignore_ascii_case("HELLO.HK"))
                     {
                         println!("    and a program on it: {} bytes", e.size);
-                        exec::stash(fs.read_file(&mut shim, e));
+                        if let Some(bytes) = fs.read_file(&mut shim, e) {
+                            exec::stash(bytes);
+                        }
                     }
                 }
                 None => println!("    no FAT32 volume we can mount on it."),
@@ -1829,7 +1831,7 @@ fn mount(
 
     // And actually read one, by walking its chain.
     if let Some(e) = root.iter().find(|e| !e.directory && e.size > 0) {
-        let data = fs.read_file(&mut disk, e);
+        let data = fs.read_file(&mut disk, e).unwrap_or_default();
         let text = core::str::from_utf8(&data).unwrap_or("<not text>");
         println!("  {} says:", e.name);
         for line in text.lines() {
@@ -1843,7 +1845,9 @@ fn mount(
 
     // And the last thing phase 4 wanted: a program that is a file.
     if let Some(e) = root.iter().find(|e| e.name.eq_ignore_ascii_case("HELLO.HK")) {
-        exec::stash(fs.read_file(&mut disk, e));
+        if let Some(bytes) = fs.read_file(&mut disk, e) {
+            exec::stash(bytes);
+        }
     }
 
     // The fixture names itself - and the fence decision already insisted.
@@ -4134,7 +4138,7 @@ fn memory_a_device_can_reach(
     {
         use x86_64::structures::paging::Translate;
         const SURFACE: usize = 16384 * 1440;
-        let live = || heap::ALLOCATOR.0.lock().live;
+        let live = || heap::used().0;
         let (heap_before, free_before) = (live(), memory::frame_stats().0);
         let (mut zero, mut one_run, mut off_heap) = (false, false, false);
         if let Some(held) = screen::Pages::frames(SURFACE) {
@@ -5110,6 +5114,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     program_thread_storage(frames);
     launching(frames);
     directories();
+    too_large_to_hold();
     arguments_and_input(frames);
     heap_churn(frames);
     file_writes();
@@ -5500,11 +5505,11 @@ fn prove() {
         drop(keep);
     });
 
-    let live = heap::ALLOCATOR.0.lock().live;
-    let peak = heap::ALLOCATOR.0.lock().peak;
+    let live = heap::used().0;
+    let peak = heap::used().1;
     println!("  heap usage    {} bytes live, {} bytes peak", live, peak);
     drop(v);
-    let after = heap::ALLOCATOR.0.lock().live;
+    let after = heap::used().0;
     println!("  after drop    {} bytes live", after);
 }
 
@@ -5935,6 +5940,52 @@ fn launching(frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_6
                           "the program did not finish properly");
         }
     }
+}
+
+/// A file the heap has no room for is refused, and the machine goes on.
+///
+/// It did not (2026-12-29): the prompt read a program of 227 MB whole to
+/// see what kind it was, on a laptop whose heap had been in use for five
+/// minutes, and `Vec::with_capacity` stopped the kernel. Everything the
+/// heap has in blocks as large as the file is taken here, which leaves
+/// the smaller ones for whoever else is running.
+fn too_large_to_hold() {
+    const NAME: &str = "TOOBIG.BIN";
+    const SIZE: usize = 2 << 20;
+    serial_println!("");
+    serial_println!("  ---- a file larger than the heap has room for ----");
+    let data: alloc::vec::Vec<u8> = (0..SIZE).map(|i| (i ^ (i >> 9)) as u8).collect();
+    if vfs::write(NAME, &data).is_none() {
+        check::record("a file too large to hold", false, "could not write the file");
+        return;
+    }
+    let mut held = alloc::vec::Vec::with_capacity(4096);
+    loop {
+        let (_, largest) = heap::room();
+        if largest < SIZE || held.len() == held.capacity() {
+            break;
+        }
+        // A little less than all of it: a block has a header's worth of
+        // rounding, and somebody else may take from it meanwhile.
+        match heap::zeroed((largest - 4096).max(SIZE - 4096)) {
+            Some(v) => held.push(v),
+            None => break,
+        }
+    }
+    let full = heap::room().1 < SIZE;
+    let refused = vfs::read(NAME).is_none();
+    // Read where it lies, it needs no such block.
+    let mut start = [0u8; 4096];
+    let in_pieces = image::Source::open(NAME)
+        .is_some_and(|s| pe::Bytes::read(&s, SIZE - 4096, &mut start) && start[..] == data[SIZE - 4096..]);
+    let blocks = held.len();
+    drop(held);
+    let after = vfs::read(NAME).is_some_and(|b| b == data);
+    let _ = vfs::remove(NAME);
+    serial_println!("  {} block(s) taken, full {}; refused whole {}, read in pieces {}, whole afterwards {}",
+                    blocks, full, refused, in_pieces, after);
+    check::record("a file too large to hold", full && refused && in_pieces && after,
+                  "refused with the heap full, read in pieces, and read whole once there was room");
 }
 
 /// Makes a directory, puts a file in it, and reads it back by path.
@@ -6369,10 +6420,10 @@ fn long_names_on(fs: &fat::Fat, b: &mut dyn fat::Blocks) -> Result<(), alloc::st
                  "MONSTE~1/PLAYER~1.JSO",
                  "/monsters and memories/./Player Settings Backup.json"] {
         let e = fs.walk(b, path).ok_or_else(|| format!("{:?} not found", path))?;
-        ensure!(fs.read_file(b, &e) == settings, "{:?} read back wrong", path);
+        ensure!(fs.read_file(b, &e).as_deref() == Some(&settings[..]), "{:?} read back wrong", path);
     }
     let e = fs.walk(b, &log(39)).ok_or("the last log")?;
-    ensure!(fs.read_file(b, &e) == b"log 39\n", "the last log read back wrong");
+    ensure!(fs.read_file(b, &e).as_deref() == Some(b"log 39\n"), "the last log read back wrong");
 
     let too_long: alloc::string::String = (0..256).map(|_| 'x').collect();
     for bad in [too_long.as_str(), "bad|name.txt", "CON.txt", "trailing."] {
@@ -6383,7 +6434,7 @@ fn long_names_on(fs: &fat::Fat, b: &mut dyn fat::Blocks) -> Result<(), alloc::st
     ensure!(fs.rename(b, &from, "Player Settings (old).json"), "rename");
     ensure!(fs.walk(b, &from).is_none(), "the old name still resolves after rename");
     let e = fs.walk(b, &format!("{}/player settings (OLD).json", DIR)).ok_or("renamed file")?;
-    ensure!(fs.read_file(b, &e) == settings, "the renamed file lost its contents");
+    ensure!(fs.read_file(b, &e).as_deref() == Some(&settings[..]), "the renamed file lost its contents");
     ensure!(fs.rename(b, "readme for muninn.txt", "README for Muninn.txt"), "case-only rename");
     let root = fs.list(b, fs.root_cluster);
     ensure!(root.iter().any(|e| e.name == "README for Muninn.txt"), "the case did not change");

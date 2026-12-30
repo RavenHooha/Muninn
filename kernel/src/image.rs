@@ -75,7 +75,7 @@ const PIECE: usize = 1 << 20;
 /// program's to write rather than faulting the kernel on it. False if
 /// the file could not be read or the memory was not there.
 pub fn place<B: crate::pe::Bytes + ?Sized>(src: &B, from: usize, to: u64, len: usize) -> bool {
-    let mut buf = alloc::vec![0u8; len.min(PIECE)];
+    let Some(mut buf) = crate::heap::zeroed(len.min(PIECE)) else { return false };
     let mut done = 0usize;
     while done < len {
         let n = (len - done).min(PIECE);

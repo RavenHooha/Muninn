@@ -758,6 +758,7 @@ unsafe fn by_events(device: Pointer) {
             let (mut hz, mut from, mut to, mut worst) = (0u64, 0u64, 0u64, 0u64);
             QueryPerformanceFrequency(&mut hz);
             let (mut waited, mut full) = (0, 0);
+            let mut gaps = [0u64; 50];
             // The first few find their feet.
             for i in 0..56 {
                 waited += (WaitForSingleObject(event, 1000) != 0) as u32;
@@ -767,6 +768,7 @@ unsafe fn by_events(device: Pointer) {
                     from = to;
                 } else if i > 5 {
                     worst = (to - before).max(worst);
+                    gaps[i - 6] = to - before;
                 }
                 let mut n = 0;
                 ask!(c, 6, &mut n => *mut u32);
@@ -778,7 +780,13 @@ unsafe fn by_events(device: Pointer) {
             // Not each and every time: a thread that was let run late finds
             // the event of the next period set already.
             check_val(full <= 10, b"and there is room when it is", full as u64);
-            check_val((9_800..=10_200).contains(&mean), b"every ten milliseconds", mean);
+            // The one in the middle, and not the mean: a thread let run
+            // more than a period late finds two settings of the event as
+            // one, and each period lost so is 200 us of the mean.
+            gaps.sort_unstable();
+            let middle = gaps[25] * 1_000_000 / hz;
+            check_val((9_800..=10_200).contains(&middle), b"every ten milliseconds", middle);
+            check_val((9_800..=10_700).contains(&mean), b"and no more than three of fifty lost", mean);
             say(b"        (");
             say_dec(mean);
             say(b" us apart, ");

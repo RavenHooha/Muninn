@@ -2704,7 +2704,9 @@ fn write_at(handle: u64, offset: u64, from: u64, len: u64) -> u64 {
     }
     // Copied in first: writing the disk waits for it, and the program's
     // buffer may be gone by then.
-    let mut data = alloc::vec![0u8; len as usize];
+    let Some(mut data) = crate::heap::zeroed(len as usize) else {
+        return file_error(crate::vfs::Error::Memory);
+    };
     if len > 0 && !crate::vm::copy_from_user(&mut data, from) {
         return file_error(crate::vfs::Error::Invalid);
     }
@@ -2724,7 +2726,9 @@ fn read_at(handle: u64, offset: u64, into: u64, len: u64) -> u64 {
     if len > FILE_CALL_MOST || !crate::user::writable(into, len) {
         return file_error(crate::vfs::Error::Invalid);
     }
-    let mut buf = alloc::vec![0u8; len as usize];
+    let Some(mut buf) = crate::heap::zeroed(len as usize) else {
+        return file_error(crate::vfs::Error::Memory);
+    };
     let at = if offset == AT_POSITION { None } else { Some(offset) };
     match crate::vfs::read_ex(handle, at, &mut buf) {
         Ok(n) if crate::vm::copy_to_user(into, &buf[..n]) => n as u64,
@@ -2755,7 +2759,7 @@ fn read(handle: u64, into: u64, len: u64) -> u64 {
     }
     // Into the kernel, then out: reading the disk waits for it, and the
     // program's buffer may be gone by then (`vm::copy_to_user`).
-    let mut buf = alloc::vec![0u8; len as usize];
+    let Some(mut buf) = crate::heap::zeroed(len as usize) else { return REFUSED };
     match crate::vfs::read_ex(handle, None, &mut buf) {
         Ok(n) if crate::vm::copy_to_user(into, &buf[..n]) => n as u64,
         // Opened without read access: the reason, as the calls from 80

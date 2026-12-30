@@ -380,15 +380,23 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx, limit: Option<u64>) -> boo
         alloc::format!("{}.EXE", name),
     ];
     for candidate in candidates.iter() {
-        let Some(bytes) = crate::vfs::read(candidate) else { continue };
+        // Opened, not read, as the loader does (`user::spawn_process_on`):
+        // a program can be larger than the heap has room for.
+        let Some(source) = crate::image::Source::open(candidate) else { continue };
 
         // Which loader, from what the file is rather than what it is
         // called. A name is not evidence.
-        if crate::elf::looks_like_elf(&bytes) {
+        let mut magic = [0u8; 4];
+        if crate::pe::Bytes::read(&source, 0, &mut magic) && crate::elf::looks_like_elf(&magic) {
+            drop(source);
             if let Some(seconds) = limit {
                 start_and_watch(candidate, line, seconds);
                 return true;
             }
+            let Some(bytes) = crate::vfs::read(candidate) else {
+                crate::serial_println!("  {} could not be read", candidate);
+                return true;
+            };
             let image = match crate::elf::parse(&bytes) {
                 Ok(i) => i,
                 Err(why) => {
@@ -416,7 +424,7 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx, limit: Option<u64>) -> boo
         // will take" is the least useful sentence available about a
         // program that was downloaded rather than written here - the
         // whole point of running one is to find out what is missing.
-        let image = match crate::pe::parse(&bytes) {
+        let image = match crate::pe::parse(&source) {
             Ok(i) => i,
             Err(why) => {
                 crate::serial_println!("  {} refused: {}", candidate, why.why());
@@ -433,6 +441,7 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx, limit: Option<u64>) -> boo
         // bare console there is nowhere else for it to be, so it has
         // the screen until it ends, as before.
         if let Some(seconds) = limit {
+            drop(source);
             start_and_watch(candidate, line, seconds);
             return true;
         }
@@ -451,7 +460,7 @@ fn run_program(line: &str, name: &str, ctx: &mut Ctx, limit: Option<u64>) -> boo
             return true;
         }
         let phys = crate::memory::phys_offset();
-        let status = crate::user::run_pe_with(phys, ctx.frames, &image, &bytes, line);
+        let status = crate::user::run_pe_with(phys, ctx.frames, &image, &source, line);
         report(candidate, status);
         return true;
     }

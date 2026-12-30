@@ -281,7 +281,7 @@ fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     ];
     for p in paths {
         let e = fs.walk(dev, p).ok_or_else(|| format!("walk {p}"))?;
-        ensure!(fs.read_file(dev, &e) == b"log 7\n", "contents via {p}");
+        ensure!(fs.read_file(dev, &e).expect("read whole") == b"log 7\n", "contents via {p}");
     }
     // `..` from a child of the root comes back to the root.
     let up = fs.walk(dev, &format!("{MM}/Data Files/../..")).ok_or("walk ..")?;
@@ -329,7 +329,7 @@ fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     ensure!(fs.rename(dev, &from, "Renamed, and longer than it was before.log"), "rename long");
     ensure!(fs.walk(dev, &from).is_none(), "old name gone");
     let e = fs.walk(dev, &format!("{MM}/renamed, AND longer than it was before.LOG")).ok_or("new name")?;
-    ensure!(fs.read_file(dev, &e) == b"log 1\n", "renamed contents");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == b"log 1\n", "renamed contents");
     ensure!(fs.rename(dev, "readme.txt", "ReadMe.txt"), "case-only rename");
     ensure!(names(fs, dev, "").iter().any(|e| e.0 == "ReadMe.txt"), "case changed");
     ensure!(fs.rename(dev, &format!("{MM}/Monsters and Memories Log 02.txt"), "LOG02.TXT"), "to short");
@@ -402,7 +402,7 @@ fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     // stays - and through the directories' aliases.
     let shout: String = full.chars().map(|c| if c == 'ß' { c } else { fat::upcase(c) }).collect();
     let e = fs.walk(dev, &shout).ok_or("the deep file by its upper-case path")?;
-    ensure!(fs.read_file(dev, &e) == b"deep\n", "deep contents");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == b"deep\n", "deep contents");
     ensure!(e.short == "GLOBAL~1.DAT", "deep alias {}", e.short);
     let mut by_alias = String::new();
     let mut so_far = String::new();
@@ -429,7 +429,7 @@ fn scenario(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     let big = vec![0x5Au8; fs.cluster_bytes() * 5000 + 17];
     ensure!(fs.create(dev, "Big file over four thousand clusters.bin", &big).is_some(), "big");
     let e = fs.walk(dev, "big file over four thousand clusters.bin").unwrap();
-    ensure!(fs.read_file(dev, &e) == big, "big contents");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == big, "big contents");
     ensure!(fs.remove(dev, "Big file over four thousand clusters.bin"), "remove big");
     let free2 = free_by_table(fs, dev);
     ensure!(free1 == free2, "free clusters {} before the big file, {} after it was removed", free1, free2);
@@ -518,7 +518,7 @@ fn inplace(fs: &Fat, dev: &mut Image) -> Result<(), String> {
         ensure!(e.size as usize == model[i].len(), "step {step}: the record says {}, the model {}",
                 e.size, model[i].len());
         ensure!(e.size != 0 || e.cluster == 0, "step {step}: an empty file kept a chain");
-        let got = fs.read_file(dev, &e);
+        let got = fs.read_file(dev, &e).expect("read whole");
         ensure!(got == model[i], "step {step}: {} differs from the model", names[i]);
         // The chain is exactly as long as the size needs: fsck.fat calls
         // anything else an error.
@@ -531,7 +531,7 @@ fn inplace(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     ensure!(fs.append(dev, names[2], b"one more line\n"), "append");
     model[2].extend_from_slice(b"one more line\n");
     let e = fs.walk(dev, names[2]).ok_or("walk")?;
-    ensure!(fs.read_file(dev, &e) == model[2], "append contents");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == model[2], "append contents");
     ensure!(free_by_fsinfo(fs, dev) == free_by_table(fs, dev), "FSInfo says {} free, the table {}",
             free_by_fsinfo(fs, dev), free_by_table(fs, dev));
     // A file grown to ten megabytes and written in 64 KiB pieces at
@@ -554,17 +554,17 @@ fn inplace(fs: &Fat, dev: &mut Image) -> Result<(), String> {
         want[k * PIECE..(k + 1) * PIECE].copy_from_slice(&piece);
     }
     let e = fs.walk(dev, big).ok_or("walk big")?;
-    ensure!(fs.read_file(dev, &e) == want, "big contents");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == want, "big contents");
     ensure!(fs.set_len(dev, &mut place, &mut body, 3 * PIECE as u64 + 5), "cut big");
     let e = fs.walk(dev, big).ok_or("walk big")?;
-    ensure!(fs.read_file(dev, &e) == want[..3 * PIECE + 5], "big after the cut");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == want[..3 * PIECE + 5], "big after the cut");
     // Everything left in place for fsck.fat to look at, apart from a
     // count: remove copies of it all and every cluster comes back.
     let free1 = free_by_table(fs, dev);
     ensure!(free_by_fsinfo(fs, dev) == free1, "FSInfo agrees after the big file");
     for n in names.iter().chain([big].iter()) {
         let e = fs.walk(dev, n).ok_or("walk")?;
-        let bytes = fs.read_file(dev, &e);
+        let bytes = fs.read_file(dev, &e).expect("read whole");
         let copy = format!("copy of {n}");
         ensure!(fs.create(dev, &copy, &bytes).is_some(), "copy {n}");
         ensure!(fs.remove(dev, &copy), "remove copy {n}");
@@ -601,7 +601,7 @@ fn poke(fs: &Fat, dev: &mut Image) -> Result<(), String> {
     let shout: String = format!("{deep}/{long}").chars()
         .map(|c| if c == 'ß' { c } else { fat::upcase(c) }).collect();
     let e = fs.walk(dev, &shout).ok_or("mtools' deep file, in upper case")?;
-    ensure!(fs.read_file(dev, &e) == b"one\n", "mtools' deep file's contents");
+    ensure!(fs.read_file(dev, &e).expect("read whole") == b"one\n", "mtools' deep file's contents");
     ensure!(fs.rename(dev, &format!("{deep}/{long}"), &format!("Renamed by Muninn ł {}.txt", "1".repeat(170))),
             "rename mtools' deep file");
     Ok(())
@@ -748,7 +748,7 @@ mod tests {
             let used = dev.commands;
             assert!(used < 400, "pass {pass}: {used} commands to write 3.5 MB");
             let e = fs.walk(&mut dev, "BOOT.LOG").unwrap();
-            assert!(fs.read_file(&mut dev, &e) == data, "pass {pass}: contents");
+            assert!(fs.read_file(&mut dev, &e).expect("read whole") == data, "pass {pass}: contents");
             let clusters = data.len().div_ceil(32 * 1024) as u32;
             assert_eq!(free_by_table(&fs, &mut dev), free0 - clusters, "pass {pass}: the old chain freed");
         }
@@ -799,7 +799,7 @@ mod tests {
         fs.create(&mut dev, "GAP.BIN", b"gap").unwrap();
         assert!(fs.append(&mut dev, "A.BIN", &data[3000..]));
         let e = fs.walk(&mut dev, "A.BIN").unwrap();
-        let whole = fs.read_file(&mut dev, &e);
+        let whole = fs.read_file(&mut dev, &e).expect("read whole");
         assert_eq!(whole, data);
         let runs = fs.extents(&mut dev, e.cluster, e.size as u64);
         assert!(!runs.is_empty());

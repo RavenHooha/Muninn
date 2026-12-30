@@ -148,6 +148,7 @@ pub enum Error {
     NegativeSeek,
     TooLarge,
     Device,
+    Memory,
 }
 
 impl Error {
@@ -157,6 +158,7 @@ impl Error {
             Error::PathNotFound => 3,  // ERROR_PATH_NOT_FOUND
             Error::Denied => 5,        // ERROR_ACCESS_DENIED
             Error::BadHandle => 6,     // ERROR_INVALID_HANDLE
+            Error::Memory => 8,        // ERROR_NOT_ENOUGH_MEMORY
             Error::WriteProtect => 19, // ERROR_WRITE_PROTECT
             Error::Sharing => 32,      // ERROR_SHARING_VIOLATION
             Error::Exists => 80,       // ERROR_FILE_EXISTS
@@ -783,7 +785,9 @@ pub fn list() -> Vec<(String, String, u32)> {
     out
 }
 
-/// Reads a whole file by name, from whichever volume has it.
+/// Reads a whole file by name, from whichever volume has it. None if no
+/// volume does, if any of it could not be read, or if it is more than
+/// `WHOLE_MAX` or than the heap has room for.
 ///
 /// First match wins, and volumes are in mount order - the internal
 /// disk before any stick. A real namespace would make this a question
@@ -801,18 +805,21 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
             if e.directory {
                 continue;
             }
-            return with_disk(m.disk, |b| m.fs.read_file(b, &e));
+            if e.size as usize > WHOLE_MAX {
+                return None;
+            }
+            return with_disk(m.disk, |b| m.fs.read_file(b, &e)).flatten();
         }
     }
     drop(mounts);
     read_windows_whole(name)
 }
 
-/// The most `read` will hold in memory for a file from the Windows
-/// volume. A whole-file read is for small things - a config, a manifest;
-/// programs and libraries are read where they lie (`image::Source`), and
-/// a reservation of hundreds of megabytes that succeeded would leave the
-/// rest of the kernel without a heap.
+/// The most `read` will hold in memory. A whole-file read is for small
+/// things - a config, a manifest, the card's firmware; programs and
+/// libraries are read where they lie (`image::Source`), and a reservation
+/// of hundreds of megabytes that succeeded would leave the rest of the
+/// kernel without a heap.
 const WHOLE_MAX: usize = 64 << 20;
 
 /// A whole file from the Windows volume, up to `WHOLE_MAX`.
@@ -821,9 +828,7 @@ fn read_windows_whole(name: &str) -> Option<Vec<u8>> {
         let f = fs.walk(dev, name).ok()?;
         let stream = fs.open(dev, f).ok()?;
         let size = usize::try_from(stream.size()).ok().filter(|&n| n <= WHOLE_MAX)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(size).ok()?;
-        out.resize(size, 0);
+        let mut out = crate::heap::zeroed(size)?;
         let mut at = 0usize;
         while at < size {
             let n = fs.read(dev, &stream, at as u64, &mut out[at..]).ok()?;
@@ -1497,11 +1502,9 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
         // out everything that will be.
         let whole = ((n - done) / BLOCK * BLOCK).min(32 * BLOCK);
         if skip == 0 && whole >= 2 * BLOCK {
-            let mut piece = alloc::vec![0u8; whole];
-            if !fill(file.volume, &inner.backing, at, &mut piece) {
+            if !fill(file.volume, &inner.backing, at, &mut into[done..done + whole]) {
                 return if done > 0 { Some(done) } else { None };
             }
-            into[done..done + whole].copy_from_slice(&piece);
             done += whole;
             continue;
         }
