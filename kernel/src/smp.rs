@@ -161,6 +161,10 @@ pub fn others_are_running() -> bool {
 /// has a block all the same, and waiting for it is waiting for nobody.
 static LISTENING: AtomicU64 = AtomicU64::new(1);
 
+pub fn listens(core: usize) -> bool {
+    core < 64 && LISTENING.load(Ordering::Acquire) & 1 << core != 0
+}
+
 /// Sends every other core an interrupt, and says which were sent one.
 ///
 /// The set is returned rather than worked out again by the caller,

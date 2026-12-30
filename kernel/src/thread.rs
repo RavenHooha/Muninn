@@ -2050,20 +2050,31 @@ pub fn wake(reason: Wait) {
 /// switch and works with interrupts off, which is exactly the situation
 /// it has to work in. So a lock that can be held across a sleep is taken
 /// with this instead.
+#[track_caller]
 pub fn hold<T>(lock: &crate::lock::Mutex<T>) -> crate::lock::MutexGuard<'_, T> {
+    if let Some(held) = lock.try_lock() {
+        return held;
+    }
+    let mut waiting = crate::watch::Wait::new(lock.number(), core::panic::Location::caller());
     loop {
         if let Some(held) = lock.try_lock() {
             return held;
         }
+        waiting.still();
         // Not while pinned, and not before there is a scheduler: both
         // mean there is nobody to hand the core to, and the holder will
         // have to release it without our help.
-        if ready() && preempt_off_here() == 0 {
+        if may_give_up() {
             yield_now();
         } else {
             crate::lock::wait_a_little();
         }
     }
+}
+
+/// Whether the core may be handed to another thread from here, whoever asks.
+pub fn may_give_up() -> bool {
+    ready() && preempt_off_here() == 0
 }
 
 /// `hold` with a deadline: None when the lock was not had in `ms`
@@ -2078,7 +2089,7 @@ pub fn hold_for<T>(lock: &crate::lock::Mutex<T>, ms: u64) -> Option<crate::lock:
         if crate::time::ms_since(began) >= ms {
             return None;
         }
-        if ready() && preempt_off_here() == 0 {
+        if may_give_up() {
             yield_now();
         } else {
             crate::lock::wait_a_little();
@@ -2618,7 +2629,42 @@ fn preempt_off_slot() -> usize {
 }
 
 fn preempt_off_here() -> usize {
-    PREEMPT_OFF[preempt_off_slot()].0.load(core::sync::atomic::Ordering::Acquire)
+    PREEMPT_OFF[preempt_off_slot()].0.load(core::sync::atomic::Ordering::Acquire) & !OWED
+}
+
+/// In the same word: the timer came round while the count was raised, and
+/// went away again. It used to be left at that until the next tick, which
+/// found the count raised as likely as not; a thread that does little but
+/// print holds a lock nearly all of the time, and with one on every core a
+/// sleeper due after a second and a half was still waiting ten seconds later
+/// (`crash panic busy`, 2026-12-30). Now the last one to lower the count
+/// makes the switch the timer could not.
+///
+/// The top bit, so that lowering the count says whether it is set.
+const OWED: usize = 1 << 63;
+
+/// The count was lowered, and a switch is owed.
+#[cold]
+#[inline(never)]
+fn pay(slot: usize) {
+    // Still held by somebody further out, who will come by here too; or
+    // with interrupts off, where nothing may switch: the next one to lower
+    // it, or the next tick.
+    if PREEMPT_OFF[slot].0.load(core::sync::atomic::Ordering::Relaxed) != OWED
+        || !x86_64::instructions::interrupts::are_enabled()
+    {
+        return;
+    }
+    x86_64::instructions::interrupts::disable();
+    PAID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    preempt();
+    x86_64::instructions::interrupts::enable();
+}
+
+/// Switches made that way.
+static PAID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn paid() -> u64 {
+    PAID.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Set once the scheduler is ready to be interrupted into. Until then
@@ -2652,8 +2698,13 @@ impl Default for NoPreempt {
 }
 
 impl Drop for NoPreempt {
+    #[inline(always)]
     fn drop(&mut self) {
-        count_here(self.0, -1);
+        let slot = self.0;
+        let at = PREEMPT_OFF[slot].0.as_ptr();
+        unsafe {
+            core::arch::asm!("sub qword ptr [{}], 1", "js {}", in(reg) at, label { pay(slot) }, options(nostack));
+        }
     }
 }
 
@@ -2692,10 +2743,13 @@ pub fn preempt() -> bool {
     if !PREEMPTIBLE.load(core::sync::atomic::Ordering::Acquire) {
         return false;
     }
+    let word = &PREEMPT_OFF[preempt_off_slot()].0;
     if preempt_off_here() != 0 {
         PREEMPTED_LATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        word.fetch_or(OWED, core::sync::atomic::Ordering::Relaxed);
         return false;
     }
+    word.store(0, core::sync::atomic::Ordering::Relaxed);
     if runnable() < 2 {
         return false;
     }

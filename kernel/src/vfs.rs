@@ -535,6 +535,10 @@ fn is_root(path: &str) -> bool {
 /// The root is Muninn's: a new file in the root goes to the stick, as it
 /// always has.
 pub fn protected(path: &str) -> bool {
+    // Its blocks are known by number and are written whoever it belongs to.
+    if crate::blackbox::is_it(path) {
+        return true;
+    }
     if crate::thread::hold(&WINDOWS).is_none() {
         return false;
     }
@@ -576,7 +580,7 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
     match disk {
         Disk::Internal => crate::nvme::with_blocks(f),
         Disk::Stick(i) => {
-            if crate::usb::STACK.lock().get(i).and_then(|s| s.disk.as_ref()).is_none() {
+            if crate::thread::hold(&crate::usb::STACK).get(i).and_then(|s| s.disk.as_ref()).is_none() {
                 return None;
             }
             Some(f(&mut OneBlockAtATime { stick: i }))
@@ -605,6 +609,43 @@ fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
     })
 }
 
+/// A file of exactly `bytes` on the first stick there is, made if it is not
+/// there: which stick, how large its blocks are, and which of them are the
+/// file's, in order, as runs. For somebody who writes them by number
+/// (`blackbox.rs`); never the internal disk.
+pub fn fixed_file(name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u64, u64)>)> {
+    let mounts = crate::thread::hold(&MOUNTS);
+    for m in mounts.iter() {
+        let Disk::Stick(stick) = m.disk else { continue };
+        let there = |b: &mut dyn crate::fat::Blocks| m.fs.walk(b, name).filter(|e| !e.directory && e.size as usize == bytes);
+        let found = with_disk(m.disk, |b| there(b)).flatten().or_else(|| {
+            let empty = crate::heap::filled(bytes, b'\n')?;
+            durable(m.disk, |b| m.fs.create(b, name, &empty)).flatten()?;
+            with_disk(m.disk, |b| there(b)).flatten()
+        });
+        let Some(e) = found else { continue };
+        return with_disk(m.disk, |b| {
+            let block = b.block_size().max(512) as usize;
+            let per = (m.fs.cluster_bytes() / block) as u64;
+            let runs = m.fs.extents(b, e.cluster, bytes as u64).iter()
+                .map(|&(first, count)| (m.fs.cluster_lba(first), count as u64 * per)).collect();
+            (stick, block, runs)
+        });
+    }
+    None
+}
+
+/// Something done with the table of volumes held: for `crash`.
+pub fn held<T>(f: impl FnOnce() -> T) -> T {
+    let _held = crate::thread::hold(&MOUNTS);
+    f()
+}
+
+/// Something done to a stick's blocks, with its lock held for it.
+pub fn stick_blocks<T>(stick: usize, f: impl FnOnce(&mut crate::msc::UsbDisk) -> T) -> Option<T> {
+    OneBlockAtATime { stick }.with(f)
+}
+
 /// A USB stick reached one block at a time, with the USB stack's lock
 /// taken for each block and let go between them.
 ///
@@ -628,7 +669,7 @@ struct OneBlockAtATime {
 
 impl OneBlockAtATime {
     fn with<T>(&mut self, f: impl FnOnce(&mut crate::msc::UsbDisk) -> T) -> Option<T> {
-        let mut stacks = crate::usb::STACK.lock();
+        let mut stacks = crate::thread::hold(&crate::usb::STACK);
         let stack = stacks.get_mut(self.stick)?;
         let s = stack.disk.as_mut()?;
         let mut shim = crate::msc::UsbDisk { c: &mut stack.c, s };
@@ -690,7 +731,7 @@ impl crate::fat::Blocks for OneBlockAtATime {
     }
 
     fn block_size(&self) -> u32 {
-        let stacks = crate::usb::STACK.lock();
+        let stacks = crate::thread::hold(&crate::usb::STACK);
         stacks.get(self.stick)
             .and_then(|s| s.disk.as_ref())
             .map_or(512, |d| d.block_size)
@@ -722,7 +763,7 @@ pub fn mount_all() -> usize {
         }
     }
 
-    let count = crate::usb::STACK.lock().len();
+    let count = crate::thread::hold(&crate::usb::STACK).len();
     for i in 0..count {
         if let Some(Some(fs)) = with_disk(Disk::Stick(i), |b| Fat::mount(b)) {
             found.push(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs });
@@ -747,7 +788,7 @@ pub fn mount_all() -> usize {
 /// Mounts a USB disk that arrived after `mount_all` (see `usb::rescan`),
 /// leaving every volume already mounted as it is. Returns how many.
 pub fn mount_new_sticks() -> usize {
-    let count = crate::usb::STACK.lock().len();
+    let count = crate::thread::hold(&crate::usb::STACK).len();
     let mut n = 0;
     for i in 0..count {
         if MOUNTS.lock().iter().any(|m| m.disk == Disk::Stick(i)) {

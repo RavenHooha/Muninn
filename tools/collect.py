@@ -99,8 +99,54 @@ def bmp_to_png(path):
             + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b""))
 
 
+def last_words(stick):
+    """What the black box says (kernel/src/blackbox.rs): the boot that is in
+    it, if that one was not turned off, filed as runs/<stamp>-stopped.txt.
+    The next boot of Muninn moves it to STOPS.LOG, which is filed too."""
+    import re
+    os.makedirs(RUNS, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    def file(text, kind):
+        for name in sorted(os.listdir(RUNS), reverse=True):
+            if name.endswith(kind):
+                if open(os.path.join(RUNS, name), encoding="utf-8", errors="replace").read() == text:
+                    return
+                break
+        with open(os.path.join(RUNS, stamp + kind), "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        print(f"runs/{stamp}{kind}  ({len(text)} bytes)")
+    stops = os.path.join(stick, "STOPS.LOG")
+    if os.path.exists(stops):
+        file(open(stops, encoding="utf-8", errors="replace", newline="").read(), "-stops.txt")
+    path = os.path.join(stick, "LASTWORD.TXT")
+    if not os.path.exists(path):
+        return
+    b = open(path, "rb").read()
+    head = b[:4096].decode("utf-8", "replace")
+    state = re.search(r"^state (.*)$", head, re.M)
+    if not head.startswith("MUNINN BLACK BOX 1\n") or not state or state[1] == "turned off":
+        return
+    pieces = {}
+    for at in range(65536, len(b), 4096):
+        m = re.match(rb"\[\[(\d{8}) (\d{4})\]\]\n", b[at:at + 18])
+        if m:
+            pieces[int(m[1])] = b[at + 18:at + 18 + int(m[2])]
+    n = max(pieces, default=-1)
+    log = b""
+    while n in pieces:
+        log = pieces[n] + log
+        n -= 1
+    cause = b[4096:65536].decode("utf-8", "replace").strip()
+    build = re.search(r"^build (.*)$", head, re.M)
+    print(f"THE LAST BOOT ({build[1] if build else '?'}) WAS NOT TURNED OFF" + (", and says why:" if cause else ". Its last lines:"))
+    for line in (cause.splitlines()[:12] if cause else log.decode("utf-8", "replace").splitlines()[-12:]):
+        print(f"  | {line}")
+    file(f"{head.strip()}\n\n{cause}\n\n---- what it said ----\n{log.decode('utf-8', 'replace')}", "-stopped.txt")
+
+
 def main():
     stick = find_stick()
+    last_words(stick)
     src = os.path.join(stick, "BOOT.LOG")
     if not os.path.exists(src):
         sys.exit(f"no BOOT.LOG on {stick} - did the checks finish?")

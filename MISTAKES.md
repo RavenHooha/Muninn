@@ -4397,3 +4397,15 @@ through a month of measuring its frame rate. The check asked that the
 answers agree with each other, and they did. A number a comment explains is
 a number to look for when the explanation stops being true, and one that
 says what the machine is should be held against the machine.
+
+## 2026-12-30: the timer that came back later
+
+A timer tick that found a lock held declined to switch threads and waited for
+the next tick. The comment beside the counter said to watch it: "if this is
+large, something holds a lock far too long". Nobody has to hold one for long.
+A thread that takes one again and again, as anything that prints does, is
+found holding it nearly every time, and the others on its core wait for luck.
+
+It was found by a test for something else, a panic with every core busy, whose
+own thread was never woken. The kind: *a refusal that nobody remembers*. What
+is put off has to be written down where the one who caused it will see it.

@@ -341,7 +341,7 @@ impl Fat {
         self.fat_start + self.active as u64 * self.fat_sectors as u64
     }
 
-    fn cluster_lba(&self, cluster: u32) -> u64 {
+    pub fn cluster_lba(&self, cluster: u32) -> u64 {
         // Clusters are numbered from two; the first two entries of the
         // table are reserved and describe the media rather than data.
         self.data_start + (cluster as u64 - 2) * self.sectors_per_cluster as u64

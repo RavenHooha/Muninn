@@ -17,6 +17,11 @@ use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
 pub const DOUBLE_FAULT_IST: u16 = 0;
+/// For the interrupt that cannot be put off: it may come between any two
+/// instructions, among them those that change the stack.
+pub const UNMASKABLE_IST: u16 = 1;
+pub const UNMASKABLE_STACK: usize = 4096 * 2;
+static mut UNMASKABLE_STACK_MEM: [u8; UNMASKABLE_STACK] = [0; UNMASKABLE_STACK];
 
 /// Not the kernel stack. This exists only so that a fault which happened
 /// *because* the stack is broken has somewhere intact to land.
@@ -39,6 +44,8 @@ static TSS: Lazy<TaskStateSegment> = Lazy::new(|| {
         let start = VirtAddr::from_ptr(&raw const FAULT_STACK_MEM);
         start + FAULT_STACK as u64 // stacks grow down
     };
+    tss.interrupt_stack_table[UNMASKABLE_IST as usize] =
+        VirtAddr::from_ptr(&raw const UNMASKABLE_STACK_MEM) + UNMASKABLE_STACK as u64;
     tss.privilege_stack_table[0] = {
         let start = VirtAddr::from_ptr(&raw const KERNEL_STACK_MEM);
         start + KERNEL_STACK as u64

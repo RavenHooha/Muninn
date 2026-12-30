@@ -125,6 +125,9 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         idt.double_fault
             .set_handler_addr(stub_addr(stub_double_fault))
             .set_stack_index(gdt::DOUBLE_FAULT_IST);
+        idt.non_maskable_interrupt
+            .set_handler_addr(stub_addr(stub_unmaskable))
+            .set_stack_index(gdt::UNMASKABLE_IST);
         // Four a program can raise on purpose or by accident, which had
         // no entry: a single step or `int1`, an unmasked x87 or SIMD
         // floating-point exception, an alignment check. Each arrived at
@@ -399,6 +402,7 @@ trap_stub!(stub_timer -> timer_entry);
 trap_stub!(stub_nudge -> nudge_entry);
 trap_stub!(stub_shootdown -> shootdown);
 trap_stub!(stub_spurious -> spurious);
+trap_stub!(stub_unmaskable -> crate::ending::asked);
 
 // One stub per device vector, written out by a macro rather than by
 // hand, so that raising the count is one line here and not sixteen.
@@ -444,19 +448,17 @@ extern "C" fn on_simd(f: *mut Frame) -> ! {
 }
 
 extern "C" fn on_divide_error(f: *mut Frame) -> ! {
-    let frame = unsafe { &*f };
     fault("divide error", 0, f, false)
 }
 
 extern "C" fn on_invalid_opcode(f: *mut Frame) -> ! {
-    let frame = unsafe { &*f };
     fault("invalid opcode", 6, f, false)
 }
 
 extern "C" fn on_general_protection(f: *mut Frame) -> ! {
     let frame = unsafe { &*f };
     user_fault_returns("general protection fault", 13, f);
-    open_the_output();
+    let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     serial_println!("");
     serial_println!("  === GENERAL PROTECTION FAULT ===");
     // The error code names a selector when the fault came from loading
@@ -476,19 +478,17 @@ extern "C" fn on_general_protection(f: *mut Frame) -> ! {
     // yet is gone. The trace is the part that says why; it goes first.
     crate::trace::dump(64);
     registers(frame);
-    crate::serial::last_words();
-    halt();
+    crate::ending::finish(end)
 }
 
 extern "C" fn on_double_fault(f: *mut Frame) -> ! {
     let frame = unsafe { &*f };
-    open_the_output();
+    let end = crate::ending::begin(crate::song::Chord::Faulted, false);
     serial_println!("");
     serial_println!("  === DOUBLE FAULT ===");
     serial_println!("  the handler for the first fault faulted too.");
     registers(frame);
-    crate::serial::last_words();
-    halt();
+    crate::ending::finish(end)
 }
 
 extern "C" fn on_page_fault(f: *mut Frame) -> ! {
@@ -551,7 +551,7 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
         );
     }
     user_fault_returns("page fault", 14, f);
-    open_the_output();
+    let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     let code = PageFaultErrorCode::from_bits_truncate(frame.error);
     serial_println!("");
     serial_println!("  === PAGE FAULT ===");
@@ -577,8 +577,7 @@ extern "C" fn on_page_fault(f: *mut Frame) -> ! {
     // and everything not yet printed is lost. That is what hid this.
     crate::trace::dump(64);
     registers(frame);
-    crate::serial::last_words();
-    halt();
+    crate::ending::finish(end)
 }
 
 // ---- handlers -------------------------------------------------------
@@ -652,7 +651,6 @@ extern "C" fn timer_entry(f: *mut Frame) {
 /// whole job; the way back out does the rest.
 extern "C" fn nudge_entry(f: *mut Frame) {
     apic::eoi();
-    stop_if_told();
     if unsafe { (*f).cs } & 3 != 0 {
         crate::thread::came_from_user(f);
         back_to_user();
@@ -686,19 +684,9 @@ fn timer_body() {
     // the timer stops the moment it does its job.
     apic::rearm();
     apic::eoi();
-    stop_if_told();
+    crate::watch::beat();
     crate::song::tick();
     crate::thread::preempt();
-}
-
-/// Set by `crash freeze`: every core stops where it next can.
-static FREEZE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-#[inline(always)]
-fn stop_if_told() {
-    if FREEZE.load(Ordering::Relaxed) {
-        stop_for_good();
-    }
 }
 
 /// This core does nothing more, with interrupts off.
@@ -708,17 +696,6 @@ pub fn stop_for_good() -> ! {
     }
 }
 
-/// Stops every core, saying nothing: a machine that has frozen, to see what
-/// is left of it.
-pub fn freeze() -> ! {
-    FREEZE.store(true, Ordering::SeqCst);
-    for c in crate::percpu::all() {
-        if c.index as usize != crate::percpu::core_index() {
-            apic::ipi_fixed(c.apic_id, NUDGE_VECTOR);
-        }
-    }
-    stop_for_good()
-}
 
 extern "C" fn spurious(_f: *mut Frame) {
     apic::eoi();
@@ -1037,16 +1014,14 @@ fn unimported(f: *mut Frame) {
 fn fault(what: &str, vector: u8, f: *mut Frame, has_error: bool) -> ! {
     user_fault_returns(what, vector, f);
     let frame = unsafe { &*f };
-    open_the_output();
+    let end = crate::ending::begin(crate::song::Chord::Faulted, frame.rflags & 1 << 9 != 0);
     serial_println!("");
     serial_println!("  === {} ===", what.to_uppercase());
     if has_error {
         serial_println!("  error code {:#x}", frame.error);
     }
     registers(frame);
-    crate::song::last(crate::song::Chord::Faulted);
-    crate::serial::last_words();
-    halt();
+    crate::ending::finish(end)
 }
 
 /// Everything, because the next thing that happens is a halt and there
@@ -1258,10 +1233,3 @@ fn stack_trace(f: &Frame) {
     }
 }
 
-/// Stops this core for good. It got here with interrupts off, so it goes
-/// on answering the others by hand.
-fn halt() -> ! {
-    loop {
-        crate::lock::wait_a_little();
-    }
-}

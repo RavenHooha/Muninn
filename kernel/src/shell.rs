@@ -66,6 +66,8 @@ impl Shell {
     /// which is the same bargain the keyboard driver already made.
     pub fn run(&mut self, table: &[Command], ctx: &mut Ctx) {
         crate::i8042::drain();
+        crate::blackbox::open();
+        crate::watch::start();
         if self.autorun(table, ctx) {
             return;
         }

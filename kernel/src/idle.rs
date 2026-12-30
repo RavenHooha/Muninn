@@ -125,6 +125,11 @@ pub fn kick_all() {
     }
 }
 
+/// Whether a core is stopped for want of anything to do.
+pub fn asleep(cpu: usize) -> bool {
+    ASLEEP.get(cpu).is_some_and(|a| a.load(Ordering::Acquire))
+}
+
 /// This core is about to stop. Look again after this, not before.
 pub fn lie_down(cpu: usize) {
     ASLEEP[cpu].store(true, Ordering::SeqCst);

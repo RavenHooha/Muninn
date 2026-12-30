@@ -1,0 +1,111 @@
+# Hydra: when the kernel itself goes wrong
+
+Sean's question was what if the kernel had an aide, so that a problem in it
+did not take the machine down. Then a mirror; then one that watches; then
+one body with many heads, that grow back. This is what has been built of it,
+in the order it helps: the machine is watched, it says where it hurts, and
+it leaves word when it dies. Growing back comes last, and stands on these.
+
+One rule goes before the rest: **a part that makes Muninn measurably slower
+is made faster or taken out.**
+
+| part | file | what it is |
+|---|---|---|
+| the song | `song.rs`, `design/SOUND.md` | the sound chip plays how it died, with no core alive |
+| the box | `blackbox.rs` | the log is on the stick within a second, always |
+| the watch | `watch.rs`, `lock.rs` | every core comes round, and who has waited too long is named |
+| the end | `ending.rs` | everybody stops, says where they were, and why is written down |
+
+## The box
+
+`BOOT.LOG` is written when somebody asks. A machine that stops while it is
+in the middle of a file cannot be asked, and then the only record is a
+photograph of the screen.
+
+So the box does not wait for the end. `serial::log` puts every line into a
+ring in memory as well: a place is claimed by one addition and then filled,
+with nobody waiting. About once a second, if there is anything new, a thread
+writes it to `LASTWORD.TXT`. The blocks of that file were found at boot, and
+are written by number, so no lock of the filesystem's is needed, nor any
+memory. Whatever stops the machine then, a power cut among it, at most the
+last second is missing.
+
+- It is text from end to end, and opens in Notepad.
+- Only ever on a stick, never on the internal disk. Before each write the
+  first block is read, and if it does not carry this boot's number, nothing
+  is written: the stick may have been changed for another.
+- Programs may not write to it, move it or remove it (`vfs::protected`).
+- The next boot reads it. If the last one was not turned off as it should
+  be, that is said on the screen and added to `STOPS.LOG`.
+- `box` says how it stands. `tools/collect.py` files both.
+
+## The end
+
+A panic used to stop the core it was on. The others went on drawing over
+what was being said and holding what it needed. Now:
+
+1. The song is told how it ended. It needs nobody.
+2. The stick's lock is waited for, up to 0.3 s, **while everybody else still
+   runs** - threads on this core too, since one of them may have it.
+3. Every other core gets the one interrupt that cannot be put off, writes
+   down its registers and stops.
+4. Why is said, on the screen and into the box: the message, where each core
+   was, and the last 160 events with their gaps.
+
+If the stick was not to be had, or a core did not stop, nothing is written:
+a command sent into the middle of another could be taken for its data. The
+log up to a second before is there all the same.
+
+The core that is ending things has memory of its own (`heap::ending`), since
+whoever had the heap locked is not coming back. If it faults while saying
+why, it says that where nothing can go wrong, on the wire and in the box,
+and goes straight to writing. If it faults again, that is all there is.
+
+`tools/endings.py` boots once for each way to stop - a panic with the
+volumes held, with the heap held, in the middle of the stick, with every core
+busy, two faults, a power cut - and reads the box out of the stick's image.
+
+## The watch
+
+A kernel that has stopped somewhere does not say so. The rest go on, more of
+them behind the same door each second, until somebody holds the power button.
+
+- Every core leaves the time in a place of its own whenever its timer goes,
+  which is every ten milliseconds or less, asleep or not, as long as it lets
+  interrupts in. That is one store.
+- Whoever has waited a millisecond for a lock writes down which, where in the
+  source it was asked for, and since when. A lock that is free costs what it
+  did.
+- Two threads on different cores look at that once a second. The second does
+  nothing but see that the first still does. The first also writes the box.
+
+A core silent for ten seconds is asked where it is, by the interrupt nothing
+puts off, and the log says so; at twenty it is called stuck, with the last
+events; and if it moves again after all, that is said as well. Nobody is
+stopped for being slow. `watch` shows the longest silence of every core and
+every place that waited, with how often and how long, which is also the way to
+see what holds the machine up when nothing is wrong. `watch clear` begins
+again.
+
+And one thing is put right instead of only being named. Whoever waits two
+milliseconds for a lock gives the core to somebody else, if it may: the one who
+has the lock may be a thread of this very core that the timer took it from, and
+with interrupts off, as they are in a system call, nothing else would bring
+that thread back.
+
+## What it found
+
+The first run with every core busy never got as far as its own panic. The
+timer that finds a lock held goes away again, and used to leave it at that; a
+thread that prints without pause holds a lock nearly all of the time, so the
+thread that was to panic after 1.5 s was still waiting after ten. Now the
+timer leaves a mark, in the same word as the count of locks held, and the one
+who lets go of the last lock makes the switch (`thread::pay`). It costs one
+branch that is not taken.
+
+The first suite after that stopped for good in the middle of a directory. The
+box's writer had the stick, the timer had taken the core from it, and the
+thread that got the core wanted the stick, waited in a plain loop, and never
+gave way. Any system call on the core of any thread that had the stick could do
+that, and it may be some of the freezes on the laptop that left nothing. Now it
+gives way after two milliseconds.

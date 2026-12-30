@@ -429,6 +429,12 @@ pub fn ipi_fixed(apic_id: u32, vector: u8) {
     send_ipi(apic_id, LEVEL_ASSERT | vector as u32);
 }
 
+/// Sends one core the interrupt that cannot be put off (`ending.rs`).
+pub fn ipi_unmaskable(apic_id: u32) {
+    const DELIVERY_NMI: u32 = 0b100 << 8;
+    send_ipi(apic_id, LEVEL_ASSERT | DELIVERY_NMI);
+}
+
 /// This core's local APIC id. The only way to know which core we are.
 pub fn id() -> u32 {
     match mode() {

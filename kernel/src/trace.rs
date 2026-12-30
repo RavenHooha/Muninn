@@ -247,6 +247,19 @@ pub fn dump(n: usize) {
     thaw();
 }
 
+/// The last `n` into the log alone, newest first, by a thread that has
+/// found something wrong and lets everybody go on.
+pub fn dump_to_log(n: usize) {
+    let (mut left, mut last) = (n, 0u64);
+    back(|e| {
+        let gap = if last == 0 { 0 } else { last.saturating_sub(e.when) };
+        last = e.when;
+        crate::log_println!("    {}", Told(e, gap));
+        left = left.saturating_sub(1);
+        left > 0
+    });
+}
+
 /// An event in words, with the gap before it.
 pub struct Told<'a>(pub &'a Seen, pub u64);
 

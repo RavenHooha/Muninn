@@ -136,6 +136,9 @@ pub mod shm;
 mod signals;
 pub mod start;
 pub mod song;
+mod ending;
+mod blackbox;
+mod watch;
 mod sound;
 pub mod socket;
 pub mod smp;
@@ -2415,6 +2418,8 @@ fn bring_up(
 
     the_other_cores_can_be_told();
     threads_run_on_other_cores();
+    a_black_box();
+    somebody_watches();
     // Checks rather than bring-up, so a quick boot leaves them out.
     if FULL_CHECKS.load(core::sync::atomic::Ordering::Relaxed) {
         a_program_on_another_core();
@@ -5613,33 +5618,12 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    // The compositor, on a core of its own, must not show another frame
-    // over what is about to be said, and the screen must be known.
-    commands::desktop_halt();
-    scanout::let_a_flip_end();
-    // Nor must the sound chip play its last 20 ms for ever: the song, or
-    // nothing.
-    song::last(song::Chord::Panicked);
-    // Take both locks back first. A panic raised while something held
-    // one would otherwise block here, and on the laptop - which has no
-    // serial port - that means a dead machine with a blank screen and
-    // no way to find out why.
-    unsafe {
-        screen::break_lock();
-        serial::break_lock();
-    }
-    // If the console was living in the compositor's window, give it the
-    // glass back, so the message below lands
-    // somewhere a person can read it rather than under the desktop.
-    screen::abandon_window();
+    // Everybody else first (`ending.rs`): the compositor must not draw over
+    // what is about to be said, nor anybody hold what it is said through.
+    let end = ending::begin(song::Chord::Panicked, x86_64::instructions::interrupts::are_enabled());
     serial_raw!("muninn: PANIC");
-    serial_raw!("{}", info);
-    screen::_print(format_args!("\n  PANIC: {}\n", info));
-    // Into the transcript, and the transcript onto the stick, because
-    // with the desktop up the line above may land on glass nobody sees.
-    serial::note(format_args!("\n  PANIC: {}\n", info));
-    serial::last_words();
-    halt()
+    serial_println!("\n  PANIC: {}\n", info);
+    ending::finish(end)
 }
 
 /// Runs a Linux program.
@@ -6057,6 +6041,89 @@ fn too_large_to_hold() {
                     blocks, full, refused, in_pieces, after);
     check::record("a file too large to hold", full && refused && in_pieces && after,
                   "refused with the heap full, read in pieces, and read whole once there was room");
+}
+
+/// What is said is on the stick a moment later (`blackbox.rs`), in a file
+/// nobody else may change; and a core can be asked where it is, whatever it
+/// is doing (`ending.rs`). What they are for - a machine that is stopping -
+/// is checked from outside, by `tools/endings.py`.
+fn a_black_box() {
+    const NAME: &str = "a black box";
+    serial_println!("");
+    serial_println!("  ---- what is left when the machine stops ----");
+    blackbox::open();
+    if !blackbox::state().0 {
+        check::absent(NAME, "no stick to keep it on");
+    } else {
+        let mark = alloc::format!("  black box: marked {:016x}", time::cycles());
+        log_println!("{}", mark);
+        let there = blackbox::now();
+        let all = vfs::read(blackbox::NAME);
+        let found = all.as_deref().and_then(blackbox::read);
+        let last = found.as_ref().is_some_and(|f| f.log.contains(&mark) && f.state == "running" && f.cause.is_empty());
+        let kept = vfs::protected(blackbox::NAME);
+        serial_println!("  {} KiB of log in it, the last line among them: {}; kept from programs: {}",
+            found.map_or(0, |f| f.log.len() / 1024), last, kept);
+        check::record(NAME, there && last && kept, "what was just said is on the stick, by the numbers of its blocks");
+    }
+    let mut told = 0;
+    let mut asked = 0;
+    let me = percpu::core_index();
+    for c in percpu::all().map(|c| c.index as usize).filter(|&c| c != me && smp::listens(c)) {
+        asked += 1;
+        if let Some((f, tables)) = ending::where_is(c) {
+            told += (f.rip != 0 && tables != 0) as u32;
+        }
+    }
+    serial_println!("  asked {} other core(s) where they were; {} said", asked, told);
+    if asked == 0 {
+        check::absent("a core says where it is", "there is no other core");
+    } else {
+        check::record("a core says where it is", told == asked, "asked by the interrupt nothing can put off");
+    }
+}
+
+/// Every core comes round, somebody looks, and somebody who waits for a lock
+/// can be named. That a lock nobody will give back is found takes ten
+/// seconds, and is `tools/endings.py`'s.
+fn somebody_watches() {
+    const NAME: &str = "somebody watches the cores";
+    static HELD: lock::Mutex<()> = lock::Mutex::new(());
+    static GOT: AtomicBool = AtomicBool::new(false);
+    extern "C" fn waiter() -> ! {
+        drop(HELD.lock());
+        GOT.store(true, Ordering::Release);
+        thread::finish()
+    }
+    use core::sync::atomic::{AtomicBool, Ordering};
+    if thread::cores_ready() < 2 {
+        check::absent(NAME, "there is no other core");
+        return;
+    }
+    watch::start();
+    watch::from_here();
+    let held = HELD.lock();
+    let _ = thread::spawn_on(1, "waiter", waiter);
+    let nap = |ms: u64| {
+        thread::arm(thread::Wait::Until(time::cycles() + time::ms(ms)));
+        thread::sleep();
+        thread::disarm();
+    };
+    let before = watch::state().0;
+    nap(1_300);
+    let named = watch::waiting_at(HELD.number());
+    drop(held);
+    nap(50);
+    let looks = watch::state().0 - before;
+    let longest = watch::silences().map(|s| time::us_between(0, s.1) / 1000).max().unwrap_or(0);
+    let cores = watch::silences().count();
+    let waited = watch::waits().any(|(at, _, longest, _)| at.file().ends_with("main.rs") && longest > time::ms(1_000));
+    serial_println!("  {} core(s) come round, the longest silence {} ms; looked at {} time(s); the waiter was at {}",
+        cores, longest, looks, named.map_or(0, |at| at.line()));
+    let v = [(0, 0), (9_999, 0), (10_000, 0), (10_000, 1), (20_000, 1), (60_000, 2)].map(|(ms, said)| watch::verdict(ms, said));
+    check::record(NAME, cores == thread::cores_ready() && looks >= 1 && named.is_some() && waited && GOT.load(Ordering::Acquire)
+        && v == [None, None, Some(1), None, Some(2), None] && longest < 5_000,
+        "each comes round, and who waits for a lock is known by where it asked");
 }
 
 /// Makes a directory, puts a file in it, and reads it back by path.

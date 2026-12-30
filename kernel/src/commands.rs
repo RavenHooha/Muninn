@@ -35,6 +35,8 @@ pub const TABLE: &[Command] = &[
     Command { name: "ui", help: "watch the machine - escape returns", run: ui },
     Command { name: "diag", help: "the hardware dump again, a page at a time", run: diag },
     Command { name: "trace", help: "trace [n] - the last n events, oldest first", run: trace },
+    Command { name: "box", help: "box - the black box: whether there is one, and what it costs", run: box_cmd },
+    Command { name: "watch", help: "watch [clear] - how long each core has been silent, and what has waited for which lock", run: watch_cmd },
     Command { name: "crash", help: "crash <pf|gp|ud|div|panic|freeze> - go down on purpose", run: crash },
     Command { name: "ps2", help: "ps2 [seconds] - does the legacy port deliver keys", run: ps2 },
     Command { name: "reg", help: "reg <path> [: <name> [= <text>]] - the registry", run: reg_cmd },
@@ -965,6 +967,7 @@ pub(crate) fn poweroff(_: &[&str], ctx: &mut Ctx) {
         }
     }
     crate::serial_println!("  stopping everything...");
+    crate::blackbox::close();
     crate::quiesce();
     // The controller outlives this system: the next one finds the fans as
     // it would have.
@@ -980,6 +983,69 @@ pub(crate) fn poweroff(_: &[&str], ctx: &mut Ctx) {
 fn ps2(args: &[&str], _: &mut Ctx) {
     let seconds = args.first().and_then(|a| number(a)).unwrap_or(8);
     crate::i8042::watch(seconds.clamp(1, 60));
+}
+
+fn box_cmd(_: &[&str], _: &mut Ctx) {
+    let (there, writes, longest, written) = crate::blackbox::state();
+    if !there {
+        crate::serial_println!("  there is no black box: no stick, or it was taken out");
+        return;
+    }
+    crate::serial_println!("  {} on the stick: {} KiB said, {} KiB of it there, in {} writes of {} ms at most",
+        crate::blackbox::NAME, crate::blackbox::upto() / 1024, written / 1024, writes,
+        crate::time::us_between(0, longest) / 1000);
+}
+
+fn watch_cmd(args: &[&str], _: &mut Ctx) {
+    if args.first() == Some(&"clear") {
+        crate::watch::from_here();
+        return;
+    }
+    let ms = |c: u64| crate::time::us_between(0, c) as f64 / 1000.0;
+    let (looks, ago, stuck) = crate::watch::state();
+    crate::serial_println!("  looked {} time(s), last {:.0} ms ago; {} thing(s) called stuck; {} switch(es) the timer was owed",
+        looks, ms(ago), stuck, crate::thread::paid());
+    crate::serial_println!("  the longest each core has been silent, in ms:");
+    for (core, longest, ended, rip) in crate::watch::silences() {
+        crate::serial_println!("    core {:>2}  {:>9.1}   {:.1} s ago{}", core, ms(longest), ms(crate::time::cycles().saturating_sub(ended)) / 1000.0,
+            if rip != 0 { alloc::format!(", found at {:#x}", rip) } else { alloc::string::String::new() });
+    }
+    let mut waits: Vec<_> = crate::watch::waits().collect();
+    waits.sort_unstable_by_key(|w| core::cmp::Reverse(w.3));
+    crate::serial_println!("  waited more than a millisecond for a lock, {} place(s): times, longest, altogether, in ms", waits.len());
+    for (at, times, longest, total) in waits {
+        crate::serial_println!("    {:>6} {:>9.1} {:>10.1}   {}:{}", times, ms(longest), ms(total), at.file(), at.line());
+    }
+}
+
+/// Something that never ends, on two other cores, to see that it is seen:
+/// two threads that each wait for what the other has, or one that lets no
+/// interrupt in for 25 s.
+fn stick_fast(how: &str) {
+    use crate::lock::Mutex;
+    static ONE: Mutex<()> = Mutex::new(());
+    static TWO: Mutex<()> = Mutex::new(());
+    fn both(a: &Mutex<()>, b: &Mutex<()>) -> ! {
+        let _first = a.lock();
+        crate::time::spin_ms(50);
+        let _second = b.lock();
+        crate::thread::finish()
+    }
+    extern "C" fn left() -> ! { both(&ONE, &TWO) }
+    extern "C" fn right() -> ! { both(&TWO, &ONE) }
+    extern "C" fn deaf() -> ! {
+        x86_64::instructions::interrupts::disable();
+        crate::time::spin_ms(25_000);
+        x86_64::instructions::interrupts::enable();
+        crate::thread::finish()
+    }
+    let last = crate::thread::cores_ready() - 1;
+    if how == "deaf" {
+        crate::thread::spawn_on(last.min(2), "deaf", deaf);
+    } else {
+        crate::thread::spawn_on(last, "left", left);
+        crate::thread::spawn_on(last.min(2), "right", right);
+    }
 }
 
 /// Faults deliberately, to see what the handler says about it.
@@ -1010,12 +1076,41 @@ fn crash(args: &[&str], _: &mut Ctx) {
             let r = n / zero;
             crate::serial_println!("  no fault, got {}", r);
         }
-        "panic" => panic!("asked for at the prompt"),
+        // With something held that whoever says why would want, or with
+        // every other core in the middle of something.
+        "panic" => match args.get(1).copied().unwrap_or("") {
+            "files" => crate::vfs::held(|| panic!("asked for at the prompt, with the volumes held")),
+            "memory" => crate::heap::held(|| panic!("asked for at the prompt, with the heap held")),
+            "stick" => {
+                let _held = crate::usb::STACK.lock();
+                panic!("asked for at the prompt, with the stick held")
+            }
+            "busy" => {
+                extern "C" fn busy() -> ! {
+                    loop {
+                        let mut v = alloc::vec::Vec::new();
+                        for i in 0..200usize {
+                            // At most 6,000.
+                            v.push(alloc::vec![i as u8; 1 + i * 37 % 6000]);
+                        }
+                        crate::log_println!("  busy on core {}: {}", crate::percpu::core_index(), v.len());
+                    }
+                }
+                for c in crate::percpu::all() {
+                    crate::thread::spawn_on(c.index as usize, "busy", busy);
+                }
+                crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(1500)));
+                crate::thread::sleep();
+                panic!("asked for at the prompt, with every core busy")
+            }
+            _ => panic!("asked for at the prompt"),
+        },
+        "locks" | "deaf" => stick_fast(which),
         "freeze" => {
             crate::serial::save_now("before every core is stopped");
-            crate::interrupts::freeze()
+            crate::ending::freeze()
         }
-        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic|freeze>"),
+        _ => crate::serial_println!("  crash <pf|gp|ud|div|panic [files|memory|stick|busy]|freeze|locks|deaf>"),
     }
 }
 
@@ -7100,7 +7195,6 @@ fn make_our_own_objects(card: &crate::nvidia::Card, block_at: u64,
                     } else {
                         crate::thread::spawn("desktop", desktop_thread);
                     }
-                    watch_the_desktop();
                     crate::cooling::start();
                     crate::cardpower::start();
                     crate::println!("    the desktop thread is away; \
@@ -12814,61 +12908,28 @@ fn step_name(n: u32) -> &'static str {
     }
 }
 
-/// Watches the desktop from another core. The heartbeat forces a frame
-/// about once a second, so five seconds without one is a desktop that
-/// has stopped. Three freezes on the laptop left nothing: the dot
-/// stopped, the mouse stopped, and the log ended before. This writes
-/// down which step the desktop stopped in and which of the kernel's
-/// locks are held, then saves the log - if this core still runs. A
-/// stall the watchdog cannot report is a machine with no core left.
-extern "C" fn desktop_watchdog() -> ! {
-    use core::sync::atomic::Ordering;
-    let mut last = DESKTOP_FRAMES.load(Ordering::Acquire);
-    let mut still = 0u32;
-    let mut told = false;
-    loop {
-        crate::thread::arm(crate::thread::Wait::Until(
-            crate::time::cycles() + crate::time::ms(1000)));
-        crate::thread::sleep();
-        crate::thread::disarm();
-        if !DESKTOP_RUN.load(Ordering::Acquire) {
-            still = 0;
-            continue;
-        }
-        let now = DESKTOP_FRAMES.load(Ordering::Acquire);
-        if now != last {
-            if told {
-                crate::log_println!("  watchdog: the desktop moved again, frame {}", now);
-            }
-            last = now;
-            still = 0;
-            told = false;
-            continue;
-        }
-        still += 1;
-        if still >= 5 && !told {
-            told = true;
-            let free = |b: bool| if b { "free" } else { "HELD" };
-            crate::log_println!("  watchdog: no frame for {} s, the desktop stopped {} (frame {})",
-                                still, step_name(DESKTOP_STEP.load(Ordering::Relaxed)), now);
-            crate::log_println!("  watchdog: panes {}, usb {}",
-                                free(PANES.try_lock().is_some()),
-                                free(crate::usb::STACK.try_lock().is_some()));
-            let _ = crate::serial::last_words_now("the desktop stopped");
-        }
-    }
-}
-
-/// Starts the watchdog once, on a core the desktop is not on.
-fn watch_the_desktop() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::AcqRel) {
+/// Once a second, by whoever watches the cores (`watch.rs`). The heartbeat
+/// forces a frame about once a second, so five seconds without one is a
+/// desktop that has stopped. Three freezes on the laptop left nothing: the
+/// dot stopped, the mouse stopped, and the log ended before. This writes down
+/// which step the desktop stopped in; which locks are being waited for is
+/// said already, and the black box has it a moment later.
+pub fn look_at_the_desktop() {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static STILL: AtomicU32 = AtomicU32::new(0);
+    if !DESKTOP_RUN.load(Ordering::Acquire) {
+        STILL.store(0, Ordering::Relaxed);
         return;
     }
-    let core = if crate::thread::cores_ready() > 2 { 2 } else { 0 };
-    if crate::thread::spawn_on(core, "desktop watchdog", desktop_watchdog).is_none() {
-        crate::thread::spawn("desktop watchdog", desktop_watchdog);
+    let now = DESKTOP_FRAMES.load(Ordering::Acquire);
+    if LAST.swap(now, Ordering::Relaxed) != now {
+        if STILL.swap(0, Ordering::Relaxed) >= 5 {
+            crate::log_println!("  watch: the desktop moved again, frame {}", now);
+        }
+    } else if STILL.fetch_add(1, Ordering::Relaxed) + 1 == 5 {
+        crate::log_println!("  watch: no frame for 5 s, the desktop stopped {} (frame {})",
+                            step_name(DESKTOP_STEP.load(Ordering::Relaxed)), now);
     }
 }
 

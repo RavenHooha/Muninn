@@ -192,33 +192,21 @@ pub fn saves_take_turns() -> bool {
     queued && one_more && then_none && idle
 }
 
-/// The log written to BOOT.LOG by a machine that is stopping - a panic or
-/// a fault in the kernel - if the disk can be had without waiting.
-///
-/// The laptop froze with the desktop up three times and left a log that
-/// ended before the freeze each time: the message saying why went to a
-/// console nobody could see, and nothing wrote it down. Once, and only
-/// through locks that are free; a failure here costs nothing more.
-pub fn last_words() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if SAID.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let text = match LOG.try_lock() {
-        Some(held) => held.clone().unwrap_or_default(),
-        None => return,
-    };
-    match crate::vfs::write_if_free("BOOT.LOG", text.as_bytes()) {
-        Some(_) => _print(format_args!("  last words saved to BOOT.LOG ({} bytes)\n", text.len())),
-        None => _print(format_args!("  last words could not be saved - the disk was busy\n")),
-    }
-}
-
 /// When the last line was printed, for marking long gaps.
 static LAST_LINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn _both(args: fmt::Arguments) {
+    // Nobody else is running, and whatever they held is held for good: the
+    // glass and the wire, whose locks have been taken from them, and the
+    // log as far as it can be had.
+    if crate::ending::alone() {
+        if !crate::ending::again() {
+            crate::screen::_print(args);
+        }
+        _print(args);
+        log(args);
+        return;
+    }
     // A line printed more than half a second after the one before says
     // so in the log: the boot was found to spend twenty-six seconds in
     // one command, and a gap marked where it happens says which step of
@@ -350,9 +338,16 @@ fn log(args: fmt::Arguments) {
     // arrives by breaking the other output locks and would deadlock on
     // one it did not know to break. A line lost from a dying machine is
     // better than a machine that dies quietly.
-    let Some(mut held) = LOG.try_lock() else { return };
+    let Some(mut held) = LOG.try_lock() else {
+        let _ = crate::blackbox::Said.write_fmt(args);
+        return;
+    };
     if let Some(s) = held.as_mut() {
+        let from = s.len();
         let _ = s.write_fmt(args);
+        // And into the black box, whole and under the same lock, so that no
+        // line is cut by another.
+        crate::blackbox::say(&s[from..]);
         if s.len() > LOG_LIMIT {
             // From the first line start after LOG_HEAD to the first after
             // LOG_HEAD + LOG_CUT: whole lines only.

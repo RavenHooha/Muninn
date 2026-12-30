@@ -203,6 +203,7 @@ unsafe impl GlobalAlloc for Allocator {
             Some(true) => spill(np.core(), class),
             // Lost rather than waited for: whoever was interrupted has what
             // this needs.
+            None if crate::ending::here() => last_back(ptr, size_of_class(class)),
             None => { NESTED.fetch_add(1, Ordering::Relaxed); }
         }
     }
@@ -264,15 +265,63 @@ fn spill(core: usize, class: usize) {
 /// `MIDDLE`, if that is not what it interrupted. It comes back as a cell.
 #[cold]
 fn nested(class: usize) -> *mut u8 {
+    if crate::ending::here() {
+        return last(size_of_class(class), size_of_class(class));
+    }
     NESTED.fetch_add(1, Ordering::Relaxed);
     let size = size_of_class(class);
     MIDDLE.try_lock().and_then(|mut m| m.take(size.max(GRAIN), size.max(GRAIN)))
         .map_or(core::ptr::null_mut(), |at| at as *mut u8)
 }
 
+/// Something done with every list held: for `crash`.
+pub fn held<T>(f: impl FnOnce() -> T) -> T {
+    let _held = (MIDDLE.lock(), LARGE.lock(), SHARED.lock());
+    f()
+}
+
+/// For the core that is ending the machine (`ending.rs`): its cells count as
+/// in use from here on, so everything it asks for goes past them to `last`,
+/// and what it gives back is let lie. Whoever had a list locked is not
+/// coming back, or is this very core.
+pub fn ending() {
+    CORES[crate::percpu::core_index()].busy.store(true, Ordering::Relaxed);
+}
+
+/// What the end is said with: front to back, and back again by whoever gives
+/// back what it took last, which is what printing a line does.
+const REST_SIZE: usize = 512 << 10;
+#[repr(align(4096))]
+struct Rest(UnsafeCell<[u8; REST_SIZE]>);
+unsafe impl Sync for Rest {}
+static REST: Rest = Rest(UnsafeCell::new([0; REST_SIZE]));
+static REST_USED: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+fn last(size: usize, align: usize) -> *mut u8 {
+    let base = REST.0.get() as usize;
+    let at = align_up(base + REST_USED.load(Ordering::Relaxed), align);
+    if align > 4096 || size > (base + REST_SIZE).saturating_sub(at) {
+        return core::ptr::null_mut();
+    }
+    REST_USED.store(at + size - base, Ordering::Relaxed);
+    at as *mut u8
+}
+
+#[cold]
+fn last_back(ptr: *mut u8, size: usize) {
+    let at = (ptr as usize).wrapping_sub(REST.0.get() as usize);
+    if at < REST_SIZE && at + size == REST_USED.load(Ordering::Relaxed) {
+        REST_USED.store(at, Ordering::Relaxed);
+    }
+}
+
 /// What is not small.
 #[cold]
 fn other(layout: Layout) -> *mut u8 {
+    if crate::ending::here() {
+        return last(layout.size(), layout.align());
+    }
     LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
     let (size, align) = adjust(layout);
     let got = if layout.size() > BIG {
@@ -296,6 +345,9 @@ fn other(layout: Layout) -> *mut u8 {
 
 #[cold]
 fn give_back(ptr: *mut u8, layout: Layout) {
+    if crate::ending::here() {
+        return last_back(ptr, layout.size());
+    }
     let (size, _) = adjust(layout);
     if layout.size() > BIG {
         LARGE_LIVE.fetch_sub(size, Ordering::Relaxed);

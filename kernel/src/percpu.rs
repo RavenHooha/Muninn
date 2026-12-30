@@ -99,6 +99,10 @@ pub fn alloc(index: u32, apic_id: u32) -> *mut CpuLocal {
 
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[crate::gdt::DOUBLE_FAULT_IST as usize] = ist_top;
+    // Kept for as long as the block is, which is for good.
+    let unmaskable = alloc::vec![0u8; crate::gdt::UNMASKABLE_STACK].into_boxed_slice();
+    tss.interrupt_stack_table[crate::gdt::UNMASKABLE_IST as usize] =
+        VirtAddr::from_ptr(Box::leak(unmaskable).as_ptr()) + crate::gdt::UNMASKABLE_STACK as u64;
     // An interrupt that arrives while this core is in ring 3 takes its
     // stack from here. Without it the first one is fatal.
     tss.privilege_stack_table[0] = privilege_top;
