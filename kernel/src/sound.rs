@@ -64,6 +64,7 @@ const FRAME: usize = 4;
 pub const PERIOD: usize = 480;
 const PERIODS: usize = 256;
 const FRAMES: usize = PERIOD * PERIODS;
+const _: () = assert!(FRAMES as u64 == crate::arith::FRAMES);
 
 /// How long the next interrupt may be late before there is a gap, to begin
 /// with, in frames: 3 ms. Every time it proves too little it grows a
@@ -524,7 +525,13 @@ impl Output {
         }
         let step = [0, 1].map(|c| (want[c] - self.now[c]) / n as i64);
         let mut peak = [0u64; 2];
-        for (i, both) in sum.iter().enumerate() {
+        // Counted round from here and not worked out anew for each: the
+        // multiplication in that came out wrong three times (arith.rs), and
+        // this is quicker. A place outside the ring is a panic, which the
+        // fence catches however often.
+        let mut place = (to % FRAMES as u64) as usize;
+        assert!(place < FRAMES);
+        for both in sum.iter() {
             let mut frame = 0u32;
             for c in 0..2 {
                 let v = (both[c] * (self.now[c] >> 16)) >> 16;
@@ -534,8 +541,13 @@ impl Output {
                 let s = ((v + (1 << 11)) >> 12).clamp(i16::MIN as i64, i16::MAX as i64);
                 frame |= (s as u16 as u32) << (16 * c);
             }
-            unsafe { self.ring.add(((to + i as u64) % FRAMES as u64) as usize).write_volatile(frame) };
+            unsafe { self.ring.add(place).write_volatile(frame) };
+            place += 1;
+            if place == FRAMES {
+                place = 0;
+            }
         }
+        crate::arith::check(to, n as u64, self.looked);
         self.now = want;
         self.peak = peak.map(|p| p.min(i32::MAX as u64) as u32);
     }

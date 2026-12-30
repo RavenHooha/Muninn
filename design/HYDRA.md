@@ -157,6 +157,29 @@ that the processor did. So:
 
 If it comes again at the same instruction, it is ours after all.
 
+### And again (the same day)
+
+It came twice more, fourteen seconds into the sound test of another build: the
+same instruction, the same core, the same thirtieth bit. The fence caught the
+first and the sound went on; the second stopped the machine, as it should.
+
+So by the line above it is ours. That line was too simple. A particle hits
+anywhere; a part of a processor that is a little too slow fails at the same
+sum and the same bit each time. What is known:
+
+- the frame's number, the ring and the four-fold place were in registers and
+  right, all three times; interrupts were off, and nothing here sends the
+  kind that comes anyway;
+- in Windows the same instructions gave fifteen thousand million right answers
+  on the same machine, flat out on every core and in bursts;
+- the microcode is the same one in both, the firmware's own.
+
+What is left is how this kernel runs the processor: asleep and awake, fast and
+slow. `arith.rs` counts it. The mixer no longer multiplies for each frame, so
+it cannot fail there, and does the old sum beside its own and says when they
+differ. The `arith` command does the sum with the cores asleep in between and
+not, and with boost and without.
+
 ## What it found
 
 The first run with every core busy never got as far as its own panic. The

@@ -55,6 +55,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask | on | take | core | window | same | desktop | ours]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
+    Command { name: "arith", help: "arith [seconds | trip] - whether the processor multiplies right: the sum the mixer once got wrong, millions of times, with the cores asleep in between and not, with boost and without", run: arith_cmd },
     Command { name: "boost", help: "boost [auto | on | off | cap <MHz> | sweep <seconds>] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot; sweep tries a few limits under the next program that draws", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
     Command { name: "idle", help: "idle [spin | halt | deep | measure] - what a core with nothing to do does; measure tries each and says the watts", run: idle_cmd },
@@ -2717,6 +2718,42 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  <id> may be a name from `asus names`, or 0x... , or decimal");
         }
     }
+}
+
+/// Counts wrong answers under each way of running the processor.
+fn arith_cmd(words: &[&str], _ctx: &mut Ctx) {
+    use crate::idle::{self, Mode};
+    if words.first() == Some(&"trip") {
+        crate::arith::trip();
+        return crate::arith::tell();
+    }
+    let ms = words.first().and_then(|w| w.parse::<u64>().ok()).unwrap_or(8).clamp(1, 600) * 1000;
+    crate::arith::registers();
+    let was = idle::mode();
+    let try_it = |what: &str, all: bool, flat: bool| {
+        let (done, wrong) = crate::arith::ask(all, flat, ms);
+        crate::println!("  arith: {:<44} {:>11} answers, {} wrong", what, done, wrong);
+        crate::arith::tell();
+    };
+    idle::set_mode(Mode::Halt);
+    try_it("core 0, asleep in between", false, false);
+    try_it("every core, asleep in between", true, false);
+    idle::set_mode(Mode::Spin);
+    idle::kick_all();
+    try_it("core 0, no core ever asleep", false, false);
+    idle::set_mode(Mode::Halt);
+    try_it("core 0, flat out", false, true);
+    try_it("every core, flat out", true, true);
+    if crate::boost::there() {
+        let by_itself = crate::boost::by_itself();
+        crate::boost::decide_by_itself(false);
+        crate::boost::set(false);
+        try_it("core 0, asleep in between, boost off", false, false);
+        crate::boost::set(true);
+        crate::boost::decide_by_itself(by_itself);
+    }
+    idle::set_mode(was);
+    crate::println!("  arith: {} wrong since the machine was started", crate::arith::wrongs());
 }
 
 /// What the cores do with nothing to do, and what it costs.

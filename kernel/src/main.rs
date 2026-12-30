@@ -138,6 +138,7 @@ mod signals;
 pub mod start;
 pub mod song;
 mod ending;
+mod arith;
 mod blackbox;
 mod pages;
 mod journal;

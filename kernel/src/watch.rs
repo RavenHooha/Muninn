@@ -290,6 +290,7 @@ fn rounds(late_ms: u64) -> ! {
         LOOKS.fetch_add(1, Ordering::Relaxed);
         look();
         crate::fence::tell_later();
+        crate::arith::tell();
         if let Some(b) = buffer.as_mut() {
             crate::blackbox::write_now(b);
         }
