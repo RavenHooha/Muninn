@@ -20,10 +20,19 @@
 //! and nothing is done.
 //!
 //! ```text
-//!   4 KiB    who, how many pages, the sum of the rest
-//!   n * 4    which pages: 48 bytes each
-//!   the rest the pages
+//!   a sector  who, how many pages, the sum of the rest
+//!   n * 48    which pages, which sectors of each, and the sums of what
+//!             was there: to the end of a sector
+//!   the rest  those sectors
 //! ```
+//!
+//! Only the sectors that change, and not the pages they are in. A change
+//! to a file is a sector of the table, twice, and a sector of a directory;
+//! written down as pages that was 4 KiB each for 512 bytes of news, and the
+//! laptop's stick takes a megabyte a second (2026-12-31). A program asks
+//! for its file to be safe several times a second, and each asking is one
+//! of these. The file as it was until then, every page whole, is still
+//! finished if the last boot left one (`recover`), and never written.
 //!
 //! No lock and no disk of its own, as `pages.rs`: `tools/fatcheck` cuts the
 //! power after every single sector of it.
@@ -34,7 +43,9 @@ use alloc::vec::Vec;
 
 pub const NAME: &str = "JOURNAL.BIN";
 pub const SIZE: usize = 4 << 20;
-const MAGIC: &[u8; 32] = b"MUNINN JOURNAL 1: do not change\n";
+const MAGIC: &[u8; 32] = b"MUNINN JOURNAL 2: do not change\n";
+/// With every page whole, as it was.
+const MAGIC_WHOLE: &[u8; 32] = b"MUNINN JOURNAL 1: do not change\n";
 const ENTRY: usize = 48;
 const PER: usize = PAGE / SECTOR;
 /// The most pages one go can have.
@@ -153,10 +164,11 @@ fn head(id: u64, count: u32, rest: u32) -> [u8; SECTOR] {
     h
 }
 
-/// Whose it is, how many pages, and their sum.
-fn read_head(h: &[u8]) -> Option<(u64, u32, u32)> {
+/// Whose it is, how many pages, and their sum: of a file that begins with
+/// `magic`.
+fn read_head(h: &[u8], magic: &[u8; 32]) -> Option<(u64, u32, u32)> {
     let u32_at = |at: usize| u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
-    (h[..32] == MAGIC[..] && u32_at(48) == sum(&h[..48]))
+    (h[..32] == magic[..] && u32_at(48) == sum(&h[..48]))
         .then(|| (u32_at(32) as u64 | (u32_at(36) as u64) << 32, u32_at(40), u32_at(44)))
 }
 
@@ -165,8 +177,15 @@ pub fn claim(dev: &mut impl Dev, place: &Place, id: u64) -> bool {
     place.write(dev, 0, &head(id, 0, 0)) && dev.flush()
 }
 
-fn index_bytes(count: usize) -> usize {
-    (count * ENTRY).next_multiple_of(PAGE)
+/// How long the list of pages is: to the end of a sector, or of a page in a
+/// file with every page whole.
+fn index_bytes(count: usize, whole: bool) -> usize {
+    (count * ENTRY).next_multiple_of(if whole { PAGE } else { SECTOR })
+}
+
+/// The sectors of a page that `sectors` names, in order.
+fn named(sectors: u8) -> impl Iterator<Item = usize> {
+    (0..PER).filter(move |s| sectors & 1 << s != 0)
 }
 
 fn ok(b: bool) -> Result<(), Failed> {
@@ -174,13 +193,22 @@ fn ok(b: bool) -> Result<(), Failed> {
 }
 
 /// All of `pages`, or none of them, whenever the power goes. At most `MOST`,
-/// by their numbers.
+/// by their numbers. Both halves at once: the kernel tells whoever waits
+/// between the two (`stick.rs`).
+#[allow(dead_code)]
 pub fn commit(dev: &mut impl Dev, place: &Place, id: u64, pages: &[Owed]) -> Result<(), Failed> {
     if pages.is_empty() {
         return Ok(());
     }
     write_down(dev, place, id, pages)?;
-    ok(put(dev, pages.iter().map(|p| (p.page, p.sectors, &p.data[..]))) && dev.flush())?;
+    finish(dev, place, id, pages)
+}
+
+/// The second half of it: each page to its place, and then the file says
+/// that there is nothing left to do.
+pub fn finish(dev: &mut impl Dev, place: &Place, id: u64, pages: &[Owed]) -> Result<(), Failed> {
+    let sectors = pages.iter().flat_map(|p| named(p.sectors).map(move |s| (p.page * PER as u64 + s as u64, &p.data[s * SECTOR..][..SECTOR])));
+    ok(put(dev, sectors) && dev.flush())?;
     // Done with. If this does not get there, the next boot finds every page
     // as it should be and leaves them.
     place.write(dev, 0, &head(id, 0, 0));
@@ -192,50 +220,53 @@ pub fn commit(dev: &mut impl Dev, place: &Place, id: u64, pages: &[Owed]) -> Res
 pub fn write_down(dev: &mut impl Dev, place: &Place, id: u64, pages: &[Owed]) -> Result<(), Failed> {
     let mut first = [0u8; SECTOR];
     ok(place.read(dev, 0, &mut first))?;
-    if read_head(&first).is_none_or(|h| h.0 != id) {
+    if read_head(&first, MAGIC).is_none_or(|h| h.0 != id) {
         return Err(Failed::Another);
     }
     let mut all: Vec<u8> = Vec::new();
-    let index = index_bytes(pages.len());
-    let size = PAGE + index + pages.len() * PAGE;
+    let index = index_bytes(pages.len(), false);
+    let sectors: usize = pages.iter().map(|p| p.sectors.count_ones() as usize).sum();
+    let size = SECTOR + index + sectors * SECTOR;
     ok(pages.len() <= MOST && size <= SIZE && all.try_reserve_exact(size).is_ok())?;
     // At most the file.
     all.resize(size, 0u8);
+    let mut at = SECTOR + index;
     for (i, p) in pages.iter().enumerate() {
-        let e = &mut all[PAGE + i * ENTRY..][..ENTRY];
+        let e = &mut all[SECTOR + i * ENTRY..][..ENTRY];
         e[..8].copy_from_slice(&p.page.to_le_bytes());
         (e[8], e[9]) = (p.sectors, p.known);
         for (to, b) in e[16..].chunks_exact_mut(4).zip(p.before) {
             to.copy_from_slice(&b.to_le_bytes());
         }
-        all[PAGE + index + i * PAGE..][..PAGE].copy_from_slice(&p.data[..]);
+        for s in named(p.sectors) {
+            all[at..at + SECTOR].copy_from_slice(&p.data[s * SECTOR..][..SECTOR]);
+            at += SECTOR;
+        }
     }
-    let rest = sum(&all[PAGE..]);
+    let rest = sum(&all[SECTOR..]);
     all[..SECTOR].copy_from_slice(&head(id, pages.len() as u32, rest));
     ok(place.write(dev, 0, &all) && dev.flush())
 }
 
-/// Pages to their places, those that lie in a row in one go.
-fn put<'a>(dev: &mut impl Dev, pages: impl Iterator<Item = (u64, u8, &'a [u8])>) -> bool {
+/// Sectors to their places - each its number and what it is to be - those
+/// that lie in a row in one go.
+fn put<'a>(dev: &mut impl Dev, sectors: impl Iterator<Item = (u64, &'a [u8])>) -> bool {
     let mut row: Vec<u8> = Vec::new();
     let mut from = 0u64;
     if row.try_reserve_exact(PIECE).is_err() {
         return false;
     }
-    for (page, sectors, data) in pages {
-        for s in (0..PER).filter(|s| sectors & 1 << s != 0) {
-            let lba = page * PER as u64 + s as u64;
-            if !row.is_empty() && (lba != from + (row.len() / SECTOR) as u64 || row.len() == PIECE) {
-                if !dev.write(from, &row) {
-                    return false;
-                }
-                row.clear();
+    for (lba, data) in sectors {
+        if !row.is_empty() && (lba != from + (row.len() / SECTOR) as u64 || row.len() == PIECE) {
+            if !dev.write(from, &row) {
+                return false;
             }
-            if row.is_empty() {
-                from = lba;
-            }
-            row.extend_from_slice(&data[s * SECTOR..][..SECTOR]);
+            row.clear();
         }
+        if row.is_empty() {
+            from = lba;
+        }
+        row.extend_from_slice(&data[..SECTOR]);
     }
     row.is_empty() || dev.write(from, &row)
 }
@@ -258,45 +289,85 @@ pub fn recover(dev: &mut impl Dev, place: &Place) -> Found {
     if !place.read(dev, 0, &mut first) {
         return Found::Refused;
     }
-    let Some((id, count, rest)) = read_head(&first).filter(|h| h.1 != 0 && h.1 as usize <= MOST) else { return Found::Nothing };
+    // As it is written now, or with every page whole, as it was.
+    let ((id, count, rest), whole) = match (read_head(&first, MAGIC), read_head(&first, MAGIC_WHOLE)) {
+        (Some(said), _) => (said, false),
+        (None, Some(said)) => (said, true),
+        (None, None) => return Found::Nothing,
+    };
     let count = count as usize;
-    let index = index_bytes(count);
+    if count == 0 || count > MOST {
+        return Found::Nothing;
+    }
+    let (from, index) = (if whole { PAGE } else { SECTOR }, index_bytes(count, whole));
     let mut all: Vec<u8> = Vec::new();
-    if all.try_reserve_exact(index + count * PAGE).is_err() {
+    if all.try_reserve_exact(index).is_err() {
         return Found::Refused;
     }
     // At most the file.
-    all.resize(index + count * PAGE, 0u8);
-    if !place.read(dev, PAGE, &mut all) {
+    all.resize(index, 0u8);
+    if !place.read(dev, from, &mut all) {
+        return Found::Refused;
+    }
+    // The list says how much follows it. Cut off while it was written, it
+    // may say anything.
+    let sectors: usize = if whole { count * PER } else { (0..count).map(|i| all[i * ENTRY + 8].count_ones() as usize).sum() };
+    if from + index + sectors * SECTOR > SIZE {
+        return Found::Nothing;
+    }
+    if all.try_reserve_exact(sectors * SECTOR).is_err() {
+        return Found::Refused;
+    }
+    // At most the file, and reserved.
+    all.resize(index + sectors * SECTOR, 0u8);
+    if !place.read(dev, from + index, &mut all[index..]) {
         return Found::Refused;
     }
     if sum(&all) != rest {
         // Cut off while it was written down: its places are as they were.
         return Found::Nothing;
     }
-    let entry = |i: usize| {
-        let e = &all[i * ENTRY..][..ENTRY];
-        let mut n = [0u8; 8];
-        n.copy_from_slice(&e[..8]);
-        (u64::from_le_bytes(n), e[8], e[9], &e[16..], &all[index + i * PAGE..][..PAGE])
+    // Where each page's sectors begin in it.
+    let all = &all[..];
+    let mut begins: Vec<usize> = Vec::new();
+    if begins.try_reserve_exact(count).is_err() {
+        return Found::Refused;
+    }
+    let mut at = index;
+    for i in 0..count {
+        begins.push(at);
+        at += if whole { PAGE } else { all[i * ENTRY + 8].count_ones() as usize * SECTOR };
+    }
+    let begins = &begins[..];
+    // Each sector that is to change: its number, whether what was there is
+    // known and its sum, and what it is to be.
+    let each = || {
+        (0..count).flat_map(move |i| {
+            let e = &all[i * ENTRY..][..ENTRY];
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&e[..8]);
+            let (page, sectors, known) = (u64::from_le_bytes(n), e[8], e[9]);
+            named(sectors).enumerate().map(move |(nth, s)| {
+                let data = &all[begins[i] + if whole { s } else { nth } * SECTOR..][..SECTOR];
+                (page * PER as u64 + s as u64, known & 1 << s != 0, &e[16 + s * 4..][..4], data)
+            })
+        })
     };
     let mut there = [0u8; SECTOR];
     let mut missing = false;
-    for (page, sectors, known, before, data) in (0..count).map(entry) {
-        for s in (0..PER).filter(|s| sectors & 1 << s != 0) {
-            if !dev.read(page * PER as u64 + s as u64, &mut there) {
-                return Found::Refused;
-            }
-            if there[..] == data[s * SECTOR..][..SECTOR] {
-                continue;
-            }
-            missing = true;
-            if known & 1 << s != 0 && sum(&there).to_le_bytes() != before[s * 4..][..4] {
-                return Found::Overtaken;
-            }
+    for (lba, known, before, data) in each() {
+        if !dev.read(lba, &mut there) {
+            return Found::Refused;
+        }
+        if there[..] == data[..] {
+            continue;
+        }
+        missing = true;
+        if known && sum(&there).to_le_bytes() != before[..] {
+            return Found::Overtaken;
         }
     }
-    if missing && !(put(dev, (0..count).map(entry).map(|e| (e.0, e.1, e.4))) && dev.flush()) {
+    if missing && !(put(dev, each().map(|e| (e.0, e.3))) && dev.flush()) {
         return Found::Refused;
     }
     place.write(dev, 0, &head(id, 0, 0));

@@ -87,6 +87,9 @@ pub struct File {
     /// Deleted while open, with every handle sharing delete: it goes when
     /// the last of them closes, as on Windows.
     delete_pending: AtomicBool,
+    /// `FAT_GEN` as it was when this file was last found to be where
+    /// `inner` says it is.
+    seen: AtomicU64,
 }
 
 struct FileInner {
@@ -97,12 +100,13 @@ struct FileInner {
 enum Backing {
     /// A directory: opens, holds no bytes (see `open`).
     Nothing,
-    /// A FAT file: its first cluster and the runs its chain makes. `gen`
-    /// is `FAT_GEN` when the runs were made; a change to any FAT volume
-    /// by name since then (a whole file rewritten, removed, renamed)
-    /// means the file may be somewhere else now, so the runs are made
-    /// again from the name before the next read or write. Changes made
-    /// through a handle keep these up to date themselves and do not
+    /// A FAT file: its first cluster and the runs its chain makes.
+    /// `stamp` is `FAT_GEN` when the runs were made. A change to any FAT
+    /// volume by name since the file was last looked for (`File.seen`: a
+    /// whole file rewritten, removed, renamed) means it may be somewhere
+    /// else now, so before the next read or write its record is looked at
+    /// again, and the runs are made again if it is (`refresh`). Changes
+    /// made through a handle keep these up to date themselves and do not
     /// count.
     Fat { first: u32, runs: Vec<(u32, u32)>, stamp: u64 },
     /// A file on the Windows volume, which nothing can change while
@@ -624,6 +628,12 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
 /// in memory (`stick.rs`), and on the stick within a second, or when
 /// somebody asks for it: `sync`, or a program's `FlushFileBuffers`.
 fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let _changing = crate::thread::hold(&CHANGING);
+    changed(disk, f)
+}
+
+/// `durable` for whoever has `CHANGING` already.
+fn changed<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
     // Before and after: a reader that made its runs while this was
     // under way must not keep them.
     FAT_GEN.fetch_add(1, Ordering::AcqRel);
@@ -636,6 +646,17 @@ fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
         done
     })
 }
+
+/// Held by whoever is in the middle of changing a file, for as long as the
+/// change takes, and by a stick's writer for the moment in which it takes
+/// what says where files are, so that it has all of a change or none of it
+/// (`between`).
+///
+/// Whoever changes a file has the volumes alone as well, and the writer
+/// used to wait for those: which is to wait for everybody who only looks,
+/// one of whom may be reading a directory from the stick, while nobody new
+/// may look. It takes its moment several times a second.
+static CHANGING: Mutex<()> = Mutex::new(());
 
 fn sync_disk(disk: Disk) -> Option<bool> {
     match disk {
@@ -697,7 +718,7 @@ fn runs_of(m: &Mount, name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u6
 
 /// Nobody is in the middle of changing a file for as long as this is held.
 pub fn between() -> impl Sized {
-    MOUNTS.alone()
+    crate::thread::hold(&CHANGING)
 }
 
 /// A stick's volume, once whatever the last boot left half done on it is
@@ -966,6 +987,7 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
 /// lock the thing that killed it may be holding.
 pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
     let mounts = MOUNTS.try_alone()?;
+    let _changing = CHANGING.try_lock()?;
     if crate::usb::STACK.try_lock().is_none() {
         return None;
     }
@@ -974,7 +996,7 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
             if (m.disk != Disk::Internal) != removable {
                 continue;
             }
-            if durable(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+            if changed(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
                 return Some(m.label.clone());
             }
         }
@@ -1118,6 +1140,7 @@ fn file_for(open: &Tables, found: Found, name: &str) -> Arc<File> {
         place: Mutex::new(found.place),
         inner: crate::lock::Shared::new(FileInner { size: found.body.size, backing }),
         delete_pending: AtomicBool::new(false),
+        seen: AtomicU64::new(FAT_GEN.load(Ordering::Acquire)),
     })
 }
 
@@ -1259,6 +1282,7 @@ fn open_windows(name: &str) -> Option<File> {
         place: Mutex::new(None),
         inner: crate::lock::Shared::new(FileInner { size, backing }),
         delete_pending: AtomicBool::new(false),
+        seen: AtomicU64::new(0),
     };
     with_windows(|fs, dev| {
         let f = fs.walk(dev, name).ok()?;
@@ -1395,7 +1419,7 @@ fn write_ex_now(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
         obj.at.store(offset + data.len() as u64, Ordering::Release);
     }
     if flags & WRITE_THROUGH != 0 {
-        flush_volume(obj.file.volume)?;
+        flush_file(&obj.file)?;
     }
     Ok(data.len())
 }
@@ -1430,7 +1454,37 @@ pub fn flush(h: u64) -> Result<(), Error> {
     if obj.access & (WRITE | APPEND) == 0 {
         return Err(Error::Denied);
     }
-    flush_volume(obj.file.volume)
+    flush_file(&obj.file)
+}
+
+/// The file's own bytes, its length and where it is, on the medium. On a
+/// stick that is the file's own pages and what says where files are, and
+/// not what other files are owed (`stick::sync_file`).
+fn flush_file(file: &File) -> Result<(), Error> {
+    if file.volume == WINDOWS_VOLUME {
+        return Ok(());
+    }
+    // Not with the volumes held, as in `flush_volume`.
+    let (disk, fs) = MOUNTS.look().get(file.volume).map(|m| (m.disk, m.fs.clone())).ok_or(Error::Device)?;
+    let Disk::Stick(stick) = disk else { return flush_volume(file.volume) };
+    // Where its bytes are now. A directory has none here: everything.
+    let runs: Option<Vec<(u64, u64)>> = match &current(file).ok_or(Error::NotFound)?.backing {
+        Backing::Fat { runs, .. } => {
+            let per = fs.sectors_per_cluster as u64;
+            Some(runs.iter().map(|&(first, count)| (fs.cluster_lba(first), count as u64 * per)).collect())
+        }
+        _ => None,
+    };
+    let done = match &runs {
+        Some(runs) => crate::stick::sync_file(stick, runs),
+        None => crate::stick::sync(stick),
+    };
+    if done {
+        Ok(())
+    } else {
+        crate::serial_println!("  vfs: the device refused a cache flush - the write may not survive a power cut");
+        Err(Error::Device)
+    }
 }
 
 fn flush_volume(volume: usize) -> Result<(), Error> {
@@ -1524,7 +1578,10 @@ fn in_place(file: &File, inner: &mut FileInner, grows: u64,
     let old_first = body.first;
     let mounts = MOUNTS.alone();
     let m = mounts.get(file.volume).ok_or(Error::Device)?;
-    let done = with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false);
+    let done = {
+        let _changing = crate::thread::hold(&CHANGING);
+        with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false)
+    };
     // Refused for want of room, as far as the free count can say: what
     // the change needed is more than the volume had.
     let full = !done && grows > 0 && m.fs.free_clusters().is_some_and(|free| {
@@ -1560,16 +1617,16 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
     for _ in 0..16 {
         let inner = current(file)?;
         let got = read_as_it_is(file, &inner, offset, into);
-        let Backing::Fat { first, runs, stamp } = &inner.backing else { return got };
-        if *stamp == FAT_GEN.load(Ordering::Acquire) {
+        let Backing::Fat { stamp, .. } = &inner.backing else { return got };
+        if file.seen.load(Ordering::Acquire) == FAT_GEN.load(Ordering::Acquire) {
             return got;
         }
         // Something was changed by name meanwhile. Nearly always something
-        // else: read again only if this file is not where it was.
-        let was = (*first, runs.clone(), inner.size);
+        // else: read again only if this file's runs were made again.
+        let made = *stamp;
         drop(inner);
         let inner = current(file)?;
-        if matches!(&inner.backing, Backing::Fat { first, runs, .. } if (*first, runs, inner.size) == (was.0, &was.1, was.2)) {
+        if matches!(&inner.backing, Backing::Fat { stamp, .. } if *stamp == made) {
             return got;
         }
     }
@@ -1577,15 +1634,47 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
 }
 
 /// A file's size and where its bytes are, to look at, as they are now.
+///
+/// Something changed by name since the file was last looked for is nearly
+/// always another file, and to see that looking is enough. Every read
+/// after such a change used to have the file alone, look it up and walk
+/// its whole chain again - eighty-eight thousand clusters for a browser's
+/// library - with everybody else who read the file waiting, behind the
+/// one of them that was reading from the stick (2026-12-31).
 fn current(file: &File) -> Option<crate::lock::Looking<'_, FileInner>> {
     loop {
         let inner = file.inner.look();
-        if !matches!(&inner.backing, Backing::Fat { stamp, .. } if *stamp != FAT_GEN.load(Ordering::Acquire)) {
+        let Backing::Fat { first, .. } = &inner.backing else { return Some(inner) };
+        let now = FAT_GEN.load(Ordering::Acquire);
+        if file.seen.load(Ordering::Acquire) == now {
+            return Some(inner);
+        }
+        if found_again(file).is_some_and(|(place, e)| unmoved(file, &place, &e, *first, inner.size)) {
+            file.seen.store(now, Ordering::Release);
             return Some(inner);
         }
         drop(inner);
         refresh(file, &mut file.inner.alone())?;
     }
+}
+
+/// The record a file's name finds now, and where it is. None if there is
+/// no such file any more.
+fn found_again(file: &File) -> Option<(crate::fat::Place, crate::fat::Entry)> {
+    let name = file.name.lock().clone();
+    let mounts = MOUNTS.look();
+    let m = mounts.get(file.volume)?;
+    with_disk(m.disk, |b| m.fs.locate(b, &name))?.filter(|(_, e)| !e.directory)
+}
+
+/// Whether that record is the one the file was opened by, and still says
+/// what is known of the file: its first cluster and its size. A file
+/// written whole by name has another first cluster - the old one's were
+/// still its own while the new ones were found - and nothing else changes
+/// a file's chain but the file's own handles, which keep what is known up
+/// to date themselves.
+fn unmoved(file: &File, place: &crate::fat::Place, e: &crate::fat::Entry, first: u32, size: u64) -> bool {
+    e.cluster == first && e.size as u64 == size && file.place.lock().is_some_and(|was| was.same(place))
 }
 
 fn read_as_it_is(file: &File, inner: &FileInner, offset: u64, into: &mut [u8]) -> Option<usize> {
@@ -1640,24 +1729,21 @@ fn read_as_it_is(file: &File, inner: &FileInner, offset: u64, into: &mut [u8]) -
 /// since they were made - it may have been rewritten elsewhere on its
 /// volume, or removed. None if it no longer exists.
 fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
-    let Backing::Fat { stamp, .. } = &inner.backing else { return Some(()) };
+    let Backing::Fat { first, .. } = &inner.backing else { return Some(()) };
     let now = FAT_GEN.load(Ordering::Acquire);
-    if *stamp == now {
+    if file.seen.load(Ordering::Acquire) == now {
         return Some(());
     }
-    let name = file.name.lock().clone();
-    let mounts = MOUNTS.look();
-    let m = mounts.get(file.volume)?;
-    let (place, body) = with_disk(m.disk, |b| {
-        let (place, e) = m.fs.locate(b, &name)?;
-        if e.directory {
-            return None;
-        }
-        Some((place, crate::fat::Body::of(&m.fs, b, &e)))
-    })??;
-    inner.size = body.size;
-    inner.backing = Backing::Fat { first: body.first, runs: body.runs, stamp: now };
-    *file.place.lock() = Some(place);
+    let (place, e) = found_again(file)?;
+    if !unmoved(file, &place, &e, *first, inner.size) {
+        let mounts = MOUNTS.look();
+        let m = mounts.get(file.volume)?;
+        let body = with_disk(m.disk, |b| crate::fat::Body::of(&m.fs, b, &e))?;
+        inner.size = body.size;
+        inner.backing = Backing::Fat { first: body.first, runs: body.runs, stamp: now };
+        *file.place.lock() = Some(place);
+    }
+    file.seen.store(now, Ordering::Release);
     Some(())
 }
 
@@ -1946,6 +2032,10 @@ fn rename_ex_now(from: &str, to: &str, replace: bool) -> Result<String, Error> {
     let mounts = MOUNTS.alone();
     let m = mounts.get(source.volume).ok_or(Error::Device)?;
     let done = durable(m.disk, |b| {
+        // Its bytes before its new name (`fat::Blocks::ahead`).
+        for &(first, count) in &source.body.runs {
+            b.ahead(m.fs.cluster_lba(first), count as u64 * m.fs.sectors_per_cluster as u64);
+        }
         if doomed == Some(source.volume) && !m.fs.remove(b, &target) {
             return None;
         }
@@ -1988,7 +2078,7 @@ pub fn truncate(path: &str) -> Option<String> {
             refresh(&file, &mut inner)?;
             change_length(&file, &mut inner, 0).ok()?;
             drop(inner);
-            flush_volume(file.volume).ok();
+            flush_file(&file).ok();
             let mounts = MOUNTS.look();
             return mounts.get(file.volume).map(|m| m.label.clone());
         }
@@ -2032,7 +2122,7 @@ fn append_now(path: &str, data: &[u8]) -> Option<String> {
             let end = inner.size;
             write_file_at(&file, &mut inner, end, data).ok()?;
             drop(inner);
-            flush_volume(volume).ok();
+            flush_file(&file).ok();
             let mounts = MOUNTS.look();
             mounts.get(volume).map(|m| m.label.clone())
         }

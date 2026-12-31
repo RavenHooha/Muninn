@@ -4549,3 +4549,27 @@ The kind: *a check that agrees with the code because one hand wrote both*.
 "As Windows answers" is to be written only under an answer Windows gave;
 where it can be asked for the whole table at once, the table is made from
 the asking (`tools/mklayout.py`) and not typed.
+
+## 2026-12-31: whole by name and length
+
+The journal's test cuts the power after every sector and holds what the
+next boot finds to one rule: the names and the lengths are those of a
+moment at which they were written down. What is in the files it did not
+look at - "bytes put into a file that was there are not promised", which
+is true of a file written to where it lies, and was read as true of all
+of them.
+
+So nothing saw that a file removed gave its clusters to the next file at
+once - the search for a free one begins at the last that was given out,
+and that one had just been let go of - and that the next file's bytes go
+to the stick before anything says that the old file is gone. A power cut
+between the two brought the old file back with another's bytes in its
+last cluster; had it been a directory, with a file's bytes for records.
+It was found on the day the promise was first written down, line by line
+(ARCHITECTURE.md, "What a power cut leaves"), and a test made to hold the
+code to each line: its first run failed on one that the change it was
+written for had not touched.
+
+The kind: *a test that checks what is easy to say of the result*. What is
+promised is written down first, and the test is made from its lines; a
+rule that some bytes are not promised names which.

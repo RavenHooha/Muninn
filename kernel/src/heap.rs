@@ -10,6 +10,8 @@
 //!   up to 1 MiB   MIDDLE, a sorted list, 32 MiB and more by steps of 2
 //!   above that    LARGE, the same, the rest of the 256 and more from the
 //!                 frame allocator for as long as there is any
+//!   a page        asked for whole and on its own boundary: one frame from
+//!                 the frame allocator, and back to it (`page`)
 //! ```
 //!
 //! In that order, and each lets go of its lock before it asks the next.
@@ -138,6 +140,8 @@ static MAY_GROW: AtomicBool = AtomicBool::new(true);
 static MIDDLE_LIVE: AtomicUsize = AtomicUsize::new(0);
 static LARGE_LIVE: AtomicUsize = AtomicUsize::new(0);
 static MIDDLE_HAS: AtomicUsize = AtomicUsize::new(MIDDLE_FIRST);
+/// How many pages are out that are frames (`page`).
+static PAGES: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// The largest single request there has been.
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
@@ -322,6 +326,9 @@ fn other(layout: Layout) -> *mut u8 {
     if crate::ending::here() {
         return last(layout.size(), layout.align());
     }
+    if whole_page(layout) {
+        return page();
+    }
     LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
     let (size, align) = adjust(layout);
     let got = if layout.size() > BIG {
@@ -348,6 +355,9 @@ fn give_back(ptr: *mut u8, layout: Layout) {
     if crate::ending::here() {
         return last_back(ptr, layout.size());
     }
+    if whole_page(layout) {
+        return page_back(ptr);
+    }
     let (size, _) = adjust(layout);
     if layout.size() > BIG {
         LARGE_LIVE.fetch_sub(size, Ordering::Relaxed);
@@ -356,6 +366,46 @@ fn give_back(ptr: *mut u8, layout: Layout) {
         MIDDLE_LIVE.fetch_sub(size, Ordering::Relaxed);
         unsafe { MIDDLE.lock().add(ptr as usize, size) };
     }
+}
+
+/// Whether this is a page asked for whole and on its own boundary.
+fn whole_page(l: Layout) -> bool {
+    adjust(l) == (4096, 4096)
+}
+
+/// One frame of the machine's memory, by the kernel's view of all of it.
+///
+/// What a stick has in memory is in these (`pages.rs`), and that is as much
+/// as the machine can spare. In `MIDDLE` each one given back walked the
+/// list of what is free to its place, among all the holes the others had
+/// left; and what `MIDDLE` has grown by it never gives back. A frame costs
+/// the same whatever is out, and is everybody's again the moment it is
+/// let go of.
+///
+/// Null when memory is short, as anything here may be: never a frame that
+/// a program was promised (`vm::fits`). Whoever asks for a page like this
+/// must be able to do without.
+fn page() -> *mut u8 {
+    use x86_64::structures::paging::FrameAllocator;
+    let offset = crate::memory::phys_offset().as_u64();
+    if offset == 0 || !crate::vm::fits(1) {
+        return core::ptr::null_mut();
+    }
+    match crate::memory::GlobalFrames.allocate_frame() {
+        Some(f) => {
+            PAGES.fetch_add(1, Ordering::Relaxed);
+            (offset + f.start_address().as_u64()) as *mut u8
+        }
+        None => core::ptr::null_mut(),
+    }
+}
+
+fn page_back(ptr: *mut u8) {
+    use x86_64::structures::paging::{FrameDeallocator, PhysFrame, Size4KiB};
+    let offset = crate::memory::phys_offset().as_u64();
+    let f: PhysFrame<Size4KiB> = PhysFrame::containing_address(x86_64::PhysAddr::new(ptr as u64 - offset));
+    unsafe { crate::memory::GlobalFrames.deallocate_frame(f) };
+    PAGES.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn middle(size: usize, align: usize) -> Option<usize> {
@@ -466,7 +516,8 @@ pub fn zeroed_page_at_least(len: usize) -> bool {
 /// Exact when nobody else allocates meanwhile: each core counts its own.
 pub fn used() -> (usize, usize) {
     let small: isize = CORES.iter().map(|c| unsafe { (*c.cells.get()).live }).sum();
-    let live = MIDDLE_LIVE.load(Ordering::Relaxed) + LARGE_LIVE.load(Ordering::Relaxed) + small.max(0) as usize;
+    let live = MIDDLE_LIVE.load(Ordering::Relaxed) + LARGE_LIVE.load(Ordering::Relaxed) + small.max(0) as usize
+        + PAGES.load(Ordering::Relaxed) * 4096;
     let peak = PEAK.fetch_max(live, Ordering::Relaxed).max(live);
     (live, peak)
 }

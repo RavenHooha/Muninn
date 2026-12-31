@@ -102,6 +102,33 @@ pub trait Blocks {
     fn flush(&mut self) -> bool {
         true
     }
+
+    /// What was written to these blocks is a file that is about to be
+    /// given a name: another's place, or a new name for itself. A disk
+    /// that writes later (`pages.rs`) puts them on the medium ahead of
+    /// anything that says where files are, so that a power cut leaves the
+    /// name with the file whole behind it, or does not leave the name.
+    fn ahead(&mut self, _lba: u64, _count: u64) {}
+
+    /// These blocks were a file's and are nobody's now. A disk that writes
+    /// later need not write what it still owed them. And it keeps them
+    /// from the next file (`held_back`) until it has written that they
+    /// are free: a power cut before that brings the old file back, and it
+    /// must find its own bytes there, not the next one's.
+    fn let_go(&mut self, _lba: u64, _count: u64) {}
+
+    /// The blocks that were let go of and are not to be given out yet, as
+    /// runs: the first and how many.
+    fn held_back(&mut self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+}
+
+/// Whether a cluster is in one of these runs: from which to before which,
+/// in order, none touching the next.
+fn among(runs: &[(u32, u32)], c: u32) -> bool {
+    let i = runs.partition_point(|r| r.0 <= c);
+    i > 0 && c < runs[i - 1].1
 }
 
 pub struct Fat {
@@ -1336,9 +1363,39 @@ impl Fat {
         if self.valid(h) { h } else { 2 }
     }
 
+    /// The clusters that were let go of and that the disk still has as
+    /// somebody's (`Blocks::held_back`): runs, from which to before which,
+    /// in order.
+    fn held_back(&self, dev: &mut (impl Blocks + ?Sized)) -> Vec<(u32, u32)> {
+        let per = self.sectors_per_cluster.max(1) as u64;
+        let mut runs: Vec<(u32, u32)> = dev.held_back().iter().filter(|r| r.0 >= self.data_start && r.1 > 0)
+            .map(|&(lba, count)| {
+                (((lba - self.data_start) / per) as u32 + 2, (lba + count - self.data_start).div_ceil(per) as u32 + 2)
+            })
+            .collect();
+        runs.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::new();
+        for r in runs {
+            match joined.last_mut() {
+                Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+                _ => joined.push(r),
+            }
+        }
+        joined
+    }
+
     /// Finds a cluster nobody is using, from `after` to the volume's last
-    /// cluster and then from the start.
+    /// cluster and then from the start. One that was just let go of only
+    /// if there is no other.
     fn find_free(&self, dev: &mut (impl Blocks + ?Sized), after: u32) -> Option<u32> {
+        let held = self.held_back(dev);
+        match self.find_free_but(dev, after, &held) {
+            None if !held.is_empty() => self.find_free_but(dev, after, &[]),
+            found => found,
+        }
+    }
+
+    fn find_free_but(&self, dev: &mut (impl Blocks + ?Sized), after: u32, held: &[(u32, u32)]) -> Option<u32> {
         let per_sector = self.bytes_per_sector / 4;
         let mut b = [0u8; 512];
         let mut sector = u64::MAX;
@@ -1350,7 +1407,7 @@ impl Fat {
                 }
                 sector = want;
             }
-            if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 {
+            if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 && !among(held, c) {
                 return Some(c);
             }
         }
@@ -1358,7 +1415,7 @@ impl Fat {
         // cluster, and giving up there would report a full disk with
         // gigabytes free on it.
         if after > 2 {
-            return self.find_free(dev, 2);
+            return self.find_free_but(dev, 2, held);
         }
         None
     }
@@ -1437,6 +1494,16 @@ impl Fat {
     /// operations are serialised by the volume table's lock, so nothing
     /// else claims them in between.
     fn find_free_run(&self, dev: &mut (impl Blocks + ?Sized), n: usize) -> Option<Vec<u32>> {
+        // Those that were just let go of only if there are not enough
+        // others.
+        let held = self.held_back(dev);
+        match self.find_free_run_but(dev, n, &held) {
+            None if !held.is_empty() => self.find_free_run_but(dev, n, &[]),
+            found => found,
+        }
+    }
+
+    fn find_free_run_but(&self, dev: &mut (impl Blocks + ?Sized), n: usize, held: &[(u32, u32)]) -> Option<Vec<u32>> {
         let per_sector = self.bytes_per_sector / 4;
         let mut found = Vec::new();
         found.try_reserve_exact(n).ok()?;
@@ -1454,7 +1521,7 @@ impl Fat {
                 }
                 sector = want;
             }
-            if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 {
+            if le32(&b, ((c % per_sector) * 4) as usize) & 0x0FFF_FFFF == 0 && !among(held, c) {
                 found.push(c);
                 if found.len() == n {
                     return Some(found);
@@ -1613,6 +1680,11 @@ impl Fat {
                 self.release(dev, first);
                 return None;
             }
+            // In the place of a file that was there: the old one or this
+            // one, whole, whenever the power goes.
+            if there.is_some() {
+                dev.ahead(self.cluster_lba(chain[i]), k as u64 * self.sectors_per_cluster as u64);
+            }
             i += k;
         }
 
@@ -1683,6 +1755,9 @@ impl Fat {
         let mut cleared: Vec<u32> = Vec::new();
         let mut c = first;
         let mut steps = 0u32;
+        // What is let go of, a run at a time: the first and how many.
+        let mut run = (first, 0u32);
+        let per = self.sectors_per_cluster as u64;
         while self.valid(c) && steps < self.clusters {
             steps += 1;
             let s = c / per_sector;
@@ -1706,7 +1781,15 @@ impl Fat {
             }
             sector[at..at + 4].copy_from_slice(&(raw & 0xF000_0000).to_le_bytes());
             cleared.push(c % per_sector);
+            if c != run.0 + run.1 {
+                dev.let_go(self.cluster_lba(run.0), run.1 as u64 * per);
+                run = (c, 0);
+            }
+            run.1 += 1;
             c = next;
+        }
+        if run.1 != 0 {
+            dev.let_go(self.cluster_lba(run.0), run.1 as u64 * per);
         }
         if let Some(h) = held {
             self.clear(dev, h, &cleared);
@@ -2199,21 +2282,30 @@ impl Fat {
         got.try_reserve_exact(n).ok()?;
         let mut b = [0u8; 512];
         let mut held = u64::MAX;
-        // From the hint to the end, then from the start to the hint.
-        for (from, to) in [(start, self.clusters + 2), (2, start)] {
-            let mut c = from;
-            while c < to && got.len() < n {
-                let sector = self.table() + (c / per) as u64;
-                if sector != held {
-                    if !dev.read(sector, &mut b) {
-                        return None;
+        // Those that were just let go of only if there are not enough
+        // others.
+        let kept = self.held_back(dev);
+        for kept in [&kept[..], &[]] {
+            got.clear();
+            // From the hint to the end, then from the start to the hint.
+            for (from, to) in [(start, self.clusters + 2), (2, start)] {
+                let mut c = from;
+                while c < to && got.len() < n {
+                    let sector = self.table() + (c / per) as u64;
+                    if sector != held {
+                        if !dev.read(sector, &mut b) {
+                            return None;
+                        }
+                        held = sector;
                     }
-                    held = sector;
+                    if le32(&b, ((c % per) * 4) as usize) & 0x0FFF_FFFF == 0 && !among(kept, c) {
+                        got.push(c);
+                    }
+                    c += 1;
                 }
-                if le32(&b, ((c % per) * 4) as usize) & 0x0FFF_FFFF == 0 {
-                    got.push(c);
-                }
-                c += 1;
+            }
+            if got.len() == n || kept.is_empty() {
+                break;
             }
         }
         if got.len() < n {

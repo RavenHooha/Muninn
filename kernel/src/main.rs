@@ -6144,6 +6144,11 @@ fn a_stick_in_memory() {
     vfs::sync();
     let synced = time::us_between(began, time::cycles());
     let (read, writes, bytes) = stick::state().first().map_or((0, 0, 0), |s| (s.3 - read0, s.4 - writes0, s.5 - bytes0));
+    // What is in memory of the stick is in frames of the machine's memory,
+    // and they are everybody's again when somebody needs them.
+    let free = memory::frame_stats().0;
+    let given = stick::give_back(8);
+    let back = given == 8 && memory::frame_stats().0 > free;
     // The same again past what is in memory.
     let same = vfs::read("SMALL/dir number 39/a file.txt").is_some() && stick::agrees(0);
     let (pages, goes, without) = stick::journals();
@@ -6156,7 +6161,8 @@ fn a_stick_in_memory() {
     serial_println!("  {} calls in {} ms; then {} KiB in {} write(s), {} ms, and {} read(s) of the stick; the stick has what memory has: {}",
         40 * 5, took / 1000, bytes / 1024, writes, synced / 1000, read, same);
     serial_println!("  {pages} page(s) that say where files are went by way of the journal, in {goes} go(es), and {without} without it");
-    check::record(NAME, good && same && goes > 0 && writes < 60 && read < 120,
+    serial_println!("  asked for 8 pages of what is kept of the stick, {given} were given back: {back}");
+    check::record(NAME, good && same && back && goes > 0 && writes < 60 && read < 120,
         "two hundred small changes were made in memory, and are on the stick");
 }
 

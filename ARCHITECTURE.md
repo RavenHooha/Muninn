@@ -328,9 +328,10 @@ quietly started landing somewhere nobody could carry away.
 **Opening a file does not read it.** A handle is the file's place - FAT
 cluster runs walked once at open, or the NTFS run list - and a read at
 offset N reads the 128 KiB blocks around N through a block cache bounded
-at eight megabytes. A FAT write anywhere bumps a generation number;
-cached blocks and open files' runs made under an older one are made
-again, because a rewrite can move a file.
+at eight megabytes. A FAT write by name anywhere bumps a generation
+number, because a rewrite can move a file: an open file then looks at
+its own record again before its next read, and only one that was itself
+rewritten has its runs and its cached blocks made again.
 
 **Who waits for whom** (`lock.rs` `Shared`, `stick.rs`, `pages.rs`).
 The table of volumes is looked at by any number at once and had alone
@@ -342,11 +343,29 @@ holds either while a stick is busy, in so far as it can be helped:
 - what is not in memory is read from the stick with the page cache let
   go, the pages it belongs in marked so that they are still there after;
 - one thread writes to the stick. A program that wants its file safe
-  asks and sleeps until a write that began after it asked is over, which
-  is one write for everybody who asked meanwhile; one that left a lot
-  owed waits for the writer after it has let go of the volumes;
-- the writer lets readers at the stick first, between its pieces;
-- what says where files are stays in memory ahead of what is in them;
+  (`FlushFileBuffers`) asks and sleeps until that file's own pages are
+  on the stick and what says where files are is written down after
+  them - one write for everybody who asked meanwhile. It does not wait
+  for what other files are owed: that goes out when nobody waits, a
+  piece at a time, and whoever asks is served between two pieces. One
+  that left a lot owed waits for all of it, after it has let go of the
+  volumes;
+- whoever reads the stick goes first. What nobody waits for stands back
+  for as long as reads come one behind the other, up to a fifth of a
+  second a piece. What somebody waits for stands back five
+  milliseconds, and then has the stick for the whole of it, a tenth of
+  a second at a time, with those who read standing back in their turn:
+  the lock on the stick is had for one command and goes to whoever asks
+  at the right moment, which is no order at all. Between two such
+  writes the stick is left to those who read it for 150 ms, if anybody
+  is reading;
+- the writer takes what says where files are between two changes to
+  them, and for that it keeps out those who change files and not those
+  who look (`vfs.rs` `CHANGING`);
+- what says where files are stays in memory ahead of what is in them,
+  and what is in memory of a stick is as much as the machine has to
+  spare: half of what is free and promised to nobody, in frames of its
+  own, given back the moment somebody needs them (`stick::give_back`);
 - a directory search is the whole directory at one moment
   (`SYS_LIST`), kept by the program that searches;
 - a core waiting for a stick or the disk answers the other cores
@@ -355,7 +374,70 @@ holds either while a stick is busy, in so far as it can be helped:
 Measured with `MUNINN_SLOW=1` (`tools/console.py`), which makes the
 emulator's stick as slow as a real one: three starts of a browser had
 their threads wait 890 seconds for each other in a run of 110, and 58
-after.
+after. `MUNINN_SLOW=2` is the laptop's own stick as it was timed, a
+megabyte a second written. There the calls of those three starts that
+took more than a quarter of a second came to 573 seconds between them
+while every asking was for everything, and to 129 after; those among
+them that asked for a file to be safe to 282 seconds and to 11, and
+each asking waited 930 ms then and 133 now.
+
+### What a power cut leaves (`stick.rs`, `journal.rs`, `pages.rs`)
+
+A write is done when it is in memory, and the stick has it a little
+later. What is promised of that "later", on the stick with the journal:
+
+- **What says where files are is whole.** The table, the directories
+  and the records in them are on the stick as they were at one moment
+  between two changes, the last that was written down: every change
+  before it is there entire, and none after it by halves
+  (`journal.rs`).
+- **A file somebody asked for is all there.** When `FlushFileBuffers`
+  returns - or a write through a handle opened to write through - the
+  file's bytes, its length, its name and its place are on the medium.
+  The call returns once the journal has what says so, which may be
+  before each sector of it is in its place; the next boot puts them
+  there. (The journal has the sectors that change and not their pages
+  since 2026-12-31. A kernel from before that does not know such a
+  journal and leaves it: it is not to be started on a stick whose last
+  boot was cut off under this one.)
+- **A file is there before its name is.** One that is renamed, or
+  written whole over one that was there (`vfs::write`), has its bytes
+  on the stick before the change of names is written down
+  (`fat::Blocks::ahead`). After a power cut the name has the old file
+  or the new one, whole - the way programs replace a file they must
+  not lose, and most of them do not ask first.
+- **A file that was removed is whole until that is written down.** The
+  clusters it gave up are not given to another file before then
+  (`fat::Blocks::let_go`); they were, at once, and a power cut brought
+  back the old file with the new one's bytes in its last cluster -
+  or a directory with a file's bytes in it. Only a volume with no
+  other cluster free gives them out sooner.
+- **A file nobody asked for may be behind what is written about it.**
+  When a program asks for its own file, what says where files are is
+  written down for every file, and of the others only what belongs to
+  that asking. So a file that was being written just then, and that
+  nobody asked for, can have its name, its length and its clusters on
+  the stick before its newest bytes; those clusters hold what they
+  held before. That is what NTFS promises on Windows, where only what
+  says where files are goes through the journal, and more than FAT
+  does there, which has no journal. When nobody asks, everything is
+  written once a second, what is in files before what says where they
+  are, and then no file is behind.
+- **Bytes written into a file where it lies** are the old ones or the
+  new ones, sector by sector, until somebody asks for the file.
+- **How long "later" is.** A second, when nothing reads the stick.
+  While programs read it without a pause, what nobody asked for goes
+  out between their reads, a piece of 64 KiB every fifth of a second
+  at the least, until 32 MiB are owed; then whoever writes more waits
+  for the stick.
+
+A stick without the journal - any but the first - has what says where
+files are written at once, after everything in files that was owed
+before it, as it always was.
+
+`tools/fatcheck` cuts the power after every sector of a day of this
+(`a_file_asked_for_is_all_there_whenever_the_power_goes`) and holds
+what is found to each of these lines.
 
 ### The Windows drive (`gpt.rs`, `ntfs.rs`)
 
