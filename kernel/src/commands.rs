@@ -227,7 +227,7 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
 fn open_session_pane() -> Result<(usize, bool), &'static str> {
     let mut held = PANES.lock();
     if held.len() >= PANES_MOST {
-        return Err("five panes is the most the vertex slots hold.");
+        return Err("every pane the desktop has room for is on the glass.");
     }
     // The next session that has a canvas and no pane on it.
     // A session once opened persists; a new pane on it is a
@@ -8743,11 +8743,11 @@ struct ChannelMemory {
     scanout: Option<(u64, u32, u32, u32)>,
     /// The draw streams' own page, mapped right behind the shared one.
     push2: crate::dma::Buffer,
-    /// Four more pages behind that, for the panes' streams - frame,
-    /// title, accent and content per pane, rebuilt every composed
-    /// frame.
+    /// The pages behind that, for the panes' streams - chrome, corners,
+    /// content, title and close box per pane, rebuilt every composed
+    /// frame (`deskplan::span`).
     push3: crate::dma::Buffer,
-    /// And one page of pane vertices, four quads a pane.
+    /// And the panes' vertices behind those, a slot a pane.
     push4: crate::dma::Buffer,
     /// Where the two shaders sit in the card's address space -
     /// (vertex, fragment) - once the compiled bytes are in the build
@@ -8791,7 +8791,8 @@ struct ChannelMemory {
     /// module: a program's window pixels are copied in, the sampler
     /// reads them out, and the window becomes a pane.
     win_surfaces: [Option<(u64, u64)>; crate::window::SURFACES],
-    /// The title labels' home: (physical, virtual) of five strips.
+    /// The title labels' home: (physical, virtual) of a strip for each
+    /// thing a pane can show, and the corners' atlas behind them.
     labels: Option<(u64, u64)>,
 }
 
@@ -8911,17 +8912,23 @@ const fn session_staging_va(i: usize) -> u64 {
     0xe8_0000_0000 + i as u64 * 0x1_0000_0000
 }
 /// Win32 windows' surfaces - the pages a program's window pixels are
-/// copied into so the sampler can read them - and their staging.
+/// copied into so the sampler can read them - and their staging. Where
+/// they are, and that none lies on another, is `deskplan`'s.
 const fn win_va(i: usize) -> u64 {
-    0xf0_0000_0000 + i as u64 * 0x1_0000_0000
+    crate::deskplan::va::window(i)
 }
 const fn win_staging_va(i: usize) -> u64 {
-    0xf8_0000_0000 + i as u64 * 0x1_0000_0000
+    crate::deskplan::va::window_staging(i)
 }
-/// The pane title labels: five 512x20 RGBA strips in video memory,
-/// rendered once and sampled forever.
-const LABEL_VA: u64 = 0xfc_0000_0000;
-const LABEL_BYTES: u64 = 512 * 20 * 4;
+/// The pane title labels: 512x20 RGBA strips in video memory, one for
+/// each thing a pane can show, rendered once and sampled forever; and
+/// the corners' atlas behind the last.
+const LABEL_VA: u64 = crate::deskplan::va::LABELS_AT;
+const LABEL_BYTES: u64 = crate::deskplan::va::LABEL_BYTES;
+const LABELS: usize = crate::deskplan::LABELS;
+// The sessions' staging surfaces are the last thing below the windows'.
+const _: () = assert!(crate::deskplan::SESSIONS == crate::terminal::EXTRA
+    && session_staging_va(crate::terminal::EXTRA) <= win_va(0));
 
 /// What the render target is filled with before the clear, so a
 /// readback can tell a cleared pixel from an untouched one. Not a
@@ -9056,15 +9063,16 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // the release, the two clears and the semaphores.
     let push2 = crate::dma::alloc(4096, 4096, crate::dma::Caching::Uncached,
                                   &mut mapper)?;
-    // Four pages for the panes' streams: a skinned pane is four
-    // draws - frame, title, accent, content - and three of them plus
-    // the pointer run close to twelve kibibytes of methods. And one
-    // page for their vertices, which outgrew the first page's spare
-    // corners when the skin arrived.
-    let push3 = crate::dma::alloc(32768, 4096,
+    // The pages for the panes' streams: a pane with its frame is five
+    // draws - chrome, corners, content, title, close box - of about a
+    // kibibyte of methods each. And the pages for their vertices, which
+    // outgrew the first page's spare corners when the skin arrived. How
+    // many of each is `deskplan`'s to say: as many as every pane the
+    // desktop holds can need.
+    let push3 = crate::dma::alloc(shared_page::PANE_PUSH_BYTES as usize, 4096,
                                   crate::dma::Caching::Uncached,
                                   &mut mapper)?;
-    let push4 = crate::dma::alloc(8192, 4096,
+    let push4 = crate::dma::alloc(shared_page::PANE_VERTS_BYTES as usize, 4096,
                                   crate::dma::Caching::Uncached,
                                   &mut mapper)?;
     crate::println!("    userd at {:#x}, a {} byte method buffer at {:#x}, \
@@ -9108,42 +9116,22 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
     // Writable, because the semaphore is the card writing into host
     // memory - a read-only mapping would make the one observation this
     // whole exercise is built around impossible.
-    let mapped = tables.map(SHARED_PAGE_VA, shared.phys,
-                            crate::nvmmu::Aperture::SystemCoherent, true,
-                            false, &mut place)
+    let mut mapped = tables.map(SHARED_PAGE_VA, shared.phys,
+                                crate::nvmmu::Aperture::SystemCoherent, true,
+                                false, &mut place)
         && tables.map(SHARED_PAGE_VA + 0x1000, push2.phys,
                       crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x2000, push3.phys,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x3000, push3.phys + 0x1000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x4000, push3.phys + 0x2000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x5000, push3.phys + 0x3000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x6000, push3.phys + 0x4000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x7000, push3.phys + 0x5000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x8000, push3.phys + 0x6000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0x9000, push3.phys + 0x7000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0xA000, push4.phys,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
-                      false, &mut place)
-        && tables.map(SHARED_PAGE_VA + 0xB000, push4.phys + 0x1000,
-                      crate::nvmmu::Aperture::SystemCoherent, true,
                       false, &mut place);
+    // The panes' streams and then their vertices, page after page, where
+    // `Rig::page_at` looks for them.
+    for (at, buffer) in [(shared_page::PANE_PUSH_AT, &push3), (shared_page::PANE_VERTS_AT, &push4)] {
+        for page in 0..buffer.len as u64 / 0x1000 {
+            mapped = mapped
+                && tables.map(SHARED_PAGE_VA + at + page * 0x1000, buffer.phys + page * 0x1000,
+                              crate::nvmmu::Aperture::SystemCoherent, true,
+                              false, &mut place);
+        }
+    }
 
     // The console's shadow, page by page and read-only: the desktop
     // samples the live console as a texture while the CPU goes on
@@ -9577,13 +9565,14 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
 
         // ---- the texture page -----------------------------------------
         //
-        // 256 KiB of image and one page of descriptors: the TIC pool
-        // at +0x40000, the TSC pool at +0x40100, the handle buffer at
-        // +0x40200. Mapped read-only - the sampler reads, the window
-        // writes.
-        if let Some(at) = carve.take(0x45000, 0x1000, "the texture page") {
+        // 256 KiB of image and the pages of descriptors behind it. The
+        // bring-up's draws have the TIC pool at +0x40000, the TSC pool
+        // at +0x40100 and the handle buffer at +0x40200; where the
+        // desktop keeps its own is `deskplan::texture`. Mapped
+        // read-only - the sampler reads, the window writes.
+        if let Some(at) = carve.take(crate::deskplan::texture::BYTES, 0x1000, "the texture page") {
             let mut held = true;
-            for page in 0..(0x45000u64 / 0x1000) {
+            for page in 0..(crate::deskplan::texture::BYTES / 0x1000) {
                 if !tables.map(TEXTURE_VA + page * 0x1000,
                                at + page * 0x1000,
                                crate::nvmmu::Aperture::Video, false, false,
@@ -9773,14 +9762,23 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
         // copied here by window::paint instead of into the console's
         // shadow, and the pane machinery does the rest. Carved now
         // for the same reason the sessions' were: mappings are made
-        // now.
+        // now. One for every window a program may have on the screen
+        // at once (`window::SURFACES`), each a screen of the card's
+        // memory and a screen of the machine's for every image.
         if let Some((_, pitch, _, sh)) = scanout {
             use x86_64::structures::paging::Translate;
-            for i in 0..crate::window::SURFACES {
-                let bytes = pitch as usize * sh as usize;
+            let bytes = pitch as usize * sh as usize;
+            // Each has a gigabyte of the card's address space to itself.
+            let fits = bytes as u64 <= crate::deskplan::va::SURFACE_MOST;
+            if !fits {
+                crate::println!("    a screen of {} MiB is more than a window surface's \
+                    place in the card's address space holds; no program's window will \
+                    be on the desktop.", bytes >> 20);
+            }
+            for i in 0..if fits { crate::window::SURFACES } else { 0 } {
                 let Some(held) = crate::screen::Pages::if_there_is_room(bytes) else {
-                    crate::println!("    window surface {} has no memory; \
-                        a program's window will stay in the console.", i);
+                    crate::println!("    window surface {} has no memory; that is \
+                        one window fewer on the desktop at once.", i);
                     continue;
                 };
                 let addr = held.addr();
@@ -9808,9 +9806,8 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     None
                 };
                 let Some(at) = vram else {
-                    crate::println!("    window surface {} missing; \
-                        a program's window will stay in the console.",
-                        i);
+                    crate::println!("    window surface {} missing; that is \
+                        one window fewer on the desktop at once.", i);
                     continue;
                 };
                 let mut held_map = true;
@@ -9879,13 +9876,19 @@ fn lay_out_the_channels_memory(card: &crate::nvidia::Card, method_bytes: u32,
                     {:#x}, staging at {:#x}", i, win_va(i),
                     win_staging_va(i));
             }
+            // Said in one line too: the first question about a window
+            // that is not on the screen is how many there was room for.
+            crate::println!("    {} of {} window surfaces carved, each {} KiB of the \
+                card's memory and up to {} images of {} KiB of the machine's; {} panes at most",
+                win_surfaces.iter().flatten().count(), crate::window::SURFACES, bytes >> 10,
+                crate::window::IMAGES, bytes >> 10, PANES_MOST);
         }
 
         // ---- the pane title labels ----------------------------------
-        if let Some(at) = carve.take(6 * LABEL_BYTES, 0x1000,
+        if let Some(at) = carve.take(crate::deskplan::va::LABELS_BYTES, 0x1000,
                                      "the pane labels") {
             let mut held = true;
-            for pg in 0..((6 * LABEL_BYTES + 0xfff) / 0x1000) {
+            for pg in 0..((crate::deskplan::va::LABELS_BYTES + 0xfff) / 0x1000) {
                 if !tables.map(LABEL_VA + pg * 0x1000,
                                at + pg * 0x1000,
                                crate::nvmmu::Aperture::Video,
@@ -10071,27 +10074,21 @@ mod shared_page {
     /// of sixteen bytes, the clock in each one's second half.
     pub const TIMES_AT: u64 = 2912;
     pub const TIMES: usize = 5;
-    /// The panes' vertices, in their own page: per pane a frame, a
-    /// title and an accent quad of six (x,y,r,g,b) each, then a
-    /// content quad of six (x,y,u,v) - 456 bytes in a 480-byte slot.
-    /// Per pane: six chrome quads of six (x,y,r,g,b) vertices, then
-    /// two corner quads and the content and label quads of six
-    /// (x,y,u,v) each, then the close box - 1224 bytes in a 1280-byte slot, five slots
-    /// and a heartbeat in two pages.
-    pub const PANE_VERTS_AT: u64 = 40960;
-    /// 1280 since the close box: 1224 used, and five slots and the
-    /// heartbeat still inside two pages (6400 + 120 of 8192).
-    pub const PANE_VERT_STRIDE: u64 = 1280;
-    /// Offsets inside a slot.
-    pub const PANE_CHROME: u64 = 0;
-    pub const PANE_CORNERS: u64 = 720;
-    pub const PANE_CONTENT: u64 = 912;
-    pub const PANE_LABEL: u64 = 1008;
-    /// The close box: one coloured quad of six (x,y,r,g,b).
-    pub const PANE_CLOSE: u64 = 1104;
-    /// The panes' push streams: thirty-two kibibytes from the third
-    /// page on, rebuilt whole every composed frame.
-    pub const PANE_PUSH_AT: u64 = 8192;
+    /// The panes' push streams from the third page on, and their
+    /// vertices in pages of their own behind those: a slot for every
+    /// pane the desktop holds, and the heartbeat's quad after the last.
+    /// Their sizes follow from how many panes there are, so they are
+    /// `deskplan`'s, where the build machine can check them.
+    pub use crate::deskplan::span::{
+        BACKGROUND_PUSH_BYTES, HEARTBEAT_AT, PANE_CHROME, PANE_CLOSE, PANE_CONTENT, PANE_CORNERS,
+        PANE_LABEL, PANE_PUSH_AT, PANE_PUSH_BYTES, PANE_VERTS_AT, PANE_VERTS_BYTES,
+    };
+    pub use crate::deskplan::span::pane_verts;
+
+    // The background pass has the first half of the second page, and
+    // the draw that used to follow it there the other half.
+    const _: () = assert!(DRAW_PUSH_AT + BACKGROUND_PUSH_BYTES <= SCANOUT_DRAW_PUSH_AT
+        && SCANOUT_DRAW_PUSH_AT + 2048 <= PANE_PUSH_AT);
 }
 
 /// Ask the GPU to write one word into host memory, and watch for it.
@@ -11864,8 +11861,8 @@ struct Rig {
     /// And the same pair for win32 window surfaces.
     win_desc: [Option<u64>; crate::window::SURFACES],
     win_blit: [Option<(u64, u64)>; crate::window::SURFACES],
-    /// The five title strips' descriptor handles.
-    label_desc: [Option<u64>; 5],
+    /// The title strips' descriptor handles.
+    label_desc: [Option<u64>; LABELS],
     /// The rounded corners' atlas handle.
     corner_desc: Option<u64>,
     head: Option<u64>,
@@ -11905,21 +11902,26 @@ impl Rig {
             return RigBuild::Missing;
         };
 
-        // The window's TIC, pool entry 4, and its one-word handle. It
+        // Where each texture's header and its one-word handle go is
+        // `deskplan::texture`'s to say: a pool of the desktop's own, with
+        // room for every window's surface and every title strip.
+        use crate::deskplan::texture::{self, tic, tic_at};
+
+        // The window's TIC and its one-word handle. It
         // names the staging surface the copy engine fills from the
         // shadow each frame - video memory, where the sampler is at
         // home. The bytes run B,G,R,A like the scanout's, so the
         // swapped sources.
-        let tic = tex::tic_2d_linear_bgra(staging_va, con_w, con_h,
-                                          con_pitch);
+        let con_tic = tex::tic_2d_linear_bgra(staging_va, con_w, con_h,
+                                              con_pitch);
         let mut entry = [0u8; 32];
-        for (n, w) in tic.iter().enumerate() {
+        for (n, w) in con_tic.iter().enumerate() {
             entry[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40080,
+        if !crate::gsp::regs::pramin::write(card, tex_phys + tic_at(tic::CONSOLE),
                                             &entry)
-            || !crate::gsp::regs::pramin::write(card, tex_phys + 0x40b00,
-                                                &4u32.to_le_bytes())
+            || !crate::gsp::regs::pramin::write(card, tex_phys + desc::CONSOLE,
+                                                &tic::CONSOLE.to_le_bytes())
         {
             return RigBuild::Broken;
         }
@@ -11929,18 +11931,18 @@ impl Rig {
         // phase, so every rig stands alone.
         if mouse {
             let arrow = arrow_pixels();
-            let atic = tex::tic_2d_linear(tex_va + 0x40400, 16, 24, 64);
+            let atic = tex::tic_2d_linear(tex_va + texture::ARROW_AT, 16, 24, 64);
             let mut e2 = [0u8; 32];
             for (n, w) in atic.iter().enumerate() {
                 e2[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            if !crate::gsp::regs::pramin::write(card, tex_phys + 0x40400,
+            if !crate::gsp::regs::pramin::write(card, tex_phys + texture::ARROW_AT,
                                                 &arrow)
                 || !crate::gsp::regs::pramin::write(card,
-                                                    tex_phys + 0x40060, &e2)
+                                                    tex_phys + tic_at(tic::CURSOR), &e2)
                 || !crate::gsp::regs::pramin::write(card,
-                                                    tex_phys + 0x40a00,
-                                                    &3u32.to_le_bytes())
+                                                    tex_phys + desc::CURSOR,
+                                                    &tic::CURSOR.to_le_bytes())
             {
                 return RigBuild::Broken;
             }
@@ -11953,8 +11955,11 @@ impl Rig {
         // At 0x40200 rather than the museum's 0x40100: the TIC pool
         // grew to sixteen entries (0x40000..0x40200) when win32
         // window surfaces arrived, and the sampler state moved past
-        // its end. The full-ladder phases keep their own geometry at
-        // the old offsets and run before this build rewrites things.
+        // its end. It is there still; the desktop's TIC pool has since
+        // gone to a page of its own, where it has room for a header
+        // for every window and every title. The full-ladder phases
+        // keep their own geometry at the old offsets and run before
+        // this build rewrites things.
         {
             let tsc = tex::tsc_nearest_clamp();
             let mut e = [0u8; 32];
@@ -11962,13 +11967,13 @@ impl Rig {
                 e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             if !crate::gsp::regs::pramin::write(card,
-                                                tex_phys + 0x40200, &e)
+                                                tex_phys + texture::TSC_AT, &e)
             {
                 return RigBuild::Broken;
             }
         }
 
-        // The sessions' TICs, pool entries 6 and 7, and their handle
+        // The sessions' TICs and their handle
         // words: each names a session's staging surface, same shape
         // as the console's.
         let mut session_desc: [Option<u64>; crate::terminal::EXTRA] =
@@ -11984,11 +11989,11 @@ impl Rig {
             for (n, w) in stic.iter().enumerate() {
                 e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            let entry_at = tex_phys + 0x40000 + (6 + i as u64) * 32;
+            let entry_at = tex_phys + tic_at(tic::session(i));
             let handle_at = tex_phys + desc::session(i);
             if !crate::gsp::regs::pramin::write(card, entry_at, &e)
                 || !crate::gsp::regs::pramin::write(
-                    card, handle_at, &(6 + i as u32).to_le_bytes())
+                    card, handle_at, &tic::session(i).to_le_bytes())
             {
                 return RigBuild::Broken;
             }
@@ -11996,8 +12001,8 @@ impl Rig {
             session_blit[i] = Some((canvas_va, stage_va));
         }
 
-        // The win32 windows' TICs, pool entries 8 and 9 - the pool's
-        // new territory - and their handles.
+        // The win32 windows' TICs, one for each surface that was
+        // carved, and their handles.
         let mut win_desc: [Option<u64>; crate::window::SURFACES] =
             [None; crate::window::SURFACES];
         let mut win_blit: [Option<(u64, u64)>; crate::window::SURFACES] =
@@ -12010,11 +12015,11 @@ impl Rig {
             for (n, w) in wtic.iter().enumerate() {
                 e[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            let entry_at = tex_phys + 0x40000 + (8 + i as u64) * 32;
+            let entry_at = tex_phys + tic_at(tic::window(i));
             let handle_at = tex_phys + desc::window(i);
             if !crate::gsp::regs::pramin::write(card, entry_at, &e)
                 || !crate::gsp::regs::pramin::write(
-                    card, handle_at, &(8 + i as u32).to_le_bytes())
+                    card, handle_at, &tic::window(i).to_le_bytes())
             {
                 return RigBuild::Broken;
             }
@@ -12022,14 +12027,14 @@ impl Rig {
             win_blit[i] = Some((pages_va, stage_va));
         }
 
-        // The corner atlas, TIC pool entry 15: two antialiased
+        // The corner atlas, behind the last title strip: two antialiased
         // quarter discs, focused and not, with the chrome's own
         // translucency already in their alpha. BGRA like everything
         // else this compositor samples.
         let mut corner_desc: Option<u64> = None;
         if let Some((label_phys, label_va)) = memory.labels {
-            let at = label_phys + 5 * LABEL_BYTES;
-            let va = label_va + 5 * LABEL_BYTES;
+            let at = label_phys + LABELS as u64 * LABEL_BYTES;
+            let va = label_va + LABELS as u64 * LABEL_BYTES;
             let px = crate::screen::corner_pixels(
                 [[0.78, 0.34, 0.04], [0.21, 0.18, 0.15]],
                 CHROME_ALPHA);
@@ -12040,26 +12045,30 @@ impl Rig {
             }
             if !crate::gsp::regs::pramin::write(card, at, &px)
                 || !crate::gsp::regs::pramin::write(
-                    card, tex_phys + 0x40000 + 15 * 32, &e)
+                    card, tex_phys + tic_at(tic::CORNER), &e)
                 || !crate::gsp::regs::pramin::write(
                     card, tex_phys + desc::CORNER,
-                    &15u32.to_le_bytes())
+                    &tic::CORNER.to_le_bytes())
             {
                 return RigBuild::Broken;
             }
             corner_desc = Some(desc::CORNER);
         }
 
-        // The title labels: five strips rendered by the console's own
-        // font, uploaded once, TIC pool entries 10 through 14. The
-        // text never changes, so neither do these.
-        let mut label_desc: [Option<u64>; 5] = [None; 5];
+        // The title labels: a strip for each thing a pane can show -
+        // the console, each session, each window surface, in the order
+        // `deskplan::label_of` gives them - rendered by the console's
+        // own font and uploaded once. The text never changes, so
+        // neither do these.
+        let mut label_desc: [Option<u64>; LABELS] = [None; LABELS];
         if let Some((label_phys, label_va)) = memory.labels {
-            const NAMES: [&str; 5] = ["muninn", "session 1",
-                                      "session 2", "window 0",
-                                      "window 1"];
-            for (i, name) in NAMES.iter().enumerate() {
-                let px = crate::screen::label_pixels(name);
+            for i in 0..LABELS {
+                let name = match i {
+                    0 => alloc::string::String::from("muninn"),
+                    n if n <= crate::terminal::EXTRA => alloc::format!("session {}", n),
+                    n => alloc::format!("window {}", n - 1 - crate::terminal::EXTRA),
+                };
+                let px = crate::screen::label_pixels(&name);
                 let at = label_phys + i as u64 * LABEL_BYTES;
                 if !crate::gsp::regs::pramin::write(card, at, &px) {
                     return RigBuild::Broken;
@@ -12071,12 +12080,12 @@ impl Rig {
                     e[n * 4..n * 4 + 4]
                         .copy_from_slice(&w.to_le_bytes());
                 }
-                let entry_at = tex_phys + 0x40000 + (10 + i as u64) * 32;
+                let entry_at = tex_phys + tic_at(tic::label(i));
                 let handle_at = tex_phys + desc::label(i);
                 if !crate::gsp::regs::pramin::write(card, entry_at, &e)
                     || !crate::gsp::regs::pramin::write(
                         card, handle_at,
-                        &(10 + i as u32).to_le_bytes())
+                        &tic::label(i).to_le_bytes())
                 {
                     return RigBuild::Broken;
                 }
@@ -12084,7 +12093,7 @@ impl Rig {
             }
         }
 
-        // The wallpaper's TIC, pool entry 5, naming the video-memory
+        // The wallpaper's TIC, naming the video-memory
         // copy the build makes below. Panel-sized, so the sampler
         // reads it texel for pixel; BGRA like everything scanned out.
         if let Some((_, vram_va, _)) = memory.wallpaper {
@@ -12095,10 +12104,10 @@ impl Rig {
                 e3[n * 4..n * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
             if !crate::gsp::regs::pramin::write(card,
-                                                tex_phys + 0x400a0, &e3)
+                                                tex_phys + tic_at(tic::WALLPAPER), &e3)
                 || !crate::gsp::regs::pramin::write(card,
-                                                    tex_phys + 0x40b80,
-                                                    &5u32.to_le_bytes())
+                                                    tex_phys + desc::WALLPAPER,
+                                                    &tic::WALLPAPER.to_le_bytes())
             {
                 return RigBuild::Broken;
             }
@@ -12173,17 +12182,9 @@ impl Rig {
                 + shared_page::DRAW_SEMAPHORE_AT,
             payload: 0,
         };
-        let tic_limit = if memory.labels.is_some() {
-            15
-        } else if memory.win_surfaces.iter().any(Option::is_some) {
-            9
-        } else if memory.sessions.iter().any(Option::is_some) {
-            7
-        } else if memory.wallpaper.is_some() {
-            5
-        } else {
-            4
-        };
+        // The highest header the pool holds, whichever of them were
+        // written: a draw names only what was.
+        let tic_limit = tic::MOST;
         let texq = |vb_at: u64, desc_off: u64,
                     blend: draw::Blend, sem_at: u64| {
             draw::TexturedQuad {
@@ -12206,8 +12207,8 @@ impl Rig {
                 fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
                 fs_prefetch: crate::shaders::prefetch(
                     crate::shaders::QUAD_FRAGMENT.len()),
-                tic_pool_va: tex_va + 0x40000,
-                tsc_pool_va: tex_va + 0x40200,
+                tic_pool_va: tex_va + texture::TIC_POOL_AT,
+                tsc_pool_va: tex_va + texture::TSC_AT,
                 descriptor_va: tex_va + desc_off,
                 descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
                 tic_limit,
@@ -12231,7 +12232,7 @@ impl Rig {
         let a_acquire_payload_at = 17 + 3;
         if memory.wallpaper.is_some() {
             push_a.extend_from_slice(&draw::textured(
-                &texq(shared_page::VERTEX6_AT, 0x40b80,
+                &texq(shared_page::VERTEX6_AT, desc::WALLPAPER,
                       draw::Blend::Off,
                       shared_page::DRAW_SEMAPHORE_AT)));
         } else {
@@ -12242,11 +12243,11 @@ impl Rig {
             &col(shared_page::VERTEX5_AT)));
         let a_payload_at = push_a.len() - 2;
         let mut push_b = draw::textured(&texq(
-            shared_page::VERTEX3_AT, 0x40b00, draw::Blend::Off,
+            shared_page::VERTEX3_AT, desc::CONSOLE, draw::Blend::Off,
             shared_page::SCANOUT_DRAW_SEMAPHORE_AT)).to_vec();
         if mouse {
             push_b.extend_from_slice(&draw::textured(
-                &texq(shared_page::VERTEX2_AT, 0x40a00,
+                &texq(shared_page::VERTEX2_AT, desc::CURSOR,
                       draw::Blend::Alpha,
                       shared_page::SCANOUT_DRAW_SEMAPHORE_AT)));
         }
@@ -12371,12 +12372,12 @@ impl Rig {
     fn page_at(&self, at: u64) -> (*mut u8, usize) {
         if at < 4096 {
             (self.base, at as usize)
-        } else if at < 8192 {
+        } else if at < shared_page::PANE_PUSH_AT {
             (self.push2, at as usize - 4096)
-        } else if at < 40960 {
-            (self.push3, at as usize - 8192)
+        } else if at < shared_page::PANE_VERTS_AT {
+            (self.push3, (at - shared_page::PANE_PUSH_AT) as usize)
         } else {
-            (self.push4, at as usize - 40960)
+            (self.push4, (at - shared_page::PANE_VERTS_AT) as usize)
         }
     }
 
@@ -12529,7 +12530,7 @@ impl Rig {
     /// The background: the wallpaper image, or the gradient.
     fn background_stream(&self) -> Vec<u32> {
         if self.wallpapered {
-            self.textured_stream(shared_page::VERTEX6_AT, 0x40b80,
+            self.textured_stream(shared_page::VERTEX6_AT, desc::WALLPAPER,
                                  crate::gsp::gpfifo::draw::Blend::Off,
                                  6, shared_page::DRAW_SEMAPHORE_AT)
         } else {
@@ -12600,8 +12601,8 @@ impl Rig {
             fs_registers: crate::shaders::QUAD_FRAGMENT_REGISTERS,
             fs_prefetch: crate::shaders::prefetch(
                 crate::shaders::QUAD_FRAGMENT.len()),
-            tic_pool_va: self.tex_va + 0x40000,
-            tsc_pool_va: self.tex_va + 0x40200,
+            tic_pool_va: self.tex_va + crate::deskplan::texture::TIC_POOL_AT,
+            tsc_pool_va: self.tex_va + crate::deskplan::texture::TSC_AT,
             descriptor_va: self.tex_va + desc_off,
             descriptor_slot: crate::shaders::QUAD_TEXTURE_SLOT,
             tic_limit: self.tic_limit,
@@ -12991,9 +12992,11 @@ fn front_pane(held: &[Pane]) -> Option<&Pane> {
     held.iter().rev().find(|p| !p.quiet)
 }
 
-/// How many panes fit: the console, two sessions, and two win32
-/// windows - the vertex page and the push budget both hold five.
-const PANES_MOST: usize = 5;
+/// How many panes fit: the console, each session, and a window on
+/// every surface - so a window that has a surface always has a pane. The
+/// vertex pages and the push budget are sized from the same number
+/// (`deskplan`), and the build machine's tests hold them to it.
+const PANES_MOST: usize = crate::deskplan::PANES_MOST;
 /// The frame's reach above the content - the strip that drags.
 const PANE_TITLE: i32 = 24;
 /// The square at the bottom-right that resizes.
@@ -13008,59 +13011,9 @@ fn close_box(p: &Pane) -> (i32, i32, i32, i32) {
     (x1 - 16, y0, x1, y0 + 14)
 }
 /// Where each texture's one-word descriptor buffer sits in the
-/// texture page, all of them in one place.
-///
-/// They were scattered literals until the corner atlas took 0x40f00,
-/// which is also the third label's - the labels are written after the
-/// corners, so every pane's rounded corner sampled a title strip
-/// instead of an arc and the corners came out as missing squares. The
-/// hardware could not have minded less; nothing faulted, nothing was
-/// slow, and the only witness was a person looking at a corner. Hence
-/// the const assertion below, which is the kind of check this mistake
-/// deserved from the start.
-mod desc {
-    pub const CURSOR: u64 = 0x40a00;
-    pub const CONSOLE: u64 = 0x40b00;
-    pub const WALLPAPER: u64 = 0x40b80;
-    /// Spaced 128 bytes, which is half the 256-byte constant buffer
-    /// each is bound as - harmless, because only the first word is
-    /// ever read, and proven on hardware at this spacing.
-    pub const fn session(i: usize) -> u64 { 0x40c00 + i as u64 * 0x80 }
-    pub const fn window(i: usize) -> u64 { 0x40d00 + i as u64 * 0x80 }
-    pub const fn label(i: usize) -> u64 { 0x40e00 + i as u64 * 0x80 }
-    /// Past the labels' last, which ends at 0x41000.
-    pub const CORNER: u64 = 0x41100;
-
-    /// Every address above, so the compiler can check them.
-    const ALL: [u64; 12] = [
-        CURSOR, CONSOLE, WALLPAPER,
-        session(0), session(1),
-        window(0), window(1),
-        label(0), label(1), label(2), label(3), label(4),
-    ];
-
-    const fn distinct() -> bool {
-        let mut i = 0;
-        while i < ALL.len() {
-            if ALL[i] == CORNER {
-                return false;
-            }
-            let mut j = i + 1;
-            while j < ALL.len() {
-                if ALL[i] == ALL[j] {
-                    return false;
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    // The kernel does not build if two textures share a descriptor.
-    const _: () = assert!(distinct(),
-        "two texture descriptors share an address");
-}
+/// texture page: all of them in one place, which is `deskplan`'s, where
+/// the kernel does not build if two textures share one.
+use crate::deskplan::texture::desc;
 
 /// How solid the chrome is, and a terminal's text behind it: a
 /// constant the blend unit carries, rather than anything the pixels
@@ -13782,30 +13735,31 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         st_pixels += (damage.x1 - damage.x0) as u64 * (damage.y1 - damage.y0) as u64;
 
-        let mut push: Vec<u32> = Vec::with_capacity(2048);
+        // Room for six panes with their frames, the pointer and the
+        // heartbeat without growing - what five panes grew it to before.
+        let mut push: Vec<u32> = Vec::with_capacity(8192);
         // The pane that wears the brighter frame is the one in front,
         // which a quiet one on top of it is not.
         let front = panes[..shown].iter().rposition(|p| !p.quiet);
         for (i, p) in panes.iter().take(shown).enumerate() {
-            let at = shared_page::PANE_VERTS_AT
-                + i as u64 * shared_page::PANE_VERT_STRIDE;
+            let at = shared_page::pane_verts(i);
             if base.is_some_and(|b| i < b) || !look.panes[i].outer.meets(&damage) {
                 continue;
             }
             let bottom = look.panes[i].bottom;
             rig.pane_verts(at, p, front == Some(i), bottom);
             // The console's descriptor, or the pane's session's.
-            let desc = match p.session as usize {
-                0 => 0x40b00,
+            let content_desc = match p.session as usize {
+                0 => desc::CONSOLE,
                 n if n >= 10 => rig.win_desc.get(n - 10).copied()
-                    .flatten().unwrap_or(0x40b00),
+                    .flatten().unwrap_or(desc::CONSOLE),
                 n => rig.session_desc.get(n - 1).copied().flatten()
-                    .unwrap_or(0x40b00),
+                    .unwrap_or(desc::CONSOLE),
             };
             // The whole frame in one draw - six quads, thirty-six
-            // vertices - then the corners, the content and the
-            // label. Four draws a pane, in the pane's own order, so
-            // one window laid over another still covers it.
+            // vertices - then the corners, the content, the label and
+            // the close box. Five draws a pane, in the pane's own order,
+            // so one window laid over another still covers it.
             let framed = base != Some(i);
             if framed {
                 push.extend_from_slice(&rig.coloured_stream(
@@ -13821,18 +13775,15 @@ fn the_resident_desktop(rig: &mut Rig) {
             }
             let content = if p.session >= 10 { Blend::Off } else { Blend::Constant(CONTENT_ALPHA) };
             push.extend_from_slice(&rig.textured_stream(
-                at + shared_page::PANE_CONTENT, desc,
+                at + shared_page::PANE_CONTENT, content_desc,
                 content, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             if !framed {
                 continue;
             }
-            // The title text, blended over the strip.
-            let label = match p.session as usize {
-                0 => 0,
-                n if n >= 10 => 3 + (n - 10).min(1),
-                n => n.min(2),
-            };
+            // The title text, blended over the strip: the console's,
+            // the session's, or the window surface's own.
+            let label = crate::deskplan::label_of(p.session as usize);
             if let Some(ldesc) = rig.label_desc[label] {
                 push.extend_from_slice(&rig.textured_stream(
                     at + shared_page::PANE_LABEL, ldesc,
@@ -13846,7 +13797,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         }
         if look.pointer.meets(&damage) {
             push.extend_from_slice(&rig.textured_stream(
-                shared_page::VERTEX2_AT, 0x40a00, Blend::Alpha, 6,
+                shared_page::VERTEX2_AT, desc::CURSOR, Blend::Alpha, 6,
                 shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
         }
         // The heartbeat, bottom-left, over everything: a second of
@@ -13859,8 +13810,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // instead - still nothing on a screen this size, and
         // impossible to miss.
         {
-            let hb_at = shared_page::PANE_VERTS_AT
-                + PANES_MOST as u64 * shared_page::PANE_VERT_STRIDE;
+            let hb_at = shared_page::HEARTBEAT_AT;
             let c = if beat_phase {
                 // Neon pink, then neon green - the wallpaper's own
                 // two colours, and nothing else on this desktop is
@@ -13891,7 +13841,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // When the drawing was done, behind the report that says so.
         push.extend_from_slice(&nvpush::report::timestamp(
             rig.gr, rig.time_va(2), nvpush::report::location::ALL));
-        if push.len() * 4 > 32768 {
+        if push.len() as u64 * 4 > shared_page::PANE_PUSH_BYTES {
             let_go();
             crate::screen::windowed(false);
             crate::println!("  the pane streams outgrew their pages - \
@@ -13923,7 +13873,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         if base.is_none() {
             pa.extend_from_slice(&rig.background_stream());
         }
-        if pa.len() * 4 > 2048 {
+        if pa.len() as u64 * 4 > shared_page::BACKGROUND_PUSH_BYTES {
             let_go();
             crate::screen::windowed(false);
             crate::println!("  the background pass outgrew its slice \

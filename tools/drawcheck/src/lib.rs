@@ -2,6 +2,11 @@
 //! computer: a small screen painted only where the rules say, frame
 //! after random frame, must hold exactly what painting all of it holds.
 //!
+//! And its plan in `kernel/src/deskplan.rs` - how many panes and
+//! windows it holds and where each one's vertices, texture header,
+//! descriptor and surface are: every one of them laid out here as the
+//! laptop will have it, and none on top of another.
+//!
 //!     cargo test -p drawcheck
 
 extern crate alloc;
@@ -9,6 +14,10 @@ extern crate alloc;
 #[path = "../../../kernel/src/redraw.rs"]
 #[allow(dead_code)]
 pub mod redraw;
+
+#[path = "../../../kernel/src/deskplan.rs"]
+#[allow(dead_code)]
+pub mod deskplan;
 
 #[cfg(test)]
 mod tests {
@@ -42,7 +51,7 @@ mod tests {
     }
 
     /// The compositor's own order: wallpaper, panes, pointer.
-    fn compose(px: &mut [u32], look: &Look, stamps: &[u32; 6], damage: &Rect, whole: bool) {
+    fn compose(px: &mut [u32], look: &Look, stamps: &[u32], damage: &Rect, whole: bool) {
         let from = if whole { None } else { base(&look.panes, damage) };
         if from.is_none() {
             paint(px, damage, &SCREEN, 7, false);
@@ -215,5 +224,247 @@ mod tests {
         look.panes = vec![game, term];
         assert_eq!(base(&look.panes, &d), Some(0));
         assert_eq!(base(&[term], &d), None);
+    }
+
+    /// As many panes as the desktop holds: the console, the sessions and
+    /// a window on every surface, some of the windows with no frame - a
+    /// menu, a tooltip, the list under an address bar - coming and going
+    /// over the others. Painted only where the rules say, it is still
+    /// the whole picture.
+    #[test]
+    fn every_surface_in_use_is_still_the_whole_picture() {
+        use super::deskplan::{PANES_MOST, SESSIONS, SURFACES};
+        // `Pane::session` as the compositor has it: 0 the console, 1..
+        // a session, 10.. a window's surface.
+        let codes: Vec<u8> = (0..=SESSIONS as u8).chain((0..SURFACES as u8).map(|k| 10 + k)).collect();
+        assert_eq!(codes.len(), PANES_MOST);
+        let window = |r: &mut Rng, s: u8, bare: bool| {
+            let mut p = pane(r, s);
+            p.opaque = s >= 10;
+            if bare {
+                p.outer = p.content;
+            }
+            p
+        };
+        let (mut small, mut full, mut based) = (0, 0, 0);
+        for seed in 1..120u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut held = vec![0u32; (W * H) as usize];
+            let mut last: Option<Look> = None;
+            let mut stamps = [0u32; 32];
+            let mut look = Look { panes: vec![window(&mut r, 0, false)], pointer: Rect::new(5, 5, 4, 6) };
+            for _ in 0..300 {
+                let mut touched = [false; 32];
+                for _ in 0..1 + r.below(2) {
+                    let n = look.panes.len();
+                    match r.below(16) {
+                        // Shown: far more often than hidden, so that the
+                        // screen is mostly full.
+                        0..=2 if n < PANES_MOST => {
+                            let free: Vec<u8> = codes.iter().copied()
+                                .filter(|s| look.panes.iter().all(|p| p.session != *s)).collect();
+                            let s = free[r.below(free.len() as i32) as usize];
+                            let bare = s >= 10 && r.below(2) == 0;
+                            look.panes.push(window(&mut r, s, bare));
+                        }
+                        3 if n > 1 => { look.panes.remove(r.below(n as i32) as usize); }
+                        4 => { let p = look.panes.remove(r.below(n as i32) as usize); look.panes.push(p); }
+                        5 => {
+                            let i = r.below(n as i32) as usize;
+                            let (s, bare) = (look.panes[i].session, look.panes[i].outer == look.panes[i].content);
+                            look.panes[i] = window(&mut r, s, bare);
+                        }
+                        6 => {
+                            let i = r.below(n as i32) as usize;
+                            look.panes[i].bottom += 1;
+                        }
+                        7..=9 => look.pointer = Rect::new(r.below(W), r.below(H), 4, 6),
+                        _ => {
+                            let i = r.below(n as i32) as usize;
+                            let s = look.panes[i].session as usize;
+                            stamps[s] += 1;
+                            touched[s] = true;
+                        }
+                    }
+                }
+                let copied: Vec<bool> = look.panes.iter().map(|p| touched[p.session as usize]).collect();
+                let d = damage(last.as_ref(), &look, &copied, &SCREEN);
+                compose(&mut held, &look, &stamps, &d, false);
+                let mut want = vec![0u32; (W * H) as usize];
+                compose(&mut want, &look, &stamps, &SCREEN, true);
+                assert!(held == want, "seed {seed}: {d:?} of {look:?}");
+                small += (d != SCREEN) as u32;
+                full += (look.panes.len() == PANES_MOST) as u32;
+                based += base(&look.panes, &d).is_some() as u32;
+                last = Some(look.clone());
+            }
+        }
+        assert!(small > 10_000 && full > 1_000 && based > 1_000,
+                "{small} partial, {full} with every pane, {based} from a window");
+    }
+}
+
+/// The plan's addresses and sizes, each run of them written out and
+/// checked against every other: what the kernel's own assertions say in
+/// general, said here thing by thing.
+#[cfg(test)]
+mod plan {
+    use super::deskplan::*;
+
+    /// Named runs of bytes, none of which may meet another.
+    struct Runs(Vec<(String, u64, u64)>);
+
+    impl Runs {
+        fn add(&mut self, name: String, at: u64, bytes: u64) {
+            assert!(bytes > 0, "{name} is empty");
+            for (other, a, b) in &self.0 {
+                assert!(at + bytes <= *a || *a + *b <= at,
+                        "{name} at {at:#x}+{bytes:#x} lies on {other} at {a:#x}+{b:#x}");
+            }
+            self.0.push((name, at, bytes));
+        }
+
+        fn end(&self) -> u64 {
+            self.0.iter().map(|r| r.1 + r.2).max().unwrap_or(0)
+        }
+    }
+
+    /// The laptop's surfaces: a row of 4096 pixels - its panel's stride -
+    /// and 1440 rows.
+    const SURFACE: u64 = 16384 * 1440;
+
+    #[test]
+    fn there_is_room_for_six_windows_and_more() {
+        assert!(SURFACES >= 6);
+        assert_eq!(PANES_MOST, 1 + SESSIONS + SURFACES);
+        assert_eq!(LABELS, PANES_MOST);
+    }
+
+    #[test]
+    fn every_pane_has_its_own_vertices() {
+        let mut runs = Runs(Vec::new());
+        // The first page is the ring's and the semaphores', the second
+        // the standing draws' and the background pass's.
+        runs.add("the first page".into(), 0, span::PAGE);
+        runs.add("the background pass".into(), span::PAGE, span::BACKGROUND_PUSH_BYTES);
+        runs.add("the other half of the second page".into(), span::PAGE + span::BACKGROUND_PUSH_BYTES,
+                 span::PAGE - span::BACKGROUND_PUSH_BYTES);
+        runs.add("the panes' streams".into(), span::PANE_PUSH_AT, span::PANE_PUSH_BYTES);
+        for i in 0..PANES_MOST {
+            let at = span::pane_verts(i);
+            assert!(at >= span::PANE_VERTS_AT);
+            runs.add(format!("pane {i}'s chrome"), at + span::PANE_CHROME, 6 * span::COLOURED_QUAD);
+            runs.add(format!("pane {i}'s corners"), at + span::PANE_CORNERS, 2 * span::TEXTURED_QUAD);
+            runs.add(format!("pane {i}'s content"), at + span::PANE_CONTENT, span::TEXTURED_QUAD);
+            runs.add(format!("pane {i}'s label"), at + span::PANE_LABEL, span::TEXTURED_QUAD);
+            runs.add(format!("pane {i}'s close box"), at + span::PANE_CLOSE, span::COLOURED_QUAD);
+        }
+        runs.add("the heartbeat".into(), span::HEARTBEAT_AT, span::COLOURED_QUAD);
+        // All of it inside the pages that are mapped, which are whole
+        // pages and follow one another with nothing between.
+        assert!(runs.end() <= span::END, "{:#x} is past the span's end {:#x}", runs.end(), span::END);
+        assert_eq!(span::PANE_PUSH_AT, 2 * span::PAGE);
+        assert_eq!(span::PANE_VERTS_AT, span::PANE_PUSH_AT + span::PANE_PUSH_BYTES);
+        assert_eq!(span::END, span::PANE_VERTS_AT + span::PANE_VERTS_BYTES);
+        for at in [span::PANE_PUSH_BYTES, span::PANE_VERTS_BYTES, span::END] {
+            assert_eq!(at % span::PAGE, 0);
+        }
+        // A channel's ring names a stream in forty bits and its length
+        // in twenty-one, in words.
+        assert!(span::PANE_PUSH_BYTES / 4 < 1 << 21);
+    }
+
+    #[test]
+    fn every_texture_has_its_own_header_and_descriptor() {
+        use texture::{desc, tic};
+        // What the desktop samples, by name: its header and its
+        // descriptor.
+        let mut all: Vec<(String, u32, u64)> = vec![
+            ("the pointer".into(), tic::CURSOR, desc::CURSOR),
+            ("the console".into(), tic::CONSOLE, desc::CONSOLE),
+            ("the wallpaper".into(), tic::WALLPAPER, desc::WALLPAPER),
+            ("the corners".into(), tic::CORNER, desc::CORNER),
+        ];
+        for i in 0..SESSIONS {
+            all.push((format!("session {}", i + 1), tic::session(i), desc::session(i)));
+        }
+        for i in 0..SURFACES {
+            all.push((format!("window {i}"), tic::window(i), desc::window(i)));
+        }
+        for i in 0..LABELS {
+            all.push((format!("label {i}"), tic::label(i), desc::label(i)));
+        }
+        assert_eq!(all.len(), 4 + SESSIONS + SURFACES + LABELS);
+
+        let mut runs = Runs(Vec::new());
+        runs.add("the bring-up's image".into(), 0, 0x40000);
+        // The bring-up's own pool, sixteen headers, which its draws
+        // still name and the desktop's no longer do.
+        runs.add("the bring-up's header pool".into(), 0x40000, 16 * texture::TIC_BYTES);
+        runs.add("the sampler".into(), texture::TSC_AT, texture::TIC_BYTES);
+        runs.add("the arrow".into(), texture::ARROW_AT, texture::ARROW_BYTES);
+        let mut seen = Vec::new();
+        for (name, index, descriptor) in &all {
+            // The bring-up has the first three headers.
+            assert!(*index >= 3 && *index <= tic::MOST, "{name}'s header {index}");
+            assert!(!seen.contains(index), "{name} shares header {index}");
+            seen.push(*index);
+            runs.add(format!("{name}'s header"), texture::tic_at(*index), texture::TIC_BYTES);
+            // Its first word is all that is read, and the next one's is
+            // half a bound buffer on.
+            runs.add(format!("{name}'s descriptor"), *descriptor, desc::SPACING);
+            assert!(descriptor + desc::BOUND <= texture::BYTES, "{name}'s descriptor is bound past the page");
+            assert_eq!(descriptor % 4, 0);
+        }
+        assert_eq!(seen.iter().max(), Some(&tic::MOST));
+        assert!((tic::MOST as u64) < texture::TIC_ENTRIES);
+        assert!(runs.end() <= texture::BYTES);
+        assert!(texture::TIC_POOL_AT + texture::TIC_ENTRIES * texture::TIC_BYTES <= texture::BYTES);
+        // The two windows there were before, and the three that came
+        // first, are where the laptop has had them all along.
+        assert_eq!((desc::CURSOR, desc::CONSOLE, desc::WALLPAPER), (0x40a00, 0x40b00, 0x40b80));
+        assert_eq!((desc::session(0), desc::session(1)), (0x40c00, 0x40c80));
+        assert_eq!((desc::window(0), desc::window(1), desc::CORNER), (0x40d00, 0x40d80, 0x41100));
+        assert_eq!((tic::session(0), tic::window(0), tic::window(1)), (6, 8, 9));
+    }
+
+    #[test]
+    fn every_surface_has_its_own_addresses() {
+        assert!(SURFACE <= va::SURFACE_MOST);
+        let mut runs = Runs(Vec::new());
+        for i in 0..SURFACES {
+            for j in 0..va::IMAGES {
+                runs.add(format!("window {i}'s image {j}"), va::window(i) + j * va::IMAGE_STRIDE, SURFACE);
+            }
+            runs.add(format!("window {i}'s staging"), va::window_staging(i), SURFACE);
+        }
+        runs.add("the title strips and the corners".into(), va::LABELS_AT, va::LABELS_BYTES);
+        // Nothing below the windows reaches them: the sessions' staging
+        // is the last thing before, at 0xe8_0000_0000 and four gigabytes
+        // a session.
+        let sessions_end = 0xe8_0000_0000 + (SESSIONS as u64 - 1) * 0x1_0000_0000 + SURFACE;
+        assert!(sessions_end <= va::window(0));
+        assert!(runs.end() <= va::TOP, "{:#x} is past what a method can name", runs.end());
+        // Where the first two have always been.
+        assert_eq!((va::window(0), va::window(1), va::window_staging(0)),
+                   (0xf0_0000_0000, 0xf1_0000_0000, 0xf8_0000_0000));
+        // In a program's own channel the surfaces are at
+        // 0x40_0000_0000, the same distance apart (gpu.rs).
+        assert!(0x40_0000_0000 + SURFACES as u64 * va::WINDOW_STRIDE <= va::TOP);
+    }
+
+    #[test]
+    fn every_pane_wears_its_own_title() {
+        let mut seen = Vec::new();
+        for session in (0..=SESSIONS).chain((0..SURFACES).map(|k| 10 + k)) {
+            let label = label_of(session);
+            assert!(label < LABELS);
+            assert!(!seen.contains(&label), "session {session} shares title {label}");
+            seen.push(label);
+        }
+        assert_eq!(seen.len(), LABELS);
+        assert_eq!((label_of(0), label_of(1), label_of(SESSIONS), label_of(10)), (0, 1, SESSIONS, 1 + SESSIONS));
+        // A session that is not one wears the last strip, not one past it.
+        assert_eq!(label_of(10 + SURFACES + 5), LABELS - 1);
     }
 }

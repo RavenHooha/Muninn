@@ -34,7 +34,13 @@ use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Si
 /// that claims one is copied there instead of into the console's
 /// shadow, and the compositor shows it as a pane of its own - the
 /// desktop and the win32 layer meeting.
-pub const SURFACES: usize = 2;
+///
+/// As many as there may be programs' windows on the desktop at once.
+/// There were two: Chrome's browser window and a small one it keeps
+/// held both, and its third - the list under the address bar - had none
+/// and was never seen. How many there are, and where everything that
+/// follows from the count is kept, is `deskplan`'s to say.
+pub const SURFACES: usize = crate::deskplan::SURFACES;
 
 /// (buffer address, length, stride in pixels) per adopted surface.
 static SURFACE: crate::lock::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
@@ -60,8 +66,8 @@ pub static WIN_STAGED: [AtomicU64; SURFACES] =
 /// others are carved beside it at boot and mapped into the desktop's
 /// channel `IMAGE_STRIDE` apart, so nothing on that channel changes at
 /// runtime.
-pub const IMAGES: usize = 3;
-pub const IMAGE_STRIDE: u64 = 0x4000_0000;
+pub const IMAGES: usize = crate::deskplan::va::IMAGES as usize;
+pub const IMAGE_STRIDE: u64 = crate::deskplan::va::IMAGE_STRIDE;
 
 /// Each slot's images, by address; zero where one could not be carved.
 static IMAGE_AT: crate::lock::Mutex<[[usize; IMAGES]; SURFACES]> =

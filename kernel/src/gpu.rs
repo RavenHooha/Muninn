@@ -213,8 +213,12 @@ const FENCE_VA: u64 = CHANNEL_VA + 0x1000;
 /// Where window surface `k` sits in a channel's address space: under a
 /// terabyte, like everything the card fetches or writes from a stream.
 const fn window_va(k: usize) -> u64 {
-    0x40_0000_0000 + k as u64 * 0x1_0000_0000
+    0x40_0000_0000 + k as u64 * WINDOW_STRIDE
 }
+/// From one surface to the next: room for every image of its swapchain.
+const WINDOW_STRIDE: u64 = 0x1_0000_0000;
+const _: () = assert!(crate::window::IMAGES as u64 * crate::window::IMAGE_STRIDE <= WINDOW_STRIDE
+                      && window_va(crate::window::SURFACES) <= 0x100_0000_0000);
 /// Where the graphics context's buffers sit in every channel's address
 /// space, privileged: the engine reaches them as the firmware's agent,
 /// and a program's unprivileged channel - its pushbuffers, its copy
