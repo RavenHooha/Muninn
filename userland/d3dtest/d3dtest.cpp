@@ -175,6 +175,8 @@ extern "C" void start() {
         bool quit = false;
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) quit = true;
+            // A key becomes the character 'q' only when it is translated, as on Windows.
+            TranslateMessage(&m);
             DispatchMessageA(&m);
         }
         DWORD ms = GetTickCount() - began;
