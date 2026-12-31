@@ -1,10 +1,10 @@
 //! Points between windows, and which window a point is in.
 //!
-//! A top-level window's own corner is where its coordinates start (see
-//! `GetWindowRect`), so "the screen" is the window's own pixels, and only a
-//! child's place in its parent is ever added or taken away.
+//! A window's own corner is where its coordinates start, and where that
+//! corner is on the screen is `GetWindowRect`'s to say: a top-level
+//! window where the kernel has it, a child past everything it is in.
 
-use crate::wm::{self, WS_CHILD, WS_DISABLED, WS_VISIBLE};
+use crate::wm::{self, WS_VISIBLE};
 use crate::{fail, Handle, Rect, ERROR_INVALID_WINDOW_HANDLE};
 
 /// Where a window's corner is; the screen's own for no window.
@@ -58,23 +58,17 @@ pub unsafe extern "win64" fn ScreenToClient(window: Handle, point: *mut [i32; 2]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ClientToScreen(window: Handle, point: *mut [i32; 2]) -> i32 { unsafe { moved(window, point, 1) } }
 
-/// The window a point is in: of the one in front, the innermost child there
-/// that can be seen and used.
+/// The window a point of the screen is in: of this program's top-level
+/// windows that can be seen, the one on top there, and in it the
+/// innermost child that can be seen and used. Another program's window is
+/// not known by a handle here, and a point in one answers none.
 #[unsafe(no_mangle)]
 pub extern "win64" fn WindowFromPoint(point: u64) -> Handle {
     let (x, y) = (point as i32, (point >> 32) as i32);
-    let mut at = crate::input_window(0);
-    if at.is_null() || !inside(at, x, y) {
-        return core::ptr::null_mut();
-    }
-    loop {
-        let next = wm::children(at).into_iter()
-            .find(|&c| wm::style(c) & (WS_CHILD | WS_VISIBLE | WS_DISABLED) == WS_CHILD | WS_VISIBLE && inside(c, x, y));
-        match next {
-            Some(c) => at = c,
-            None => return at,
-        }
-    }
+    let tops: alloc::vec::Vec<u32> = wm::with(|s| s.top_down());
+    tops.into_iter().map(wm::as_handle)
+        .find(|&h| wm::style(h) & WS_VISIBLE != 0 && wm::glass(h).is_some() && inside(h, x, y))
+        .map_or(core::ptr::null_mut(), |top| crate::events::window_at(top, x, y))
 }
 
 fn inside(window: Handle, x: i32, y: i32) -> bool {
@@ -90,8 +84,8 @@ pub extern "win64" fn BringWindowToTop(window: Handle) -> i32 {
         return 0;
     }
     wm::raise(window);
-    if let Some(g) = wm::glass(window).filter(|_| wm::style(window) & WS_VISIBLE != 0) {
-        crate::set_active(g);
+    if wm::style(window) & (WS_VISIBLE | wm::WS_CHILD) == WS_VISIBLE {
+        unsafe { crate::focus::activate(window, crate::focus::WA_ACTIVE, true) };
     }
     1
 }

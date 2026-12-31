@@ -55,6 +55,12 @@ pub(crate) struct State {
     /// The top-level windows, message-only ones apart, oldest first.
     top: Vec<u32>,
     message_only: Vec<u32>,
+    /// The keys and buttons as this process has been told of them going
+    /// down and coming up (events.rs): where Num Lock and Shift are read
+    /// to say which key a keypad key is, before any thread has it.
+    pub held: crate::keyboard::Keys,
+    /// Alt is down and no other key has gone down since it did.
+    pub alt_alone: bool,
 }
 
 pub(crate) struct Slot {
@@ -73,6 +79,7 @@ static GLOBAL: Global = Global {
     state: UnsafeCell::new(State {
         classes: Vec::new(), windows: Vec::new(), free: Vec::new(), queues: Vec::new(),
         atoms: Vec::new(), glass: [0; crate::MAX_GLASS], top: Vec::new(), message_only: Vec::new(),
+        held: [0; 256], alt_alone: false,
     }),
 };
 
@@ -764,6 +771,11 @@ impl State {
         self.windows.iter_mut().filter_map(|s| s.window.as_mut())
     }
 
+    /// The top-level windows, the one on top first.
+    pub fn top_down(&mut self) -> Vec<u32> {
+        self.top.iter().rev().copied().collect()
+    }
+
     /// Last, which is on top.
     fn raise(&mut self, h: u32) {
         let parent = self.window(as_handle(h)).map_or(0, |w| if w.style & WS_CHILD != 0 { w.parent } else { 0 });
@@ -1121,7 +1133,6 @@ unsafe fn take_down(window: Handle, told: bool) {
                 g
             });
             if let Some(g) = glass {
-                crate::clear_active(g);
                 crate::muninn_window(crate::RELEASE, g as u64, 0, 0);
             }
         }
@@ -1164,6 +1175,9 @@ pub unsafe extern "win64" fn DestroyWindow(window: Handle) -> i32 {
             crate::set_window_pos(window, 0, 0, 0, 0, crate::SWP_NOSIZE | crate::SWP_NOMOVE
                 | crate::SWP_NOZORDER | crate::SWP_NOACTIVATE | crate::SWP_HIDEWINDOW);
         }
+        // What it had of the keyboard and the pointer goes before it is
+        // told it is ending, as on Windows.
+        crate::focus::leaving(window);
         let owned: Vec<u32> = with(|s| {
             let me = window as usize as u32;
             s.all().filter(|w| w.parent == me && w.style & WS_CHILD == 0).map(|w| w.handle).collect()

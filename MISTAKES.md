@@ -4532,3 +4532,20 @@ name. Nothing here did that, so nothing here saw it.
 The kind: *the bench is kinder than the machine*. What the machine is slow
 at, the bench is to be slow at too (`MUNINN_SLOW`), and a timing that is fine
 on the bench says nothing until it is.
+
+## 2026-12-30: said to be Windows' answer, and never asked
+
+The keyboard's tables were written from what the documentation says a
+layout is, and their checks beside them, each ending "as Windows answers".
+When Windows was asked - every key, every state, by a tool - three of the
+checks were holding the library to something Windows does not say. The
+scan code of VK_UP with its prefix is 0x48, the keypad's key, and not
+0xE048. Scan code 0x7F is a key, F16, with a name. And `ToUnicode` shifts
+for VK_SHIFT alone: a state with only VK_LSHIFT down types a small letter,
+where the library took either. All three passed here, because the library
+and its check had been written from the same belief on the same day.
+
+The kind: *a check that agrees with the code because one hand wrote both*.
+"As Windows answers" is to be written only under an answer Windows gave;
+where it can be asked for the whole table at once, the table is made from
+the asking (`tools/mklayout.py`) and not typed.

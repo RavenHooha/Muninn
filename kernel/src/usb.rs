@@ -428,10 +428,10 @@ impl Keyboard {
         c.queue_in(&mut self.dev, self.dci, self.report_phys, self.len);
     }
 
-    /// The next character typed, if one has been.
-    pub fn poll(&mut self, c: &mut Xhci) -> Option<char> {
-        loop {
-            let (r, got) = self.next_report(c)?;
+    /// Every key that has gone down or come up since last asked, in the
+    /// order the reports say, as scan codes (`scan_of`).
+    pub fn poll(&mut self, c: &mut Xhci, mut key: impl FnMut(u16, bool)) {
+        while let Some((r, got)) = self.next_report(c) {
             // Only the boot report, which is exactly eight bytes.
             //
             // This endpoint carries more than one kind. A laptop
@@ -448,9 +448,7 @@ impl Keyboard {
             if got != 8 {
                 continue;
             }
-            if let Some(ch) = self.decode(r) {
-                return Some(ch);
-            }
+            self.decode(r, &mut key);
         }
     }
 
@@ -497,26 +495,45 @@ impl Keyboard {
         }
     }
 
-    /// Turn a report into a character, if it is a new press.
-    fn decode(&mut self, report: [u8; 8]) -> Option<char> {
-        let shift = report[0] & 0x22 != 0;
-        let mut out = None;
-        for &key in &report[2..8] {
-            if key == 0 || key == 1 {
-                continue;
+    /// Turns a report into the keys that changed since the one before.
+    ///
+    /// USB reports state, not events: the modifier keys as eight bits and
+    /// up to six other keys held, by usage. What went down or came up is
+    /// the difference from the last report - releases first, as a
+    /// keyboard that sends make and break codes orders them when one
+    /// finger lifts as another lands.
+    fn decode(&mut self, report: [u8; 8], key: &mut impl FnMut(u16, bool)) {
+        // Too many keys held for the keyboard to tell which: every slot
+        // says so (usage 1), and the report describes nothing.
+        if report[2..8].iter().any(|&k| k == 1) {
+            return;
+        }
+        for &held in &self.last[2..8] {
+            if held > 1 && !report[2..8].contains(&held) {
+                if let Some(scan) = scan_of(held) {
+                    key(scan, false);
+                }
             }
+        }
+        let changed = report[0] ^ self.last[0];
+        for bit in 0..8 {
+            if changed & (1 << bit) != 0 {
+                if let Some(scan) = scan_of(0xE0 + bit) {
+                    key(scan, report[0] & (1 << bit) != 0);
+                }
+            }
+        }
+        for &held in &report[2..8] {
             // A key present in both reports is a key still held, not a
             // key pressed. Without this one keystroke repeats for as
             // long as a finger stays on it.
-            if self.last[2..8].contains(&key) {
-                continue;
-            }
-            if out.is_none() {
-                out = translate(key, shift);
+            if held > 1 && !self.last[2..8].contains(&held) {
+                if let Some(scan) = scan_of(held) {
+                    key(scan, true);
+                }
             }
         }
         self.last = report;
-        out
     }
 }
 
@@ -533,13 +550,9 @@ pub struct Mouse {
     report_phys: u64,
     report: x86_64::VirtAddr,
     len: u32,
-    /// Buttons as of the last report: bit 0 left, 1 right, 2 middle.
+    /// Buttons as of the last report: bit 0 left, 1 right, 2 middle,
+    /// 3 and 4 the two at the side, where a mouse has them.
     pub buttons: u8,
-    /// Motion, wheel and press edges folded up since the last take().
-    dx: i32,
-    dy: i32,
-    wheel: i32,
-    presses: u32,
     pub stalls: u32,
 }
 
@@ -577,10 +590,6 @@ impl Mouse {
             report,
             len,
             buttons: 0,
-            dx: 0,
-            dy: 0,
-            wheel: 0,
-            presses: 0,
             stalls: 0,
         };
         m.arm(c);
@@ -595,8 +604,10 @@ impl Mouse {
         c.queue_in(&mut self.dev, self.dci, self.report_phys, self.len);
     }
 
-    /// Fold in every report that has arrived. True if anything did.
-    pub fn drain(&mut self, c: &mut Xhci) -> bool {
+    /// Hands over every report that has arrived, each as a step: how
+    /// far it moved, the wheel, and the buttons held after it. True if
+    /// anything did.
+    pub fn drain(&mut self, c: &mut Xhci, mut step: impl FnMut(Step)) -> bool {
         let mut any = false;
         loop {
             let Some(e) = c.transfer_for(self.dev.slot, self.dci) else {
@@ -621,28 +632,26 @@ impl Mouse {
             if got < 3 {
                 continue;
             }
-            self.presses += (r[0] & !self.buttons & 0x07).count_ones();
-            self.buttons = r[0];
-            self.dx += r[1] as i8 as i32;
-            self.dy += r[2] as i8 as i32;
-            if got >= 4 {
-                self.wheel += r[3] as i8 as i32;
-            }
+            self.buttons = r[0] & 0x1F;
+            step(Step {
+                dx: r[1] as i8 as i32,
+                dy: r[2] as i8 as i32,
+                wheel: if got >= 4 { r[3] as i8 as i32 } else { 0 },
+                buttons: self.buttons,
+            });
             any = true;
         }
     }
+}
 
-    /// The motion since last asked - dx, dy, wheel, buttons held now,
-    /// presses counted - and a fresh start.
-    pub fn take(&mut self) -> (i32, i32, i32, u8, u32) {
-        let out = (self.dx, self.dy, self.wheel, self.buttons,
-                   self.presses);
-        self.dx = 0;
-        self.dy = 0;
-        self.wheel = 0;
-        self.presses = 0;
-        out
-    }
+/// One report of a mouse: how far it moved, how far its wheel turned
+/// (away from the hand is positive), and the buttons held once it had.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Step {
+    pub dx: i32,
+    pub dy: i32,
+    pub wheel: i32,
+    pub buttons: u8,
 }
 
 /// A HID class request on an interface. Direction out, type class,
@@ -651,55 +660,38 @@ fn hid_request(request: u8, value: u16, interface: u8) -> [u8; 8] {
     [0x21, request, value as u8, (value >> 8) as u8, interface, 0, 0, 0]
 }
 
-/// HID usage codes to characters.
-///
-/// The table is the US layout because that is what the keyboard in front
-/// of this is. A layout is a lookup, not a design problem, and swapping
-/// it later costs one array.
-fn translate(key: u8, shift: bool) -> Option<char> {
-    let c = match key {
-        0x04..=0x1D => {
-            let base = b'a' + (key - 0x04);
-            if shift { (base - 32) as char } else { base as char }
-        }
-        0x1E..=0x26 => {
-            let n = key - 0x1E;
-            if shift {
-                [b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*', b'('][n as usize] as char
-            } else {
-                (b'1' + n) as char
-            }
-        }
-        0x27 => if shift { ')' } else { '0' },
-        0x28 => '\n',
-        0x29 => '\x1b', // escape
-        0x2A => '\x08', // backspace
-        0x2B => '\t',
-        0x2C => ' ',
-        0x2D => if shift { '_' } else { '-' },
-        0x2E => if shift { '+' } else { '=' },
-        0x2F => if shift { '{' } else { '[' },
-        0x30 => if shift { '}' } else { ']' },
-        0x31 => if shift { '|' } else { '\\' },
-        0x33 => if shift { ':' } else { ';' },
-        0x34 => if shift { '"' } else { '\'' },
-        0x35 => if shift { '~' } else { '`' },
-        0x36 => if shift { '<' } else { ',' },
-        0x37 => if shift { '>' } else { '.' },
-        0x38 => if shift { '?' } else { '/' },
-        // The keypad. On a laptop with number lock on it is the only way
-        // to type a digit at all.
-        0x54 => '/',
-        0x55 => '*',
-        0x56 => '-',
-        0x57 => '+',
-        0x58 => '\n',
-        0x59..=0x61 => (b'1' + (key - 0x59)) as char,
-        0x62 => '0',
-        0x63 => '.',
-        _ => return None,
+/// A HID keyboard usage as the scan code a PS/2 keyboard sends for the
+/// same key (set 1, the make code): the low byte alone, or 0xE0 above it
+/// for the keys that send that prefix, or 0xE11D for Pause, which sends
+/// 0xE1 0x1D 0x45. Microsoft publishes the table (the USB HID to PS/2
+/// scan code translation table); it is what Windows reports for a USB
+/// keyboard, so it is what a Windows program is told here.
+pub fn scan_of(usage: u8) -> Option<u16> {
+    /// Usages 0x04 to 0x67 in order; zero where there is no key.
+    const MAIN: [u16; 100] = [
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+        0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0x2B, 0x27, 0x28,
+        0x29, 0x33, 0x34, 0x35, 0x3A,
+        0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,
+        0xE037, 0x46, 0xE11D,
+        0xE052, 0xE047, 0xE049, 0xE053, 0xE04F, 0xE051, 0xE04D, 0xE04B, 0xE050, 0xE048,
+        0x45, 0xE035, 0x37, 0x4A, 0x4E, 0xE01C,
+        0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53,
+        0x56, 0xE05D, 0xE05E, 0x59,
+    ];
+    /// Usages 0x68 to 0x73: F13 to F24.
+    const LATE: [u16; 12] = [0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x76];
+    /// Usages 0xE0 to 0xE7: the modifiers, left then right.
+    const HELD: [u16; 8] = [0x1D, 0x2A, 0x38, 0xE05B, 0xE01D, 0x36, 0xE038, 0xE05C];
+    let scan = match usage {
+        0x04..=0x67 => MAIN[(usage - 0x04) as usize],
+        0x68..=0x73 => LATE[(usage - 0x68) as usize],
+        0xE0..=0xE7 => HELD[(usage - 0xE0) as usize],
+        _ => 0,
     };
-    Some(c)
+    (scan != 0).then_some(scan)
 }
 
 /// Bring up everything attached and return what we drive.
@@ -868,12 +860,8 @@ pub static STACK: Mutex<Vec<Stack>> = Mutex::new(Vec::new());
 // lock, for the next poll - which reads it whether or not it got the
 // lock itself.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
-static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
-static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
-static MOUSE_WHEEL: AtomicI32 = AtomicI32::new(0);
-static MOUSE_PRESSES: AtomicU32 = AtomicU32::new(0);
 static MOUSE_BUTTONS: AtomicU8 = AtomicU8::new(0);
 /// A mouse was found on a stack that was served.
 static MOUSE_THERE: AtomicBool = AtomicBool::new(false);
@@ -883,10 +871,19 @@ static SERVED_SINCE_ASKED: AtomicBool = AtomicBool::new(false);
 /// that measures how long input can go unreached during a write.
 static INPUT_SERVED: AtomicU64 = AtomicU64::new(0);
 
-/// Keys taken off the keyboard and not yet read. A ring with a bound:
-/// keys typed while nobody reads are type-ahead, not a heap's problem.
+/// Keys taken off the keyboard and not yet read, each a scan code and
+/// whether it went down. A ring with a bound: keys typed while nobody
+/// reads are type-ahead, not a heap's problem.
 const KEYS_HELD: usize = 64;
-static KEYS: Mutex<([char; KEYS_HELD], usize, usize)> = Mutex::new(([' '; KEYS_HELD], 0, 0));
+static KEYS: Mutex<([(u16, bool); KEYS_HELD], usize, usize)> = Mutex::new(([(0, false); KEYS_HELD], 0, 0));
+
+/// The mouse's steps not yet read, oldest first. A step that only moves
+/// is folded into the one before it when that one left the same buttons
+/// held, so a mouse nobody reads for a second is one step, and a click
+/// is never folded away.
+const STEPS_HELD: usize = 64;
+static STEPS: Mutex<([Step; STEPS_HELD], usize)> =
+    Mutex::new(([Step { dx: 0, dy: 0, wheel: 0, buttons: 0 }; STEPS_HELD], 0));
 
 pub fn input_served() -> u64 {
     INPUT_SERVED.load(Ordering::Relaxed)
@@ -899,27 +896,41 @@ pub fn serve_input(stacks: &mut [Stack]) {
     for stack in stacks.iter_mut() {
         let Stack { c, kbd, mouse, .. } = stack;
         if let Some(m) = mouse.as_mut() {
-            m.drain(c);
-            let (dx, dy, wheel, buttons, presses) = m.take();
-            MOUSE_DX.fetch_add(dx, Ordering::AcqRel);
-            MOUSE_DY.fetch_add(dy, Ordering::AcqRel);
-            MOUSE_WHEEL.fetch_add(wheel, Ordering::AcqRel);
-            MOUSE_PRESSES.fetch_add(presses, Ordering::AcqRel);
-            MOUSE_BUTTONS.store(buttons, Ordering::Release);
+            m.drain(c, |step| {
+                // Not preemptible while the ring is held: the reader
+                // may be the compositor on another core, spinning.
+                let _np = crate::thread::NoPreempt::new();
+                let mut held = STEPS.lock();
+                let (steps, len) = &mut *held;
+                match steps[..*len].last_mut() {
+                    Some(last) if last.buttons == step.buttons
+                        && (step.wheel == 0 || *len == STEPS_HELD) =>
+                    {
+                        last.dx += step.dx;
+                        last.dy += step.dy;
+                        last.wheel += step.wheel;
+                    }
+                    _ if *len < STEPS_HELD => {
+                        steps[*len] = step;
+                        *len += 1;
+                    }
+                    // Full of clicks nobody read: the newest is the one
+                    // that says which buttons are held now.
+                    _ => steps[STEPS_HELD - 1] = step,
+                }
+            });
             MOUSE_THERE.store(true, Ordering::Release);
         }
         if let Some(k) = kbd.as_mut() {
-            while let Some(ch) = k.poll(c) {
-                // Not preemptible while the ring is held: the reader
-                // may be the compositor on another core, spinning.
+            k.poll(c, |scan, down| {
                 let _np = crate::thread::NoPreempt::new();
                 let mut ring = KEYS.lock();
                 let (buf, head, len) = &mut *ring;
                 if *len < KEYS_HELD {
-                    buf[(*head + *len) % KEYS_HELD] = ch;
+                    buf[(*head + *len) % KEYS_HELD] = (scan, down);
                     *len += 1;
                 }
-            }
+            });
         }
     }
     SERVED_SINCE_ASKED.store(true, Ordering::Release);
@@ -937,10 +948,11 @@ fn serve_if_free() -> bool {
     }
 }
 
-/// A character from a USB keyboard, if one is attached and a key moved.
+/// A key of a USB keyboard that went down or came up - its scan code and
+/// which - if one is attached and a key moved.
 /// The mouse is served on the same visit, so its motion keeps folding
 /// up - and its endpoint keeps re-arming - while only keys are asked for.
-pub fn poll_char() -> Option<char> {
+pub fn poll_key() -> Option<(u16, bool)> {
     serve_if_free();
     let _np = crate::thread::NoPreempt::new();
     let mut ring = KEYS.lock();
@@ -948,28 +960,62 @@ pub fn poll_char() -> Option<char> {
     if *len == 0 {
         return None;
     }
-    let ch = buf[*head];
+    let key = buf[*head];
     *head = (*head + 1) % KEYS_HELD;
     *len -= 1;
-    Some(ch)
+    Some(key)
 }
 
-/// What the mouse has done since last asked: dx, dy, wheel, buttons
-/// held, presses. None when no mouse is attached, or when nobody has
-/// reached the devices since the last ask - the stack busy and no disk
-/// block moved either, which is what the compositor's starvation alarm
-/// is for.
-pub fn poll_mouse() -> Option<(i32, i32, i32, u8, u32)> {
+/// Whether a mouse has been found on a stack that was served.
+pub fn mouse_there() -> bool {
+    MOUSE_THERE.load(Ordering::Acquire)
+}
+
+/// How many steps `poll_steps` can hand over at once.
+pub const STEPS_MOST: usize = STEPS_HELD;
+
+/// What the mouse has done since last asked, step by step, oldest first:
+/// how many steps were written to `into`. None when no mouse is
+/// attached, or when nobody has reached the devices since the last ask -
+/// the stack busy and no disk block moved either, which is what the
+/// compositor's starvation alarm is for.
+pub fn poll_steps(into: &mut [Step; STEPS_MOST]) -> Option<usize> {
     let reached = serve_if_free();
     let served = SERVED_SINCE_ASKED.swap(false, Ordering::AcqRel);
     if !MOUSE_THERE.load(Ordering::Acquire) || !(reached || served) {
         return None;
     }
-    Some((
-        MOUSE_DX.swap(0, Ordering::AcqRel),
-        MOUSE_DY.swap(0, Ordering::AcqRel),
-        MOUSE_WHEEL.swap(0, Ordering::AcqRel),
-        MOUSE_BUTTONS.load(Ordering::Acquire),
-        MOUSE_PRESSES.swap(0, Ordering::AcqRel),
-    ))
+    let _np = crate::thread::NoPreempt::new();
+    let mut held = STEPS.lock();
+    let (steps, len) = &mut *held;
+    let n = *len;
+    into[..n].copy_from_slice(&steps[..n]);
+    *len = 0;
+    Some(n)
+}
+
+/// What the mouse has done since last asked, folded into one: dx, dy,
+/// wheel, buttons held, presses. For a caller that only wants to know
+/// whether there is a mouse and how far it went.
+pub fn poll_mouse() -> Option<(i32, i32, i32, u8, u32)> {
+    let mut steps = [Step::default(); STEPS_MOST];
+    let n = poll_steps(&mut steps)?;
+    Some(fold(&steps[..n]))
+}
+
+/// Steps as one movement: dx, dy, wheel, the buttons held at the end -
+/// as they were before, when nothing was reported - and how many times a
+/// button went down.
+pub fn fold(steps: &[Step]) -> (i32, i32, i32, u8, u32) {
+    let mut held = MOUSE_BUTTONS.load(Ordering::Acquire);
+    let (mut dx, mut dy, mut wheel, mut presses) = (0, 0, 0, 0);
+    for s in steps {
+        dx += s.dx;
+        dy += s.dy;
+        wheel += s.wheel;
+        presses += (s.buttons & !held).count_ones();
+        held = s.buttons;
+    }
+    MOUSE_BUTTONS.store(held, Ordering::Release);
+    (dx, dy, wheel, held, presses)
 }

@@ -2338,8 +2338,7 @@ const SYS_PIPE: u64 = 24;
 const SYS_WRITE_TO: u64 = 25;
 const SYS_WINDOW: u64 = 29;
 const SYS_GPU: u64 = 54;
-const SYS_KEY: u64 = 30;
-const SYS_MOUSE: u64 = 50;
+const SYS_INPUT: u64 = 106;
 const SYS_LIBRARY: u64 = 51;
 const SYS_LOG: u64 = 52;
 const SYS_GLYPH: u64 = 32;
@@ -2825,18 +2824,14 @@ pub extern "win64" fn muninn_gpu(what: u64, a: u64, b: u64) -> u64 {
     unsafe { call(SYS_GPU, what, a, b) }
 }
 
-/// A character that has been typed, or zero. Does not wait.
+/// The keyboard and the pointer, for `user32`: what they did, as the
+/// kernel's desk tells this process (`what` 0), how they are this
+/// instant (1), and what a program asks of them - a window to the front
+/// (2), the pointer captured (3), moved (4), confined (5) or hidden (6).
+/// Not a Windows function; see kernel/src/desk.rs.
 #[unsafe(no_mangle)]
-pub extern "win64" fn muninn_key() -> u64 {
-    unsafe { call(SYS_KEY, 0, 0, 0) }
-}
-
-/// Where the pointer is over this program's window: x and y in the
-/// window's own coordinates, the buttons, and a bit saying whether it
-/// is there at all. A state, not an event - see the kernel's side.
-#[unsafe(no_mangle)]
-pub extern "win64" fn muninn_mouse() -> u64 {
-    unsafe { call(SYS_MOUSE, 0, 0, 0) }
+pub extern "win64" fn muninn_input(what: u64, a: u64, b: u64, c: u64) -> u64 {
+    unsafe { call_four(SYS_INPUT, what, a, b, c) }
 }
 
 /// One character's shape, for `gdi32`.

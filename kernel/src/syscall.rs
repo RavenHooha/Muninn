@@ -129,13 +129,9 @@ pub const SYS_MAP: u64 = 28;
 /// than four, because they are one object and four numbers would be
 /// four things to keep in step with the library that uses them.
 pub const SYS_WINDOW: u64 = 29;
-/// `key()` - a character that has been typed, or zero.
-///
-/// Does not wait. `read` on the console waits for a whole line, which is
-/// right for a program reading input and wrong for one drawing frames:
-/// a window's message loop asks what has happened and carries on either
-/// way.
-pub const SYS_KEY: u64 = 30;
+/// Was `key()`, a character that had been typed: a program is told of
+/// keys now, with `SYS_INPUT`. The number is not used again.
+pub const SYS_KEY_WAS: u64 = 30;
 /// `truncate(name, len)` - empty a file, or make an empty one.
 pub const SYS_TRUNCATE: u64 = 31;
 /// `glyph(char, into, max)` - one character's shape, one intensity byte
@@ -314,10 +310,9 @@ pub const SYS_NETINFO: u64 = 48;
 /// much it needed.
 pub const SYS_REGISTRY: u64 = 49;
 
-/// `mouse()` - where the pointer is over this program's window, and
-/// which buttons are down, as one packed word. Zero when the program
-/// has no window on the glass or the pointer is elsewhere.
-pub const SYS_MOUSE: u64 = 50;
+/// Was `mouse()`, the pointer over a program's window as a state: what
+/// the pointer does comes with `SYS_INPUT` now. Not used again.
+pub const SYS_MOUSE_WAS: u64 = 50;
 /// Libraries at run time: 0 loads one by name (or finds it), 1 finds
 /// one by name without loading, 2 finds a function by name in one.
 pub const SYS_LIBRARY: u64 = 51;
@@ -462,6 +457,13 @@ pub const SYS_SOCKEND: u64 = 104;
 /// `acceptinto(listener, handle)` - `accept`, without waiting, into a
 /// socket made for it.
 pub const SYS_ACCEPTINTO: u64 = 105;
+/// `input(what, a, b, c)` - the keyboard and the pointer, for a program
+/// with windows: 0 takes the next thing that happened (`desk::Event`), 1
+/// reads the keys held and where the pointer is this instant
+/// (`desk::Now`), 2 brings a window to the front, 3 captures the pointer
+/// for a window or lets it go, 4 moves the pointer, 5 confines it, 6
+/// hides it. One call, as `window` is one: they are one desk.
+pub const SYS_INPUT: u64 = 106;
 /// `write_at`'s and `read_at`'s offsets that are not offsets.
 pub const AT_END: u64 = u64::MAX;
 pub const AT_POSITION: u64 = u64::MAX - 1;
@@ -668,13 +670,13 @@ pub fn call_name(n: u64) -> &'static str {
         SYS_SECTION => "section", crate::handles::SYS_HANDLE => "handle", SYS_SOUND => "sound",
         SYS_PIPE => "pipe", SYS_WRITE_TO => "write_to",
         SYS_MAP => "map", SYS_WINDOW => "window",
-        SYS_KEY => "key", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
+        SYS_INPUT => "input", SYS_TRUNCATE => "truncate", SYS_GLYPH => "glyph",
         SYS_REST => "rest", SYS_HANDLER => "handler",
         SYS_UNWIND => "unwind", SYS_MODULE => "module",
         SYS_SOCKET => "socket", SYS_CONNECT => "connect", SYS_SEND => "send",
         SYS_RECV => "recv", SYS_SHUT => "shut", SYS_RESOLVE => "resolve",
         SYS_BIND => "bind", SYS_LISTEN => "listen", SYS_ACCEPT => "accept",
-        SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry", SYS_MOUSE => "mouse",
+        SYS_NETINFO => "netinfo", SYS_REGISTRY => "registry",
         SYS_LIBRARY => "library", SYS_LOG => "log", SYS_SOCKREADY => "sockready",
         SYS_GPU => "gpu", SYS_CLOCK_HZ => "clock_hz", SYS_WALLCLOCK => "wallclock", SYS_ADDRESS => "address",
         crate::life::SYS_PROCESS => "process", crate::signals::SYS_SYNC => "sync", crate::job::SYS_JOB => "job",
@@ -1120,31 +1122,7 @@ fn serve(r: &mut Regs) {
         SYS_WRITE_TO => write_to(r.rdi, r.rsi, r.rdx),
         SYS_WINDOW => window_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_GPU => gpu_call(r.rdi, r.rsi, r.rdx),
-        // Off the desktop a program reads the hardware, as it
-        // always did. On it, the compositor has already taken that
-        // key and put it where focus says it belongs - so a program
-        // reads the queue of the window it owns, and a program whose
-        // window is not focused reads nothing rather than stealing
-        // what was typed at the shell.
-        // Where the pointer is. Only meaningful on the desktop, and
-        // only for the window that has it.
-        SYS_MOUSE => match crate::process::current() {
-            Some(p) => crate::window::pointer_for_owner(p.id),
-            None => 0,
-        },
-        SYS_KEY => {
-            if crate::commands::desktop_routes_input() {
-                match crate::process::current() {
-                    // The key in the low half, the window it is for as
-                    // its handle plus one in the high half.
-                    Some(p) => crate::window::key_for_owner(p.id)
-                        .map_or(0, |(c, h)| c as u64 | (h as u64 + 1) << 32),
-                    None => 0,
-                }
-            } else {
-                crate::input::key().map_or(0, |c| c as u64)
-            }
-        }
+        SYS_INPUT => input_call(r.rdi, r.rsi, r.rdx, r.r10),
         SYS_HANDLER => match crate::process::current() {
             Some(p) => match r.rdi {
                 0 => {
@@ -2603,6 +2581,79 @@ fn log_line(at: u64, len: u64) -> u64 {
     1
 }
 
+/// `SYS_INPUT`: what the keyboard and the pointer did, for the process
+/// that is told (desk.rs), and what a process may ask of them.
+fn input_call(what: u64, a: u64, b: u64, _c: u64) -> u64 {
+    let Some(process) = crate::process::current() else { return REFUSED };
+    let me = process.id;
+    match what {
+        // The next event, written at `a`. One when there was one.
+        0 => {
+            if !crate::user::writable(a, core::mem::size_of::<crate::desk::Event>() as u64) {
+                return REFUSED;
+            }
+            match crate::desk::take(me) {
+                Some(e) => {
+                    unsafe { (a as *mut crate::desk::Event).write_unaligned(e) };
+                    1
+                }
+                None => 0,
+            }
+        }
+        // The keyboard and the pointer as they are this instant.
+        1 => {
+            if !crate::user::writable(a, core::mem::size_of::<crate::desk::Now>() as u64) {
+                return REFUSED;
+            }
+            let now = crate::desk::now(me);
+            unsafe { (a as *mut crate::desk::Now).write_unaligned(now) };
+            0
+        }
+        // One of this process's windows to the front, with the keyboard.
+        2 => {
+            if crate::window::bring_front(a as usize, me) { 0 } else { REFUSED }
+        }
+        // The pointer wherever it goes, for window `a` - or, with none
+        // (all ones), given up.
+        3 => {
+            if a == u64::MAX {
+                crate::desk::capture(me, None);
+                return 0;
+            }
+            if !crate::window::owned(a as usize, me) {
+                return REFUSED;
+            }
+            crate::desk::capture(me, Some(a as usize));
+            0
+        }
+        // The pointer put at `a`, `b` on the screen.
+        4 => {
+            crate::desk::warp(a as i32, b as i32);
+            0
+        }
+        // The pointer kept in the rectangle at `a` (left, top, right,
+        // bottom), or let go when `a` is nothing.
+        5 => {
+            if a == 0 {
+                crate::desk::set_clip(me, None);
+                return 0;
+            }
+            if !crate::user::readable(a, 16) {
+                return REFUSED;
+            }
+            let r = unsafe { (a as *const [i32; 4]).read_unaligned() };
+            if crate::desk::set_clip(me, Some(r)) { 0 } else { REFUSED }
+        }
+        // The pointer not drawn while this process is in front (`a`
+        // nonzero), or drawn again.
+        6 => {
+            crate::desk::hide_pointer(me, a != 0);
+            0
+        }
+        _ => REFUSED,
+    }
+}
+
 fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
     match what {
         // Make one. `a` and `b` are where, `c` packs the size.
@@ -2701,6 +2752,26 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
                 unsafe { ((a + 4 * n as u64) as *mut u32).write_unaligned(*x) };
             }
             0
+        }
+        // Where a window is on the screen and its size, written as four
+        // i32s at `b`: x, y, width, height.
+        8 => match crate::window::place(a as usize) {
+            Some((x, y, w, h)) if crate::user::writable(b, 16) => {
+                let v = [x, y, w as i32, h as i32];
+                unsafe { (b as *mut [i32; 4]).write_unaligned(v) };
+                0
+            }
+            _ => REFUSED,
+        },
+        // A window moved on the screen: x in the low half of `b`, y in
+        // the high.
+        9 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            if crate::window::move_to(a as usize, process.id, b as u32 as i32, (b >> 32) as u32 as i32) {
+                0
+            } else {
+                REFUSED
+            }
         }
         // A new size, `b` packing width and height. The window's buffer
         // moves if it has to; the program asks where with op 1.

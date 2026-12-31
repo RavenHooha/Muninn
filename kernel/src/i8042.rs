@@ -358,6 +358,42 @@ pub fn poll_press() -> Option<u8> {
     }
 }
 
+/// A key that went down or came up, as the desk wants it: the scan code
+/// with its prefix above it (0xE0xx for the keys that send one, 0xE11D
+/// for Pause) and whether it went down.
+///
+/// The prefixes arrive as bytes of their own, so what has been seen of a
+/// key so far is kept between calls. An extended key is sometimes wrapped
+/// in a pretended Shift (0xE0 0x2A and its kin), which is the keyboard
+/// keeping an old PC's software happy and is no key at all.
+pub fn poll_key() -> Option<(u16, bool)> {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // 0: nothing; 0xE0: the prefix; 0xE1: Pause's first byte; 0xE2: its
+    // second.
+    static SEEN: AtomicU8 = AtomicU8::new(0);
+    loop {
+        let b = poll_raw()?;
+        match (SEEN.load(Ordering::Relaxed), b) {
+            (0, 0xE0) | (0, 0xE1) => SEEN.store(b, Ordering::Relaxed),
+            // An acknowledgement, a resend, an echo or an overrun: the
+            // controller talking, not a key.
+            (0, 0xFA) | (0, 0xFE) | (0, 0xEE) | (0, 0x00) | (0, 0xFF) => {}
+            (0, b) => return Some(((b & 0x7F) as u16, b & 0x80 == 0)),
+            (0xE0, b) => {
+                SEEN.store(0, Ordering::Relaxed);
+                if !matches!(b & 0x7F, 0x2A | 0x36) {
+                    return Some((0xE000 | (b & 0x7F) as u16, b & 0x80 == 0));
+                }
+            }
+            (0xE1, _) => SEEN.store(0xE2, Ordering::Relaxed),
+            (_, b) => {
+                SEEN.store(0, Ordering::Relaxed);
+                return Some((0xE11D, b & 0x80 == 0));
+            }
+        }
+    }
+}
+
 /// Enough of the set-1 table to read an answer.
 pub fn to_char(code: u8) -> Option<char> {
     const MAP: &[(u8, char)] = &[

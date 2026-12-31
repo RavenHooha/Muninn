@@ -60,6 +60,8 @@ struct Key {
     id: i32,
     mods: u32,
     key: u32,
+    /// Registered with MOD_NOREPEAT: told once however long it is held.
+    no_repeat: bool,
 }
 
 struct All {
@@ -214,6 +216,7 @@ pub(crate) const EVENT_OBJECT_CREATE: u32 = 0x8000;
 pub(crate) const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 pub(crate) const EVENT_OBJECT_SHOW: u32 = 0x8002;
 pub(crate) const EVENT_OBJECT_HIDE: u32 = 0x8003;
+pub(crate) const EVENT_OBJECT_FOCUS: u32 = 0x8005;
 pub(crate) const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 
 #[unsafe(no_mangle)]
@@ -311,6 +314,7 @@ pub(crate) fn window_did(event: u32, window: Handle) {
 const MOD_CONTROL: u32 = 2;
 const MOD_SHIFT: u32 = 4;
 const MOD_KEYS: u32 = 0xF;
+const MOD_NOREPEAT: u32 = 0x4000;
 
 /// WM_HOTKEY to a window, or with none to the thread, when the key is typed
 /// with exactly those held.
@@ -321,12 +325,13 @@ pub extern "win64" fn RegisterHotKey(window: Handle, id: i32, mods: u32, key: u3
         return 0;
     }
     queue::own();
+    let no_repeat = mods & MOD_NOREPEAT != 0;
     let mods = mods & MOD_KEYS;
     let ok = with(|a| {
         if a.keys.iter().any(|k| k.key == key && k.mods == mods) {
             return false;
         }
-        a.keys.push(Key { window: window as usize, thread: this_thread(), id, mods, key });
+        a.keys.push(Key { window: window as usize, thread: this_thread(), id, mods, key, no_repeat });
         true
     });
     if !ok {
@@ -353,16 +358,22 @@ pub extern "win64" fn UnregisterHotKey(window: Handle, id: i32) -> i32 {
     had as i32
 }
 
-/// Whether a typed character is a hot key, which is then told of and goes no
-/// further. The kernel's keyboard says characters: a key is known by the one
-/// it makes, and Alt and the Windows key are not seen.
-pub(crate) fn hot_key(code: u32) -> bool {
+/// Whether a key going down is a hot key, which is then told of and goes
+/// no further: the key, with exactly those of Alt, Ctrl, Shift and the
+/// Windows key held that it was registered with. A key held to repeat is
+/// told again unless it was registered with MOD_NOREPEAT.
+pub(crate) fn hot_key(vk: u8, alt: bool, ctrl: bool, shift: bool, win: bool, repeat: bool) -> bool {
     const WM_HOTKEY: u32 = 0x0312;
-    let Some((_, vk, shift, ctrl)) = crate::keyboard::key_for_char(code) else { return false };
-    let mods = if shift { MOD_SHIFT } else { 0 } | if ctrl { MOD_CONTROL } else { 0 };
-    let Some((window, thread, id)) = with(|a| {
-        a.keys.iter().find(|k| k.key == vk as u32 && k.mods == mods).map(|k| (k.window, k.thread, k.id))
+    const MOD_ALT: u32 = 1;
+    const MOD_WIN: u32 = 8;
+    let mods = if alt { MOD_ALT } else { 0 } | if ctrl { MOD_CONTROL } else { 0 }
+        | if shift { MOD_SHIFT } else { 0 } | if win { MOD_WIN } else { 0 };
+    let Some((window, thread, id, quiet)) = with(|a| {
+        a.keys.iter().find(|k| k.key == vk as u32 && k.mods == mods).map(|k| (k.window, k.thread, k.id, k.no_repeat))
     }) else { return false };
+    if repeat && quiet {
+        return true;
+    }
     let lp = ((vk as u32) << 16 | mods) as isize;
     if window != 0 {
         queue::PostMessageW(window as Handle, WM_HOTKEY, id as usize, lp);

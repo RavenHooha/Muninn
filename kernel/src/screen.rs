@@ -451,6 +451,50 @@ impl Screen {
         let src = &self.shadow[a..b];
         let dst = &mut self.fb[a..b];
         unsafe { blit(dst.as_mut_ptr(), src.as_ptr(), b - a) };
+        self.draw_pointer(from, to);
+    }
+
+    /// The pointer, over the rows just sent.
+    ///
+    /// Drawn on the glass and nowhere else: the shadow never holds it, so
+    /// a row sent again is the row without it, and moving the pointer is
+    /// sending the rows it was on and drawing it where it is. Nothing
+    /// reads the framebuffer back, so nothing can mistake the arrow for
+    /// what a program drew.
+    fn draw_pointer(&mut self, from: usize, to: usize) {
+        let at = POINTER.load(core::sync::atomic::Ordering::Acquire);
+        if at & POINTER_SHOWN == 0 {
+            return;
+        }
+        let (px, py) = ((at & 0xFFFF) as usize, (at >> 16 & 0xFFFF) as usize);
+        let bpp = self.info.bytes_per_pixel;
+        let (black, white) = (self.encode_rgb(255, 0), self.encode_rgb(255, 0xFF_FFFF));
+        for (row, line) in ARROW.iter().enumerate() {
+            let y = py + row;
+            if y < from || y >= to || y >= self.info.height {
+                continue;
+            }
+            for (col, &c) in line.iter().enumerate() {
+                let x = px + col;
+                if c == b' ' || x >= self.info.width {
+                    continue;
+                }
+                let off = (y * self.info.stride + x) * bpp;
+                if off + bpp > self.fb.len() {
+                    continue;
+                }
+                let px = if c == b'X' { black } else { white };
+                self.fb[off..off + bpp].copy_from_slice(&px[..bpp]);
+            }
+        }
+    }
+
+    /// The rows the pointer covers at a place, to be sent again.
+    fn touch_pointer(&mut self, at: u64) {
+        if at & POINTER_SHOWN != 0 {
+            let y = (at >> 16 & 0xFFFF) as usize;
+            self.touch(y, y + ARROW.len());
+        }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -1242,6 +1286,57 @@ impl Write for Screen {
 }
 
 pub static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+
+/// Where the pointer is drawn on the bare console's glass: x in the low
+/// sixteen bits, y in the next, and `POINTER_SHOWN` when there is one to
+/// draw. The desktop draws its own, on the card.
+static POINTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const POINTER_SHOWN: u64 = 1 << 32;
+
+/// The arrow: `X` its black edge, `.` its white inside. The tip is the
+/// top-left pixel, which is the point the pointer is at.
+const ARROW: [&[u8; 12]; 19] = [
+    b"X           ",
+    b"XX          ",
+    b"X.X         ",
+    b"X..X        ",
+    b"X...X       ",
+    b"X....X      ",
+    b"X.....X     ",
+    b"X......X    ",
+    b"X.......X   ",
+    b"X........X  ",
+    b"X.........X ",
+    b"X......XXXXX",
+    b"X...X..X    ",
+    b"X..XX..X    ",
+    b"X.X  X..X   ",
+    b"XX   X..X   ",
+    b"X     X..X  ",
+    b"      X..X  ",
+    b"       XX   ",
+];
+
+/// Puts the pointer somewhere on the bare console's glass, or takes it
+/// off. The rows it was on are sent again without it, and it is drawn
+/// where it is now.
+pub fn pointer(x: i32, y: i32, shown: bool) {
+    let _np = crate::thread::NoPreempt::new();
+    let mut guard = SCREEN.lock();
+    let Some(s) = guard.as_mut() else { return };
+    let now = if shown {
+        POINTER_SHOWN | (y.clamp(0, 0xFFFF) as u64) << 16 | x.clamp(0, 0xFFFF) as u64
+    } else {
+        0
+    };
+    let was = POINTER.swap(now, core::sync::atomic::Ordering::AcqRel);
+    if was == now {
+        return;
+    }
+    s.touch_pointer(was);
+    s.touch_pointer(now);
+    s.flush();
+}
 
 /// Whether the console lives in a window now.
 ///

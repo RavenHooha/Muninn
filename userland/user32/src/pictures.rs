@@ -1067,14 +1067,17 @@ pub extern "win64" fn GetCursor() -> Handle {
     current()
 }
 
-/// The pointer is shown while the count is not below zero.
+/// The pointer is shown while the count is not below zero: below it,
+/// the kernel does not draw the pointer while this program is in front.
 #[unsafe(no_mangle)]
 pub extern "win64" fn ShowCursor(show: i32) -> i32 {
-    with(|_| unsafe {
+    let n = with(|_| unsafe {
         let n = &mut *TABLE.count.get();
         *n = n.saturating_add(if show != 0 { 1 } else { -1 });
         *n
-    })
+    });
+    crate::events::hide(n < 0);
+    n
 }
 
 /// `CURSORINFO`.
@@ -1094,7 +1097,7 @@ pub unsafe extern "win64" fn GetCursorInfo(into: *mut CursorInfo) -> i32 {
             return 0;
         }
         let mut at = [0i32; 2];
-        crate::extras::GetCursorPos(at.as_mut_ptr());
+        crate::input::GetCursorPos(at.as_mut_ptr());
         let shown = with(|_| *TABLE.count.get()) >= 0;
         into.write_unaligned(CursorInfo { size: 24, flags: shown as u32, cursor: current(), at });
         1
