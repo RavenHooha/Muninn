@@ -194,7 +194,8 @@ pub mod gpfifo {
     pub const GR_SET_COLOR_TARGET: u32 = 0x0800;
     /// `NVC797_SET_ZT_SELECT` - zero depth targets.
     pub const GR_SET_ZT_SELECT: u32 = 0x1538;
-    /// `NVC797_SET_ANTI_ALIAS` - SAMPLES_MODE_1X1 is zero.
+    /// `NVC797_SET_ANTI_ALIAS` - SAMPLES_MODE_1X1 is zero, MODE_2X2 two
+    /// (`depth::anti_alias_mode`).
     pub const GR_SET_ANTI_ALIAS: u32 = 0x15d0;
     /// `NVC797_SET_RENDER_ENABLE_OVERRIDE` - MODE_ALWAYS_RENDER, so no
     /// unknown render-enable state in the golden image can veto the
@@ -1189,9 +1190,10 @@ t.blend.emit(&mut m);
             /// block-linear colour targets only (see `depth`).
             pub targets: super::super::depth::Targets,
             /// How the pixels meet the colour targets: blending, write
-            /// masks, the logic op, alpha to coverage, the sample mask.
+            /// masks, the logic op, alpha to coverage, the sample mask,
+            /// and where the targets' samples are in a pixel.
             pub blend: super::super::blend::Blend,
-            /// The targets' size: the surface clip.
+            /// The targets' size in pixels: the surface clip.
             pub width: u32,
             pub height: u32,
             /// x, y, width, height, minimum and maximum depth.
@@ -1634,7 +1636,9 @@ t.blend.emit(&mut m);
             m(SET_PRIMITIVE_TOPOLOGY_CONTROL, &[1]);
             m(SET_CT_MRT_ENABLE, &[1]);
             m(SET_ANTI_ALIAS_ENABLE, &[1]);
-            m(GR_SET_ANTI_ALIAS, &[0]);
+            // The targets' sample layout: 1X1, zero, for the boot's
+            // triangle and every target of one sample.
+            m(GR_SET_ANTI_ALIAS, &[t.targets.anti_alias()]);
             m(SET_SHADER_LOCAL_MEMORY_WINDOW, &[LOCAL_MEMORY_WINDOW]);
             m(SET_ATTRIBUTE_DEFAULT, &[ATTRIBUTE_DEFAULT]);
             m(SET_VERTEX_STREAM_SUBSTITUTE_A,
@@ -1764,7 +1768,7 @@ t.blend.emit(&mut m);
                 // How the pixels meet the targets: the boot's triangle,
                 // with its reset values (blending off, every component),
                 // goes without it like the rest of the call's state.
-                w.extend_from_slice(&super::super::blend::words(&t.blend, t.targets.count));
+                w.extend_from_slice(&super::super::blend::words(&t.blend, t.targets.count, t.targets.samples));
             }
 
             // ---- the draw, and the word that proves it retired -------
@@ -1942,7 +1946,7 @@ t.blend.emit(&mut m);
                 // Then how the pixels meet the target: opaque, every
                 // component, one target.
                 let mut block = block;
-                block.extend(crate::blend::words(&crate::blend::Blend::OPAQUE, 1));
+                block.extend(crate::blend::words(&crate::blend::Blend::OPAQUE, 1, 1));
                 let mut without = words(&d, false, true);
                 let at = without.iter()
                     .position(|x| *x == header(SET_PRIMITIVE_TOPOLOGY, 1, GR_SUBCHANNEL))

@@ -1053,6 +1053,25 @@ drawn round, made the clipping or a region. What each call puts into one
 was asked of Windows. Printing and metafiles are not there, and their
 calls say so (`absent.rs`).
 
+**Text** is drawn with the machine's font files. A `LOGFONT` is matched
+to a face of a file as Windows' mapper matches it - by its name, by a
+name that stands for it, by pitch and family, then a default
+(`gdi32/src/face.rs`) - and measured and drawn at the size asked:
+`GetTextMetrics`, `GetTextFace` and the extents say what `ExtTextOut`
+then draws, in grey, a whole number of pixels to a letter. The files are
+read and their letters drawn by DirectWrite's code (`userland/dwrite`),
+which gdi32 takes in by path, so there is one reader of fonts. The rules
+gdi32 adds - which pixel size a height means, what `TEXTMETRIC` says,
+when a bold is made up - were asked of Windows and are held to its GDI on
+the build machine (`tools/gdicheck`). The fonts are those of the Windows
+folder's `Fonts`: the laptop's own Windows fonts where its volume is
+there, else the Liberation fonts the stick carries, which stand for
+Arial, Times New Roman and Courier New and the names that go by them.
+Where there is no font file at all the kernel's cell font is the one font,
+and says so. What is not done - fitting letters to pixels by a font's own
+instructions, scripts that need ordering, a second font for a character
+the first lacks, ClearType - is at the head of `gdi32/src/text.rs`.
+
 **A device context here is the address of the pixels, not an opaque
 handle.** Unusual, stated rather than hidden, and it has a cost:
 `SelectObject` cannot attach a bitmap to a context, so a program that
@@ -1069,8 +1088,10 @@ was visible, sends WM_SHOWWINDOW and the position change only when the
 state changes, and keeps WS_VISIBLE in the style, which is what
 `IsWindowVisible` reads; a window's first showing brings its first
 WM_SIZE. A window has no frame, so window and client rectangles are one
-(`AdjustWindowRectEx` agrees), and its place on the glass is the
-desktop's: a program's window is at the origin of its own coordinates.
+(`AdjustWindowRectEx` agrees). A top-level window is where it is on the
+screen - its pane's picture, on the desktop - which is the kernel's to
+say (`SYS_WINDOW` 8) and a program's to change (`SYS_WINDOW` 9), so the
+screen's coordinates are one space for every window and the pointer.
 Every monitor, metric and mode answer comes from one kernel question
 (`SYS_WINDOW` 7): the panel's mode as the firmware set it, its refresh
 rate as the desktop measured it from the head's vertical blank, and the
@@ -1090,11 +1111,113 @@ hiding a window from capture, which is refused).
 **Low-level keyboard and mouse hooks are real** (`user32/src/hooks.rs`):
 called newest first, on the installing thread as it retrieves messages,
 ahead of the window, with `CallNextHookEx` passing the event on and a
-nonzero answer stopping it. They are told what the input path knows -
-a character turned back into its key going down and up, the pointer
-over this program's windows - and LLKHF_INJECTED / LLMHF_INJECTED are
-never set, because nothing here injects input: `SendInput` sends none
-and says so.
+nonzero answer stopping it. They are told what the desk tells their
+program - each key going down and coming up, what the pointer does over
+the program's windows - and not, as on Windows, the whole machine's
+input. LLKHF_INJECTED / LLMHF_INJECTED are never set, because nothing
+here injects input: `SendInput` sends none and says so.
+
+### The keyboard, the pointer and the front (`desk.rs`, `user32/src/events.rs`)
+
+There is one keyboard, one pointer and one window in front, and they are
+the machine's and no program's. Before this a program asked for "a
+character that has been typed" and whoever asked first had it, and the
+pointer was a place with one button that only the card's desktop wrote.
+
+**The devices are read in one place** (`desk::pump`). A USB keyboard's
+reports are states - the modifiers as bits, six keys held - and what
+went down or came up is the difference from the report before, as scan
+codes, by the table Microsoft publishes for a USB keyboard (`usb.rs`
+`scan_of`); a PS/2 keyboard says scan codes itself (`i8042.rs`). The
+mouse's reports are kept as steps - how far, the wheel, the buttons
+after - so that a click made and let go between two looks is a press and
+a release in that order. A held key repeats after half a second, thirty
+times a second, which are Windows' defaults; a PS/2 keyboard repeats by
+itself. The serial line is not the keyboard: it is the console's
+terminal, whatever is in front, so a test can type at the shell while a
+browser has the keys.
+
+**What they did is told as events** (`desk::Event`, thirty-two bytes),
+each to the process it concerns, which takes them with `SYS_INPUT`:
+
+- a key, by its scan code, to the process whose window is in front - and
+  with no window in front to the console, as the character the US layout
+  makes of it;
+- what the pointer did - moving, a button, the wheel - to the process
+  whose window it is over or that captured it, and to the process in
+  front as well when that is another, as the mouse's own motion: a game
+  reads the mouse wherever the pointer is;
+- the front gained or lost; the pointer gone from a window; and what the
+  user asked of a window through the desktop, to close or to be a size.
+
+Which keys and buttons are held this instant is kept for the machine
+(`desk::Now`), whoever was told. On the bare console the desk owns the
+pointer's place, draws an arrow on the glass while a window is up -
+never in the picture programs draw into (`screen::pointer`) - and the
+windows have an order,
+the one in front drawn last (`window.rs` `ORDER`). On the card's desktop
+the compositor owns the pointer and the panes' order and tells the desk
+where the pointer is and which pane is on top; a press inside a window's
+picture is left for its program to answer, and a press on the frame
+raises the pane as before. A program asks for the front, the pointer
+captured, moved, confined or hidden with the same call.
+
+**An event becomes messages in two steps, because Windows does it in
+two** (`user32/src/events.rs`). When it arrives - whichever thread looks
+for input brings it in - the low-level hooks are called, a registered
+hot key is taken, raw input is recorded for a program that registered
+(`input.rs`: a mouse's motion as the mouse counted it, every button and
+the wheel; a key's scan code with RI_KEY_E0 and RI_KEY_E1, virtual key
+and message), and the rest waits in the queue of the thread whose window
+it is for, still as the event. When that thread comes to it, it is made
+the message it is *then*: a key for the window with the focus -
+WM_KEYDOWN and WM_KEYUP, or WM_SYSKEYDOWN and WM_SYSKEYUP while Alt is
+held without Ctrl, for F10, for Alt let go with nothing typed, and for
+every key when no window has the focus - with the scan code, extended
+bit, context code, previous state and transition in lParam; the
+pointer's doing for the window that captured it, or the innermost
+enabled child under it, which is sent WM_NCHITTEST, WM_SETCURSOR and -
+for a press in a window that is not the active one - WM_MOUSEACTIVATE,
+before the mouse message itself with the buttons and Shift and Ctrl held
+in wParam and the place in the window's own coordinates in lParam. A
+second press in the same window within half a second and four pixels is
+a double click for a class that asked for them. The wheel goes to the
+window under the pointer, which is what Windows 11 does as it comes.
+`TranslateMessage` posts WM_CHAR or WM_SYSCHAR for a key that types.
+
+**The layout is US English as Windows has it** (`keyboard.rs`,
+`layout.rs`): every table - scan code to virtual key and back, the
+character each key makes alone and with Shift, Ctrl and Ctrl+Shift, what
+key types each character, every key's name - is what Windows 11 on the
+build machine answered for the layout 00000409, written into the source
+by a tool and not by hand. Its answers settled what the documentation
+does not: `ToUnicode` reads Shift, Ctrl and Alt only from the three keys
+that do not tell left from right; `MapVirtualKey` says 0x48 and not
+0xE048 for VK_UP; Alt with a keypad digit makes no character. There are
+no dead keys on this layout, so WM_DEADCHAR never comes.
+
+**Two pictures of the keys are kept, as on Windows.** `GetKeyState` and
+`GetKeyboardState` answer from the thread's own, which moves when the
+thread takes an input message; `GetAsyncKeyState` asks the kernel what is
+held now. A thread that gains the front is given the machine's.
+
+**Activation and focus are a thread's** (`focus.rs`): its active window,
+the one with the keyboard, the one that captured the pointer, kept in
+its queue. The messages come in Windows' order - WM_NCACTIVATE and
+WM_ACTIVATE to the window losing, WM_ACTIVATEAPP to every top-level
+window when the program gains or loses the front, WM_NCACTIVATE and
+WM_ACTIVATE (WA_CLICKACTIVE for a press) to the window gaining, and
+WM_KILLFOCUS then WM_SETFOCUS as `DefWindowProc` answers WM_ACTIVATE by
+taking the focus. A program that loses the front has no active window
+and no focus, as on Windows. That order is Microsoft's documentation and
+what its tools show; nothing may put a window up on the build machine,
+so it has not been asked of Windows itself.
+
+`userland/inputtest` is the check: a program that writes down every such
+message with its parameters and the key-state answers, a piece played to
+it on the desk by the kernel's checks (`the_desk`), and the two held
+against each other message by message. It is an ordinary Windows
+program, and running it on Windows is the capture still owed.
 
 **The compositor is one function: redraw every visible window after any
 change.** The console and the windows share one buffer, so a line of text
@@ -1102,6 +1225,73 @@ scrolled a window's pixels along with it — a program could not print
 anything after showing a window without moving the window. Redrawing
 everything on every change is the simplest thing that works and not the
 cheapest; nothing here draws enough for that to matter.
+
+## The graphics card and Vulkan (`userland/vulkan`, `userland/nvpush`, `userland/shader`)
+
+Muninn's Vulkan driver is its own, for one card: an RTX 3060, whose 3D
+engine is class C797. It is `WINEVULKAN.DLL`, the name DXVK asks for;
+`VULKAN-1.DLL` (`userland/vulkan1`) has the same functions and says they
+are the driver's. Direct3D 11 programs reach it through DXVK, unmodified.
+
+**Three crates, one below the other.** `nvpush` is the words the card
+runs: every method number and field in it is checked by a test against
+NVIDIA's published class headers (`nvpush/tests/nvidia`), and where
+every level, layer and sample of an image lies in memory is Mesa's nil
+library's layout, worked by hand in the tests. `shader` is the compiler,
+SPIR-V to the card's machine code, with NVK's compiler as its reference
+for every encoding. `vulkan` is the API over the two and over the
+kernel's GPU system call: a device is a channel, memory is memory both
+sides see or the card's own, a submit is a pushbuffer and a fence.
+
+**What is said is what is done.** Which formats can be what is one table
+(`format.rs`), and both the answers to a program's questions and the
+refusals when it asks anyway are read from it. A function DXVK names
+that the driver does not do is a stub that says so in the log and stops
+the program; it is never a null to jump through.
+
+**Recording is building the card's words** (`cmd.rs`). Everything for
+the 3D engine goes through a shadow of the engine's state, so only what
+changed is sent; a fuzz records random sequences both ways and requires
+the same state at every draw. Copies are the copy engine's; clears are
+the 3D engine's.
+
+**An image may have four samples a pixel**, when it is a 2D image of
+optimal tiling in a format that is drawn into, and not a cube or a
+storage image (`format::sample_counts`, which is also what the device
+answers when asked). It is laid out as the image of its samples: a pixel
+is a 2x2 square of them, sample `s` at `(s & 1, s >> 1)` in it, so the
+memory is that of an image twice as wide and twice as tall. Two and
+eight samples have layouts on the card too; nothing here makes them, so
+nothing here offers them.
+
+- A pass draws into attachments of four samples with the engine told the
+  sample layout (`SET_ANTI_ALIAS`), each target's height its rows of
+  samples; the render area, viewports and scissors stay pixels. Every
+  draw says where the samples are in a pixel - Vulkan's standard
+  locations - and how many times the pixel shader runs for a pixel.
+- That is once, unless the shader reads which sample it is or where, or
+  has an input interpolated at the sample - then once for each sample,
+  whatever the pipeline says - or the pipeline enables sample shading,
+  then as often as its minSampleShading asks (one, two or four times
+  for four samples). The card works the centroid out for each run, so
+  an input interpolated there is at the run's own samples. A shader is
+  compiled for its pipeline, so where a sample is and which samples a
+  run covers are constants in it (`shader/src/compile/sample.rs`).
+- A shader reads one sample by number (`texelFetch` on a `sampler2DMS`:
+  the fetch instruction's multisample bit, the sample its last source)
+  and asks the sample count. The texture header names the layout.
+- A resolve makes one sample of four (`cmd/resolve.rs`). Colour is drawn:
+  a pixel shader of the driver's own fetches the four samples and writes
+  their mean, or sample zero for an integer format. Depth and stencil
+  are sample zero, which is every other element of every other row, and
+  the copy engine takes them in two copies. vkCmdResolveImage does the
+  first; a pass's resolve attachments do either when the pass ends.
+- A copy between two images of four samples is a rectangle of samples.
+  A copy between a buffer and one is not Vulkan, and is said and not
+  done.
+
+`VKMSAA.EXE` draws a triangle with a slanted edge into four samples,
+with depth, and reads all of this back.
 
 ## Decisions that cannot be walked back
 
@@ -1161,6 +1351,8 @@ Written down because a plan that marks a phase done on the strength of
 its headline is how a gap survives.
 
 - **No PCID.** Every address-space switch flushes the TLB.
+- **Images have one sample or four, not two or eight**, and nothing
+  about samples has run on the card yet but through `VKMSAA.EXE`.
 - **A window whose program has exited cannot be redrawn.** Its buffer went
   with it, so anything underneath shows through. Windows do not outlive
   their programs, which is the right end of that trade and is why a check
@@ -1183,8 +1375,18 @@ its headline is how a gap survives.
   Windows' system libraries have tables.
 - **`StretchDIBits` does not stretch.** It copies the overlapping part. A
   program scaling a small buffer up to a window gets a small picture.
-- **No mouse at all**, and no focus: every key goes to the first window
-  there is.
+- **A window's handle means something in its own process only.** The
+  desk is the machine's - one pointer, one front, one order of windows
+  across every program - but `EnumWindows`, `FindWindow`,
+  `GetForegroundWindow` and `WindowFromPoint` answer with this process's
+  windows, and a message cannot be posted to another's.
+- **Input not done:** no horizontal wheel (no device here reports one);
+  RIDEV_INPUTSINK is taken and gives no input in the background; the
+  low-level hooks see their own program's input, not the machine's; a
+  window dragged by the desktop is where `GetWindowRect` says and hears
+  no WM_MOVE; the cursor a program sets is remembered and not drawn - the
+  pointer is always the arrow; Shift with the keypad under Num Lock does
+  not lift Shift for the key, and Ctrl+Pause is Pause, not Break.
 - **One core runs user code.** The current process, the syscall stacks
   and the GS block are single-valued; they become per-CPU with the run
   queues.

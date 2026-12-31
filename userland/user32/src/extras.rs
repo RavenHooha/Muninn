@@ -14,7 +14,7 @@
 //! pointer"; and the window metrics are the screen's real numbers
 //! rather than invented ones.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::wm::{GetWindowLongPtrA, GWL_STYLE};
 use crate::{dialog, Handle};
@@ -86,9 +86,11 @@ pub extern "win64" fn GetCaretBlinkTime() -> u32 {
     530
 }
 
+/// How soon a second press must follow the first to be a double click:
+/// Windows' default, and what events.rs holds a press to.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetDoubleClickTime() -> u32 {
-    500
+    crate::events::DOUBLE_CLICK_MS
 }
 
 #[unsafe(no_mangle)]
@@ -101,42 +103,7 @@ pub(crate) fn ticks() -> u32 {
     unsafe { GetTickCount() }
 }
 
-// ---- the pointer -------------------------------------------------------
-
-/// Where the pointer is, in the window's own pixels - which is what
-/// this system has instead of a screen position.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetCursorPos(into: *mut i32) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        let now = crate::pointer_now();
-        into.write_unaligned((now & 0xFFFF) as i32);
-        into.add(1).write_unaligned(((now >> 16) & 0xFFFF) as i32);
-        1
-    }
-}
-
-static CAPTURE: AtomicUsize = AtomicUsize::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetCapture(window: Handle) -> Handle {
-    CAPTURE.swap(window as usize, Ordering::Relaxed) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetCapture() -> Handle {
-    CAPTURE.load(Ordering::Relaxed) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn ReleaseCapture() -> i32 {
-    CAPTURE.store(0, Ordering::Relaxed);
-    1
-}
-
-// ---- what the system says about itself -------------------------------
+// ---- what the system says about itself -------------------------------// ---- what the system says about itself -------------------------------
 
 /// The screen's real numbers where there are any, and the classic
 /// defaults where the idea does not exist here.
@@ -164,6 +131,14 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         // starts from.
         34 => crate::MIN_TRACK.0,
         35 => crate::MIN_TRACK.1,
+        // SM_MOUSEPRESENT and SM_MOUSEWHEELPRESENT, and SM_CMOUSEBUTTONS:
+        // what the kernel says of a mouse being attached - three buttons
+        // and a wheel, which is what it reads of one (input.rs).
+        19 | 75 => (crate::events::now().mouse != 0) as i32,
+        43 => if crate::events::now().mouse != 0 { 3 } else { 0 },
+        // SM_CXDOUBLECLK, SM_CYDOUBLECLK: how far apart two presses may be
+        // and still be a double click (events.rs).
+        36 | 37 => crate::events::DOUBLE_CLICK_SPAN,
         2 | 3 => 16,  // scrollbar thickness
         4 => 24,    // SM_CYCAPTION
         5 | 6 => 1, // border width and height
@@ -191,30 +166,7 @@ pub extern "win64" fn GetDesktopWindow() -> Handle {
     crate::DESKTOP
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetForegroundWindow() -> Handle {
-    crate::first_window()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetForegroundWindow(_window: Handle) -> i32 {
-    1
-}
-
-/// Lets another process take the foreground. Every process here may
-/// already - `SetForegroundWindow` refuses nobody - so the permission
-/// asked for is one the process has, and saying so is the truth.
-#[unsafe(no_mangle)]
-pub extern "win64" fn AllowSetForegroundWindow(_process: u32) -> i32 {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetActiveWindow(window: Handle) -> Handle {
-    window
-}
-
-/// The window of the program that is the shell, which draws the desktop
+/// The window of the program that is the shell,/// The window of the program that is the shell, which draws the desktop
 /// and its icons on Windows. The desktop here is the kernel's, and no
 /// program is the shell.
 #[unsafe(no_mangle)]
@@ -320,50 +272,7 @@ pub unsafe extern "win64" fn SetWindowPlacement(window: Handle, placement: *cons
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetKeyboardLayout(_thread: u32) -> Handle {
-    // US English, the layout and the language: the only one here.
-    crate::keyboard::US as Handle
-}
-
-/// Every key's state, as `GetKeyState` would answer each one (see
-/// `keyboard.rs`): all up, but the left mouse button when it is down.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetKeyboardState(into: *mut u8) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        crate::keyboard::fill_keyboard_state(into);
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetKeyboardState(_state: *const u8) -> i32 {
-    1
-}
-
-/// No dead keys and no layouts, so a virtual key is its own
-/// character and nothing is composed.
-#[unsafe(no_mangle)]
-pub extern "win64" fn ToAsciiEx(
-    virtual_key: u32, _scan: u32, _state: *const u8, into: *mut u16,
-    _flags: u32, _layout: Handle,
-) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        if virtual_key >= 0x20 && virtual_key < 0x7F {
-            into.write_unaligned(virtual_key as u16);
-            return 1;
-        }
-        0
-    }
-}
-
-/// A top-level window's menu is the handle it was made with - the place
+/// A top-level window's menu is the handle it was made with/// A top-level window's menu is the handle it was made with - the place
 /// `CreateWindowEx` keeps as the id, since for a child that argument is
 /// the id and for a top-level window it is the menu. A child has no
 /// menu. Nothing draws a menu bar here (see the menus above), which is
@@ -692,6 +601,7 @@ pub extern "win64" fn MessageBoxIndirectW(_params: *const u8) -> i32 {
 // which is Windows' own answer for an action it does not know.
 
 const SPI_GETSCREENSAVEACTIVE: u32 = 0x0010;
+const SPI_GETICONTITLELOGFONT: u32 = 0x001F;
 const SPI_SETSCREENSAVEACTIVE: u32 = 0x0011;
 const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
 const SPI_GETWORKAREA: u32 = 0x0030;
@@ -723,12 +633,105 @@ unsafe fn put_u32(at: *mut u8, offset: usize, v: u32) {
     unsafe { (at.add(offset) as *mut u32).write_unaligned(v) }
 }
 
+#[link(name = "gdi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn DeleteDC(dc: Handle) -> i32;
+    fn CreateFontIndirectW(font: *const u8) -> Handle;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
+    fn DeleteObject(object: Handle) -> i32;
+    fn GetTextFaceW(dc: Handle, room: i32, out: *mut u16) -> i32;
+    fn GetTextMetricsW(dc: Handle, tm: *mut u8) -> i32;
+}
+
+/// The font the system's own text is in - captions, menus, messages,
+/// the names under icons - as a `LOGFONTW`.
+///
+/// Windows 11 answers nine points of Segoe UI for all of them: a height
+/// of -12, no width, weight 400, the default character set, and every
+/// other byte zero. The same is answered here with the name of a face
+/// that is really there: Segoe UI where the machine has it, and where it
+/// has not, the family GDI draws in its place. A program takes the name
+/// and the size from this to draw its own interface with - Chrome does -
+/// and a name that is no font's would leave it with none. On a machine
+/// with no font file the face is the kernel's cell font, and it is
+/// described as that: its cell for a height, fixed in pitch.
+///
+/// Asked of GDI once: the fonts of a machine do not change under it.
+pub(crate) fn system_font() -> [u8; 92] {
+    static mut FONT: [u8; 92] = [0; 92];
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    unsafe {
+        if ASKED.load(Ordering::Acquire) == 2 {
+            return (&raw const FONT).read();
+        }
+        let mut font = [0u8; 92];
+        font[..4].copy_from_slice(&(-12i32).to_le_bytes());
+        font[16..20].copy_from_slice(&400i32.to_le_bytes());
+        font[23] = 1; // DEFAULT_CHARSET
+        for (i, c) in "Segoe UI".encode_utf16().enumerate() {
+            font[28 + 2 * i..30 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        // What that comes to, by making it and asking.
+        let dc = CreateCompatibleDC(core::ptr::null_mut());
+        let made = CreateFontIndirectW(font.as_ptr());
+        let mut face = [0u16; 32];
+        let mut tm = [0u8; 64];
+        if !dc.is_null() && !made.is_null() {
+            let old = SelectObject(dc, made);
+            GetTextFaceW(dc, 32, face.as_mut_ptr());
+            GetTextMetricsW(dc, tm.as_mut_ptr());
+            SelectObject(dc, old);
+        }
+        DeleteObject(made);
+        DeleteDC(dc);
+        if face[0] != 0 {
+            for (i, c) in face.iter().enumerate() {
+                font[28 + 2 * i..30 + 2 * i].copy_from_slice(&c.to_le_bytes());
+            }
+            // TMPF_VECTOR: an outline, which can be any size asked. A
+            // font that is not is the cell font, at the one size it has.
+            if tm[55] & 2 == 0 {
+                font[..4].copy_from_slice(&tm[..4]);
+                font[4..8].copy_from_slice(&tm[20..24]);
+                font[23] = 0;
+                font[27] = 0x31; // FIXED_PITCH | FF_MODERN
+            }
+        }
+        // One thread fills it in; another that comes meanwhile works it
+        // out for itself, to the same answer.
+        if ASKED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            (&raw mut FONT).write(font);
+            ASKED.store(2, Ordering::Release);
+        }
+        font
+    }
+}
+
+/// A `LOGFONT` at either width: the narrow one has its face's name in
+/// bytes. How long it is.
+unsafe fn put_font(into: *mut u8, font: &[u8; 92], wide: bool) -> usize {
+    unsafe {
+        if wide {
+            core::ptr::copy_nonoverlapping(font.as_ptr(), into, 92);
+            return 92;
+        }
+        core::ptr::copy_nonoverlapping(font.as_ptr(), into, 28);
+        for i in 0..32 {
+            let c = u16::from_le_bytes([font[28 + 2 * i], font[29 + 2 * i]]);
+            into.add(28 + i).write(if c < 256 { c as u8 } else { b'?' });
+        }
+        60
+    }
+}
+
 /// `NONCLIENTMETRICS`, at either width: the metrics the window frame is
 /// drawn with, and five fonts. The sizes come from `GetSystemMetrics`,
 /// so the two agree - a border of one, scroll bars of sixteen, and no
-/// caption or menu bar, because a window here has neither. Each font is
-/// the default font (no face name, no height: whatever the system
-/// draws with), described as what it is - fixed pitch, normal weight.
+/// caption or menu bar, because a window here has neither. (Windows 11
+/// says seventeen for the scroll bars, 36 by 22 for a caption's buttons,
+/// 22 for a small caption's, 19 for a menu's and a padding of 4.) The
+/// fonts are Windows' own answer: see `system_font`.
 unsafe fn nonclient_metrics(into: *mut u8, wide: bool) -> bool {
     unsafe {
         let size = (into as *const u32).read_unaligned();
@@ -741,9 +744,9 @@ unsafe fn nonclient_metrics(into: *mut u8, wide: bool) -> bool {
         for i in 4..size as usize {
             into.add(i).write(0);
         }
+        let the_font = system_font();
         let put_font = |at: usize| {
-            put_u32(into, at + 16, 400);       // lfWeight
-            into.add(at + 27).write(0x31);     // lfPitchAndFamily: FIXED_PITCH | FF_MODERN
+            put_font(into.add(at), &the_font, wide);
         };
         put_u32(into, 4, GetSystemMetrics(5) as u32);    // iBorderWidth
         put_u32(into, 8, GetSystemMetrics(2) as u32);    // iScrollWidth
@@ -827,6 +830,15 @@ unsafe fn parameters(action: u32, param: u32, data: *mut u8, wide: bool) -> i32 
             }
             SPI_GETNONCLIENTMETRICS => {
                 if nonclient_metrics(data, wide) { 1 } else { refuse(crate::ERROR_INVALID_PARAMETER) }
+            }
+            // The font of the names under icons: a `LOGFONT`, and `param`
+            // the room there is for it.
+            SPI_GETICONTITLELOGFONT => {
+                if (param as usize) < if wide { 92 } else { 60 } {
+                    return refuse(crate::ERROR_INVALID_PARAMETER);
+                }
+                put_font(data, &system_font(), wide);
+                1
             }
             SPI_GETSCREENSAVEACTIVE | SPI_GETSCREENSAVERRUNNING | SPI_GETCLIENTAREAANIMATION => {
                 put_u32(data, 0, 0);

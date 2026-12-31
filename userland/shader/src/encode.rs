@@ -79,6 +79,30 @@ pub enum Freq {
     State = 2,
 }
 
+/// Where in the pixel IPA interpolates (NAK's InterpLoc, the field at
+/// 77:76): the default - the pixel's centre; the centroid - of the
+/// fragment, or of the samples one pass of the pixel shader covers when
+/// it runs more than once a pixel (SET_HYBRID_ANTI_ALIAS_CONTROL's
+/// CENTROID), which is how a sample's own place is interpolated at; or
+/// the centre moved by an offset in a register, x in its low half and y
+/// in its high, each a signed fraction of a pixel in 4096ths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loc {
+    Default = 0,
+    Centroid = 1,
+    Offset = 2,
+}
+
+/// What PIXLD reads (NAK's PixVal, the field at 80:78): the samples of
+/// the pixel the primitive covers, a bit each; or the index of this run
+/// of the pixel shader among the runs for its pixel - the sample's
+/// number when it runs once for each sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixVal {
+    CovMask = 1,
+    MyIndex = 3,
+}
+
 /// One instruction's operation and operands.
 /// What a load reads, in the encoding's numbering (NAK's set_mem_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,7 +185,8 @@ pub mod sr {
 /// coordinates (TLD), a four-texel gather of one component (TLD4), a
 /// sample with explicit gradients (TXD), the level of detail a sample
 /// would take (TMML), or a query of the header (TXQ: 0 the dimensions
-/// and level count, 1 the texture type).
+/// and level count, 1 the texture type, whose third result is the
+/// sample count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexOp {
     Tex,
@@ -267,8 +292,12 @@ pub enum Op {
     /// geometry shader, the handle of input vertex `src` (NAK's
     /// nak_nir_lower_vtg_io: a map read, 8-bit, no offset).
     Isberd { dst: u8, src: u8 },
-    /// Interpolate attribute `addr` into `dst`.
-    Ipa { dst: u8, addr: u16, freq: Freq },
+    /// Interpolate attribute `addr` into `dst`, at `loc` of the pixel -
+    /// with `Loc::Offset`, the offset in register `offset` (RZ
+    /// otherwise).
+    Ipa { dst: u8, addr: u16, freq: Freq, loc: Loc, offset: u8 },
+    /// PIXLD: something about the pixel being shaded into `dst`.
+    PixLd { dst: u8, val: PixVal },
     MuFu { dst: u8, op: MuFu, src: Src },
     FMul { dst: u8, a: Src, b: Src, rnd: Round, ftz: bool },
     /// `sat` clamps the result to [0, 1].
@@ -285,7 +314,9 @@ pub enum Op {
     /// with `scalar` the rebalanced form that takes them as pairs or
     /// single registers. `lod_mode` (87:89): 0 implicit, 1 level zero,
     /// 2 bias, 3 a level (NAK's TexLodMode); `dc` a depth comparison
-    /// (78); `aoffi` texel offsets from a source (76).
+    /// (78) - or on a fetch, where the same bit is NAK's `is_ms`, a
+    /// fetch from a multisampled image, the sample its last source;
+    /// `aoffi` texel offsets from a source (76).
     Tex {
         op: TexOp, dst0: u8, dst1: u8, src0: u8, src1: u8, n0: u8, n1: u8, cb: u8, offset: u16,
         dim: TexDim, mask: u8, scalar: bool, nodep: bool, bindless: bool, lod_mode: u8, dc: bool, aoffi: bool,
@@ -671,13 +702,23 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
             e.set(16, 8, dst as u64);
             e.set(24, 8, src as u64);
         }
-        Op::Ipa { dst, addr, freq } => {
+        // NAK OpIpa: 0x326, the attribute at 71:64, the location at
+        // 77:76, the frequency at 79:78, the offset's register at 39:32
+        // (RZ for none), no predicate result.
+        Op::Ipa { dst, addr, freq, loc, offset } => {
             e.set(0, 12, 0x326);
             e.set(16, 8, dst as u64);
             e.set(64, 8, (addr >> 2) as u64);
-            e.set(76, 2, 0); // default location
+            e.set(76, 2, loc as u64);
             e.set(78, 2, freq as u64);
-            e.set(32, 8, RZ as u64);
+            e.set(32, 8, offset as u64);
+            e.set(81, 3, PT as u64);
+        }
+        // NAK OpPixLd: 0x925, what is read at 80:78, no predicate result.
+        Op::PixLd { dst, val } => {
+            e.set(0, 12, 0x925);
+            e.set(16, 8, dst as u64);
+            e.set(78, 3, val as u64);
             e.set(81, 3, PT as u64);
         }
         Op::MuFu { dst, op, src } => {
@@ -773,9 +814,13 @@ fn encode_at(i: &Instr, rel: i64) -> [u32; 4] {
                 }
                 TexOp::Tld => {
                     // A fetch's level is always explicit: 1, level zero,
-                    // or 3, a level from the sources.
+                    // or 3, a level from the sources. Bit 78 is .MS, a
+                    // fetch of one sample of a multisampled image
+                    // (sm70_encode.rs OpTld: `set_bit(78, self.is_ms)`
+                    // below SM120).
                     e.bit(60, scalar);
                     e.bit(76, aoffi);
+                    e.bit(78, dc);
                     e.set(87, 3, if lod_mode == 0 { 1 } else { lod_mode } as u64);
                 }
                 TexOp::Tld4(comp) => {

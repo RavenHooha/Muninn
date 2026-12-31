@@ -109,6 +109,9 @@ PROGRAMS = [
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),
+    # And one that writes down every message the keyboard, the pointer
+    # and the front bring a window, for the check that plays them.
+    ("inputtest", "x86_64-pc-windows-msvc", "inputtest.exe", "INPUTT.EXE"),
     # And one that asks GDI to measure and draw, then reads the pixels
     # back to see whether it did - the half of the window story that is
     # arithmetic rather than a bitmap.
@@ -147,6 +150,7 @@ PROGRAMS = [
     ("vklayer", "x86_64-pc-windows-msvc", "vklayer.exe", "VKLAYER.EXE"),
     ("vkblend", "x86_64-pc-windows-msvc", "vkblend.exe", "VKBLEND.EXE"),
     ("vkpress", "x86_64-pc-windows-msvc", "vkpress.exe", "VKPRESS.EXE"),
+    ("vkmsaa", "x86_64-pc-windows-msvc", "vkmsaa.exe", "VKMSAA.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

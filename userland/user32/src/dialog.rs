@@ -29,9 +29,15 @@
 //! A template measures in dialog units, not pixels, because the font is
 //! not known when the dialog is designed: four horizontal units are one
 //! average character wide and eight vertical units are one line tall.
-//! This machine has one font and it is larger than the one dialogs were
-//! drawn for, so a dialog comes out bigger here than on Windows. It
-//! comes out *proportionally* right, which is what the unit is for.
+//! The font is the one the template names (DS_SETFONT: a size in points
+//! and a face), made through GDI as any program's is, or without one the
+//! font every context begins with. The units are measured from it as
+//! Windows measures them - the average width of the letters A to Z and a
+//! to z, and the font's height - so a dialog is the size Windows makes
+//! it where the machine has the font it asks for. Where it has only the
+//! kernel's cell font the dialog comes out bigger, and proportionally
+//! right, which is what the unit is for. Text is placed by its measured
+//! width, whatever the font.
 
 
 use crate::{
@@ -46,6 +52,12 @@ unsafe extern "system" {
     fn SetBkMode(dc: Handle, mode: i32) -> i32;
     fn TextOutA(dc: Handle, x: i32, y: i32, text: *const u8, count: i32) -> i32;
     fn GetTextMetricsA(dc: Handle, tm: *mut u8) -> i32;
+    fn GetTextExtentPoint32A(dc: Handle, text: *const u8, count: i32, size: *mut i32) -> i32;
+    fn GetTextExtentExPointA(dc: Handle, text: *const u8, count: i32, most: i32, fit: *mut i32, reach: *mut i32, size: *mut i32) -> i32;
+    fn CreateFontIndirectA(font: *const u8) -> Handle;
+    fn CreateFontIndirectW(font: *const u8) -> Handle;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
+    fn DeleteObject(object: Handle) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -176,6 +188,10 @@ struct Dialog {
     ended: bool,
     focus: usize,
     modal: bool,
+    /// The font its template asked for, a GDI handle, or none for the
+    /// font a context begins with; and the dialog units measured from it.
+    font: usize,
+    base: (i32, i32),
 }
 
 impl Dialog {
@@ -187,6 +203,8 @@ impl Dialog {
         ended: false,
         focus: usize::MAX,
         modal: false,
+        font: 0,
+        base: (8, 16),
     };
 }
 
@@ -239,23 +257,71 @@ const SELECTED: u32 = 0x00D7_7800;
 const SELECTED_TEXT: u32 = 0x00FF_FFFF;
 const FOCUS_EDGE: u32 = 0x00C0_6000;
 
-/// The font's cell, which every measurement here is in terms of. There is
-/// one font, so with no context at hand the screen's will do.
+/// The dialog base units of the font selected into a context, which
+/// every measurement here is in terms of: across, the average width of
+/// the fifty-two letters, which is how Windows takes it (a font's own
+/// average counts characters no dialog is written in); down, the font's
+/// height. With no context at hand, those of the font a context begins
+/// with.
 fn cell(dc: Handle) -> (i32, i32) {
     let mut tm = [0u8; 64];
     unsafe {
         if dc.is_null() {
-            let screen = crate::draw::GetDC(dc);
-            let r = if screen.is_null() { (8, 16) } else { cell(screen) };
-            crate::draw::ReleaseDC(dc, screen);
-            return r;
+            return measured(0);
         }
         if GetTextMetricsA(dc, tm.as_mut_ptr()) == 0 {
             return (8, 16);
         }
         let h = (tm.as_ptr() as *const i32).read_unaligned();
-        let ave = (tm.as_ptr().add(20) as *const i32).read_unaligned();
-        (ave.max(1), h.max(1))
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let across = (text_width(dc, letters) / 26 + 1) / 2;
+        (across.max(1), h.max(1))
+    }
+}
+
+/// The base units of a font, a GDI handle or none, measured on the
+/// screen.
+fn measured(font: usize) -> (i32, i32) {
+    unsafe {
+        let screen = crate::draw::GetDC(core::ptr::null_mut());
+        if screen.is_null() {
+            return (8, 16);
+        }
+        let old = if font != 0 { SelectObject(screen, font as Handle) } else { core::ptr::null_mut() };
+        let r = cell(screen);
+        if !old.is_null() {
+            SelectObject(screen, old);
+        }
+        crate::draw::ReleaseDC(core::ptr::null_mut(), screen);
+        r
+    }
+}
+
+/// How wide a piece of text is in the font selected into a context.
+fn text_width(dc: Handle, text: &[u8]) -> i32 {
+    let mut size = [0i32; 2];
+    unsafe { GetTextExtentPoint32A(dc, text.as_ptr(), text.len() as i32, size.as_mut_ptr()) };
+    size[0]
+}
+
+/// The font a template names: so many points of a face, at the screen's
+/// ninety-six pixels to the inch. A size of 0x7FFF asks for the font
+/// messages are written in, whatever it is.
+fn dialog_font(points: u16, weight: u16, italic: u8, face: &[u8]) -> usize {
+    unsafe {
+        if points == 0x7FFF {
+            return CreateFontIndirectW(crate::extras::system_font().as_ptr()) as usize;
+        }
+        // LOGFONTA: a height below zero is the size of the letters.
+        let mut f = [0u8; 60];
+        let height = -((points as i32 * 96 + 36) / 72);
+        f[..4].copy_from_slice(&height.to_le_bytes());
+        f[16..20].copy_from_slice(&(weight as i32).to_le_bytes());
+        f[20] = italic;
+        f[23] = 1; // DEFAULT_CHARSET
+        let n = face.len().min(31);
+        f[28..28 + n].copy_from_slice(&face[..n]);
+        CreateFontIndirectA(f.as_ptr()) as usize
     }
 }
 
@@ -504,27 +570,33 @@ unsafe fn build(template: *const u8, proc_: usize, modal: bool)
         let _class = r.name(&mut scratch);
         let _title = r.text(&mut scratch);
 
-        // DS_SETFONT (0x40) or DS_SHELLFONT: the font is described and
-        // then ignored, because there is one font here. The fields
-        // still have to be stepped over or every control after them
-        // reads as nonsense.
+        // DS_SETFONT (0x40) or DS_SHELLFONT: the font the dialog is
+        // written in, and so the one its units are measured from. The
+        // longer template gives a weight and whether it leans as well.
         const DS_SETFONT: u32 = 0x40;
+        let mut font = 0usize;
         if style & DS_SETFONT != 0 {
-            let _points = r.u16();
+            let points = r.u16();
+            let (mut weight, mut italic) = (0u16, 0u8);
             if extended {
-                let _weight = r.u16();
-                let _italic_charset = r.u16();
+                weight = r.u16();
+                italic = r.u16() as u8;
             }
             let mut face = [0u8; TEXT_MAX];
-            let _ = r.text(&mut face);
+            let n = r.text(&mut face);
+            font = dialog_font(points, weight, italic, &face[..n.min(TEXT_MAX - 1)]);
         }
 
         // The dialog's own window, sized from its units.
-        let slot = free_dialog()?;
-        // A dialog is measured against the font, so the font has to be
-        // asked before the window exists - any device context will do,
-        // since there is one font.
-        let (base_x, base_y) = cell(core::ptr::null_mut());
+        let Some(slot) = free_dialog() else {
+            if font != 0 {
+                DeleteObject(font as Handle);
+            }
+            return None;
+        };
+        // A dialog is measured against its font, so the font has to be
+        // asked before the window exists: on the screen, then.
+        let (base_x, base_y) = measured(font);
         let w = du_x(dcx, base_x).max(64);
         let h = du_y(dcy, base_y).max(48);
 
@@ -539,6 +611,8 @@ unsafe fn build(template: *const u8, proc_: usize, modal: bool)
             ended: false,
             focus: usize::MAX,
             modal,
+            font,
+            base: (base_x, base_y),
         });
 
         // And every control it names.
@@ -623,24 +697,34 @@ fn box_(dc: Handle, l: i32, t: i32, r: i32, b: i32, colour: u32) {
 /// the controls below it.
 #[allow(clippy::too_many_arguments)]
 fn write_wrapped(dc: Handle, x: i32, y: i32, w: i32, h: i32, text: &[u8], len: usize,
-                 colour: u32, char_w: i32, line_h: i32) {
-    wrap(Some(dc), x, y, w, h, text, len, colour, char_w, line_h);
+                 colour: u32, line_h: i32) {
+    wrap(dc, true, x, y, w, h, text, len, colour, line_h);
 }
 
 /// How many lines text makes in a box of a given width - the number a
 /// multi-line edit reports for EM_GETLINECOUNT, from the same wrapping
 /// that draws it, so a program that sizes the box by the count gets a
-/// box the text fits.
-fn wrapped_lines(w: i32, text: &[u8], len: usize, char_w: i32) -> i32 {
-    wrap(None, 0, 0, w, i32::MAX / 4, text, len, 0, char_w, 1).max(1)
+/// box the text fits. The context has the font the text is drawn in.
+fn wrapped_lines(dc: Handle, w: i32, text: &[u8], len: usize) -> i32 {
+    wrap(dc, false, 0, 0, w, i32::MAX / 4, text, len, 0, 1).max(1)
 }
 
-/// The wrapping itself: draws when given a device context, and returns
-/// the rows it used either way.
+/// How many characters from the start of a piece of text fit in a
+/// width, in the context's font; one at least.
+fn fitting(dc: Handle, text: &[u8], w: i32) -> usize {
+    let (mut fit, mut size) = (0i32, [0i32; 2]);
+    unsafe {
+        GetTextExtentExPointA(dc, text.as_ptr(), text.len() as i32, w, &mut fit, core::ptr::null_mut(), size.as_mut_ptr());
+    }
+    (fit.max(1) as usize).min(text.len())
+}
+
+/// The wrapping itself, by the text's measured width in the context's
+/// font: draws when asked to, and returns the rows it used either way.
 #[allow(clippy::too_many_arguments)]
-fn wrap(dc: Option<Handle>, x: i32, y: i32, w: i32, h: i32, text: &[u8], len: usize,
-        colour: u32, char_w: i32, line_h: i32) -> i32 {
-    let cols = (w / char_w.max(1)).max(1) as usize;
+fn wrap(measure: Handle, draw: bool, x: i32, y: i32, w: i32, h: i32, text: &[u8], len: usize,
+        colour: u32, line_h: i32) -> i32 {
+    let dc = if draw { Some(measure) } else { None };
     let mut row = 0i32;
     let mut put = |piece: &[u8], row: &mut i32| -> bool {
         let at = y + *row * line_h;
@@ -669,6 +753,7 @@ fn wrap(dc: Option<Handle>, x: i32, y: i32, w: i32, h: i32, text: &[u8], len: us
             continue;
         }
         while !rest.is_empty() {
+            let cols = fitting(measure, rest, w);
             if rest.len() <= cols {
                 if !put(rest, &mut row) {
                     return row;
@@ -728,7 +813,8 @@ fn paint(d: usize) {
         if dc.is_null() {
             return;
         }
-        let (base_x, base_y) = cell(dc);
+        let old_font = if dlg.font != 0 { SelectObject(dc, dlg.font as Handle) } else { core::ptr::null_mut() };
+        let (base_x, base_y) = dlg.base;
         let line = base_y;
 
         // The dialog's face, then every control over it.
@@ -756,7 +842,7 @@ fn paint(d: usize) {
                             // the face showing through behind it.
                             box_(dc, c.x + base_x, c.y,
                                         c.x + base_x
-                                        + (c.len as i32 + 1) * base_x,
+                                        + text_width(dc, &shown.0[..shown.1]) + base_x,
                                         c.y + line, FACE);
                             write(dc, c.x + base_x + base_x / 2, c.y,
                                   &shown.0, shown.1, ink);
@@ -802,7 +888,7 @@ fn paint(d: usize) {
                             // Centred, and nudged down-right while
                             // held, which is the whole animation a
                             // push button has ever had.
-                            let tw = c.len as i32 * base_x;
+                            let tw = text_width(dc, &shown.0[..shown.1]);
                             let nudge = if c.pressed { 1 } else { 0 };
                             write(dc,
                                   c.x + (c.w - tw) / 2 + nudge,
@@ -823,7 +909,7 @@ fn paint(d: usize) {
                              if focused { FOCUS_EDGE } else { SHADOW });
                     }
                     write_wrapped(dc, c.x + 2, c.y + 2, c.w - 4, c.h - 4,
-                                  &shown.0, shown.1, ink, base_x, line);
+                                  &shown.0, shown.1, ink, line);
                 }
                 CLASS_EDIT => {
                     box_(dc, c.x, c.y, c.x + c.w, c.y + c.h, FIELD);
@@ -836,7 +922,7 @@ fn paint(d: usize) {
                         // blink needs a timer this loop does not run,
                         // and a steady bar still says where typing
                         // lands.
-                        let at_x = c.x + 2 + c.len as i32 * base_x;
+                        let at_x = c.x + 2 + text_width(dc, &c.text[..c.len.min(TEXT_MAX)]);
                         box_(dc, at_x, c.y + 2, at_x + 1,
                                     c.y + c.h - 2, TEXT);
                     }
@@ -906,9 +992,12 @@ fn paint(d: usize) {
                     // the control's width, broken where the text breaks.
                     let _ = HILIGHT;
                     write_wrapped(dc, c.x, c.y, c.w, c.h, &shown.0, shown.1,
-                                  ink, base_x, line);
+                                  ink, line);
                 }
             }
+        }
+        if !old_font.is_null() {
+            SelectObject(dc, old_font);
         }
         crate::draw::ReleaseDC(shown, dc);
         // Painted, so no longer owed a paint. Without this the message
@@ -1049,7 +1138,8 @@ fn mouse_event(d: usize, message: u32, x: i32, y: i32) -> bool {
 }
 
 fn pick_row(i: usize, y: i32) {
-    let (_, line) = cell(core::ptr::null_mut());
+    let dialog = with_control(i, |c| c.dialog).unwrap_or(usize::MAX);
+    let line = with_dialog(dialog, |d| d.base.1).unwrap_or(16);
     with_control(i, |c| {
         if (c.class == CLASS_LISTBOX || c.class == CLASS_TREEVIEW) && c.items > 0 {
             let row = (y - c.y - 1) / line.max(1);
@@ -1587,51 +1677,37 @@ pub fn by_id(d: usize, id: u16) -> Option<usize> {
     None
 }
 
-/// One turn of a dialog's own loop: the pointer, the keyboard, and a
-/// repaint if anything moved. True while the dialog is still open.
+/// One turn of a dialog's own loop, which is a message loop like any
+/// other: the thread's messages are taken, the dialog's own are the
+/// dialog manager's to act on, and the rest go to the windows they are
+/// for - a program's other windows go on being painted and told things
+/// while its dialog is up. True while the dialog is still open.
 pub fn pump(d: usize) -> bool {
     unsafe {
         let Some(dlg) = with_dialog(d, |x| *x) else { return false };
         if dlg.ended {
             return false;
         }
-        let mut dirty = false;
-
-        // The pointer, as events rather than as a state.
-        let mut msg = Msg {
-            window: core::ptr::null_mut(),
-            message: 0,
-            wparam: 0,
-            lparam: 0,
-            time: 0,
-            x: 0,
-            y: 0,
-            private: 0,
-        };
-        // Another thread may be waiting on this one.
-        crate::queue::answer_sent();
-        if crate::mouse_message(&mut msg) && mouse_event(d, msg.message, msg.x, msg.y) {
-            dirty = true;
-        }
-
-        // And the keyboard.
-        let ch = crate::muninn_key();
-        if ch != 0 {
-            let code = (ch & 0xFFFF_FFFF) as u32;
-            // Asked to close: what a dialog does with that is Cancel.
-            let code = if code == crate::CLOSE_CODE { 0x1B } else { code };
-            // The same Return translation as the message loop's.
-            let code = if code == 10 { 13 } else { code };
-            if key(d, code) {
-                dirty = true;
+        const WM_QUIT: u32 = 0x0012;
+        let window = crate::wm::handle_of(dlg.window);
+        for _ in 0..32 {
+            let Some(m) = crate::queue::take() else { break };
+            if m.message == WM_QUIT {
+                // The program is ending: the dialog ends, and the loop
+                // that started it hears the quit in its turn.
+                crate::queue::PostQuitMessage(m.wparam as i32);
+                with_dialog(d, |x| x.ended = true);
+                break;
+            }
+            if IsDialogMessageA(window, &m) == 0 {
+                crate::events::TranslateMessage(&m);
+                crate::queue::DispatchMessageW(&m);
+            }
+            if with_dialog(d, |x| x.ended).unwrap_or(true) {
+                break;
             }
         }
-
-        let ended = with_dialog(d, |x| x.ended).unwrap_or(true);
-        if dirty && !ended {
-            paint(d);
-        }
-        if ended {
+        if with_dialog(d, |x| x.ended).unwrap_or(true) {
             return false;
         }
         SwitchToThread();
@@ -1697,12 +1773,15 @@ fn destroy(d: usize) {
             }
         }
         if let Some(window) = with_dialog(d, |x| x.window) {
-            crate::clear_active(window);
+            crate::focus::leaving(crate::wm::handle_of(window));
             // Gone for good, so the kernel can give its surface to the
             // next window - a hide would keep it.
             muninn_window(RELEASE, window as u64, 0, 0);
             crate::wm::dialog_window_gone(window);
             (&raw mut WINDOW_DIRTY as *mut bool).add(window).write(false);
+        }
+        if let Some(font) = with_dialog(d, |x| x.font).filter(|&f| f != 0) {
+            DeleteObject(font as Handle);
         }
         (&raw mut DIALOGS as *mut Dialog).add(d).write(Dialog::EMPTY);
         // With no dialog left, the item pool starts again.
@@ -1739,7 +1818,7 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
         let handle = crate::wm::handle_of(window);
         crate::say(&[b"modal dialog ", b" opens in window "], &[d as i64, window as i64]);
         muninn_window(SHOW, window as u64, 1, 0);
-        crate::set_active(window);
+        crate::focus::activate(handle, crate::focus::WA_ACTIVE, true);
 
         // The focus starts on the first thing that can take it, which
         // is what a dialog does before it tells the program anything.
@@ -1824,7 +1903,7 @@ pub unsafe extern "win64" fn CreateDialogParamA(
         let window = with_dialog(d, |x| x.window).unwrap_or(0);
         let handle = crate::wm::handle_of(window);
         muninn_window(SHOW, window as u64, 1, 0);
-        crate::set_active(window);
+        crate::focus::activate(handle, crate::focus::WA_ACTIVE, true);
         let first = next_focus(d, usize::MAX, true);
         with_dialog(d, |x| x.focus = first);
         let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
@@ -1871,6 +1950,11 @@ pub unsafe extern "win64" fn IsDialogMessageA(
         return 0;
     }
     match m.message {
+        // A key going down is the character it types, which is what the
+        // dialog manager acts on: Tab, Enter, Escape, Space and text.
+        0x0100 | 0x0104 => {
+            unsafe { crate::events::TranslateMessage(&m) };
+        }
         crate::WM_CHAR => {
             if key(d, m.wparam as u32) {
                 paint(d);
@@ -1934,8 +2018,17 @@ pub fn control_message(i: usize, message: u32, wparam: usize,
                 if style & ES_MULTILINE == 0 {
                     1
                 } else {
-                    let (char_w, _) = cell(core::ptr::null_mut());
-                    wrapped_lines(w - 4, &text, len, char_w) as isize
+                    // Measured as it is drawn: in the dialog's font.
+                    let dialog = with_control(i, |c| c.dialog).unwrap_or(usize::MAX);
+                    let font = with_dialog(dialog, |d| d.font).unwrap_or(0);
+                    let screen = crate::draw::GetDC(core::ptr::null_mut());
+                    let old = if font != 0 { SelectObject(screen, font as Handle) } else { core::ptr::null_mut() };
+                    let lines = wrapped_lines(screen, w - 4, &text, len);
+                    if !old.is_null() {
+                        SelectObject(screen, old);
+                    }
+                    crate::draw::ReleaseDC(core::ptr::null_mut(), screen);
+                    lines as isize
                 }
             }
             BM_GETCHECK =>
@@ -2205,13 +2298,14 @@ pub unsafe extern "win64" fn CheckRadioButton(
 /// itself - the same arithmetic the template went through.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn MapDialogRect(
-    _window: Handle, rect: *mut i32,
+    window: Handle, rect: *mut i32,
 ) -> i32 {
     unsafe {
         if rect.is_null() {
             return 0;
         }
-        let (bx, by) = cell(core::ptr::null_mut());
+        let known = dialog_of_window(window).and_then(|d| with_dialog(d, |x| x.base));
+        let (bx, by) = known.unwrap_or_else(|| cell(core::ptr::null_mut()));
         rect.write_unaligned(du_x(rect.read_unaligned(), bx));
         rect.add(1).write_unaligned(du_y(rect.add(1).read_unaligned(), by));
         rect.add(2).write_unaligned(du_x(rect.add(2).read_unaligned(), bx));
@@ -2242,29 +2336,22 @@ pub unsafe extern "win64" fn DefDlgProcA(
     }
 }
 
-/// Which control has the focus, as a handle.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetFocus() -> Handle {
-    unsafe {
-        for d in 0..MAX_DIALOGS {
-            let dlg = (&raw const DIALOGS as *const Dialog).add(d).read();
-            if dlg.used && dlg.focus != usize::MAX {
-                return control_handle(dlg.focus);
-            }
-        }
-    }
-    core::ptr::null_mut()
+/// The control a dialog has the focus on, when the window with the
+/// keyboard is that dialog's: what `GetFocus` answers there.
+pub(crate) fn focus_control(focus: Handle) -> Option<Handle> {
+    let d = dialog_of_window(focus)?;
+    let at = with_dialog(d, |x| x.focus).filter(|&i| i != usize::MAX)?;
+    Some(control_handle(at))
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetFocus(control: Handle) -> Handle {
-    let was = GetFocus();
-    if let Some(i) = control_index(control) {
-        if let Some(d) = with_control(i, |c| c.dialog) {
-            with_dialog(d, |dlg| dlg.focus = i);
-        }
+/// Gives a control of a dialog the focus. False for a handle that is no
+/// control, which is `SetFocus`'s to deal with.
+pub(crate) fn set_focus_control(control: Handle) -> bool {
+    let Some(i) = control_index(control) else { return false };
+    if let Some(d) = with_control(i, |c| c.dialog) {
+        with_dialog(d, |dlg| dlg.focus = i);
     }
-    was
+    true
 }
 
 /// A control's own rectangle, in the dialog's pixels. Windows gives
@@ -2440,7 +2527,9 @@ pub fn message_box(text: &[u8]) -> i32 {
         const WS_CHILD: u32 = 0x4000_0000;
         const WS_TABSTOP_: u32 = 0x0001_0000;
 
-        put32(b, &mut at, WS_VISIBLE_);  // style
+        // DS_SETFONT, and for the size the number that asks for the font
+        // messages are written in, as Windows writes a message box.
+        put32(b, &mut at, WS_VISIBLE_ | 0x40);  // style
         put32(b, &mut at, 0);            // extended style
         put16(b, &mut at, 2);            // two controls
         put16(b, &mut at, 0);            // x
@@ -2450,6 +2539,8 @@ pub fn message_box(text: &[u8]) -> i32 {
         put16(b, &mut at, 0);            // no menu
         put16(b, &mut at, 0);            // no class
         put16(b, &mut at, 0);            // no title
+        put16(b, &mut at, 0x7FFF);       // the message font
+        put16(b, &mut at, 0);            // whatever it is called
 
         align4(b, &mut at);
         put32(b, &mut at, WS_VISIBLE_ | WS_CHILD);

@@ -380,6 +380,28 @@ pub fn features(format: vk::Format) -> (vk::FormatFeatureFlags2, vk::FormatFeatu
     (linear, optimal, buffer)
 }
 
+/// The sample counts an image may be made with: one, and for a 2D image
+/// of optimal tiling in a format that is drawn into - a colour target or
+/// a depth format - four, unless it is cube compatible or a storage
+/// image. NVK's rule for the same question
+/// (nvk_GetPhysicalDeviceImageFormatProperties2), less storage, which no
+/// multisampled image is made for here, and less two and eight samples,
+/// whose layouts on the card nothing here makes. What `image::shape`
+/// makes and what vkGetPhysicalDeviceImageFormatProperties says are both
+/// this.
+pub fn sample_counts(format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling, usage: vk::ImageUsageFlags,
+                     flags: vk::ImageCreateFlags) -> vk::SampleCountFlags {
+    use vk::FormatFeatureFlags2 as F;
+    let one = vk::SampleCountFlags::TYPE_1;
+    let drawn = features(format).1.intersects(F::COLOR_ATTACHMENT | F::DEPTH_STENCIL_ATTACHMENT);
+    if ty != vk::ImageType::TYPE_2D || tiling != vk::ImageTiling::OPTIMAL || !drawn
+        || flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) || usage.contains(vk::ImageUsageFlags::STORAGE)
+    {
+        return one;
+    }
+    one | vk::SampleCountFlags::TYPE_4
+}
+
 /// The formats a shader may read and write as a storage image or a
 /// storage texel buffer: nil's S column for the rows above, less two
 /// whose texture header carries sources the surface unit is not known to
@@ -486,6 +508,48 @@ mod tests {
                   vk::Format::BC1_RGB_UNORM_BLOCK] {
             assert!(!blends(f), "{}", f.as_raw());
         }
+    }
+
+    /// Four samples for what is drawn into, as a 2D image of optimal
+    /// tiling - the colour formats Chrome's and DXVK's render targets are
+    /// (B8G8R8A8_UNORM is 44, R8G8B8A8_UNORM 37) and a depth format
+    /// (D24_UNORM_S8_UINT is 129) - sampled or attached; never two or
+    /// eight. One sample for a format that is not drawn into (BC7), for
+    /// linear tiling, 3D, a cube-compatible image and a storage image.
+    #[test]
+    fn four_samples_for_what_is_drawn_into() {
+        use vk::{ImageCreateFlags as C, ImageTiling as T, ImageType as I, ImageUsageFlags as U, SampleCountFlags as S};
+        let both = S::TYPE_1 | S::TYPE_4;
+        assert_eq!((vk::Format::R8G8B8A8_UNORM.as_raw(), vk::Format::B8G8R8A8_UNORM.as_raw(),
+                    vk::Format::D24_UNORM_S8_UINT.as_raw()), (37, 44, 129));
+        for f in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB,
+                  vk::Format::R16G16B16A16_SFLOAT, vk::Format::R32_UINT] {
+            for usage in [U::COLOR_ATTACHMENT, U::SAMPLED, U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC] {
+                assert!(sample_counts(f, I::TYPE_2D, T::OPTIMAL, usage, C::empty()) == both, "{}", f.as_raw());
+            }
+        }
+        for f in [vk::Format::D24_UNORM_S8_UINT, vk::Format::D32_SFLOAT, vk::Format::D16_UNORM,
+                  vk::Format::D32_SFLOAT_S8_UINT] {
+            for usage in [U::DEPTH_STENCIL_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED] {
+                assert!(sample_counts(f, I::TYPE_2D, T::OPTIMAL, usage, C::empty()) == both, "{}", f.as_raw());
+            }
+        }
+        let colour = vk::Format::R8G8B8A8_UNORM;
+        assert!(sample_counts(vk::Format::BC7_UNORM_BLOCK, I::TYPE_2D, T::OPTIMAL, U::SAMPLED, C::empty()) == S::TYPE_1);
+        assert!(sample_counts(colour, I::TYPE_2D, T::LINEAR, U::COLOR_ATTACHMENT, C::empty()) == S::TYPE_1);
+        assert!(sample_counts(colour, I::TYPE_3D, T::OPTIMAL, U::COLOR_ATTACHMENT, C::empty()) == S::TYPE_1);
+        assert!(sample_counts(colour, I::TYPE_1D, T::OPTIMAL, U::COLOR_ATTACHMENT, C::empty()) == S::TYPE_1);
+        assert!(sample_counts(colour, I::TYPE_2D, T::OPTIMAL, U::COLOR_ATTACHMENT, C::CUBE_COMPATIBLE) == S::TYPE_1);
+        assert!(sample_counts(colour, I::TYPE_2D, T::OPTIMAL, U::COLOR_ATTACHMENT | U::STORAGE, C::empty())
+                == S::TYPE_1);
+        assert!(sample_counts(colour, I::TYPE_2D, T::OPTIMAL, U::STORAGE, C::empty()) == S::TYPE_1);
+        // A format not in the table, and one that is only sampled.
+        assert!(sample_counts(vk::Format::UNDEFINED, I::TYPE_2D, T::OPTIMAL, U::SAMPLED, C::empty()) == S::TYPE_1);
+        assert!(sample_counts(vk::Format::E5B9G9R9_UFLOAT_PACK32, I::TYPE_2D, T::OPTIMAL, U::SAMPLED, C::empty())
+                == S::TYPE_1);
+        // Never two, eight or sixteen, of anything.
+        let more = S::TYPE_2 | S::TYPE_8 | S::TYPE_16 | S::TYPE_32 | S::TYPE_64;
+        assert!(!sample_counts(colour, I::TYPE_2D, T::OPTIMAL, U::COLOR_ATTACHMENT, C::empty()).intersects(more));
     }
 
     /// Storage and texel buffers by nil's columns: R32_UINT everything,

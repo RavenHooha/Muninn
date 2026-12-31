@@ -131,6 +131,7 @@ unsafe extern "system" {
     fn PeekMessageA(
         msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32,
     ) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageA(msg: *const Msg) -> isize;
     fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: i32);
@@ -417,6 +418,9 @@ pub extern "win64" fn start() -> ! {
             if msg.message == WM_QUIT {
                 break;
             }
+            // The key going down becomes the character it types, which
+            // is what the window acts on.
+            unsafe { TranslateMessage(&msg) };
             unsafe { DispatchMessageA(&msg) };
         }
         rounds += 1;

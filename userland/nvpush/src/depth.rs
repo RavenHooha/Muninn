@@ -26,7 +26,8 @@
 //! ## The layout
 //!
 //! Block-linear, as nil (Mesa's image layout library, MIT) lays out a 2D
-//! image of one level, one layer, one sample: memory is a row-major
+//! image of one level, one layer, one sample (an image of four samples
+//! is the image of its samples, `image` says how): memory is a row-major
 //! array of blocks, each block a column of GOBs, each GOB 64 bytes wide
 //! and 8 rows tall (512 bytes, its bytes swizzled inside - which only
 //! matters to a processor reading it, and nothing here does). Blocks
@@ -52,7 +53,8 @@ use crate::gpfifo::{header, GR_SUBCHANNEL};
 pub const GOB_BYTES: u32 = 64;
 pub const GOB_ROWS: u32 = 8;
 
-/// A 2D block-linear surface of one level, one layer, one sample.
+/// A 2D block-linear surface of one level and one layer; its rows are
+/// rows of samples when the image has four a pixel (`of_level`).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct BlockLinear {
     /// Block height in GOBs, log 2 - the `HEIGHT` of every BLOCK_SIZE
@@ -381,19 +383,42 @@ pub const COLOR_TARGET_STRIDE: u32 = 64;
 /// beside a zeta target - or none) and the zeta target, if any. `count`
 /// is SET_CT_SELECT's TARGET_COUNT: targets 0..count are bound, in
 /// order (TARGETn = n), and every one of them is written out.
+///
+/// `samples`: how many samples a pixel of every one of them has, one or
+/// four. The targets themselves cannot say - SET_COLOR_TARGET_* and
+/// SET_ZT_* have no field for it (NVK's begin rendering says the same) -
+/// so SET_ANTI_ALIAS says it for all of them, and each target's height
+/// is then its rows of samples and its width its row stride in samples,
+/// as nil lays a multisampled image out (`image`). The surface clip,
+/// the viewports and the scissors stay in pixels.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Targets {
     pub colors: [Color; crate::blend::MAX_TARGETS],
     pub count: u32,
     pub zeta: Option<Zeta>,
+    pub samples: u32,
 }
+
+/// `SET_ANTI_ALIAS`'s SAMPLES (3:0) for a sample count: MODE_1X1 for
+/// one, MODE_2X2 for four - the layout an image of four samples is made
+/// in, which NVK names the same way (`nil_to_nv9097_samples_mode`).
+pub const fn anti_alias_mode(samples: u32) -> u32 {
+    if samples == 4 { ANTI_ALIAS_2X2 } else { ANTI_ALIAS_1X1 }
+}
+pub const ANTI_ALIAS_1X1: u32 = 0;
+pub const ANTI_ALIAS_2X2: u32 = 2;
 
 impl Targets {
     /// One surface's targets: a single colour target, a single layer.
     pub fn new(color: crate::gpfifo::ClearTarget, format: u32, memory: u32, zeta: Option<Zeta>) -> Targets {
         let mut colors = [Color::none(1); crate::blend::MAX_TARGETS];
         colors[0] = Color::new(color, format, memory);
-        Targets { colors, count: 1, zeta }
+        Targets { colors, count: 1, zeta, samples: 1 }
+    }
+
+    /// SET_ANTI_ALIAS's word for them.
+    pub fn anti_alias(&self) -> u32 {
+        anti_alias_mode(self.samples)
     }
 
     /// SET_CT_SELECT: TARGET_COUNT in 3:0, TARGETn (3 bits from bit 4)
@@ -462,10 +487,11 @@ impl Clear {
         w | ((self.layer & 0xffff) << 10)
     }
 
-    /// The state a clear of `clip` (x, y, width, height) sets before its
-    /// CLEAR_SURFACE: the values, the surface clip that bounds it with
-    /// the control word zero (as `gr_clear_as`), the targets, one sample
-    /// and render-always.
+    /// The state a clear of `clip` (x, y, width, height, in pixels) sets
+    /// before its CLEAR_SURFACE: the values, the surface clip that bounds
+    /// it with the control word zero (as `gr_clear_as`), the targets,
+    /// their sample layout and render-always. Every sample of a pixel in
+    /// the clip is cleared.
     pub fn emit(&self, t: &Targets, clip: (u32, u32, u32, u32), m: &mut dyn FnMut(u32, &[u32])) {
         use crate::gpfifo::*;
         let (x, y, w, h) = clip;
@@ -481,7 +507,7 @@ impl Clear {
         m(GR_SET_SURFACE_CLIP, &[(x & 0xffff) | (w << 16), (y & 0xffff) | (h << 16)]);
         m(GR_SET_CLEAR_SURFACE_CONTROL, &[0]);
         t.emit(m);
-        m(GR_SET_ANTI_ALIAS, &[0]);
+        m(GR_SET_ANTI_ALIAS, &[t.anti_alias()]);
         m(GR_SET_RENDER_ENABLE_OVERRIDE, &[GR_OVERRIDE_ALWAYS]);
     }
 }
@@ -674,6 +700,117 @@ pub fn ce_copy(class_engine: u32, src: Side, dst: Side, line_bytes: u32, lines: 
 const REMAP_CONST_A: u32 = 4;
 const REMAP_CONST_B: u32 = 5;
 const REMAP_NO_WRITE: u32 = 6;
+
+/// `NVC7B5_SET_REMAP_COMPONENTS`: DST_X (2:0), DST_Y (6:4), DST_Z (10:8),
+/// DST_W (14:12) - each a source component, SRC_X 0 to SRC_W 3, or
+/// NO_WRITE 6 - then COMPONENT_SIZE (17:16), NUM_SRC_COMPONENTS (21:20)
+/// and NUM_DST_COMPONENTS (25:24), each one less than the count.
+pub const CE_SET_REMAP_COMPONENTS: u32 = 0x0708;
+/// A destination component left as it is.
+pub const REMAP_KEEP: u32 = REMAP_NO_WRITE;
+
+/// How a copy makes each destination element from a source element when
+/// the two are not the same bytes: both are counted in components of
+/// `size` bytes (1, 2 or 4) - `src` of them a source element, `dst` a
+/// destination element, one to four - and destination component k is
+/// source component `from[k]`, or is left as it is (`REMAP_KEEP`). NVK
+/// copies one aspect of a depth-stencil image this way
+/// (nvk_remap_insert_aspect, nouveau_copy_rect: `num_src_comps` and
+/// `num_dst_comps` from each side's element size).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Remap {
+    pub size: u32,
+    pub src: u32,
+    pub dst: u32,
+    pub from: [u32; 4],
+}
+
+impl Remap {
+    /// SET_REMAP_COMPONENTS's word.
+    pub fn word(&self) -> u32 {
+        self.from[0] | (self.from[1] << 4) | (self.from[2] << 8) | (self.from[3] << 12)
+            | ((self.size - 1) << 16) | ((self.src - 1) << 20) | ((self.dst - 1) << 24)
+    }
+
+    /// Every other element of a row: a source element is two of the
+    /// destination's `bytes` (2, 4 or 8) side by side, and the first of
+    /// the two is copied. Of an image of four samples, whose samples lie
+    /// two across and two down in each pixel (`image::sample_offset`),
+    /// that is the samples in the left column - samples 0 and 2.
+    pub fn first_of_two(bytes: u32) -> Remap {
+        let size = bytes.min(4);
+        let dst = bytes / size;
+        let mut from = [REMAP_KEEP; 4];
+        for (k, f) in from.iter_mut().enumerate().take(dst as usize) {
+            *f = k as u32;
+        }
+        Remap { size, src: 2 * dst, dst, from }
+    }
+
+    /// One aspect of a depth-stencil element copied and the other left
+    /// as it is, between elements of the same format: S8Z24's depth is
+    /// its low three bytes and its stencil the fourth; ZF32_X24S8's
+    /// depth its first word and its stencil in the second (NVK's
+    /// nvk_remap_insert_aspect names the same components). None for a
+    /// format with one aspect.
+    pub fn aspect(format: &ZetaFormat, depth: bool) -> Option<Remap> {
+        let keep = REMAP_KEEP;
+        match (format.zt, depth) {
+            (ZT_S8Z24, true) => Some(Remap { size: 1, src: 4, dst: 4, from: [0, 1, 2, keep] }),
+            (ZT_S8Z24, false) => Some(Remap { size: 1, src: 4, dst: 4, from: [keep, keep, keep, 3] }),
+            (ZT_ZF32_X24S8, true) => Some(Remap { size: 4, src: 2, dst: 2, from: [0, keep, keep, keep] }),
+            (ZT_ZF32_X24S8, false) => Some(Remap { size: 4, src: 2, dst: 2, from: [keep, 1, keep, keep] }),
+            _ => None,
+        }
+    }
+}
+
+/// `ce_copy` with the elements remapped: a rectangle of `elements` by
+/// `lines`, each side counted in its own elements as remapping counts
+/// them (NVK's nouveau_copy_rect: "most X/Y dimensions are in units of
+/// blocks") - a block-linear side's width its row stride over its
+/// element, its x origin its byte origin over its element. The pitches
+/// stay bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn ce_copy_remap(class_engine: u32, src: Side, dst: Side, r: &Remap, elements: u32, lines: u32,
+                     semaphore_va: u64, payload: u32) -> alloc::vec::Vec<u32> {
+    use crate::gpfifo::{CE_LAUNCH, CE_LAUNCH_BLIT, CE_LAUNCH_REMAP, CE_OFFSET_IN_UPPER, CE_SEMAPHORE_A,
+                        COPY_SUBCHANNEL, SET_OBJECT};
+    let mut w = alloc::vec::Vec::with_capacity(44);
+    let mut m = |method: u32, data: &[u32]| {
+        w.push(header(method, data.len() as u32, COPY_SUBCHANNEL));
+        w.extend_from_slice(data);
+    };
+    let (src_el, dst_el) = (r.size * r.src, r.size * r.dst);
+    let (src_va, src_pitch) = match src {
+        Side::Pitch { va, pitch } => (va, pitch),
+        Side::Block { va, layout, .. } => (va, layout.row_stride),
+    };
+    let (dst_va, dst_pitch) = match dst {
+        Side::Pitch { va, pitch } => (va, pitch),
+        Side::Block { va, layout, .. } => (va, layout.row_stride),
+    };
+    m(SET_OBJECT, &[class_engine]);
+    m(CE_SET_REMAP_COMPONENTS, &[r.word()]);
+    m(CE_OFFSET_IN_UPPER, &[(src_va >> 32) as u32 & 0xff, src_va as u32, (dst_va >> 32) as u32 & 0xff,
+                            dst_va as u32, src_pitch, dst_pitch, elements, lines]);
+    let mut launch = CE_LAUNCH_BLIT | CE_LAUNCH_REMAP;
+    if let Side::Block { layout, height, depth, x_bytes, y, z, .. } = src {
+        m(CE_SET_SRC_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride / src_el, height, depth,
+                                   z]);
+        m(CE_SRC_ORIGIN_X, &[x_bytes / src_el, y]);
+        launch &= !CE_SRC_PITCH;
+    }
+    if let Side::Block { layout, height, depth, x_bytes, y, z, .. } = dst {
+        m(CE_SET_DST_BLOCK_SIZE, &[layout.block_size() | CE_GOB_HEIGHT_8, layout.row_stride / dst_el, height, depth,
+                                   z]);
+        m(CE_DST_ORIGIN_X, &[x_bytes / dst_el, y]);
+        launch &= !CE_DST_PITCH;
+    }
+    m(CE_SEMAPHORE_A, &[((semaphore_va >> 32) & 0x1_ffff) as u32, semaphore_va as u32, payload]);
+    m(CE_LAUNCH, &[launch]);
+    w
+}
 
 /// Every element of a rectangle set to `value`'s first `el_bytes` bytes,
 /// by the copy engine writing its two remap constants - the source is
@@ -916,6 +1053,49 @@ mod tests {
         std::assert_eq!(said(&pitch), (Some(0), None, None, None));
     }
 
+    /// A pass into four samples, as NVK's begin rendering binds it: a
+    /// 100x60 RGBA8 colour image and a D24S8 beside it, each laid out as
+    /// its samples (`image::Layout::multisampled`). The colour target's
+    /// WIDTH is its row stride in samples and its HEIGHT its rows of
+    /// samples, 120 - not 60; the zeta target's the same; and a clear of
+    /// them says SET_ANTI_ALIAS MODE_2X2 where a clear of one sample says
+    /// 1X1, with the surface clip still the pixels asked for.
+    #[test]
+    fn four_sample_targets_are_bound_in_samples() {
+        use crate::gpfifo::{ClearTarget, GR_SET_ANTI_ALIAS, GR_SET_COLOR_TARGET, GR_SET_SURFACE_CLIP};
+        use crate::image::{Element, Layout};
+        let colour = Layout::multisampled(Element::texel(4), 100, 60, 1, 4).unwrap();
+        let zl = Layout::multisampled(Element::texel(4), 100, 60, 1, 4).unwrap();
+        let (_, rows, _) = colour.level_extent_sa(0);
+        std::assert_eq!(rows, 120);
+        let lv = colour.level[0];
+        let surface = ClearTarget { va: 0x10_0000_0000, pitch: lv.row_stride / 4, height: rows };
+        let zeta = Zeta { va: 0x10_0100_0000, format: ZT_S8Z24, layout: BlockLinear::of_level(&zl, 0), texel: 4,
+                          height: rows, layer: 0, layers: 1, compressed: false };
+        let mut t = Targets::new(surface, 0xd5, lv.tiling.block_size(), Some(zeta));
+        t.samples = 4;
+        // 200 samples a row are 800 bytes, thirteen GOBs: 832 bytes, 208
+        // samples. Height 60 chooses 3; 120 rows are fifteen GOBs, which
+        // keeps it; 64-row tiles, so 128 rows.
+        std::assert_eq!((lv.row_stride, lv.tiling.y_log2, BlockLinear::of_level(&zl, 0).rows), (832, 3, 128));
+        let c = Clear { rgba: Some([0; 4]), depth: Some(1.0), stencil: Some(0), layer: 0, target: 0 };
+        let w = gr_clear_targets(0xc797, &t, (10, 20, 50, 30), &c, 0x20_0000_0100, 1);
+        let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+        let i = at(GR_SET_COLOR_TARGET, 9);
+        std::assert_eq!(&w[i + 2..i + 6], &[208, 120, 0xd5, 3 << 4]);
+        let i = at(SET_ZT_SIZE_A, 3);
+        std::assert_eq!(&w[i..i + 3], &[208, 120, 1]);
+        std::assert_eq!(w[at(GR_SET_ANTI_ALIAS, 1)], ANTI_ALIAS_2X2);
+        let i = at(GR_SET_SURFACE_CLIP, 2);
+        std::assert_eq!(&w[i..i + 2], &[10 | (50 << 16), 20 | (30 << 16)]);
+        t.samples = 1;
+        let w = gr_clear_targets(0xc797, &t, (10, 20, 50, 30), &c, 0x20_0000_0100, 1);
+        let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+        std::assert_eq!(w[at(GR_SET_ANTI_ALIAS, 1)], ANTI_ALIAS_1X1);
+        std::assert_eq!(GR_SET_ANTI_ALIAS, number(CLC797, "NVC797_SET_ANTI_ALIAS"));
+        std::assert_eq!(ANTI_ALIAS_2X2, number(CLC797, "NVC797_SET_ANTI_ALIAS_SAMPLES_MODE_2X2"));
+    }
+
     /// The kinds against dev_mmu.h's numbers and RM's choice of them.
     #[test]
     fn each_kind_has_the_compressible_one_rm_picks() {
@@ -1132,6 +1312,100 @@ mod tests {
         let new = ce_fill(0xc7b5, Side::Pitch { va: 0x40_0000_0000, pitch: 1024 }, 256, 8, 4, &[0xdead, 0, 0, 0],
                           0x20_0000_0200, 1);
         std::assert_eq!(old.to_vec(), new);
+    }
+
+    /// The remap word's fields, each by clc7b5.h's name, and the two
+    /// remaps a depth resolve is made of. Every other element of a row of
+    /// S8Z24: four-byte components, two to a source element, one to a
+    /// destination element, which takes the first. One aspect of S8Z24:
+    /// byte components, the depth its first three, the stencil its
+    /// fourth, the others left.
+    #[test]
+    fn a_remap_is_the_class_headers_fields() {
+        let at = |n: &str| lo(CLC7B5, &std::format!("NVC7B5_SET_REMAP_COMPONENTS_{n}"));
+        let value = |n: &str| number(CLC7B5, &std::format!("NVC7B5_SET_REMAP_COMPONENTS_{n}"));
+        std::assert_eq!(CE_SET_REMAP_COMPONENTS, number(CLC7B5, "NVC7B5_SET_REMAP_COMPONENTS"));
+        std::assert_eq!(REMAP_KEEP, value("DST_X_NO_WRITE"));
+        for (k, c) in ["X", "Y", "Z", "W"].iter().enumerate() {
+            std::assert_eq!(value(&std::format!("DST_{c}_NO_WRITE")), REMAP_KEEP);
+            std::assert_eq!(value(&std::format!("DST_X_SRC_{c}")), k as u32);
+        }
+        let field = |w: u32, n: &str| (w >> at(n)) & 7;
+        let r = Remap::first_of_two(4);
+        std::assert_eq!(r, Remap { size: 4, src: 2, dst: 1, from: [0, REMAP_KEEP, REMAP_KEEP, REMAP_KEEP] });
+        let w = r.word();
+        std::assert_eq!(field(w, "DST_X"), value("DST_X_SRC_X"));
+        for c in ["DST_Y", "DST_Z", "DST_W"] {
+            std::assert_eq!(field(w, c), REMAP_KEEP, "{c}");
+        }
+        std::assert_eq!(field(w, "COMPONENT_SIZE") & 3, value("COMPONENT_SIZE_FOUR"));
+        std::assert_eq!(field(w, "NUM_SRC_COMPONENTS") & 3, value("NUM_SRC_COMPONENTS_TWO"));
+        std::assert_eq!(field(w, "NUM_DST_COMPONENTS") & 3, value("NUM_DST_COMPONENTS_ONE"));
+        // Sixteen bits (D16) and sixteen bytes (two of D32S8): the
+        // component the element's size, or four bytes of it.
+        std::assert_eq!(Remap::first_of_two(2), Remap { size: 2, src: 2, dst: 1, from: [0, 6, 6, 6] });
+        std::assert_eq!(Remap::first_of_two(8), Remap { size: 4, src: 4, dst: 2, from: [0, 1, 6, 6] });
+        let w = Remap::first_of_two(8).word();
+        std::assert_eq!((field(w, "NUM_SRC_COMPONENTS") & 3, field(w, "NUM_DST_COMPONENTS") & 3),
+                        (value("NUM_SRC_COMPONENTS_FOUR"), value("NUM_DST_COMPONENTS_TWO")));
+        std::assert_eq!(field(w, "DST_Y"), value("DST_Y_SRC_Y"));
+        // One aspect.
+        let d = Remap::aspect(&D24S8, true).unwrap().word();
+        std::assert_eq!((field(d, "DST_X"), field(d, "DST_Y"), field(d, "DST_Z"), field(d, "DST_W")),
+                        (value("DST_X_SRC_X"), value("DST_Y_SRC_Y"), value("DST_Z_SRC_Z"), REMAP_KEEP));
+        std::assert_eq!(field(d, "COMPONENT_SIZE") & 3, value("COMPONENT_SIZE_ONE"));
+        std::assert_eq!((field(d, "NUM_SRC_COMPONENTS") & 3, field(d, "NUM_DST_COMPONENTS") & 3), (3, 3));
+        let st = Remap::aspect(&D24S8, false).unwrap().word();
+        std::assert_eq!((field(st, "DST_X"), field(st, "DST_W")), (REMAP_KEEP, value("DST_W_SRC_W")));
+        std::assert_eq!(Remap::aspect(&D32S8, true).unwrap().from, [0, 6, 6, 6]);
+        std::assert_eq!(Remap::aspect(&D32S8, false).unwrap().from, [6, 1, 6, 6]);
+        std::assert_eq!(Remap::aspect(&D32, true), None);
+        std::assert_eq!(Remap::aspect(&D16, true), None);
+        std::assert_eq!(crate::gpfifo::CE_LAUNCH_REMAP,
+                        number(CLC7B5, "NVC7B5_LAUNCH_DMA_REMAP_ENABLE_TRUE") << lo(CLC7B5, "NVC7B5_LAUNCH_DMA_REMAP_ENABLE"));
+    }
+
+    /// Sample zero's column of a four-sample D24S8 image into linear
+    /// memory, the first half of a depth resolve: the source block-linear
+    /// and counted in elements of two samples - its width its row stride
+    /// over eight bytes, its origin the pixel's x - the line the pixels
+    /// across, the remap first-of-two, the launch with REMAP_ENABLE and
+    /// the source's layout bit cleared.
+    #[test]
+    fn a_remapped_copy_counts_each_side_in_its_own_elements() {
+        use crate::gpfifo::{CE_LAUNCH_REMAP, CE_OFFSET_IN_UPPER};
+        use crate::image::{Element, Layout};
+        let l = Layout::multisampled(Element::texel(4), 100, 60, 1, 4).unwrap();
+        let level = BlockLinear::of_level(&l, 0);
+        // Pixel (10, 20) on: sample column 20 is byte 80, sample row 40.
+        let src = Side::Block { va: 0x10_0000_0000, layout: level, height: 120, depth: 1, x_bytes: 80, y: 40, z: 0 };
+        let dst = Side::Pitch { va: 0x30_0000_0000, pitch: 256 };
+        let w = ce_copy_remap(0xc7b5, src, dst, &Remap::first_of_two(4), 50, 60, 0x20_0000_0200, 1);
+        let h = |m: u32, n: u32| header(m, n, COPY_SUBCHANNEL);
+        let i = w.iter().position(|x| *x == h(CE_SET_REMAP_COMPONENTS, 1)).unwrap();
+        std::assert_eq!(w[i + 1], Remap::first_of_two(4).word());
+        let i = w.iter().position(|x| *x == h(CE_SET_SRC_BLOCK_SIZE, 5)).unwrap();
+        std::assert_eq!(&w[i + 1..i + 6], &[level.block_size() | CE_GOB_HEIGHT_8, 832 / 8, 120, 1, 0]);
+        let i = w.iter().position(|x| *x == h(CE_SRC_ORIGIN_X, 2)).unwrap();
+        std::assert_eq!(&w[i + 1..i + 3], &[10, 40]);
+        let i = w.iter().position(|x| *x == h(CE_OFFSET_IN_UPPER, 8)).unwrap();
+        std::assert_eq!(&w[i + 5..i + 9], &[832, 256, 50, 60]);
+        std::assert!(!w.contains(&h(CE_SET_DST_BLOCK_SIZE, 5)));
+        std::assert_eq!(*w.last().unwrap(), (CE_LAUNCH_BLIT | CE_LAUNCH_REMAP) & !CE_SRC_PITCH);
+        // The second half: every other row of that memory (twice its
+        // pitch) into the image of one sample, one aspect, both sides in
+        // elements of four bytes.
+        let one = BlockLinear::new(100, 60, 4);
+        let src = Side::Pitch { va: 0x30_0000_0000, pitch: 512 };
+        let dst = Side::Block { va: 0x11_0000_0000, layout: one, height: 60, depth: 1, x_bytes: 40, y: 20, z: 0 };
+        let w = ce_copy_remap(0xc7b5, src, dst, &Remap::aspect(&D24S8, true).unwrap(), 50, 30, 0x20_0000_0200, 1);
+        let i = w.iter().position(|x| *x == h(CE_SET_DST_BLOCK_SIZE, 5)).unwrap();
+        std::assert_eq!(&w[i + 2..i + 6], &[one.row_stride / 4, 60, 1, 0]);
+        let i = w.iter().position(|x| *x == h(CE_DST_ORIGIN_X, 2)).unwrap();
+        std::assert_eq!(&w[i + 1..i + 3], &[10, 20]);
+        let i = w.iter().position(|x| *x == h(CE_OFFSET_IN_UPPER, 8)).unwrap();
+        std::assert_eq!(&w[i + 5..i + 9], &[512, one.row_stride, 50, 30]);
+        std::assert_eq!(*w.last().unwrap(), (CE_LAUNCH_BLIT | CE_LAUNCH_REMAP) & !CE_DST_PITCH);
     }
 
     /// And back: SRC_MEMORY_LAYOUT cleared, the source's block words.

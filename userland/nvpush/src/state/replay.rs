@@ -352,6 +352,12 @@ impl World {
             targets.colors[1 + i] = Color { third: if c.format == 0 { third } else { c.third }, ..*c };
             targets.count = 2 + i as u32;
         }
+        // Every other block-linear target has four samples, so that the
+        // sequences go between sample counts: the sample layout, the
+        // samples' places and the mask must follow the target each time.
+        if memory != gpfifo::GR_LAYOUT_PITCH && t % 2 == 1 {
+            targets.samples = 4;
+        }
         targets
     }
 
@@ -677,6 +683,7 @@ fn blend_state(rng: &mut Rng) -> Blend {
     b.logic = rng.chance(10);
     b.logic_op = rng.below(16) as u32;
     b.alpha_to_coverage = rng.chance(10);
+    b.passes = rng.pick(&[0, 0, 0, 1, 2, 4]);
     b.sample_mask = rng.pick(&[0xffff, 0xffff, 0x1, 0]);
     b
 }

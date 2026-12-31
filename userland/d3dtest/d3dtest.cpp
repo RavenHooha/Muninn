@@ -90,6 +90,22 @@ extern "C" void start() {
     step("D3D11CreateDeviceAndSwapChain", D3D11CreateDeviceAndSwapChain(
         NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &want, 1, D3D11_SDK_VERSION, &sd, &sc, &dev, &got, &ctx));
 
+    // What the device says of four samples a pixel - said, not required:
+    // the format a browser's render targets are, whether it can be a
+    // multisampled render target (Chrome's ANGLE and Skia will not draw
+    // into a format that cannot), resolved and loaded a sample at a time,
+    // and how many quality levels four samples have (none: not offered).
+    UINT support = 0;
+    HRESULT asked = dev->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_UNORM, &support);
+    say("  CheckFormatSupport(R8G8B8A8_UNORM): "); hex((unsigned)asked); say(", support "); hex(support);
+    say((support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) ? " - MULTISAMPLE_RENDERTARGET yes" : " - MULTISAMPLE_RENDERTARGET no");
+    say((support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE) ? ", MULTISAMPLE_RESOLVE yes" : ", MULTISAMPLE_RESOLVE no");
+    say((support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD) ? ", MULTISAMPLE_LOAD yes\n" : ", MULTISAMPLE_LOAD no\n");
+    UINT levels = 0;
+    asked = dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &levels);
+    say("  CheckMultisampleQualityLevels(R8G8B8A8_UNORM, 4): "); hex((unsigned)asked); say(", quality levels ");
+    num(levels); say("\n");
+
     ID3D11VertexShader* vs; ID3D11PixelShader* ps;
     step("CreateVertexShader", dev->CreateVertexShader(VS, sizeof VS, NULL, &vs));
     step("CreatePixelShader", dev->CreatePixelShader(PS, sizeof PS, NULL, &ps));

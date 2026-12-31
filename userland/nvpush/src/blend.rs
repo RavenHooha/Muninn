@@ -1,5 +1,6 @@
 //! How a draw's pixels meet its colour targets: blending, write masks,
-//! the logic op, alpha to coverage and the sample mask.
+//! the logic op, alpha to coverage, the sample mask, and where in a
+//! pixel its samples are.
 //!
 //! The encoding is NVK's (Mesa, MIT): its context init sets the fixed
 //! words below once (`nvk_push_draw_state_init`), and its colour-blend
@@ -23,6 +24,34 @@
 //! targets independent is SET_BLEND_STATE_PER_TARGET, after which the
 //! per-target methods are the ones read and the single-target
 //! SET_BLEND_COLOR_OP family is not.
+//!
+//! ## Samples
+//!
+//! How many samples a pixel has is the targets' (`depth::Targets`,
+//! SET_ANTI_ALIAS). What a draw adds is NVK's multisample flush
+//! (`nvk_flush_ms_state`) and what its SET_ANTI_ALIAS macro ends up
+//! writing (`nvk_mme_set_anti_alias`), sent here as plain methods:
+//!
+//! - where the samples are, SET_ANTI_ALIAS_SAMPLE_POSITIONS: Vulkan's
+//!   standard locations for the count, in sixteenths of a pixel, the
+//!   same for each pixel of the 2x2 the four words describe. One sample
+//!   is the pixel's centre - said every time, since a pass of four
+//!   samples before this one left the first of theirs there;
+//! - how many times the pixel shader runs for a pixel,
+//!   SET_HYBRID_ANTI_ALIAS_CONTROL's PASSES (`Blend::passes`): once, the
+//!   centroid worked out for the fragment - NVK's word wherever sample
+//!   shading is off; or more - once a sample for a shader that reads
+//!   which sample it is, or as often as a pipeline's minSampleShading
+//!   asks - with the centroid worked out for each run, which is what
+//!   puts a shader's inputs at its own samples (the compiler's
+//!   `compile/sample.rs`). Which samples each run covers is the card's:
+//!   one each with as many runs as samples, and for two runs over four
+//!   samples the pairs NVK's table names (the compiler's `pass_samples`);
+//! - the sample mask, one word for each pixel of the 2x2, and alpha to
+//!   coverage - which the card applies to the samples there are;
+//! - SET_POST_PS_INITIAL_COVERAGE and SET_PS_OUTPUT_SAMPLE_MASK_USAGE,
+//!   as NVK's context init has them: a pixel shader's own sample mask,
+//!   when it writes one, is used.
 
 use crate::gpfifo::GR_SUBCHANNEL;
 
@@ -71,6 +100,54 @@ pub const SET_ALPHA_TO_COVERAGE_OVERRIDE: u32 = 0x16b4;
 /// each pixel of a 2x2 quad, sixteen bits each (NVK sends Vulkan's
 /// mask to all four).
 pub const SET_SAMPLE_MASK_X0_Y0: u32 = 0x0fbc;
+/// `SET_HYBRID_ANTI_ALIAS_CONTROL`: PASSES (3:0), how many times the
+/// pixel shader runs for a pixel, and CENTROID (bit 4) - PER_FRAGMENT 0,
+/// PER_PASS 1.
+pub const SET_HYBRID_ANTI_ALIAS_CONTROL: u32 = 0x0754;
+pub const CENTROID_PER_PASS: u32 = 1 << 4;
+/// `SET_ANTI_ALIAS_SAMPLE_POSITIONS(i)`, four words, one for each pixel
+/// of a 2x2: X0, Y0 .. X3, Y3, a nibble each from bit 0, in sixteenths
+/// of a pixel from its upper left.
+pub const SET_ANTI_ALIAS_SAMPLE_POSITIONS: u32 = 0x11e0;
+/// `SET_POST_PS_INITIAL_COVERAGE`: USE_PRE_PS_COVERAGE (NVK's init).
+pub const SET_POST_PS_INITIAL_COVERAGE: u32 = 0x1138;
+/// `SET_PS_OUTPUT_SAMPLE_MASK_USAGE`: ENABLE (bit 0) and
+/// QUALIFY_BY_ANTI_ALIAS_ENABLE (bit 1), both set (NVK's init) - the
+/// mask a pixel shader writes (its header's OMAP_SAMPLE_MASK) decides
+/// which of the samples it covers are written.
+pub const SET_PS_OUTPUT_SAMPLE_MASK_USAGE: u32 = 0x0300;
+pub const PS_OUTPUT_SAMPLE_MASK_USED: u32 = 0b11;
+
+/// Vulkan's standard sample locations ("Standard Sample Locations" in
+/// its multisampling chapter) for one sample and for four, each (x, y)
+/// in sixteenths of a pixel from its upper left: the centre; and
+/// (0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875).
+pub const fn sample_locations(samples: u32) -> [(u32, u32); 4] {
+    if samples == 4 { [(6, 2), (14, 6), (2, 10), (10, 14)] } else { [(8, 8); 4] }
+}
+
+/// The four SET_ANTI_ALIAS_SAMPLE_POSITIONS words for a sample count, as
+/// NVK's `nvk_flush_ms_state` fills them from the standard locations:
+/// sixteen places, four to a word - with four samples each word is one
+/// pixel's four, with one sample every place is the one there is.
+pub const fn sample_positions(samples: u32) -> [u32; 4] {
+    let l = sample_locations(samples);
+    let mut w = 0;
+    let mut k = 0;
+    while k < 4 {
+        w |= (l[k].0 | (l[k].1 << 4)) << (8 * k);
+        k += 1;
+    }
+    [w; 4]
+}
+
+/// SET_HYBRID_ANTI_ALIAS_CONTROL for a pixel shader run `passes` times a
+/// pixel (zero is one), as NVK's macro builds it: the count, and the
+/// centroid per pass when there is more than one.
+pub const fn hybrid_control(passes: u32) -> u32 {
+    let p = if passes == 0 { 1 } else { passes & 0xf };
+    if p > 1 { p | CENTROID_PER_PASS } else { p }
+}
 
 /// A VkBlendOp (ADD 0 .. MAX 4) as the class's OGL encoding (NVK's
 /// vk_to_nv9097_blend_op): FUNC_ADD 0x8006, FUNC_SUBTRACT 0x800a,
@@ -171,8 +248,10 @@ pub struct Blend {
     pub logic: bool,
     pub logic_op: u32,
     pub alpha_to_coverage: bool,
-    /// The sample mask (one sample here: bit 0 decides).
+    /// The sample mask: bit s decides sample s of every pixel.
     pub sample_mask: u32,
+    /// How many times the pixel shader runs for a pixel; zero is once.
+    pub passes: u32,
 }
 
 impl Blend {
@@ -180,15 +259,16 @@ impl Blend {
     /// sample: what a pipeline with no colour blend state means.
     pub const OPAQUE: Blend = Blend {
         targets: [Target::OPAQUE; MAX_TARGETS], constants: [0; 4], logic: false, logic_op: 3,
-        alpha_to_coverage: false, sample_mask: 0xffff,
+        alpha_to_coverage: false, sample_mask: 0xffff, passes: 0,
     };
 
-    /// Every word of it for a draw binding `count` colour targets, in a
-    /// fixed order: NVK's context words, then the constant, the logic
-    /// op, alpha to coverage and the sample mask, then per target the
+    /// Every word of it for a draw binding `count` colour targets of
+    /// `samples` samples, in a fixed order: NVK's context words, then
+    /// the constant, the logic op, alpha to coverage, the sample mask,
+    /// the samples' places and the shader's passes, then per target the
     /// enables, the equations and the write masks. Sent whole; the
     /// shadow drops what has not changed.
-    pub fn emit(&self, count: u32, m: &mut dyn FnMut(u32, &[u32])) {
+    pub fn emit(&self, count: u32, samples: u32, m: &mut dyn FnMut(u32, &[u32])) {
         let n = (count as usize).clamp(1, MAX_TARGETS);
         // Fixed, as NVK's context init leaves them.
         m(SET_BLEND_STATE_PER_TARGET, &[1]);
@@ -199,12 +279,16 @@ impl Blend {
         m(SET_BLEND_FLOAT_OPTION, &[1]);
         m(SET_COLOR_CLAMP, &[1]);
         m(SET_ALPHA_TO_COVERAGE_OVERRIDE, &[1]);
+        m(SET_POST_PS_INITIAL_COVERAGE, &[1]);
+        m(SET_PS_OUTPUT_SAMPLE_MASK_USAGE, &[PS_OUTPUT_SAMPLE_MASK_USED]);
         // The draw's.
         m(SET_BLEND_CONST_RED, &self.constants);
         m(SET_LOGIC_OP, &[self.logic as u32, logic_op(self.logic_op)]);
         m(SET_ANTI_ALIAS_ALPHA_CONTROL, &[self.alpha_to_coverage as u32]);
         let mask = self.sample_mask & 0xffff;
         m(SET_SAMPLE_MASK_X0_Y0, &[mask, mask, mask, mask]);
+        m(SET_ANTI_ALIAS_SAMPLE_POSITIONS, &sample_positions(samples));
+        m(SET_HYBRID_ANTI_ALIAS_CONTROL, &[hybrid_control(self.passes)]);
         let mut enables = [0u32; MAX_TARGETS];
         let mut writes = [0u32; MAX_TARGETS];
         for (i, t) in self.targets.iter().enumerate().take(n) {
@@ -223,9 +307,9 @@ impl Blend {
 }
 
 /// `emit`'s words as a stream of their own (subchannel 0).
-pub fn words(b: &Blend, count: u32) -> alloc::vec::Vec<u32> {
+pub fn words(b: &Blend, count: u32, samples: u32) -> alloc::vec::Vec<u32> {
     let mut w = alloc::vec::Vec::new();
-    b.emit(count, &mut |method, data| {
+    b.emit(count, samples, &mut |method, data| {
         w.push(crate::gpfifo::header(method, data.len() as u32, GR_SUBCHANNEL));
         w.extend_from_slice(data);
     });
@@ -355,7 +439,7 @@ mod tests {
         b.targets[1] = Target { enable: true, src_color: 1, dst_color: 1, color_op: 0, src_alpha: 6, dst_alpha: 7,
                                 alpha_op: 4, write: 0b1001 };
         b.constants = [0.5f32.to_bits(), 0, 0, 1.0f32.to_bits()];
-        let w = words(&b, 3);
+        let w = words(&b, 3, 1);
         let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
         assert_eq!(&w[at(SET_BLEND, 3)..][..3], &[0, 1, 0]);
         assert_eq!(&w[at(SET_BLEND_PER_TARGET + 32, 7)..][..7], &[1, 0x8006, 0x4001, 0x4001, 0x8008, 0x4302, 0x4303]);
@@ -367,10 +451,96 @@ mod tests {
         // Nothing past the third target.
         assert!(!w.contains(&header(SET_BLEND_PER_TARGET + 3 * 32, 7, 0)));
         // One target, opaque: one mask, the single control on.
-        let w = words(&Blend::OPAQUE, 1);
+        let w = words(&Blend::OPAQUE, 1, 1);
         let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
         assert_eq!(w[at(SET_CT_WRITE, 1)], 0x1111);
         assert_eq!(w[at(SET_SINGLE_CT_WRITE_CONTROL, 1)], 1);
         assert_eq!(w[at(SET_BLEND_STATE_PER_TARGET, 1)], 1);
+    }
+
+    /// The multisample methods and their fields, by the class header's
+    /// names: the sample layout's two modes, the hybrid control's passes
+    /// and centroid, the sample positions' eight nibbles, the mask's
+    /// sixteen bits, alpha to coverage's two bits.
+    #[test]
+    fn multisample_methods_are_the_class_headers() {
+        use crate::depth::{anti_alias_mode, ANTI_ALIAS_1X1, ANTI_ALIAS_2X2};
+        let (hi, _) = define("NVC797_SET_ANTI_ALIAS_SAMPLES").split_once(':').unwrap();
+        assert_eq!((hi, lo("NVC797_SET_ANTI_ALIAS_SAMPLES")), ("3", 0));
+        assert_eq!(crate::gpfifo::GR_SET_ANTI_ALIAS, number("NVC797_SET_ANTI_ALIAS"));
+        assert_eq!(ANTI_ALIAS_1X1, number("NVC797_SET_ANTI_ALIAS_SAMPLES_MODE_1X1"));
+        assert_eq!(ANTI_ALIAS_2X2, number("NVC797_SET_ANTI_ALIAS_SAMPLES_MODE_2X2"));
+        assert_eq!((anti_alias_mode(1), anti_alias_mode(4)), (ANTI_ALIAS_1X1, ANTI_ALIAS_2X2));
+        assert_eq!(crate::gpfifo::draw::SET_ANTI_ALIAS_ENABLE, number("NVC797_SET_ANTI_ALIAS_ENABLE"));
+        assert_eq!(number("NVC797_SET_ANTI_ALIAS_ENABLE_V_TRUE"), 1);
+
+        assert_eq!(SET_HYBRID_ANTI_ALIAS_CONTROL, number("NVC797_SET_HYBRID_ANTI_ALIAS_CONTROL"));
+        assert_eq!(define("NVC797_SET_HYBRID_ANTI_ALIAS_CONTROL_PASSES"), "3:0");
+        assert_eq!(CENTROID_PER_PASS, number("NVC797_SET_HYBRID_ANTI_ALIAS_CONTROL_CENTROID_PER_PASS")
+                   << lo("NVC797_SET_HYBRID_ANTI_ALIAS_CONTROL_CENTROID"));
+        assert_eq!(number("NVC797_SET_HYBRID_ANTI_ALIAS_CONTROL_CENTROID_PER_FRAGMENT"), 0);
+        // One pass, per fragment: 1. Four passes are per pass: 0x14 -
+        // NVK's macro's two cases (nvk_mme_set_anti_alias).
+        assert_eq!((hybrid_control(0), hybrid_control(1), hybrid_control(4)), (1, 1, 0x14));
+
+        assert_eq!(SET_ANTI_ALIAS_SAMPLE_POSITIONS, first("NVC797_SET_ANTI_ALIAS_SAMPLE_POSITIONS(i)"));
+        assert_eq!(stride("NVC797_SET_ANTI_ALIAS_SAMPLE_POSITIONS(i)"), 4);
+        // Four samples: each word holds one pixel's, (x, y) by field.
+        let w = sample_positions(4);
+        for (k, (x, y)) in [(6, 2), (14, 6), (2, 10), (10, 14)].into_iter().enumerate() {
+            let (fx, fy) = (lo(&std::format!("NVC797_SET_ANTI_ALIAS_SAMPLE_POSITIONS_X{k}")),
+                            lo(&std::format!("NVC797_SET_ANTI_ALIAS_SAMPLE_POSITIONS_Y{k}")));
+            for word in w {
+                assert_eq!(((word >> fx) & 0xf, (word >> fy) & 0xf), (x, y), "sample {k}");
+            }
+        }
+        assert_eq!(w, [0xeaa2_6e26; 4]);
+        // In sixteenths: Vulkan's (0.375, 0.125), (0.875, 0.375),
+        // (0.125, 0.625), (0.625, 0.875).
+        let sixteenths = sample_locations(4).map(|(x, y)| (x as f32 / 16.0, y as f32 / 16.0));
+        assert_eq!(sixteenths, [(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)]);
+        // One sample: the centre, in every place.
+        assert_eq!(sample_positions(1), [0x8888_8888; 4]);
+
+        assert_eq!(define("NVC797_SET_SAMPLE_MASK_X0_Y0_V"), "15:0");
+        assert_eq!(lo("NVC797_SET_ANTI_ALIAS_ALPHA_CONTROL_ALPHA_TO_ONE"), 4);
+        assert_eq!(SET_POST_PS_INITIAL_COVERAGE, number("NVC797_SET_POST_PS_INITIAL_COVERAGE"));
+        assert_eq!(lo("NVC797_SET_POST_PS_INITIAL_COVERAGE_USE_PRE_PS_COVERAGE"), 0);
+        assert_eq!(SET_PS_OUTPUT_SAMPLE_MASK_USAGE, number("NVC797_SET_PS_OUTPUT_SAMPLE_MASK_USAGE"));
+        assert_eq!(PS_OUTPUT_SAMPLE_MASK_USED,
+                   number("NVC797_SET_PS_OUTPUT_SAMPLE_MASK_USAGE_ENABLE_TRUE")
+                       << lo("NVC797_SET_PS_OUTPUT_SAMPLE_MASK_USAGE_ENABLE")
+                   | number("NVC797_SET_PS_OUTPUT_SAMPLE_MASK_USAGE_QUALIFY_BY_ANTI_ALIAS_ENABLE_ENABLE")
+                       << lo("NVC797_SET_PS_OUTPUT_SAMPLE_MASK_USAGE_QUALIFY_BY_ANTI_ALIAS_ENABLE"));
+    }
+
+    /// A draw into four samples with a mask of samples 0 and 2 and alpha
+    /// to coverage: the mask in all four words, the four samples' places,
+    /// one pass. A draw into one sample says the centre and one pass.
+    #[test]
+    fn a_draw_says_where_its_samples_are() {
+        let b = Blend { sample_mask: 0b0101, alpha_to_coverage: true, ..Blend::OPAQUE };
+        let w = words(&b, 1, 4);
+        let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+        assert_eq!(&w[at(SET_SAMPLE_MASK_X0_Y0, 4)..][..4], &[5, 5, 5, 5]);
+        assert_eq!(&w[at(SET_ANTI_ALIAS_SAMPLE_POSITIONS, 4)..][..4], &[0xeaa2_6e26; 4]);
+        assert_eq!(w[at(SET_HYBRID_ANTI_ALIAS_CONTROL, 1)], 1);
+        assert_eq!(w[at(SET_ANTI_ALIAS_ALPHA_CONTROL, 1)], 1);
+        assert_eq!(w[at(SET_POST_PS_INITIAL_COVERAGE, 1)], 1);
+        let w = words(&Blend::OPAQUE, 1, 1);
+        let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+        assert_eq!(&w[at(SET_ANTI_ALIAS_SAMPLE_POSITIONS, 4)..][..4], &[0x8888_8888; 4]);
+        assert_eq!(w[at(SET_HYBRID_ANTI_ALIAS_CONTROL, 1)], 1);
+        assert_eq!(&w[at(SET_SAMPLE_MASK_X0_Y0, 4)..][..4], &[0xffff; 4]);
+        assert_eq!(w[at(SET_PS_OUTPUT_SAMPLE_MASK_USAGE, 1)], 3);
+        // A pixel shader run once for each of four samples, and twice a
+        // pixel: the count, and the centroid for each run - NVK's macro's
+        // word (`nvk_mme_set_anti_alias`: passes, CENTROID_PER_PASS when
+        // more than one).
+        for (passes, word) in [(4, 0x14), (2, 0x12), (1, 0x01), (0, 0x01)] {
+            let w = words(&Blend { passes, ..Blend::OPAQUE }, 1, 4);
+            let at = |m: u32, n: u32| w.iter().position(|x| *x == header(m, n, 0)).expect("method") + 1;
+            assert_eq!(w[at(SET_HYBRID_ANTI_ALIAS_CONTROL, 1)], word, "{passes} runs");
+        }
     }
 }

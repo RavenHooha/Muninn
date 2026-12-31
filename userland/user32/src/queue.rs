@@ -8,9 +8,17 @@
 //!
 //! Each queue has an event. Whoever adds something to a queue sets it, so
 //! a thread with nothing to do sleeps on that event and on whatever
-//! handles it named. Input is the exception: the kernel keeps the keys
-//! and the pointer for a process and wakes nobody, so a thread with a
-//! window on the glass looks once a millisecond, as it always has here.
+//! handles it named. Input is the exception: the kernel keeps what the
+//! keyboard and the pointer did for a process and wakes nobody, so a
+//! thread with a window on the glass looks once a millisecond, as it
+//! always has here.
+//!
+//! Input waits in a queue as the kernel told it, and is made a message
+//! when its thread comes to it (events.rs): which window a key is for is
+//! the focus then, not the focus when the key was pressed. A queue also
+//! holds what Windows keeps for each thread about input: its active
+//! window, its focus, the window that captured the pointer, and the keys
+//! as of the last input message the thread took.
 
 use crate::wm::{self, as_handle, this_thread, with, State};
 use crate::{fail, Handle, Msg};
@@ -104,6 +112,24 @@ pub(crate) struct Queue {
     last_time: u32,
     /// Where the pointer was when the message last taken was made.
     last_point: (i32, i32),
+    /// The thread's active window, the one with the keyboard, and the
+    /// one that captured the pointer; zero for none (focus.rs).
+    pub active: usize,
+    pub focus: usize,
+    pub capture: usize,
+    /// The keys as of the last input message the thread took, which is
+    /// what `GetKeyState` answers from.
+    pub keys: crate::keyboard::Keys,
+    /// And as of the last one made for it, taken or not: what the next
+    /// is made from.
+    pub cooked: crate::keyboard::Keys,
+    /// Alt is down and no other key has gone down since it did.
+    pub alt_alone: bool,
+    /// The last press of a button, for telling a double click: its
+    /// message, when, where on the screen, and in which window.
+    pub click: (u32, u32, i32, i32, usize),
+    /// The window the pointer was last in.
+    pub over: usize,
 }
 
 impl Queue {
@@ -141,7 +167,7 @@ impl State {
         let mut bits = if paint { QS_PAINT } else { 0 };
         if !q.posted.is_empty() || q.quit.is_some() { bits |= QS_POSTMESSAGE | QS_ALLPOSTMESSAGE; }
         if !q.sent.is_empty() || !q.errands.is_empty() { bits |= QS_SENDMESSAGE; }
-        for m in q.input.iter() { bits |= kind(m.message); }
+        for m in q.input.iter() { bits |= kind_of(m); }
         for t in q.timers.iter_mut() {
             if t.due <= now {
                 bits |= QS_TIMER;
@@ -159,9 +185,21 @@ fn kind(message: u32) -> u32 {
     match message {
         0x00FF => QS_RAWINPUT,
         0x0100..=0x0109 => QS_KEY,
-        0x0200 => QS_MOUSEMOVE,
-        0x0201..=0x020E => QS_MOUSEBUTTON,
+        0x00A0 | 0x0200 => QS_MOUSEMOVE,
+        0x00A1..=0x00AD | 0x0201..=0x020E => QS_MOUSEBUTTON,
         _ => QS_POSTMESSAGE,
+    }
+}
+
+/// The same for something in the input queue, which may still be as the
+/// kernel told it.
+fn kind_of(m: &Msg) -> u32 {
+    match m.private {
+        crate::events::RAW_KEY => QS_KEY,
+        crate::events::RAW_POINTER if m.message == crate::events::MOVE as u32 => QS_MOUSEMOVE,
+        crate::events::RAW_POINTER => QS_MOUSEBUTTON,
+        ERRAND_RESIZE => QS_SENDMESSAGE,
+        _ => kind(m.message),
     }
 }
 
@@ -185,8 +223,46 @@ pub(crate) fn own() -> usize {
     with(|s| s.queues.push(alloc::boxed::Box::new(Queue {
         thread: me, event, posted: Default::default(), input: Default::default(), sent: Default::default(), errands: Vec::new(),
         answering: Vec::new(), quit: None, fresh: 0, timers: Vec::new(), next_timer: 0x7FFF, last_time: 0, last_point: (0, 0),
+        active: 0, focus: 0, capture: 0, keys: [0; 256], cooked: [0; 256], alt_alone: false, click: (0, 0, 0, 0, 0), over: 0,
     })));
     event
+}
+
+/// The calling thread's queue, if it has one: for what focus.rs and
+/// events.rs keep there.
+pub(crate) fn state<R>(f: impl FnOnce(&mut Queue) -> R) -> Option<R> {
+    let me = this_thread();
+    with(|s| s.queue(me).map(f))
+}
+
+/// The window with the keyboard in the thread a window belongs to.
+pub(crate) fn focus_of(window: Handle) -> Handle {
+    with(|s| {
+        let t = s.window(window)?.thread;
+        s.queue(t).map(|q| q.focus as Handle)
+    }).unwrap_or(null_mut())
+}
+
+/// Whether the pointer was in a window when this thread last had a
+/// mouse message.
+pub(crate) fn over(window: Handle) -> bool {
+    state(|q| q.over == window as usize).unwrap_or(false)
+}
+
+/// The pointer left a top-level window altogether: its thread's next
+/// mouse message finds the pointer coming in from outside.
+pub(crate) fn left(top: Handle) {
+    with(|s| {
+        let Some(t) = s.window(top).map(|w| w.thread) else { return };
+        if let Some(q) = s.queue(t) {
+            q.over = 0;
+        }
+    });
+}
+
+/// The calling thread's keys as of the last input message it took.
+pub(crate) fn keys<R>(f: impl FnOnce(&mut crate::keyboard::Keys) -> R) -> Option<R> {
+    state(|q| f(&mut q.keys))
 }
 
 /// A thread has ended: whoever waits on it for an answer gets nought.
@@ -548,11 +624,21 @@ fn run_errands() {
 }
 
 fn msg(window: Handle, message: u32, wp: usize, lp: isize) -> Msg {
-    let p = crate::pointer_was();
-    Msg {
-        window, message, wparam: wp, lparam: lp, time: now() as u32,
-        x: (p & 0xFFFF) as i32, y: (p >> 16 & 0xFFFF) as i32, private: 0,
-    }
+    let (x, y) = crate::events::pointer_at();
+    Msg { window, message, wparam: wp, lparam: lp, time: now() as u32, x, y, private: 0 }
+}
+
+/// Posts a message, for this library's own use.
+pub(crate) fn post(h: Handle, m: u32, wp: usize, lp: isize) -> bool {
+    post_message(h, m, wp, lp) != 0
+}
+
+/// The user gave a window's pane a size: its thread takes it for the
+/// window when it comes to it, with `SetWindowPos`'s messages.
+pub(crate) fn resize_asked(window: Handle, w: i32, h: i32) {
+    let mut m = msg(window, 0, w as usize, h as isize);
+    m.private = ERRAND_RESIZE;
+    input(m);
 }
 
 fn post_message(h: Handle, m: u32, wp: usize, lp: isize) -> i32 {
@@ -646,11 +732,13 @@ pub(crate) fn input(mut m: Msg) {
         let to = s.window(m.window).map_or(mine, |w| w.thread);
         let to = if s.queue(to).is_some() { to } else { mine };
         let Some(q) = s.queue(to) else { return 0 };
-        q.fresh |= kind(m.message);
+        q.fresh |= kind_of(&m);
         // A pointer that moved twice before anybody looked is where it is
         // now.
-        if m.message == crate::WM_MOUSEMOVE {
-            if let Some(last) = q.input.back_mut().filter(|l| l.message == m.message && l.window == m.window) {
+        if m.private == crate::events::RAW_POINTER && m.message == crate::events::MOVE as u32 {
+            if let Some(last) = q.input.back_mut()
+                .filter(|l| l.private == m.private && l.message == m.message && l.window == m.window)
+            {
                 *last = m;
                 return q.event;
             }
@@ -685,10 +773,10 @@ pub(crate) fn take_input_where(want: impl Fn(&Msg) -> bool) -> Option<Msg> {
     })
 }
 
-/// Brings in what the kernel has for this process: keys, the desktop's
-/// requests, the pointer, and what a socket has to say. By a thread with
-/// a window that could be the one meant; each goes to its window's
-/// thread.
+/// Brings in what the kernel has for this process: what the keyboard and
+/// the pointer did and what the desktop asked (events.rs), and what a
+/// socket has to say. By a thread with a window that could be the one
+/// meant; each goes to its window's thread.
 fn collect() {
     // Low-level hooks this thread installed that are owed events another
     // thread took in.
@@ -701,43 +789,7 @@ fn collect() {
         return;
     }
     if on_glass {
-        for _ in 0..64 {
-            let key = unsafe { crate::muninn_key() };
-            if key == 0 {
-                break;
-            }
-            // Return is a carriage return to a Windows program; the
-            // kernel's keyboard says line feed, which is what a console
-            // wants.
-            let code = match (key & 0xFFFF_FFFF) as u32 { 10 => 13, c => c };
-            let window = crate::input_window(key >> 32);
-            if code < crate::CLOSE_CODE {
-                crate::input::seen_now();
-                if crate::notice::hot_key(code) {
-                    continue;
-                }
-            }
-            if code == crate::CLOSE_CODE {
-                post_message(window, crate::WM_CLOSE, 0, 0);
-            } else if code & crate::RESIZE_FLAG != 0 {
-                let mut m = msg(window, 0, (code >> 12 & 0xFFF) as usize, (code & 0xFFF) as isize);
-                m.private = ERRAND_RESIZE;
-                input(m);
-            } else if !crate::hooks::keyboard(code) {
-                // One hook that stops the key going down stops the
-                // character. A program that registered the keyboard for
-                // raw input gets the key's records around it.
-                let m = msg(window, crate::WM_CHAR, code as usize, 1);
-                if !crate::input::keyboard_char(code, m) {
-                    input(m);
-                }
-            }
-        }
-        let mut m = msg(null_mut(), 0, 0, 0);
-        if unsafe { crate::mouse_message(&mut m) } {
-            crate::input::seen_now();
-            input(m);
-        }
+        crate::events::collect();
     }
     // The answer to a name the program asked Winsock to look up: the
     // window and message it gave.
@@ -766,6 +818,8 @@ fn wanted(s: &mut State, only: Handle, m: &Msg) -> bool {
 
 /// One thing taken from this thread's queue, or looked at. `kinds` is
 /// QS_ bits; `first..=last` the messages asked for, 0 and 0 being all.
+/// Input still as the kernel told it comes out as it is - and out of the
+/// queue, whether taking or looking - for `next` to make the message.
 fn pick(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<Msg> {
     let me = this_thread();
     let in_range = |m: u32| first == 0 && last == 0 || (first..=last).contains(&m);
@@ -795,6 +849,10 @@ fn pick(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<M
             for i in 0..n {
                 let m = s.queue(me)?.input[i];
                 let errand = m.private != 0;
+                let raw = m.private == crate::events::RAW_KEY || m.private == crate::events::RAW_POINTER;
+                if raw && !crate::events::could_be(&m, first, last) {
+                    continue;
+                }
                 if errand || in_range(m.message) && wanted(s, only, &m) {
                     if take || errand { s.queue(me)?.input.remove(i); }
                     found = Some(m);
@@ -831,9 +889,10 @@ fn pick(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<M
         }
         let q = s.queue(me)?;
         q.fresh &= !kinds;
-        if let Some(m) = found.filter(|_| take) {
+        if let Some(m) = found.filter(|m| take && m.private == 0) {
             q.last_time = m.time;
             q.last_point = (m.x, m.y);
+            crate::events::taken(&mut q.keys, &m);
         }
         found
     })
@@ -858,8 +917,24 @@ fn next(only: Handle, first: u32, last: u32, kinds: u32, take: bool) -> Option<M
             unsafe { crate::resize_window(m.window, m.wparam as i32, m.lparam as i32) };
             continue;
         }
+        if m.private != 0 {
+            // Made the message it is, and put back at the head of the
+            // queue: it may not be for the window asked about, and is
+            // then still the next thing the thread has.
+            if let Some(made) = unsafe { crate::events::cook(m) } {
+                let me = this_thread();
+                with(|s| if let Some(q) = s.queue(me) { q.input.push_front(made) });
+            }
+            continue;
+        }
         return Some(m);
     }
+}
+
+/// The thread's next message, taken, if there is one: for a loop of this
+/// library's own.
+pub(crate) fn take() -> Option<Msg> {
+    next(null_mut(), 0, 0, u32::MAX, true)
 }
 
 unsafe fn peek(into: *mut Msg, only: Handle, first: u32, last: u32, how: u32) -> i32 {

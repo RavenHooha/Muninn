@@ -47,6 +47,9 @@ use super::*;
 pub(super) enum ImageKind {
     /// An image sampled through a sampler, of a texture's shape.
     Sampled(TexDim),
+    /// A multisampled image, 2D or a 2D array: a fetch names the sample
+    /// it reads, a query its size or its sample count.
+    Multisampled(TexDim),
     /// A uniform texel buffer (Dim Buffer, Sampled 1).
     TexelBuffer,
     /// A storage image or a storage texel buffer: its shape to the
@@ -77,15 +80,16 @@ fn format_comps(format: u32) -> u8 {
 }
 
 impl Lower<'_> {
-    /// What an image type is: sampled (its texture shape), a uniform
-    /// texel buffer, or a storage image or buffer. Not multisampled.
+    /// What an image type is: sampled (its texture shape, and whether it
+    /// is multisampled), a uniform texel buffer, or a storage image or
+    /// buffer - never a multisampled one of those.
     pub(super) fn image_kind(&self, image: Id) -> Result<ImageKind, String> {
         let Some(Type::Image { dim, arrayed, ms, sampled, format, component, .. }) = self.m.types.get(&image).cloned()
         else {
             return Err("an image of a type that is not an image".into());
         };
-        if ms {
-            return Err("a multisampled image is not compiled yet".into());
+        if ms && (sampled == 2 || dim == 6) {
+            return Err("a multisampled storage image or subpass input is not compiled".into());
         }
         if dim == 6 {
             return Err("a subpass input (input attachment) is not compiled".into());
@@ -94,7 +98,8 @@ impl Lower<'_> {
             if dim == 5 {
                 return Ok(ImageKind::TexelBuffer);
             }
-            return Ok(ImageKind::Sampled(self.image_dim(image)?));
+            let (shape, ms) = self.image_shape(image)?;
+            return Ok(if ms { ImageKind::Multisampled(shape) } else { ImageKind::Sampled(shape) });
         }
         let ty = match self.m.types.get(&component) {
             Some(Type::Int { signed: true, .. }) => Comp::Int,
@@ -310,7 +315,7 @@ impl Lower<'_> {
             }
             ImageKind::Storage { dim: SuDim::Array1 | SuDim::D2, .. } => vec![Val::V(dst[0]), Val::V(dst[1])],
             ImageKind::Storage { .. } => vec![Val::V(dst[0]), Val::V(dst[1]), Val::V(dst[2])],
-            ImageKind::Sampled(_) => unreachable!(),
+            ImageKind::Sampled(_) | ImageKind::Multisampled(_) => unreachable!(),
         };
         let wanted = self.m.components(w[1]).unwrap_or(1) as usize;
         out.truncate(wanted);

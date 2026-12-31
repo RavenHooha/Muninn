@@ -15,13 +15,15 @@
 //! then has a surface (`wm::glass_made`), of which a process has eight.
 //!
 //! Sizing and showing follow Windows' order of messages (`set_window_pos`
-//! below); the mouse is the pointer the kernel reports (input.rs); the
-//! low-level hooks are hooks.rs's. What is not, said plainly rather than
-//! discovered: no frame or title bar of a window's own (the desktop draws
-//! the pane around it), no position a program can set - the desktop
-//! places panes - and no controls outside a dialog. A child is a place
-//! in its parent with messages of its own; nothing clips or composes what
-//! it draws.
+//! below). The keyboard and the pointer are the machine's, told to this
+//! process as events and made into messages in events.rs; which window
+//! is active and which has the keys is focus.rs, the layout keyboard.rs,
+//! raw input input.rs and the low-level hooks hooks.rs. What is not, said
+//! plainly rather than discovered: no frame or title bar of a window's
+//! own (the desktop draws the pane around it), and no controls outside a
+//! dialog. A top-level window is where it is on the screen, and a program
+//! may move it; a child is a place in its parent with messages of its
+//! own, and nothing clips or composes what it draws.
 //!
 //! Which surface a device context draws on is draw.rs's to say, with the
 //! frames and edges user32 draws; the contexts themselves are gdi32's.
@@ -33,7 +35,6 @@
 extern crate alloc;
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use wm::{WS_CHILD, WS_POPUP, WS_THICKFRAME, WS_VISIBLE};
 
@@ -42,11 +43,14 @@ mod dialog;
 mod display;
 mod dpi;
 mod draw;
+mod events;
 mod extras;
+mod focus;
 mod game;
 mod hooks;
 mod input;
 mod keyboard;
+mod layout;
 mod letters;
 mod menus;
 mod notice;
@@ -149,8 +153,6 @@ static HEAP: Heap = Heap;
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     pub(crate) fn muninn_window(what: u64, a: u64, b: u64, c: u64) -> u64;
-    pub(crate) fn muninn_key() -> u64;
-    fn muninn_mouse() -> u64;
     fn GetProcessHeap() -> Handle;
     fn HeapAlloc(heap: Handle, flags: u32, n: usize) -> *mut u8;
     fn HeapReAlloc(heap: Handle, flags: u32, p: *mut u8, n: usize) -> *mut u8;
@@ -178,15 +180,15 @@ const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 const ERROR_CLASS_HAS_WINDOWS: u32 = 1412;
 
 pub(crate) const MAKE: u64 = 0;
-pub(crate) const LOCATE: u64 = 1;
 pub(crate) const SHOW: u64 = 2;
 pub(crate) const PRESENT: u64 = 3;
 /// A new size for a window, `b` packing width and height.
 pub(crate) const RESIZE: u64 = 6;
+/// Where a window is on the screen and its size, as four i32s at `b`.
+pub(crate) const PLACE: u64 = 8;
+/// A window moved on the screen, `b` packing x and y.
+pub(crate) const MOVE: u64 = 9;
 pub(crate) const WM_SIZE: u32 = 0x0005;
-/// The kernel's code for "the user resized this window's pane". Must
-/// match RESIZE_FLAG in kernel/src/window.rs.
-pub(crate) const RESIZE_FLAG: u32 = 0x4000_0000;
 
 /// The display as the kernel describes it: the panel's mode (width and
 /// height in pixels), its refresh rate in millihertz - zero when nothing
@@ -291,14 +293,18 @@ unsafe fn set_shown(window: Handle, show: bool) -> bool {
 ///    without passing it on hears no WM_SIZE, as on Windows.
 ///
 /// A window here has no frame, so the window and its client area are the
-/// same rectangle (AdjustWindowRectEx says so too). Where a top-level
-/// window is on the screen belongs to the desktop, which places and moves
-/// its pane: such a window is at the origin of its own coordinates, so a
-/// requested position is offered to the procedure and then not taken,
-/// and the change reports no move. A child is where it was put in its
-/// parent. Nothing happens to the size a window already has - which is
-/// what ends the loop when a program answers WM_SIZE by asking for the
-/// size it was just given.
+/// same rectangle (AdjustWindowRectEx says so too). A top-level window is
+/// where it is on the screen - its pane's picture, on the desktop - and
+/// moves when it is asked to; a child is where it was put in its parent.
+/// Nothing happens to the size a window already has - which is what ends
+/// the loop when a program answers WM_SIZE by asking for the size it was
+/// just given.
+///
+/// Without SWP_NOACTIVATE a top-level window that can be seen is made the
+/// active one and brought to the front, after the change and before
+/// WM_WINDOWPOSCHANGED, which is where Windows' WM_ACTIVATEAPP,
+/// WM_NCACTIVATE, WM_ACTIVATE and WM_SETFOCUS come when a window is
+/// first shown.
 pub(crate) unsafe fn set_window_pos(window: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool {
     unsafe {
         let Some((is_x, is_y, is_w, is_h)) = place_of(window) else {
@@ -318,8 +324,11 @@ pub(crate) unsafe fn set_window_pos(window: Handle, x: i32, y: i32, w: i32, h: i
             queue::send(window, WM_WINDOWPOSCHANGING, 0, &raw mut pos as isize, true);
         }
         let mut changed = pos.flags & (SWP_NOZORDER | SWP_NOACTIVATE);
-        if child && pos.flags & SWP_NOMOVE == 0 && (pos.x != is_x || pos.y != is_y) {
+        if pos.flags & SWP_NOMOVE == 0 && (pos.x != is_x || pos.y != is_y) {
             wm::with(|s| if let Some(w) = s.window(window) { w.x = pos.x; w.y = pos.y; });
+            if let Some(g) = wm::glass(window).filter(|_| !child) {
+                muninn_window(MOVE, g as u64, pos.x as u32 as u64 | (pos.y as u32 as u64) << 32, 0);
+            }
         } else {
             changed |= SWP_NOMOVE | SWP_NOCLIENTMOVE;
         }
@@ -346,10 +355,11 @@ pub(crate) unsafe fn set_window_pos(window: Handle, x: i32, y: i32, w: i32, h: i
         }
         if pos.flags & SWP_SHOWWINDOW != 0 && set_shown(window, true) {
             changed |= SWP_SHOWWINDOW;
-            if let Some(g) = wm::glass(window) { set_active(g) }
         } else if pos.flags & SWP_HIDEWINDOW != 0 && set_shown(window, false) {
             changed |= SWP_HIDEWINDOW;
-            if let Some(g) = wm::glass(window) { clear_active(g) }
+        }
+        if pos.flags & SWP_NOACTIVATE == 0 && !child && wm::style(window) & WS_VISIBLE != 0 {
+            focus::activate(window, focus::WA_ACTIVE, true);
         }
         let first = wm::with(|s| s.window(window).is_some_and(|w| {
             let first = !w.sized && w.shown;
@@ -368,18 +378,15 @@ pub(crate) unsafe fn set_window_pos(window: Handle, x: i32, y: i32, w: i32, h: i
     }
 }
 
-/// Where a window is and its size: a top-level one at the origin of its
-/// own coordinates, a child where it is in its parent. The kernel's word
-/// for the size of one on the glass.
+/// Where a window is and its size: a top-level one on the screen, a
+/// child in its parent. For one on the glass both are the kernel's word:
+/// the desktop may have moved its pane.
 pub(crate) fn place_of(window: Handle) -> Option<(i32, i32, i32, i32)> {
-    let (glass, r) = wm::with(|s| s.window(window).map(|w| {
-        let own = w.style & WS_CHILD != 0 || w.message_only;
-        (w.glass, (if own { w.x } else { 0 }, if own { w.y } else { 0 }, w.w, w.h))
-    }))?;
+    let (glass, r) = wm::with(|s| s.window(window).map(|w| (w.glass, (w.x, w.y, w.w, w.h))))?;
     if let Some(g) = glass {
-        let mut size = [0u32; 2];
-        if unsafe { muninn_window(LOCATE, g as u64, size.as_mut_ptr() as u64, 0) } != REFUSED {
-            return Some((r.0, r.1, size[0] as i32, size[1] as i32));
+        let mut at = [0i32; 4];
+        if unsafe { muninn_window(PLACE, g as u64, at.as_mut_ptr() as u64, 0) } != REFUSED {
+            return Some((at[0], at[1], at[2], at[3]));
         }
     }
     Some(r)
@@ -473,17 +480,7 @@ pub unsafe extern "win64" fn CreateWindowExW(
     }
 }
 
-/// The window in front, as far as this process knows: the one last
-/// shown, or any it has on the glass.
-pub(crate) fn first_window() -> Handle {
-    let active = GetActiveWindow();
-    if !active.is_null() {
-        return active;
-    }
-    (0..MAX_GLASS).map(wm::handle_of).find(|h| !h.is_null()).unwrap_or(core::ptr::null_mut())
-}
-
-/// Where the pointer is right now, as the kernel packs it.
+/// A line on the program's console/// Where the pointer is right now, as the kernel packs it.
 /// A line on the program's console about something structural - a
 /// window made, a dialog begun or ended - so that a program with no
 /// console output of its own still leaves a trail. Each part is
@@ -522,10 +519,6 @@ pub(crate) fn say(parts: &[&[u8]], numbers: &[i64]) {
     unsafe { muninn_log(line.as_ptr(), n as u64) };
 }
 
-pub(crate) fn pointer_now() -> u64 {
-    unsafe { muninn_mouse() }
-}
-
 /// Shows or hides a window, and answers whether it was visible before -
 /// nonzero if it was, zero if it was hidden - as Windows does.
 ///
@@ -545,11 +538,11 @@ pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
         }
         if dialog::dialog_of_window(window).is_some() {
             // A dialog's window is the dialog manager's; it is shown and
-            // hidden as before.
+            // hidden as before, and is the active window while it shows.
             let Some(i) = wm::glass(window) else { return 0 };
-            if how != 0 { set_active(i) } else { clear_active(i) }
             muninn_window(SHOW, i as u64, (how != 0) as u64, 0);
             muninn_window(PRESENT, i as u64, 0, 0);
+            if how != 0 { focus::activate(window, focus::WA_ACTIVE, true); } else { focus::leaving(window) }
             return 1;
         }
         let Some((was, shown)) = wm::with(|s| s.window(window).map(|w| (w.style & WS_VISIBLE != 0, w.shown))) else {
@@ -565,8 +558,8 @@ pub unsafe extern "win64" fn ShowWindow(window: Handle, how: i32) -> i32 {
             | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW }
             | if how == 4 || how == 8 || how == 7 { SWP_NOACTIVATE } else { 0 };
         set_window_pos(window, 0, 0, 0, 0, flags);
-        if show && flags & SWP_NOACTIVATE == 0 {
-            if let Some(g) = wm::glass(window) { set_active(g) }
+        if !show {
+            focus::leaving(window);
         }
         was as i32
     }
@@ -638,8 +631,8 @@ pub unsafe extern "win64" fn GetClientRect(window: Handle, into: *mut Rect) -> i
     }
 }
 
-/// Where a window is: a top-level one at the origin, which is where its
-/// own coordinates start; a child past everything it is in.
+/// Where a window is on the screen: a top-level one where it is, a child
+/// past everything it is in.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetWindowRect(window: Handle, into: *mut Rect) -> i32 {
     if window == DESKTOP || into.is_null() {
@@ -713,107 +706,6 @@ pub(crate) const WM_LBUTTONDOWN: u32 = 0x0201;
 pub(crate) const WM_LBUTTONUP: u32 = 0x0202;
 pub(crate) const WM_TIMER: u32 = 0x0113;
 pub(crate) const WM_CLOSE: u32 = 0x0010;
-/// The kernel's code for "the user asked this window to close", past
-/// the end of Unicode. Must match CLOSE_CODE in kernel/src/window.rs.
-pub(crate) const CLOSE_CODE: u32 = 0x11_0000;
-
-/// The window input goes to when the kernel does not say - on the bare
-/// console, where there are no panes and no focus to follow: the one
-/// most recently shown. Its index plus one; zero for none.
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn set_active(i: usize) {
-    if ACTIVE.swap(i + 1, Ordering::Relaxed) != i + 1 {
-        notice::window_did(notice::EVENT_SYSTEM_FOREGROUND, wm::handle_of(i));
-    }
-}
-
-pub(crate) fn clear_active(i: usize) {
-    let _ = ACTIVE.compare_exchange(i + 1, 0, Ordering::Relaxed, Ordering::Relaxed);
-}
-
-/// Which window a key or click is for: the one the kernel named (its
-/// number plus one), or the active one, or any there is.
-pub(crate) fn input_window(named: u64) -> Handle {
-    let named = named as usize;
-    if named != 0 && named - 1 < MAX_GLASS {
-        let h = wm::handle_of(named - 1);
-        if !h.is_null() {
-            return h;
-        }
-    }
-    first_window()
-}
-
-/// What the pointer was doing last time anybody asked.
-static POINTER_WAS: AtomicU64 = AtomicU64::new(0);
-
-/// The pointer as the program has last been told of it - the state a
-/// message-driven question like `GetKeyState` answers from.
-pub(crate) fn pointer_was() -> u64 {
-    POINTER_WAS.load(Ordering::Relaxed)
-}
-
-/// Turns the pointer's state into the events a program expects.
-///
-/// The kernel keeps a state because that is what a pointer is; a
-/// program wants to be told when it changed. The difference between
-/// the two readings is the message: moved, pressed, released - and
-/// nothing at all when nothing happened, which is the common case
-/// and costs one atomic load.
-pub(crate) unsafe fn mouse_message(msg: *mut Msg) -> bool {
-    unsafe {
-        const HERE: u64 = 1 << 63;
-        let now = muninn_mouse();
-        let was = POINTER_WAS.swap(now, Ordering::Relaxed);
-        // What the change means beyond the classic messages: a leave or
-        // a hover a window asked to hear about, and a raw-input record
-        // for a program that registered for the mouse. Those are queued
-        // and come out of the next poll.
-        input::pointer_changed(was, now);
-        if now & HERE == 0 {
-            return false;
-        }
-        let (x, y) = ((now & 0xFFFF) as i32, ((now >> 16) & 0xFFFF) as i32);
-        let down = now >> 32 & 1 != 0;
-        let was_down = was & HERE != 0 && was >> 32 & 1 != 0;
-        let moved = was & HERE == 0 || (was & 0xFFFF_FFFF) != (now & 0xFFFF_FFFF);
-
-        let message = if down && !was_down {
-            WM_LBUTTONDOWN
-        } else if !down && was_down {
-            WM_LBUTTONUP
-        } else if moved {
-            WM_MOUSEMOVE
-        } else {
-            return false;
-        };
-        // A low-level mouse hook sees it first, and may stop it.
-        if hooks::mouse(message, x, y) {
-            return false;
-        }
-        // A program that registered the mouse with RIDEV_NOLEGACY hears
-        // it only as raw input, which `pointer_changed` has queued.
-        if input::mouse_without_legacy() {
-            return false;
-        }
-        (*msg).message = message;
-        (*msg).wparam = if down { 1 } else { 0 };
-        // The position goes where Windows puts it: y in the high half
-        // of lparam, x in the low.
-        (*msg).lparam = ((y << 16) | (x & 0xFFFF)) as isize;
-        (*msg).x = x;
-        (*msg).y = y;
-        (*msg).window = input_window((now >> 48) & 0xFF);
-        true
-    }
-}
-
-/// Turns a key message into a character message. There is no separate
-/// key-down message here - the kernel reports characters, not scan codes
-/// - so the translation has already happened and this has nothing to do.
-#[unsafe(no_mangle)]
-pub extern "win64" fn TranslateMessage(_msg: *const Msg) -> i32 { 0 }
 
 #[unsafe(no_mangle)]
 pub extern "win64" fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -824,6 +716,9 @@ pub extern "win64" fn DefWindowProcA(window: Handle, message: u32, wparam: usize
 /// Zero for almost everything, which is what the real one does.
 fn default_procedure(window: Handle, message: u32, wparam: usize, lparam: isize, wide: bool) -> isize {
     if let Some(answer) = unsafe { wm::default_text(window, message, wparam, lparam, wide) } {
+        return answer;
+    }
+    if let Some(answer) = unsafe { default_input(window, message, wparam, lparam) } {
         return answer;
     }
     // The size a window is being given is held within the track sizes
@@ -887,6 +782,118 @@ pub extern "win64" fn DefWindowProcW(window: Handle, message: u32, wparam: usize
     default_procedure(window, message, wparam, lparam, true)
 }
 
+/// What `DefWindowProc` does with the messages the keyboard, the pointer
+/// and activation bring, as Microsoft documents each. None for any other
+/// message.
+///
+/// - WM_ACTIVATE: a window made active is given the keyboard.
+/// - WM_NCACTIVATE: TRUE, which lets the change go on.
+/// - WM_NCHITTEST: the client area, inside the window - it has no frame -
+///   and nowhere outside it.
+/// - WM_MOUSEACTIVATE and WM_SETCURSOR: a child's parent is asked first.
+///   Left to itself a press activates the window (MA_ACTIVATE), and the
+///   cursor over a client area is the class's.
+/// - WM_MOUSEWHEEL and WM_MOUSEHWHEEL: passed to the parent, so a wheel
+///   turned over a child scrolls what the child is in.
+/// - WM_RBUTTONUP and WM_NCRBUTTONUP: WM_CONTEXTMENU, to the window; left
+///   alone, that goes to the parent.
+/// - WM_SYSKEYDOWN of F4 with Alt: WM_SYSCOMMAND with SC_CLOSE, which is
+///   WM_CLOSE.
+/// - WM_CANCELMODE: the pointer, if this window captured it, is let go.
+///
+/// A window has no menu bar and no frame here, so the rest of what Alt,
+/// F10 and a press on a frame do on Windows - the menu loop, moving and
+/// sizing by the frame - has nothing to act on and is not done.
+unsafe fn default_input(window: Handle, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_CANCELMODE: u32 = 0x001F;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const WM_NCRBUTTONUP: u32 = 0x00A5;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+    const SC_CLOSE: usize = 0xF060;
+    const VK_F4: usize = 0x73;
+    let parent = || {
+        let p = if wm::style(window) & WS_CHILD != 0 { wm::GetParent(window) } else { core::ptr::null_mut() };
+        (!p.is_null()).then_some(p)
+    };
+    unsafe {
+        Some(match message {
+            WM_ACTIVATE => {
+                if wparam & 0xFFFF != 0 && wparam >> 16 == 0 {
+                    focus::set_focus(window);
+                }
+                0
+            }
+            WM_NCACTIVATE => 1,
+            WM_NCHITTEST => {
+                let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                (GetWindowRect(window, &mut r) != 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom) as isize
+            }
+            WM_MOUSEACTIVATE => match parent() {
+                Some(p) => queue::send(p, message, wparam, lparam, true),
+                None => 1,
+            },
+            WM_SETCURSOR => {
+                if let Some(p) = parent() {
+                    if queue::send(p, message, wparam, lparam, true) != 0 {
+                        return Some(1);
+                    }
+                }
+                if lparam & 0xFFFF == 1 {
+                    let cursor = wm::GetClassLongPtrW(window, -12);
+                    if cursor != 0 {
+                        pictures::SetCursor(cursor as Handle);
+                        return Some(1);
+                    }
+                }
+                0
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => match parent() {
+                Some(p) => queue::send(p, message, wparam, lparam, true),
+                None => 0,
+            },
+            WM_RBUTTONUP => {
+                let mut at = [lparam as i16 as i32, (lparam >> 16) as i16 as i32];
+                points::ClientToScreen(window, &mut at);
+                queue::send(window, WM_CONTEXTMENU, window as usize, events::point(at[0], at[1]), true);
+                0
+            }
+            WM_NCRBUTTONUP => {
+                queue::send(window, WM_CONTEXTMENU, window as usize, lparam, true);
+                0
+            }
+            WM_CONTEXTMENU => match parent() {
+                Some(p) => queue::send(p, message, wparam, lparam, true),
+                None => 0,
+            },
+            WM_SYSKEYDOWN if wparam == VK_F4 && lparam & (1 << 29) != 0 => {
+                queue::send(window, WM_SYSCOMMAND, SC_CLOSE, 0, true);
+                0
+            }
+            WM_SYSCOMMAND if wparam & 0xFFF0 == SC_CLOSE => {
+                queue::send(window, WM_CLOSE, 0, 0, true);
+                0
+            }
+            WM_CANCELMODE => {
+                if focus::GetCapture() == window {
+                    focus::ReleaseCapture();
+                }
+                0
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// Whether a window is owed a paint. A dialog's is the dialog manager's
 /// to know. False for a handle that is no window.
 fn set_dirty(window: Handle, dirty: bool) -> bool {
@@ -934,15 +941,7 @@ pub unsafe extern "win64" fn ValidateRect(window: Handle, rect: *const Rect) -> 
     }
 }
 
-/// The window this process last activated by showing it, or none. The
-/// same window input goes to when the kernel does not name one.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetActiveWindow() -> Handle {
-    let active = ACTIVE.load(Ordering::Relaxed);
-    if active != 0 { wm::handle_of(active - 1) } else { core::ptr::null_mut() }
-}
-
-/// The extra value a device driver or `SendInput` attached to the last
+/// The extra value a device driver or `SendInput` attached to the last/// The extra value a device driver or `SendInput` attached to the last
 /// input message. Nothing here attaches one, so it is zero, which is
 /// what Windows gives for input that came from a plain keyboard or
 /// mouse.

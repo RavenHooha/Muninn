@@ -499,9 +499,18 @@ unsafe fn windows_and_fonts() {
         check(matches!(r, Ok(m) if same(&other[..m], &want[..k])),
               b"FOLDERID_Fonts is the Windows directory's Fonts");
         if !tree {
+            // The stick's own Fonts folder, where it carries one: the
+            // fonts GDI and DirectWrite draw with when there are no
+            // others. A stick without is a machine without fonts.
+            let there = GetFileAttributesW(want.as_ptr()) != u32::MAX;
             let r = folder(&FOLDER_FONTS, 0, &mut other);
-            check(r == Err(0x8007_0002u32 as i32),
-                  b"  and with no Windows tree it is not there: HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)");
+            if there {
+                check(matches!(r, Ok(m) if same(&other[..m], &want[..k])),
+                      b"  and with no Windows tree it is the stick's own, which is there");
+            } else {
+                check(r == Err(0x8007_0002u32 as i32),
+                      b"  and with no Windows tree and none on the stick it is not there: HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)");
+            }
             return;
         }
         // On the laptop: a real font, found and read, read-only.

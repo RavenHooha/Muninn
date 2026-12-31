@@ -17,17 +17,16 @@
 //! clear, `dwExtraInfo` is zero (as `GetMessageExtraInfo` says), and that
 //! is the truth, not a default.
 //!
-//! What a hook is told is what this system's input path knows
-//! (`input.rs` says it at length): the kernel reports characters, not
-//! keys, so a character is turned back into the key that types it on the
-//! US layout - the same reconstruction raw input makes - and reported as
-//! that key going down and straight back up, with Shift or Ctrl around
-//! it when the character needs one. A key that types nothing (an arrow,
-//! a function key) is not reported, because the kernel does not report
-//! it. The pointer is reported when it moves over a window of this
-//! program or its left button changes, at the position `GetCursorPos`
-//! gives. A hook that swallows a key's going down swallows the
-//! character; one that swallows a pointer change swallows its message.
+//! What a hook is told is what the kernel's desk tells this process
+//! (events.rs): each key going down and coming up while one of the
+//! program's windows is in front - the virtual key that tells left from
+//! right, the scan code, LLKHF_EXTENDED, LLKHF_ALTDOWN and LLKHF_UP, with
+//! the message the key makes as wParam - and what the pointer does over
+//! the program's windows: where it is on the screen, and the wheel's turn
+//! or which side button in mouseData. A hook that swallows an event
+//! swallows its message. Windows tells a low-level hook of the whole
+//! machine's input, whichever program is in front; here it is told of
+//! what its own program is told, and no more.
 //!
 //! The installing thread: a hook installed by the thread that is
 //! retrieving messages runs at once, in the chain, before the input is
@@ -54,7 +53,6 @@ use crate::{fail, Handle, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
-    fn GetTickCount() -> u32;
 }
 
 const WH_KEYBOARD_LL: i32 = 13;
@@ -65,8 +63,6 @@ const ERROR_INVALID_HOOK_HANDLE: u32 = 1404;
 const ERROR_INVALID_FILTER_PROC: u32 = 1427;
 const ERROR_GLOBAL_ONLY_HOOK: u32 = 1429;
 
-const WM_KEYDOWN: usize = 0x0100;
-const WM_KEYUP: usize = 0x0101;
 /// KBDLLHOOKSTRUCT.flags: the key is going up.
 pub(crate) const LLKHF_UP: u32 = 0x80;
 /// KBDLLHOOKSTRUCT.flags and MSLLHOOKSTRUCT.flags: injected by a program.
@@ -296,58 +292,39 @@ fn any(kind: i32) -> bool {
     }
 }
 
-/// `KBDLLHOOKSTRUCT`: vkCode, scanCode, flags, time, dwExtraInfo.
-fn key_event(vk: u8, scan: u16, up: bool, time: u32) -> (usize, [u8; 32]) {
-    let mut d = [0u8; 32];
-    let extended = if scan > 0xFF { 1u32 } else { 0 };
-    d[0..4].copy_from_slice(&(vk as u32).to_le_bytes());
-    d[4..8].copy_from_slice(&((scan & 0xFF) as u32).to_le_bytes());
-    d[8..12].copy_from_slice(&(extended | if up { LLKHF_UP } else { 0 }).to_le_bytes());
-    d[12..16].copy_from_slice(&time.to_le_bytes());
-    (if up { WM_KEYUP } else { WM_KEYDOWN }, d)
-}
-
-/// A character came from the keyboard: its key's events, through the
-/// keyboard hooks. True when a hook stopped the key going down, which
-/// stops the character.
-pub(crate) fn keyboard(code: u32) -> bool {
+/// A key went down or came up: through the keyboard hooks, as
+/// `KBDLLHOOKSTRUCT` - vkCode, scanCode, flags, time, dwExtraInfo - with
+/// the message it makes. `vk` tells left from right, as a low-level hook
+/// is told. True when a hook stopped it.
+pub(crate) fn keyboard(vk: u8, scan: u16, up: bool, alt: bool, message: u32, time: u32) -> bool {
     if !any(WH_KEYBOARD_LL) {
         return false;
     }
-    let Some((scan, vk, shift, ctrl)) = crate::keyboard::key_for_char(code) else {
-        return false;
-    };
-    let time = unsafe { GetTickCount() };
-    const VK_SHIFT: u8 = 0xA0; // VK_LSHIFT: a low-level hook is told which
-    const VK_CONTROL: u8 = 0xA2; // VK_LCONTROL
-    const SCAN_LSHIFT: u16 = 0x2A;
-    const SCAN_LCONTROL: u16 = 0x1D;
-    let mut stopped = false;
-    let mut send = |vk: u8, scan: u16, up: bool, main: bool| {
-        let (wparam, mut data) = key_event(vk, scan, up, time);
-        if run(WH_KEYBOARD_LL, wparam, &mut data) && main && !up {
-            stopped = true;
-        }
-    };
-    if ctrl { send(VK_CONTROL, SCAN_LCONTROL, false, false) }
-    if shift { send(VK_SHIFT, SCAN_LSHIFT, false, false) }
-    send(vk, scan, false, true);
-    send(vk, scan, true, true);
-    if shift { send(VK_SHIFT, SCAN_LSHIFT, true, false) }
-    if ctrl { send(VK_CONTROL, SCAN_LCONTROL, true, false) }
-    stopped
+    const LLKHF_EXTENDED: u32 = 0x01;
+    const LLKHF_ALTDOWN: u32 = 0x20;
+    let (code, extended) = crate::keyboard::scan_in_message(scan);
+    let flags = if extended { LLKHF_EXTENDED } else { 0 } | if alt { LLKHF_ALTDOWN } else { 0 }
+        | if up { LLKHF_UP } else { 0 };
+    let mut d = [0u8; 32];
+    d[0..4].copy_from_slice(&(vk as u32).to_le_bytes());
+    d[4..8].copy_from_slice(&(code as u32).to_le_bytes());
+    d[8..12].copy_from_slice(&flags.to_le_bytes());
+    d[12..16].copy_from_slice(&time.to_le_bytes());
+    run(WH_KEYBOARD_LL, message as usize, &mut d)
 }
 
-/// The pointer made a classic message (`message`, at x, y): through the
-/// mouse hooks, as `MSLLHOOKSTRUCT` - pt, mouseData, flags, time,
-/// dwExtraInfo. True when a hook stopped it.
-pub(crate) fn mouse(message: u32, x: i32, y: i32) -> bool {
+/// The pointer did something (`message`, at x, y on the screen):
+/// through the mouse hooks, as `MSLLHOOKSTRUCT` - pt, mouseData, flags,
+/// time, dwExtraInfo. `data` is mouseData: the wheel's turn or which side
+/// button, in its high half. True when a hook stopped it.
+pub(crate) fn mouse(message: u32, x: i32, y: i32, data: u32, time: u32) -> bool {
     if !any(WH_MOUSE_LL) {
         return false;
     }
     let mut d = [0u8; 32];
     d[0..4].copy_from_slice(&x.to_le_bytes());
     d[4..8].copy_from_slice(&y.to_le_bytes());
-    d[16..20].copy_from_slice(&unsafe { GetTickCount() }.to_le_bytes());
+    d[8..12].copy_from_slice(&data.to_le_bytes());
+    d[16..20].copy_from_slice(&time.to_le_bytes());
     run(WH_MOUSE_LL, message as usize, &mut d)
 }

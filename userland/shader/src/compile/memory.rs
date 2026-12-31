@@ -525,6 +525,10 @@ impl Lower<'_> {
     /// A compute system value, whole or one component.
     pub(super) fn load_builtin(&mut self, which: u32, comp: Option<u32>) -> Result<Vec<Val>, String> {
         use builtin::*;
+        // A pixel shader's are its sample's (compile/sample.rs).
+        if self.stage == Stage::Fragment {
+            return self.load_sample(which, comp);
+        }
         if self.stage != Stage::Compute {
             return Err(format!("system value {which} outside a compute shader is not compiled yet"));
         }

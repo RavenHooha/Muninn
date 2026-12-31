@@ -6,6 +6,9 @@
 //! - `region`, `bitmap`, `paint`: sets of pixels, pictures, brushes and
 //!   pens.
 //! - `blit`, `shape`, `text`: what draws with them.
+//! - `face`, `fonts`: a font as it is asked for, and the machine's font
+//!   files. The files are read and their letters drawn by DirectWrite's
+//!   code, taken in by path below so that there is one of it.
 //! - `path`: what the same calls would have drawn, kept, and used after.
 //!
 //! A window's context draws on the window's surface as the kernel has it;
@@ -13,10 +16,10 @@
 //! are not Windows'. The answers are Windows' own, asked of it by
 //! `userland/apitest/src/gdi.rs`.
 //!
-//! Not here: fonts other than the kernel's one, metafiles and printers
-//! (`absent` has their calls, which say so), drawing straight on the
-//! screen, and for a wide pen its dashes and the ends and joins it asked
-//! for.
+//! Not here: metafiles and printers (`absent` has their calls, which say
+//! so), drawing straight on the screen, and for a wide pen its dashes and
+//! the ends and joins it asked for. What text does not do is at the head
+//! of `text`.
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -27,6 +30,8 @@ mod absent;
 mod bitmap;
 mod blit;
 mod dc;
+mod face;
+mod fonts;
 mod heap;
 mod object;
 mod paint;
@@ -34,6 +39,45 @@ mod path;
 mod region;
 mod shape;
 mod text;
+
+// DirectWrite's reading of font files and its drawing of their letters
+// (userland/dwrite), as they are: its files name each other from the
+// crate's root, so they sit at this one's. Not all of each is used here.
+#[allow(dead_code)]
+#[path = "../../dwrite/src/cff.rs"]
+mod cff;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/family.rs"]
+mod family;
+#[path = "../../common/fontnames.rs"]
+mod fontnames;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/glyf.rs"]
+mod glyf;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/names.rs"]
+mod names;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/num.rs"]
+mod num;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/one.rs"]
+mod one;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/outline.rs"]
+mod outline;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/raster.rs"]
+mod raster;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/sfnt.rs"]
+mod sfnt;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/sys.rs"]
+mod sys;
+#[allow(dead_code)]
+#[path = "../../dwrite/src/vary.rs"]
+mod vary;
 
 use core::ffi::c_void;
 use object::{fail, with, Handle, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};

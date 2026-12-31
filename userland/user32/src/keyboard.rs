@@ -1,177 +1,111 @@
-//! The keyboard as a layout: virtual keys, scan codes, the characters
-//! they make and the names they go by.
+//! The keyboard as a layout and as a state: virtual keys, scan codes, the
+//! characters they make, the names they go by, and which keys are down.
 //!
-//! The one layout here is US English, `00000409`, which is what
-//! `GetKeyboardLayout` has always reported. Its tables are the IBM
-//! enhanced keyboard's scan code set 1 against Windows' virtual-key
-//! codes, as Microsoft documents both: a scan code is where a key is,
-//! a virtual key is what it means, and the layout is the map between
-//! them plus the character each key makes with and without Shift.
+//! The one layout here is US English, `00000409`. Its tables are
+//! layout.rs, which is what Windows 11 said of that layout when asked key
+//! by key; this file is the calls that read them, and each call's own
+//! rules were asked of Windows too where the documentation leaves room:
+//! `ToUnicode` reads Shift, Ctrl and Alt from the three keys that do not
+//! tell left from right and from no others, takes a virtual key by its
+//! low byte, and makes nothing of a key coming up.
 //!
-//! What the kernel hands a program is not keys but characters - the
-//! keyboard driver already turned the key into a letter - so there is no
-//! key held down to report: `GetKeyState` and `GetAsyncKeyState` say
-//! every key is up, because no key-down has been delivered, and answer
-//! for the left mouse button from the pointer, which the kernel does
-//! report. Going the other way, from a character back to the key that
-//! typed it, is what raw input uses (see `input.rs`) and is this same
-//! table read backwards.
+//! A scan code is where a key is, a virtual key is what it means. The
+//! kernel says which key went down or came up by its scan code
+//! (kernel/src/desk.rs), and `key_of` is how that becomes the virtual key
+//! a message carries: the layout's answer, except for the numeric keypad,
+//! whose keys are digits with Num Lock on and the navigation keys with it
+//! off, as Microsoft documents them.
+//!
+//! Two states are kept, as Windows keeps them. Each thread has the keys
+//! as they were when it took its last input message (`GetKeyState`,
+//! `GetKeyboardState`): the table is the thread's queue's and moves with
+//! the messages the thread takes (queue.rs). The machine has the keys as
+//! they are this instant (`GetAsyncKeyState`), which is the kernel's to
+//! say and is asked each time.
 
+use crate::events::{self, Now};
+use crate::layout::*;
 use crate::Handle;
 
-/// One key of the layout.
-struct Key {
-    /// Scan code set 1, with 0xE0 in the high byte for the extended keys
-    /// (the grey ones, and the right-hand Ctrl and Alt).
-    scan: u16,
-    /// The virtual key that does not tell left from right.
-    vk: u8,
-    /// The one that does: `VK_LSHIFT` rather than `VK_SHIFT`.
-    vk_ex: u8,
-    /// The character it makes, and with Shift; zero for none.
-    plain: u8,
-    shifted: u8,
-}
-
-const fn k(scan: u16, vk: u8, plain: u8, shifted: u8) -> Key {
-    Key { scan, vk, vk_ex: vk, plain, shifted }
-}
-
-const fn lr(scan: u16, vk: u8, vk_ex: u8) -> Key {
-    Key { scan, vk, vk_ex, plain: 0, shifted: 0 }
-}
-
-pub(crate) const VK_LBUTTON: u32 = 0x01;
+pub(crate) const VK_LBUTTON: u8 = 0x01;
+pub(crate) const VK_RBUTTON: u8 = 0x02;
+pub(crate) const VK_MBUTTON: u8 = 0x04;
+pub(crate) const VK_XBUTTON1: u8 = 0x05;
+pub(crate) const VK_XBUTTON2: u8 = 0x06;
 pub(crate) const VK_SHIFT: u8 = 0x10;
 pub(crate) const VK_CONTROL: u8 = 0x11;
-const VK_MENU: u8 = 0x12;
-const VK_CAPITAL: u8 = 0x14;
-const VK_LSHIFT: u8 = 0xA0;
+pub(crate) const VK_MENU: u8 = 0x12;
+const VK_PAUSE: u8 = 0x13;
+pub(crate) const VK_CAPITAL: u8 = 0x14;
+pub(crate) const VK_F10: u8 = 0x79;
+pub(crate) const VK_NUMLOCK: u8 = 0x90;
+pub(crate) const VK_SCROLL: u8 = 0x91;
+pub(crate) const VK_LSHIFT: u8 = 0xA0;
 const VK_RSHIFT: u8 = 0xA1;
-const VK_LCONTROL: u8 = 0xA2;
+pub(crate) const VK_LCONTROL: u8 = 0xA2;
 const VK_RCONTROL: u8 = 0xA3;
-const VK_LMENU: u8 = 0xA4;
+pub(crate) const VK_LMENU: u8 = 0xA4;
 const VK_RMENU: u8 = 0xA5;
-const VK_RETURN: u8 = 0x0D;
-const VK_BACK: u8 = 0x08;
-const VK_OEM_4: u8 = 0xDB;
-const VK_OEM_5: u8 = 0xDC;
-const VK_OEM_6: u8 = 0xDD;
-pub(crate) const SCAN_LSHIFT: u16 = 0x2A;
-pub(crate) const SCAN_LCONTROL: u16 = 0x1D;
+pub(crate) const VK_LWIN: u8 = 0x5B;
+pub(crate) const VK_RWIN: u8 = 0x5C;
 
-/// The US layout, in scan-code order, the extended keys after the rest.
-/// Where a character can be typed on two keys the first one listed is
-/// the main keyboard's, which is the one a character is mapped back to.
-const LAYOUT: &[Key] = &[
-    k(0x01, 0x1B, 0x1B, 0x1B),
-    k(0x02, b'1', b'1', b'!'), k(0x03, b'2', b'2', b'@'), k(0x04, b'3', b'3', b'#'),
-    k(0x05, b'4', b'4', b'$'), k(0x06, b'5', b'5', b'%'), k(0x07, b'6', b'6', b'^'),
-    k(0x08, b'7', b'7', b'&'), k(0x09, b'8', b'8', b'*'), k(0x0A, b'9', b'9', b'('),
-    k(0x0B, b'0', b'0', b')'),
-    k(0x0C, 0xBD, b'-', b'_'), k(0x0D, 0xBB, b'=', b'+'),
-    k(0x0E, VK_BACK, 0x08, 0x08), k(0x0F, 0x09, 0x09, 0x09),
-    k(0x10, b'Q', b'q', b'Q'), k(0x11, b'W', b'w', b'W'), k(0x12, b'E', b'e', b'E'),
-    k(0x13, b'R', b'r', b'R'), k(0x14, b'T', b't', b'T'), k(0x15, b'Y', b'y', b'Y'),
-    k(0x16, b'U', b'u', b'U'), k(0x17, b'I', b'i', b'I'), k(0x18, b'O', b'o', b'O'),
-    k(0x19, b'P', b'p', b'P'),
-    k(0x1A, VK_OEM_4, b'[', b'{'), k(0x1B, VK_OEM_6, b']', b'}'),
-    k(0x1C, VK_RETURN, 0x0D, 0x0D),
-    lr(0x1D, VK_CONTROL, VK_LCONTROL),
-    k(0x1E, b'A', b'a', b'A'), k(0x1F, b'S', b's', b'S'), k(0x20, b'D', b'd', b'D'),
-    k(0x21, b'F', b'f', b'F'), k(0x22, b'G', b'g', b'G'), k(0x23, b'H', b'h', b'H'),
-    k(0x24, b'J', b'j', b'J'), k(0x25, b'K', b'k', b'K'), k(0x26, b'L', b'l', b'L'),
-    k(0x27, 0xBA, b';', b':'), k(0x28, 0xDE, b'\'', b'"'), k(0x29, 0xC0, b'`', b'~'),
-    lr(0x2A, VK_SHIFT, VK_LSHIFT),
-    k(0x2B, VK_OEM_5, b'\\', b'|'),
-    k(0x2C, b'Z', b'z', b'Z'), k(0x2D, b'X', b'x', b'X'), k(0x2E, b'C', b'c', b'C'),
-    k(0x2F, b'V', b'v', b'V'), k(0x30, b'B', b'b', b'B'), k(0x31, b'N', b'n', b'N'),
-    k(0x32, b'M', b'm', b'M'),
-    k(0x33, 0xBC, b',', b'<'), k(0x34, 0xBE, b'.', b'>'), k(0x35, 0xBF, b'/', b'?'),
-    lr(0x36, VK_SHIFT, VK_RSHIFT),
-    k(0x37, 0x6A, b'*', b'*'),
-    lr(0x38, VK_MENU, VK_LMENU),
-    k(0x39, 0x20, b' ', b' '),
-    k(0x3A, VK_CAPITAL, 0, 0),
-    k(0x3B, 0x70, 0, 0), k(0x3C, 0x71, 0, 0), k(0x3D, 0x72, 0, 0), k(0x3E, 0x73, 0, 0),
-    k(0x3F, 0x74, 0, 0), k(0x40, 0x75, 0, 0), k(0x41, 0x76, 0, 0), k(0x42, 0x77, 0, 0),
-    k(0x43, 0x78, 0, 0), k(0x44, 0x79, 0, 0),
-    k(0x45, 0x90, 0, 0), k(0x46, 0x91, 0, 0),
-    // The numeric keypad's keys are the navigation keys until Num Lock
-    // says otherwise, and that is what their scan codes map to.
-    k(0x47, 0x24, 0, 0), k(0x48, 0x26, 0, 0), k(0x49, 0x21, 0, 0),
-    k(0x4A, 0x6D, b'-', b'-'),
-    k(0x4B, 0x25, 0, 0), k(0x4C, 0x0C, 0, 0), k(0x4D, 0x27, 0, 0),
-    k(0x4E, 0x6B, b'+', b'+'),
-    k(0x4F, 0x23, 0, 0), k(0x50, 0x28, 0, 0), k(0x51, 0x22, 0, 0),
-    k(0x52, 0x2D, 0, 0), k(0x53, 0x2E, 0, 0),
-    k(0x56, 0xE2, b'\\', b'|'),
-    k(0x57, 0x7A, 0, 0), k(0x58, 0x7B, 0, 0),
-    k(0xE01C, VK_RETURN, 0x0D, 0x0D),
-    lr(0xE01D, VK_CONTROL, VK_RCONTROL),
-    k(0xE035, 0x6F, b'/', b'/'),
-    k(0xE037, 0x2C, 0, 0),
-    lr(0xE038, VK_MENU, VK_RMENU),
-    k(0xE047, 0x24, 0, 0), k(0xE048, 0x26, 0, 0), k(0xE049, 0x21, 0, 0),
-    k(0xE04B, 0x25, 0, 0), k(0xE04D, 0x27, 0, 0),
-    k(0xE04F, 0x23, 0, 0), k(0xE050, 0x28, 0, 0), k(0xE051, 0x22, 0, 0),
-    k(0xE052, 0x2D, 0, 0), k(0xE053, 0x2E, 0, 0),
-    k(0xE05B, 0x5B, 0, 0), k(0xE05C, 0x5C, 0, 0), k(0xE05D, 0x5D, 0, 0),
-];
+/// The scan code Pause is known by: it sends 0xE1 0x1D 0x45.
+pub(crate) const SCAN_PAUSE: u16 = 0xE11D;
 
-/// The keypad's own virtual keys, which only exist with Num Lock on and
-/// share their scan codes with the navigation keys above, and the
-/// character each makes.
-const KEYPAD: &[(u8, u16, u8)] = &[
-    (0x60, 0x52, b'0'), (0x61, 0x4F, b'1'), (0x62, 0x50, b'2'), (0x63, 0x51, b'3'),
-    (0x64, 0x4B, b'4'), (0x65, 0x4C, b'5'), (0x66, 0x4D, b'6'), (0x67, 0x47, b'7'),
-    (0x68, 0x48, b'8'), (0x69, 0x49, b'9'), (0x6E, 0x53, b'.'),
-];
-
-fn by_scan(scan: u16) -> Option<&'static Key> {
-    LAYOUT.iter().find(|e| e.scan == scan)
+/// Where a scan code is in `SCAN_TO_VK`, and in the kernel's table of
+/// keys held: the plain ones, then those with the 0xE0 prefix.
+fn place(scan: u16) -> usize {
+    match scan >> 8 {
+        0 => (scan & 0xFF) as usize,
+        0xE0 => 0x100 | (scan & 0xFF) as usize,
+        // Pause, where no 0xE0 key is: the kernel keeps it there.
+        _ => 0x145,
+    }
 }
 
-/// The scan code for a virtual key, with its 0xE0 prefix if it has one.
-/// A virtual key on an extended key (the arrows, the right-hand Ctrl)
-/// is that key, except Enter, whose main key comes first; the generic
-/// `VK_SHIFT`, `VK_CONTROL` and `VK_MENU` are the left-hand ones.
-fn scan_of(vk: u8) -> u16 {
-    if vk != VK_RETURN {
-        if let Some(e) = LAYOUT.iter().find(|e| e.scan > 0xFF && e.vk_ex == vk) {
-            return e.scan;
+/// The keypad's keys with Num Lock on, by scan code 0x47 to 0x53: the
+/// digits and the decimal point. Minus and plus are themselves either way.
+const KEYPAD: [u8; 13] = [0x67, 0x68, 0x69, 0, 0x64, 0x65, 0x66, 0, 0x61, 0x62, 0x63, 0x60, 0x6E];
+
+/// A key as two virtual keys: the one its messages carry, which does not
+/// tell left from right (VK_SHIFT), and the one that does (VK_LSHIFT).
+/// Zero for a scan code that is no key of this layout.
+///
+/// The numeric keypad's keys are digits while Num Lock is on and Shift is
+/// not held, and the navigation keys otherwise.
+pub(crate) fn key_of(scan: u16, num_lock: bool, shift: bool) -> (u8, u8) {
+    if scan == SCAN_PAUSE {
+        return (VK_PAUSE, VK_PAUSE);
+    }
+    if (0x47..=0x53).contains(&scan) && num_lock && !shift {
+        let digit = KEYPAD[(scan - 0x47) as usize];
+        if digit != 0 {
+            return (digit, digit);
         }
     }
-    if let Some(e) = LAYOUT.iter().find(|e| e.scan <= 0xFF && (e.vk == vk || e.vk_ex == vk)) {
-        return e.scan;
-    }
-    KEYPAD.iter().find(|p| p.0 == vk).map_or(0, |p| p.1)
+    let vk = SCAN_TO_VK[place(scan)];
+    let which = match scan {
+        0x2A => VK_LSHIFT,
+        0x36 => VK_RSHIFT,
+        0x1D => VK_LCONTROL,
+        0xE01D => VK_RCONTROL,
+        0x38 => VK_LMENU,
+        0xE038 => VK_RMENU,
+        _ => vk,
+    };
+    (vk, which)
 }
 
-/// The key a character is typed with on this layout, and whether Shift
-/// or Ctrl has to be held for it: a scan code, a virtual key, Shift,
-/// Ctrl. Ctrl with a letter makes the control characters 1 to 26, which
-/// is how Backspace, Tab and Enter are not reached - they have keys of
-/// their own, found first.
-pub(crate) fn key_for_char(c: u32) -> Option<(u16, u8, bool, bool)> {
-    if c == 0 || c > 0x7F {
-        return None;
+/// The scan code a key's message carries in its lParam, and whether the
+/// extended bit is set with it. Microsoft's list of extended keys is the
+/// ones that send the 0xE0 prefix, and Num Lock, which does not; Pause's
+/// messages carry 0x45 and are not extended.
+pub(crate) fn scan_in_message(scan: u16) -> (u8, bool) {
+    match scan {
+        SCAN_PAUSE => (0x45, false),
+        0x45 => (0x45, true),
+        s => ((s & 0xFF) as u8, s >> 8 == 0xE0),
     }
-    let c = c as u8;
-    for e in LAYOUT.iter().filter(|e| e.scan <= 0xFF) {
-        if e.plain == c {
-            return Some((e.scan, e.vk, false, false));
-        }
-        if e.shifted == c && e.shifted != e.plain {
-            return Some((e.scan, e.vk, true, false));
-        }
-    }
-    if (1..=26).contains(&c) {
-        let letter = b'A' + c - 1;
-        let e = LAYOUT.iter().find(|e| e.vk == letter)?;
-        return Some((e.scan, e.vk, false, true));
-    }
-    None
 }
 
 // ---- mapping ---------------------------------------------------------
@@ -182,39 +116,24 @@ const MAPVK_VK_TO_CHAR: u32 = 2;
 const MAPVK_VSC_TO_VK_EX: u32 = 3;
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
 
-/// The character a virtual key makes with nothing held, for
-/// `MAPVK_VK_TO_CHAR`: letters come back in capitals, as Windows gives
-/// them, and a key that makes no character gives zero.
-fn char_of(vk: u8) -> u32 {
-    if vk.is_ascii_uppercase() {
-        return vk as u32;
-    }
-    if let Some(p) = KEYPAD.iter().find(|p| p.0 == vk) {
-        return p.2 as u32;
-    }
-    LAYOUT.iter().find(|e| e.vk == vk && e.plain != 0).map_or(0, |e| e.plain as u32)
-}
-
 fn map_virtual_key(code: u32, kind: u32) -> u32 {
     match kind {
         // A virtual key is one byte; anything wider names no key.
-        MAPVK_VK_TO_VSC | MAPVK_VK_TO_VSC_EX if code > 0xFF => 0,
-        MAPVK_VK_TO_VSC => (scan_of(code as u8) & 0xFF) as u32,
-        MAPVK_VK_TO_VSC_EX => scan_of(code as u8) as u32,
+        MAPVK_VK_TO_VSC | MAPVK_VK_TO_VSC_EX | MAPVK_VK_TO_CHAR if code > 0xFF => 0,
+        MAPVK_VK_TO_VSC => VK_TO_SCAN[code as usize] as u32,
+        MAPVK_VK_TO_VSC_EX => VK_TO_SCAN_EX[code as usize] as u32,
+        MAPVK_VK_TO_CHAR => VK_TO_CHAR[code as usize] as u32,
         MAPVK_VSC_TO_VK | MAPVK_VSC_TO_VK_EX => {
-            // The prefix may come in the high byte (0xE0 or 0xE1), which
-            // Windows has accepted since Vista.
-            let prefix = code >> 8;
-            if prefix != 0 && prefix != 0xE0 && prefix != 0xE1 {
-                return 0;
-            }
-            match by_scan(code as u16) {
-                Some(e) if kind == MAPVK_VSC_TO_VK => e.vk as u32,
-                Some(e) => e.vk_ex as u32,
-                None => 0,
-            }
+            // The prefix comes in the high byte: 0xE0, or 0xE1 for Pause
+            // and for nothing else.
+            let scan = match code >> 8 {
+                0 | 0xE0 => code as u16,
+                0xE1 if code == SCAN_PAUSE as u32 => SCAN_PAUSE,
+                _ => return 0,
+            };
+            let (vk, which) = key_of(scan, false, false);
+            (if kind == MAPVK_VSC_TO_VK { vk } else { which }) as u32
         }
-        MAPVK_VK_TO_CHAR if code <= 0xFF => char_of(code as u8),
         _ => 0,
     }
 }
@@ -245,60 +164,55 @@ pub extern "win64" fn MapVirtualKeyExA(code: u32, kind: u32, _layout: Handle) ->
     map_virtual_key(code, kind)
 }
 
-/// The character a key makes given a keyboard state: Shift and Caps
-/// Lock choose the case, Ctrl with a letter makes its control character
-/// (and with a few punctuation keys the classic ones - Escape, the file
-/// and group separators, Delete, line feed), and Ctrl with Alt - AltGr -
-/// makes nothing on this layout. The result is the number of characters
-/// written: one, or none. There are no dead keys here, so a negative
-/// answer never comes.
+/// The character a virtual key makes with these held, if it makes one:
+/// what `ToUnicode` and `TranslateMessage` both say. Shift and Caps Lock
+/// choose the case - Caps Lock for the letters alone - Ctrl makes the
+/// control characters, and Ctrl with Alt, which is AltGr, makes nothing
+/// on this layout.
+pub(crate) fn character(vk: u8, shift: bool, ctrl: bool, alt: bool, caps: bool) -> Option<u16> {
+    let at = vk as usize;
+    let c = if ctrl && alt {
+        NO_CHAR
+    } else if ctrl {
+        if shift { CHAR_CTRL_SHIFT[at] } else { CHAR_CTRL[at] }
+    } else if alt && ALT_NONE.contains(&vk) {
+        NO_CHAR
+    } else if shift != (caps && vk.is_ascii_uppercase()) {
+        CHAR_SHIFT[at]
+    } else {
+        CHAR_PLAIN[at]
+    };
+    (c != NO_CHAR).then_some(c)
+}
+
+/// What a 256-byte keyboard state says is held, as `character` wants it.
+/// Windows reads the three keys that do not tell left from right, and
+/// Caps Lock's toggle; a state with only VK_LSHIFT set shifts nothing.
+unsafe fn held(state: *const u8) -> (bool, bool, bool, bool) {
+    if state.is_null() {
+        return (false, false, false, false);
+    }
+    unsafe {
+        let down = |key: u8| state.add(key as usize).read() & 0x80 != 0;
+        (down(VK_SHIFT), down(VK_CONTROL), down(VK_MENU), state.add(VK_CAPITAL as usize).read() & 1 != 0)
+    }
+}
+
+/// The character a key makes given a keyboard state. The result is the
+/// number of characters written: one, or none - for a key that makes
+/// none, a key coming up (bit 15 of the scan code), or no room. There
+/// are no dead keys on this layout, so a negative answer never comes.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn ToUnicode(
-    vk: u32, _scan: u32, state: *const u8, into: *mut u16, room: i32, _flags: u32,
+    vk: u32, scan: u32, state: *const u8, into: *mut u16, room: i32, _flags: u32,
 ) -> i32 {
     unsafe {
-        let held = |key: u8| !state.is_null() && *state.add(key as usize) & 0x80 != 0;
-        let shift = held(VK_SHIFT) || held(VK_LSHIFT) || held(VK_RSHIFT);
-        let ctrl = held(VK_CONTROL) || held(VK_LCONTROL) || held(VK_RCONTROL);
-        let alt = held(VK_MENU) || held(VK_LMENU) || held(VK_RMENU);
-        let caps = !state.is_null() && *state.add(VK_CAPITAL as usize) & 1 != 0;
-        if vk > 0xFF {
+        if scan & 0x8000 != 0 || into.is_null() || room < 1 {
             return 0;
         }
-        let vk = vk as u8;
-        let c: u8 = if ctrl && alt {
-            0
-        } else if vk.is_ascii_uppercase() {
-            if ctrl {
-                vk - b'A' + 1
-            } else if shift != caps {
-                vk
-            } else {
-                vk.to_ascii_lowercase()
-            }
-        } else if ctrl {
-            match vk {
-                VK_OEM_4 => 0x1B,
-                VK_OEM_5 => 0x1C,
-                VK_OEM_6 => 0x1D,
-                VK_BACK => 0x7F,
-                VK_RETURN => 0x0A,
-                0x20 => b' ',
-                _ => 0,
-            }
-        } else if let Some(p) = KEYPAD.iter().find(|p| p.0 == vk) {
-            p.2
-        } else {
-            match LAYOUT.iter().find(|e| e.vk == vk && e.plain != 0) {
-                Some(e) if shift => e.shifted,
-                Some(e) => e.plain,
-                None => 0,
-            }
-        };
-        if c == 0 || into.is_null() || room < 1 {
-            return 0;
-        }
-        into.write_unaligned(c as u16);
+        let (shift, ctrl, alt, caps) = held(state);
+        let Some(c) = character(vk as u8, shift, ctrl, alt, caps) else { return 0 };
+        into.write_unaligned(c);
         if room > 1 {
             into.add(1).write_unaligned(0);
         }
@@ -313,6 +227,53 @@ pub unsafe extern "win64" fn ToUnicodeEx(
     unsafe { ToUnicode(vk, scan, state, into, room, flags) }
 }
 
+/// The same character in the ANSI code page, in a word. Every character
+/// this layout makes is ASCII, so it is the same number.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ToAscii(vk: u32, scan: u32, state: *const u8, into: *mut u16, flags: u32) -> i32 {
+    unsafe {
+        if into.is_null() {
+            return 0;
+        }
+        let mut c = [0u16; 2];
+        let n = ToUnicode(vk, scan, state, c.as_mut_ptr(), 2, flags);
+        if n == 1 {
+            into.write_unaligned(c[0]);
+        }
+        n
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ToAsciiEx(
+    vk: u32, scan: u32, state: *const u8, into: *mut u16, flags: u32, _layout: Handle,
+) -> i32 {
+    unsafe { ToAscii(vk, scan, state, into, flags) }
+}
+
+/// The key that types a character, and what is held with it: the virtual
+/// key in the low byte, then 1 for Shift, 2 for Ctrl and 4 for Alt in the
+/// high. -1 for a character no key of this layout makes.
+#[unsafe(no_mangle)]
+pub extern "win64" fn VkKeyScanW(c: u16) -> i16 {
+    if c > 0xFF { -1 } else { CHAR_TO_VK[c as usize] as i16 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn VkKeyScanA(c: u8) -> i16 {
+    CHAR_TO_VK[c as usize] as i16
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn VkKeyScanExW(c: u16, _layout: Handle) -> i16 {
+    VkKeyScanW(c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn VkKeyScanExA(c: u8, _layout: Handle) -> i16 {
+    VkKeyScanA(c)
+}
+
 /// The one layout: US English, for the language US English.
 pub(crate) const US: usize = 0x0409_0409;
 
@@ -325,76 +286,69 @@ pub unsafe extern "win64" fn GetKeyboardLayoutList(room: i32, into: *mut Handle)
     1
 }
 
-/// The names Windows gives the keys that do not make a character, on the
-/// US layout, by scan code; the extended keys in a list of their own.
-const NAMES: &[(u8, &[u8])] = &[
-    (0x01, b"Esc"), (0x0E, b"Backspace"), (0x0F, b"Tab"), (0x1C, b"Enter"),
-    (0x1D, b"Ctrl"), (0x2A, b"Shift"), (0x36, b"Right Shift"), (0x37, b"Num *"),
-    (0x38, b"Alt"), (0x39, b"Space"), (0x3A, b"Caps Lock"),
-    (0x3B, b"F1"), (0x3C, b"F2"), (0x3D, b"F3"), (0x3E, b"F4"), (0x3F, b"F5"),
-    (0x40, b"F6"), (0x41, b"F7"), (0x42, b"F8"), (0x43, b"F9"), (0x44, b"F10"),
-    (0x45, b"Pause"), (0x46, b"Scroll Lock"),
-    (0x47, b"Num 7"), (0x48, b"Num 8"), (0x49, b"Num 9"), (0x4A, b"Num -"),
-    (0x4B, b"Num 4"), (0x4C, b"Num 5"), (0x4D, b"Num 6"), (0x4E, b"Num +"),
-    (0x4F, b"Num 1"), (0x50, b"Num 2"), (0x51, b"Num 3"), (0x52, b"Num 0"),
-    (0x53, b"Num Del"), (0x54, b"Sys Req"), (0x57, b"F11"), (0x58, b"F12"),
-];
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetKeyboardLayout(_thread: u32) -> Handle {
+    US as Handle
+}
 
-const EXTENDED_NAMES: &[(u8, &[u8])] = &[
-    (0x1C, b"Num Enter"), (0x1D, b"Right Ctrl"), (0x35, b"Num /"),
-    (0x37, b"Prnt Scrn"), (0x38, b"Right Alt"), (0x45, b"Num Lock"),
-    (0x46, b"Break"), (0x47, b"Home"), (0x48, b"Up"), (0x49, b"Page Up"),
-    (0x4B, b"Left"), (0x4D, b"Right"), (0x4F, b"End"), (0x50, b"Down"),
-    (0x51, b"Page Down"), (0x52, b"Insert"), (0x53, b"Delete"),
-    (0x5B, b"Left Windows"), (0x5C, b"Right Windows"), (0x5D, b"Application"),
-];
+/// What kind of keyboard there is: asked for the type (0), the enhanced
+/// 101- or 102-key keyboard, which is 4; for the subtype (1), 0; for the
+/// number of function keys (2), 12. Windows' own answers for the
+/// keyboard the US layout is the layout of.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetKeyboardType(which: i32) -> i32 {
+    match which {
+        0 => 4,
+        2 => 12,
+        _ => 0,
+    }
+}
+
+fn key_name(lparam: i32) -> Option<&'static str> {
+    let scan = ((lparam >> 16) & 0xFF) as u8;
+    let extended = lparam & (1 << 24) != 0;
+    if lparam & (1 << 25) != 0 {
+        if let Some(n) = KEY_NAMES_EITHER.iter().find(|n| n.0 == scan && n.1 == extended) {
+            return Some(n.2);
+        }
+    }
+    let names: &[(u8, &str)] = if extended { &KEY_NAMES_EXTENDED } else { &KEY_NAMES };
+    names.iter().find(|n| n.0 == scan).map(|n| n.1)
+}
 
 /// A key's name, from the `lParam` of a key message: the scan code in
 /// bits 16 to 23, the extended flag in bit 24, and bit 25 asking that
-/// left and right not be told apart. A key that makes a character is
-/// named by it, in capitals. The name is cut to fit and always ends in
-/// a NUL; the result is its length without the NUL, and zero for a key
-/// the layout does not have.
+/// left and right not be told apart. The name is cut to fit and always
+/// ends in a NUL; the result is its length without the NUL, and zero for
+/// a key the layout does not have.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetKeyNameTextW(lparam: i32, into: *mut u16, room: i32) -> i32 {
-    unsafe {
-        let mut scan = ((lparam >> 16) & 0xFF) as u8;
-        let mut extended = lparam & (1 << 24) != 0;
-        if lparam & (1 << 25) != 0 {
-            if scan == 0x36 {
-                scan = 0x2A;
-            }
-            if scan == 0x1D || scan == 0x38 {
-                extended = false;
-            }
-        }
-        let mut one = [0u8; 1];
-        let name: &[u8] = if extended {
-            match EXTENDED_NAMES.iter().find(|n| n.0 == scan) {
-                Some(n) => n.1,
-                None => return 0,
-            }
-        } else if let Some(n) = NAMES.iter().find(|n| n.0 == scan) {
-            n.1
-        } else {
-            match by_scan(scan as u16) {
-                Some(e) if e.plain > 0x20 => {
-                    one[0] = e.plain.to_ascii_uppercase();
-                    &one
-                }
-                _ => return 0,
-            }
-        };
-        if into.is_null() || room < 1 {
-            return 0;
-        }
-        let n = name.len().min(room as usize - 1);
-        for (i, &c) in name[..n].iter().enumerate() {
-            into.add(i).write_unaligned(c as u16);
-        }
-        into.add(n).write_unaligned(0);
-        n as i32
+    let Some(name) = key_name(lparam) else { return 0 };
+    if into.is_null() || room < 1 {
+        return 0;
     }
+    let mut n = 0;
+    for c in name.encode_utf16().take(room as usize - 1) {
+        unsafe { into.add(n).write_unaligned(c) };
+        n += 1;
+    }
+    unsafe { into.add(n).write_unaligned(0) };
+    n as i32
+}
+
+/// The narrow form: every name is ASCII.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetKeyNameTextA(lparam: i32, into: *mut u8, room: i32) -> i32 {
+    let Some(name) = key_name(lparam) else { return 0 };
+    if into.is_null() || room < 1 {
+        return 0;
+    }
+    let n = name.len().min(room as usize - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), into, n);
+        into.add(n).write(0);
+    }
+    n as i32
 }
 
 /// The active layout's name, as the eight hexadecimal digits of its
@@ -429,46 +383,140 @@ pub unsafe extern "win64" fn GetKeyboardLayoutNameA(into: *mut u8) -> i32 {
 
 // ---- what is held down -----------------------------------------------
 
-const POINTER_HERE: u64 = 1 << 63;
+/// A thread's keys as of the last input message it took: for each
+/// virtual key, 0x80 while it is down and 1 while it is toggled - every
+/// second press, which for the lock keys is the light being on.
+pub(crate) type Keys = [u8; 256];
 
-fn left_button(pointer: u64) -> bool {
-    pointer & POINTER_HERE != 0 && pointer >> 32 & 1 != 0
+/// A key or a button went down or came up, as a message the thread took
+/// says: the table follows. `vk` is the key the message names and
+/// `which` the one that tells left from right; the three that do not are
+/// down while either of theirs is.
+pub(crate) fn press(keys: &mut Keys, vk: u8, which: u8, down: bool) {
+    let mut set = |k: u8, down: bool| {
+        let was = keys[k as usize];
+        keys[k as usize] = if down {
+            // Toggled by going down, and not by repeating.
+            (was | 0x80) ^ if was & 0x80 == 0 { 1 } else { 0 }
+        } else {
+            was & !0x80
+        };
+    };
+    set(which, down);
+    if which != vk {
+        let (left, right) = match vk {
+            VK_SHIFT => (VK_LSHIFT, VK_RSHIFT),
+            VK_CONTROL => (VK_LCONTROL, VK_RCONTROL),
+            _ => (VK_LMENU, VK_RMENU),
+        };
+        let either = keys[left as usize] & 0x80 != 0 || keys[right as usize] & 0x80 != 0;
+        let mut set = |k: u8, down: bool| {
+            let was = keys[k as usize];
+            keys[k as usize] = if down { (was | 0x80) ^ if was & 0x80 == 0 { 1 } else { 0 } } else { was & !0x80 };
+        };
+        set(vk, either);
+    }
 }
 
-/// Whether a key was down as of the last message the program took. The
-/// kernel reports characters, not keys going down and up, so no key has
-/// been seen held and every key answers "up, not toggled". The left
-/// mouse button is the exception: the pointer's state is reported, and
-/// it is the one the last mouse message was made from.
+/// Whether a virtual key is down this instant, by what the kernel says
+/// of the keys and buttons held.
+fn down_now(now: &Now, vk: u8) -> bool {
+    let button = |n: u32| now.buttons & (1 << n) != 0;
+    let key = |scan: u16| {
+        let i = place(scan);
+        now.down[i / 64] & (1 << (i % 64)) != 0
+    };
+    match vk {
+        VK_LBUTTON => return button(0),
+        VK_RBUTTON => return button(1),
+        VK_MBUTTON => return button(2),
+        VK_XBUTTON1 => return button(3),
+        VK_XBUTTON2 => return button(4),
+        VK_SHIFT => return key(0x2A) || key(0x36),
+        VK_CONTROL => return key(0x1D) || key(0xE01D),
+        VK_MENU => return key(0x38) || key(0xE038),
+        VK_PAUSE => return key(SCAN_PAUSE),
+        0 => return false,
+        _ => {}
+    }
+    let num_lock = now.toggles & events::NUM_LOCK != 0;
+    let shift = key(0x2A) || key(0x36);
+    (0..0x200u16).any(|i| {
+        let scan = if i < 0x100 { i } else { 0xE000 | (i & 0xFF) };
+        let (generic, which) = key_of(scan, num_lock, shift);
+        (generic == vk || which == vk) && key(scan)
+    })
+}
+
+/// The keys this process has seen go down since `GetAsyncKeyState` was
+/// last asked about each: its low bit. Windows keeps that bit for the
+/// whole machine and documents it as not to be relied on; here it is
+/// kept for the keys this process was told of.
+static mut PRESSED: [bool; 256] = [false; 256];
+
+pub(crate) fn pressed(vk: u8) {
+    unsafe { (&raw mut PRESSED as *mut bool).add(vk as usize).write(true) };
+}
+
+/// Whether a key was down as of the last input message this thread took,
+/// in the high bit, and whether it is toggled, in the low.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetKeyState(vk: i32) -> i16 {
-    if vk as u32 == VK_LBUTTON && left_button(crate::pointer_was()) {
-        return 0xFF80u16 as i16;
-    }
-    0
+    let state = crate::queue::keys(|k| k[(vk & 0xFF) as usize]).unwrap_or(0);
+    (if state & 0x80 != 0 { 0xFF80u16 as i16 } else { 0 }) | (state & 1) as i16
 }
 
-/// Whether a key is down right now. The same answer, from the pointer as
-/// it is this moment rather than as last delivered. The low bit - "was
-/// pressed since the last call" - is never set; Windows documents it as
-/// not to be relied on, and nothing here could say it truthfully.
+/// Whether a key is down right now, whoever has the keyboard, in the
+/// high bit; and in the low whether this process saw it go down since it
+/// last asked.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetAsyncKeyState(vk: i32) -> i16 {
-    if vk as u32 == VK_LBUTTON && left_button(crate::pointer_now()) {
-        return 0x8000u16 as i16;
+    if !(0..256).contains(&vk) {
+        return 0;
     }
-    0
+    let now = events::now();
+    let since = unsafe { core::mem::replace(&mut *(&raw mut PRESSED as *mut bool).add(vk as usize), false) };
+    (if down_now(&now, vk as u8) { 0x8000u16 as i16 } else { 0 }) | since as i16
 }
 
-/// Every key's state at once, in the shape `GetKeyState` answers one:
-/// all up but the left mouse button, if it is down.
-pub(crate) unsafe fn fill_keyboard_state(into: *mut u8) {
-    unsafe {
-        for i in 0..256 {
-            into.add(i).write_volatile(0);
-        }
-        if left_button(crate::pointer_was()) {
-            into.add(VK_LBUTTON as usize).write_volatile(0x80);
-        }
+/// Every key's state at once, as `GetKeyState` answers each.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetKeyboardState(into: *mut u8) -> i32 {
+    if into.is_null() {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let keys = crate::queue::keys(|k| *k).unwrap_or([0; 256]);
+    unsafe { core::ptr::copy_nonoverlapping(keys.as_ptr(), into, 256) };
+    1
+}
+
+/// Makes the thread's table what the program says. The keyboard's lights
+/// and the machine's own state are not the thread's to change, and do
+/// not.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SetKeyboardState(state: *const u8) -> i32 {
+    if state.is_null() {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    crate::queue::own();
+    let mut keys = [0u8; 256];
+    unsafe { core::ptr::copy_nonoverlapping(state, keys.as_mut_ptr(), 256) };
+    crate::queue::keys(|k| *k = keys);
+    1
+}
+
+/// A thread's table made what the machine's keys are this instant: for
+/// a thread that has just been given the keyboard, and was not told of
+/// what went down and came up while another had it.
+pub(crate) fn as_now(keys: &mut Keys) {
+    let now = events::now();
+    for vk in 1..=255u8 {
+        let toggled = keys[vk as usize] & 1;
+        keys[vk as usize] = toggled | if down_now(&now, vk) { 0x80 } else { 0 };
+    }
+    for (vk, lock) in [(VK_CAPITAL, events::CAPS_LOCK), (VK_NUMLOCK, events::NUM_LOCK), (VK_SCROLL, events::SCROLL_LOCK)] {
+        keys[vk as usize] = keys[vk as usize] & 0x80 | (now.toggles & lock != 0) as u8;
     }
 }

@@ -1,14 +1,6 @@
 //! Input beyond the classic messages: raw input, mouse tracking, the
 //! cursor's position and confinement, and the pointer API.
 //!
-//! ## What the kernel reports, and so what can be said
-//!
-//! Two things, both per window: characters as they are typed, and the
-//! pointer as a state - where it is over the window, whether the left
-//! button is down, and whether it is over the window at all. There is no
-//! key going down and coming up, no scan code, no other button, no wheel
-//! and no motion that is not a change of position.
-//!
 //! ## Raw input
 //!
 //! A program registers for a class of device (a usage page and usage)
@@ -16,37 +8,43 @@
 //! makes, which it reads with `GetRawInputData` or `GetRawInputBuffer`.
 //! Registration is for the class, not a device, so on Windows it
 //! succeeds whether or not such a device is plugged in. It succeeds here
-//! on the same terms, and the reports that come are the ones this
-//! system can make truthfully:
+//! on the same terms, and the reports are what the kernel's desk tells
+//! this process while one of its windows is in front (events.rs):
 //!
-//! - **The mouse.** One record each time the pointer moves over the
-//!   window or the left button changes. The motion is relative, as a
-//!   mouse's is, and is the change in the pointer's position - so it
-//!   stops at the window's edge, because the kernel stops the pointer
-//!   there. A real mouse's counts would carry on; those are not handed
-//!   to programs yet.
-//! - **The keyboard.** A character is turned back into the key that
-//!   types it on the US layout (`keyboard.rs`), and reported as that key
-//!   going down and then up, with Shift or Ctrl around it if the
-//!   character needs one. A key held to repeat arrives as repeated
-//!   presses, and a key that types nothing - an arrow, a function key -
-//!   is not reported, because the kernel does not report it.
+//! - **The mouse.** One record for each thing it did: how far it moved,
+//!   as the mouse itself counted and not as the pointer went - so it goes
+//!   on when the pointer is at the edge of the screen, which is what a
+//!   game turning a camera reads it for - each button going down or
+//!   coming up, and the wheel.
+//! - **The keyboard.** One record for each key going down or coming up,
+//!   a repeat included: the scan code as the keyboard sends it, with
+//!   RI_KEY_E0 or RI_KEY_E1 for its prefix, the virtual key, and the
+//!   message the key makes.
 //! - **Anything else** (a gamepad, a joystick, a pen): registered,
 //!   and silent, which is what Windows does with no such device present.
 //!
-//! The device list says the same: one keyboard and one mouse, which is
-//! what the input path above has.
+//! A registration with RIDEV_NOLEGACY stops the classic messages for
+//! that device, as on Windows. One with RIDEV_INPUTSINK is taken and
+//! behaves as one without: input that comes while another program is in
+//! front is not told to this one.
 //!
-//! ## What is refused
+//! The device list says one keyboard and one mouse, which is what the
+//! kernel's desk is.
 //!
-//! Moving or confining the cursor (`SetCursorPos`, `ClipCursor`): the
-//! compositor owns the pointer and gives programs no way to move it, so
-//! both fail rather than pretend. Device notifications and the pointer
-//! API fail too; see each.
+//! ## The pointer
+//!
+//! `GetCursorPos` is where the pointer is on the screen, `SetCursorPos`
+//! puts it somewhere and `ClipCursor` keeps it in a rectangle, for the
+//! program in front: all three are the kernel's desk. `TrackMouseEvent`
+//! is told when the pointer leaves a window, by the thread's next mouse
+//! message being another window's or by the kernel saying the pointer
+//! left the program's windows altogether, and when it rests.
+//!
+//! Device notifications and the pointer API are refused; see each.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::keyboard::{key_for_char, SCAN_LCONTROL, SCAN_LSHIFT, VK_CONTROL, VK_SHIFT};
+use crate::events::Event;
 use crate::{
     fail,  Handle, Msg, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOT_SUPPORTED,
@@ -54,13 +52,9 @@ use crate::{
 use crate::queue::post_input as post;
 
 const WM_INPUT: u32 = 0x00FF;
-const WM_KEYDOWN: u32 = 0x0100;
-const WM_KEYUP: u32 = 0x0101;
 const WM_MOUSEHOVER: u32 = 0x02A1;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-
-const POINTER_HERE: u64 = 1 << 63;
 
 /// The two devices, as handles. Any distinct non-null values would do;
 /// these read as "RIKB" and "RIMS" in a register dump.
@@ -299,134 +293,143 @@ unsafe fn write_record(r: &Record, into: *mut u8, header_only: bool) {
     }
 }
 
-/// A key going down or up, as `RAWKEYBOARD` holds it: the scan code
-/// without its prefix, the flags (break, and E0 for an extended key),
-/// the virtual key and the message the key would have made.
-fn key_record(scan: u16, vk: u8, up: bool) -> [u8; 24] {
-    let mut d = [0u8; 24];
-    let flags: u16 = (up as u16) | if scan > 0xFF { 2 } else { 0 };
-    d[0..2].copy_from_slice(&(scan & 0xFF).to_le_bytes());
-    d[2..4].copy_from_slice(&flags.to_le_bytes());
-    d[6..8].copy_from_slice(&(vk as u16).to_le_bytes());
-    d[8..12].copy_from_slice(&(if up { WM_KEYUP } else { WM_KEYDOWN }).to_le_bytes());
-    d
+/// The window a registration's reports go to: the one it named, or with
+/// none the one with the keyboard - the focus of the thread whose window
+/// is in front.
+fn target_of(r: &Registration, front: Handle) -> Handle {
+    if !r.target.is_null() {
+        return r.target;
+    }
+    let focus = crate::queue::focus_of(front);
+    if focus.is_null() { front } else { focus }
 }
 
-/// A character has been typed. With the keyboard registered for raw
-/// input, its key's reports are queued around the character itself -
-/// modifiers down, key down, the character, key up, modifiers up - and
-/// true comes back for the caller to take the first of them. False, and
-/// nothing queued, when the keyboard is not registered, the character is
-/// not on this layout, or there is no room for all of it.
-pub(crate) fn keyboard_char(code: u32, legacy: Msg) -> bool {
+/// A key went down or came up, for a program that registered the
+/// keyboard: a `RAWKEYBOARD` - the scan code as the keyboard sent it,
+/// without its prefix; the flags, RI_KEY_BREAK (1) for coming up and
+/// RI_KEY_E0 (2) or RI_KEY_E1 (4) for the prefix; the virtual key; and
+/// the message the key makes. True when the registration asked for no
+/// classic messages (RIDEV_NOLEGACY), which the caller then does not
+/// make.
+pub(crate) fn raw_key(scan: u16, vk: u8, up: bool, message: u32, front: Handle) -> bool {
     let Some(r) = registered(USAGE_KEYBOARD) else { return false };
-    let Some((scan, vk, shift, ctrl)) = key_for_char(code) else { return false };
-    let window = if r.target.is_null() { legacy.window } else { r.target };
-    if ctrl {
-        report(RIM_TYPEKEYBOARD, key_record(SCAN_LCONTROL, VK_CONTROL, false), window);
+    if front.is_null() {
+        return false;
     }
-    if shift {
-        report(RIM_TYPEKEYBOARD, key_record(SCAN_LSHIFT, VK_SHIFT, false), window);
-    }
-    report(RIM_TYPEKEYBOARD, key_record(scan, vk, false), window);
-    if r.flags & RIDEV_NOLEGACY != RIDEV_NOLEGACY {
-        post(legacy.window, legacy.message, legacy.wparam, legacy.lparam);
-    }
-    report(RIM_TYPEKEYBOARD, key_record(scan, vk, true), window);
-    if shift {
-        report(RIM_TYPEKEYBOARD, key_record(SCAN_LSHIFT, VK_SHIFT, true), window);
-    }
-    if ctrl {
-        report(RIM_TYPEKEYBOARD, key_record(SCAN_LCONTROL, VK_CONTROL, true), window);
-    }
-    true
+    let mut d = [0u8; 24];
+    let prefix: u16 = match scan >> 8 {
+        0xE0 => 2,
+        0xE1 => 4,
+        _ => 0,
+    };
+    d[0..2].copy_from_slice(&(scan & 0xFF).to_le_bytes());
+    d[2..4].copy_from_slice(&(up as u16 | prefix).to_le_bytes());
+    d[6..8].copy_from_slice(&(vk as u16).to_le_bytes());
+    d[8..12].copy_from_slice(&message.to_le_bytes());
+    report(RIM_TYPEKEYBOARD, d, target_of(&r, front));
+    r.flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY
 }
 
-// ---- the pointer changing ---------------------------------------------
+/// What a mouse did, for a program that registered the mouse: a
+/// `RAWMOUSE`. usFlags (0, relative motion) at 0, usButtonFlags at 4,
+/// usButtonData at 6, ulRawButtons at 8, lLastX at 12, lLastY at 16,
+/// ulExtraInformation at 20. A button is its own pair of bits in
+/// usButtonFlags - down then up, the left button's 1 and 2 and on up to
+/// the fifth's 0x100 and 0x200 - and the wheel is RI_MOUSE_WHEEL (0x400)
+/// with its turn in usButtonData, 120 a notch.
+pub(crate) fn raw_pointer(e: &Event) {
+    let Some(r) = registered(USAGE_MOUSE) else { return };
+    let front = crate::focus::GetForegroundWindow();
+    if front.is_null() {
+        return;
+    }
+    let mut d = [0u8; 24];
+    match e.kind {
+        crate::events::MOVE => {
+            if e.a == 0 && e.b == 0 {
+                return;
+            }
+            d[12..16].copy_from_slice(&e.a.to_le_bytes());
+            d[16..20].copy_from_slice(&e.b.to_le_bytes());
+        }
+        crate::events::BUTTON => {
+            let bit = 1u16 << (e.a.clamp(0, 4) * 2 + (e.flags & crate::events::UP != 0) as i32);
+            d[4..6].copy_from_slice(&bit.to_le_bytes());
+        }
+        _ => {
+            d[4..6].copy_from_slice(&0x0400u16.to_le_bytes());
+            d[6..8].copy_from_slice(&((e.a * 120) as i16).to_le_bytes());
+        }
+    }
+    report(RIM_TYPEMOUSE, d, target_of(&r, front));
+}
+
+// ---- the pointer leaving and resting -----------------------------------
 
 /// The window that asked to hear when the pointer leaves it, and the one
-/// that asked to hear when it rests - with how long, and since when the
-/// pointer has not moved.
+/// that asked to hear when it rests - with how long, since when the
+/// pointer has not moved, and where it was then.
 static LEAVE_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static HOVER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static HOVER_MS: AtomicU32 = AtomicU32::new(0);
 static STILL_SINCE: AtomicU32 = AtomicU32::new(0);
+static STILL_X: AtomicU32 = AtomicU32::new(0);
+static STILL_Y: AtomicU32 = AtomicU32::new(0);
 
 /// How long the pointer must rest for a hover, by default, in
-/// milliseconds; the same number `SPI_GETMOUSEHOVERTIME` reports.
+/// milliseconds, and how far it may stray and still be resting; the same
+/// numbers `SPI_GETMOUSEHOVERTIME` and `SPI_GETMOUSEHOVERWIDTH` report.
 pub(crate) const HOVER_DEFAULT_MS: u32 = 400;
+const HOVER_SPAN: i32 = 4;
 
-fn over(pointer: u64, window: usize) -> bool {
-    pointer & POINTER_HERE != 0
-        && crate::wm::glass(window as Handle)
-            .is_some_and(|i| ((pointer >> 48) & 0xFF) as usize == i + 1)
+/// The pointer is no longer in a window: a mouse message was made for
+/// another. Tracking ends with the message it was for, as on Windows.
+pub(crate) fn left(window: Handle) {
+    if window.is_null() {
+        return;
+    }
+    if LEAVE_WINDOW.compare_exchange(window as usize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        post(window, WM_MOUSELEAVE, 0, 0);
+    }
+    let _ = HOVER_WINDOW.compare_exchange(window as usize, 0, Ordering::Relaxed, Ordering::Relaxed);
 }
 
-fn position(pointer: u64) -> isize {
-    (pointer & 0xFFFF) as isize | ((((pointer >> 16) & 0xFFFF) as isize) << 16)
+/// The pointer is over none of a top-level window any more, as the
+/// kernel says: whichever window in it was being tracked has been left.
+pub(crate) fn left_all(top: Handle) {
+    for tracked in [&LEAVE_WINDOW, &HOVER_WINDOW] {
+        let w = tracked.load(Ordering::Relaxed) as Handle;
+        if !w.is_null() && crate::wm::GetAncestor(w, 2) == top {
+            left(w);
+        }
+    }
+    crate::queue::left(top);
 }
 
-/// Called with each reading of the pointer, before the classic messages
-/// are made from it: what a leave, a hover or a raw-input registration
-/// asked for is queued here.
-pub(crate) fn pointer_changed(was: u64, now: u64) {
-    let moved = (was ^ now) & 0x0000_FFFF_FFFF_FFFF != 0 || (was ^ now) & POINTER_HERE != 0;
-    if moved {
+/// The pointer is here on the screen now. Moving further than a hover
+/// allows starts the wait for one again.
+pub(crate) fn moved(x: i32, y: i32) {
+    let (was_x, was_y) = (STILL_X.load(Ordering::Relaxed) as i32, STILL_Y.load(Ordering::Relaxed) as i32);
+    if (x - was_x).abs() * 2 > HOVER_SPAN || (y - was_y).abs() * 2 > HOVER_SPAN {
+        STILL_X.store(x as u32, Ordering::Relaxed);
+        STILL_Y.store(y as u32, Ordering::Relaxed);
         STILL_SINCE.store(crate::extras::ticks(), Ordering::Relaxed);
     }
+}
 
-    let leave = LEAVE_WINDOW.load(Ordering::Relaxed);
-    if leave != 0 && over(was, leave) && !over(now, leave) {
-        // Tracking ends with the message it was for, as on Windows.
-        LEAVE_WINDOW.store(0, Ordering::Relaxed);
-        HOVER_WINDOW.store(0, Ordering::Relaxed);
-        post(leave as Handle, WM_MOUSELEAVE, 0, 0);
-    }
-
+/// Called whenever input is looked for: a window that asked to hear when
+/// the pointer rests on it is told once it has.
+pub(crate) fn rested() {
     let hover = HOVER_WINDOW.load(Ordering::Relaxed);
-    if hover != 0 && over(now, hover)
-        && crate::extras::ticks().wrapping_sub(STILL_SINCE.load(Ordering::Relaxed))
-            >= HOVER_MS.load(Ordering::Relaxed)
+    if hover == 0
+        || crate::extras::ticks().wrapping_sub(STILL_SINCE.load(Ordering::Relaxed)) < HOVER_MS.load(Ordering::Relaxed)
+        || HOVER_WINDOW.compare_exchange(hover, 0, Ordering::Relaxed, Ordering::Relaxed).is_err()
     {
-        HOVER_WINDOW.store(0, Ordering::Relaxed);
-        let buttons = (now >> 32 & 1) as usize;
-        post(hover as Handle, WM_MOUSEHOVER, buttons, position(now));
-    }
-
-    // Raw input: a record when the pointer moved over the window or the
-    // left button changed. Motion only counts between two readings that
-    // were both over the window - coming back in from outside is a jump,
-    // not a movement.
-    let Some(r) = registered(USAGE_MOUSE) else { return };
-    if now & POINTER_HERE == 0 {
         return;
     }
-    let down = now >> 32 & 1 != 0;
-    let was_down = was & POINTER_HERE != 0 && was >> 32 & 1 != 0;
-    let (dx, dy) = if was & POINTER_HERE != 0 {
-        ((now & 0xFFFF) as i32 - (was & 0xFFFF) as i32,
-         ((now >> 16) & 0xFFFF) as i32 - ((was >> 16) & 0xFFFF) as i32)
-    } else {
-        (0, 0)
-    };
-    let buttons: u16 = match (was_down, down) {
-        (false, true) => 0x0001,  // RI_MOUSE_LEFT_BUTTON_DOWN
-        (true, false) => 0x0002,  // RI_MOUSE_LEFT_BUTTON_UP
-        _ => 0,
-    };
-    if dx == 0 && dy == 0 && buttons == 0 {
-        return;
-    }
-    // RAWMOUSE: usFlags (0, relative motion) at 0, usButtonFlags at 4,
-    // usButtonData at 6, ulRawButtons at 8, lLastX at 12, lLastY at 16,
-    // ulExtraInformation at 20.
-    let mut d = [0u8; 24];
-    d[4..6].copy_from_slice(&buttons.to_le_bytes());
-    d[8..12].copy_from_slice(&(down as u32).to_le_bytes());
-    d[12..16].copy_from_slice(&dx.to_le_bytes());
-    d[16..20].copy_from_slice(&dy.to_le_bytes());
-    let window = if r.target.is_null() { crate::input_window((now >> 48) & 0xFF) } else { r.target };
-    report(RIM_TYPEMOUSE, d, window);
+    let mut at = [STILL_X.load(Ordering::Relaxed) as i32, STILL_Y.load(Ordering::Relaxed) as i32];
+    unsafe { crate::points::ScreenToClient(hover as Handle, &mut at) };
+    post(hover as Handle, WM_MOUSEHOVER, crate::events::held_now(), crate::events::point(at[0], at[1]));
 }
 
 // ---- reading raw input -------------------------------------------------
@@ -577,8 +580,9 @@ const MOUSE_NAME: &[u8] = b"\\\\?\\MUNINN#MOUSE#0#{378de44c-56ef-11d1-bc8c-00a0c
 ///
 /// The keyboard is described as the IBM enhanced (101/102-key) type, the
 /// one the US layout in `keyboard.rs` is the layout of, with its twelve
-/// function keys and three lights. The mouse is described with the one
-/// button the kernel reports, and no wheel.
+/// function keys and three lights. The mouse is described with three
+/// buttons: the kernel reads a mouse's first report format, which has
+/// three and a wheel, and passes on two more where a mouse sends them.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetRawInputDeviceInfoW(
     device: Handle, command: u32, into: *mut u8, size: *mut u32,
@@ -628,9 +632,10 @@ pub unsafe extern "win64" fn GetRawInputDeviceInfoW(
                     // 12 function keys, 3 indicators, 101 keys.
                     [DEVICE_INFO_SIZE, RIM_TYPEKEYBOARD, 4, 0, 1, 12, 3, 101]
                 } else {
-                    // id 0, one button, no sample rate reported, no
-                    // horizontal wheel.
-                    [DEVICE_INFO_SIZE, RIM_TYPEMOUSE, 0, 1, 0, 0, 0, 0]
+                    // id 0, the three buttons every mouse the kernel
+                    // reads has, no sample rate reported, no horizontal
+                    // wheel.
+                    [DEVICE_INFO_SIZE, RIM_TYPEMOUSE, 0, 3, 0, 0, 0, 0]
                 };
                 for (i, w) in words.iter().enumerate() {
                     (into.add(4 * i) as *mut u32).write_unaligned(*w);
@@ -669,10 +674,11 @@ pub struct TrackMouse {
 
 /// Asks to be told when the pointer leaves a window, or rests on it.
 ///
-/// Both are real: the kernel says whether the pointer is over the window,
-/// so leaving is the moment it stops being, and resting is a time without
-/// a change. A leave asked for while the pointer is already elsewhere is
-/// sent at once, as Windows sends it. A window here has no non-client
+/// Both are real: leaving is the thread's next mouse message being for
+/// another window, or the kernel saying the pointer is over none of the
+/// program's, and resting is a time without it moving further than a
+/// hover allows. A leave asked for while the pointer is already elsewhere
+/// is sent at once, as Windows sends it. A window here has no non-client
 /// area, so the pointer is never in one: a non-client leave is sent at
 /// once, and a non-client hover never comes.
 #[unsafe(no_mangle)]
@@ -715,9 +721,8 @@ pub unsafe extern "win64" fn TrackMouseEvent(track: *mut TrackMouse) -> i32 {
             }
             return 1;
         }
-        let pointer = crate::pointer_now();
         if flags & TME_LEAVE != 0 {
-            if over(pointer, w) {
+            if crate::queue::over(window) {
                 LEAVE_WINDOW.store(w, Ordering::Relaxed);
             } else {
                 post(window, WM_MOUSELEAVE, 0, 0);
@@ -738,26 +743,62 @@ pub unsafe extern "win64" fn TrackMouseEvent(track: *mut TrackMouse) -> i32 {
 
 // ---- the cursor ---------------------------------------------------------
 
-/// Moving the pointer. The compositor owns it and the kernel gives a
-/// program no way to move it, so the call fails rather than report a
-/// move that did not happen - a program centring the cursor every frame
-/// for mouse-look then sees the pointer where it really is.
+/// Where the pointer is on the screen.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetCursorPos(_x: i32, _y: i32) -> i32 {
-    fail(ERROR_NOT_SUPPORTED);
-    0
+pub unsafe extern "win64" fn GetCursorPos(into: *mut i32) -> i32 {
+    unsafe {
+        if into.is_null() {
+            fail(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let now = crate::events::now();
+        into.write_unaligned(now.x);
+        into.add(1).write_unaligned(now.y);
+        1
+    }
 }
 
-/// Confining the pointer to a rectangle, which nothing here can do, for
-/// the same reason. Releasing it - no rectangle - succeeds, because the
-/// pointer is not confined, which is what was asked for.
+/// Puts the pointer somewhere on the screen - inside the rectangle it is
+/// kept in, if it is kept in one. The window it is then over hears that
+/// it moved, as when a hand moves it.
 #[unsafe(no_mangle)]
-pub extern "win64" fn ClipCursor(rect: *const i32) -> i32 {
+pub extern "win64" fn SetCursorPos(x: i32, y: i32) -> i32 {
+    crate::events::warp(x, y);
+    1
+}
+
+/// Keeps the pointer in a rectangle of the screen, or with none lets it
+/// go. The pointer is the machine's, and only the program in front may
+/// confine it: another's call fails with ERROR_ACCESS_DENIED, and a
+/// program that loses the front loses its rectangle with it, as on
+/// Windows.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ClipCursor(rect: *const i32) -> i32 {
     if rect.is_null() {
+        crate::events::clip(None);
         return 1;
     }
-    fail(ERROR_NOT_SUPPORTED);
-    0
+    let r = unsafe { (rect as *const [i32; 4]).read_unaligned() };
+    if !crate::events::clip(Some(r)) {
+        fail(5);
+        return 0;
+    }
+    1
+}
+
+/// The rectangle the pointer is kept in: the whole screen when it is not
+/// confined.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn GetClipCursor(into: *mut i32) -> i32 {
+    if into.is_null() {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let now = crate::events::now();
+    let screen = crate::screen();
+    let r = if now.clipped != 0 { now.clip } else { [0, 0, screen.w, screen.h] };
+    unsafe { (into as *mut [i32; 4]).write_unaligned(r) };
+    1
 }
 
 // ---- device notifications ------------------------------------------------

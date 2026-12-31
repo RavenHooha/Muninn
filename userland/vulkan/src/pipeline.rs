@@ -56,12 +56,41 @@ struct Stage {
     writes_layer: bool,
     color_outputs: u32,
     dump: u32,
+    /// A pixel shader that runs for each sample by what it reads
+    /// (`shader::Compiled::per_sample`).
+    per_sample: bool,
 }
 
-fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)]) -> Result<Stage, vk::Result> {
-    compile_full(module, layout, spec, false, false).map(|c| Stage {
+/// What a pipeline says of samples, which its pixel shader is compiled
+/// for: how many a pixel has, whether sample shading is asked for
+/// (sampleShadingEnable), and how many times a pixel that makes the
+/// shader run (`shader::shading_passes` of minSampleShading).
+#[derive(Clone, Copy, Default)]
+struct Sampling {
+    samples: u32,
+    forced: bool,
+    passes: u32,
+}
+
+/// Where a sample is in its pixel is said twice - to the card with every
+/// draw (nvpush) and to a shader that asks (the compiler) - and is one
+/// thing: Vulkan's standard locations.
+const _: () = {
+    let mut s = 0;
+    while s < 4 {
+        let (a, b) = (shader::sample_location(4, s), nvpush::blend::sample_locations(4)[s as usize]);
+        assert!(a.0 == b.0 && a.1 == b.1);
+        s += 1;
+    }
+    let (a, b) = (shader::sample_location(1, 0), nvpush::blend::sample_locations(1)[0]);
+    assert!(a.0 == b.0 && a.1 == b.1);
+};
+
+fn compile(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], sampling: Sampling)
+           -> Result<Stage, vk::Result> {
+    compile_full(module, layout, spec, false, false, sampling).map(|c| Stage {
         code: c.code, registers: c.registers, writes_layer: c.writes_layer, color_outputs: c.color_outputs,
-        dump: c.dump,
+        dump: c.dump, per_sample: c.per_sample,
     })
 }
 
@@ -72,6 +101,7 @@ struct Made {
     compute: Option<shader::ComputeInfo>,
     writes_layer: bool,
     color_outputs: u32,
+    per_sample: bool,
     /// The dump number the log gave it (u32::MAX for NVK's capture).
     dump: u32,
     /// With the shared memory check, each site's instruction
@@ -189,8 +219,8 @@ pub const COMPUTE_SLOTS: usize = 8;
 /// (shared_check.rs). Should the checked compile fail where the plain
 /// one would not, the plain one is used and the log says so: the check
 /// is a diagnostic, never a reason a pipeline cannot be made.
-fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool, check: bool)
-                -> Result<Made, vk::Result> {
+fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u64)], compute: bool, check: bool,
+                sampling: Sampling) -> Result<Made, vk::Result> {
     let bind = |set: u32, binding: u32, kind: shader::Kind| -> Option<(u8, u16)> {
         match kind {
             shader::Kind::Texture => {
@@ -243,6 +273,9 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     let plain = shader::Options {
         bar_bit80: spec.iter().any(|&(id, v)| id == shader::BAR_BIT80_SPEC_ID && v != 0),
         shared_plain: spec.iter().any(|&(id, v)| id == shader::SHARED_PLAIN_SPEC_ID && v != 0),
+        samples: sampling.samples as u8,
+        force_sample_shading: sampling.forced,
+        passes: sampling.passes as u8,
         ..shader::Options::default()
     };
     let checked = shader::Options { shared_check: check, ..plain };
@@ -269,7 +302,8 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             log!("vulkan: compiled a {:?} shader: {} instructions, {} registers (dump {n}) in {compiled_ms} ms, \
                   dumped in {dumped_ms} ms", c.stage, c.code.len() / 4, c.registers);
             return Ok(Made { code: bytes, registers: c.registers, compute: c.compute, writes_layer: c.writes_layer,
-                             color_outputs: c.color_outputs, dump: n, sites: c.shared_sites });
+                             color_outputs: c.color_outputs, per_sample: c.per_sample, dump: n,
+                             sites: c.shared_sites });
         }
         Err(why) => why,
     };
@@ -281,11 +315,35 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
             // components (tri.frag); the header says so (OMAP_TARGET).
             let omap = if code.len() >= 76 { u32::from_le_bytes([code[72], code[73], code[74], code[75]]) } else { 0 };
             Ok(Made { code: code.to_vec(), registers, compute: None, writes_layer: false, color_outputs: omap,
-                      dump: u32::MAX, sites: Vec::new() })
+                      per_sample: false, dump: u32::MAX, sites: Vec::new() })
         }
         None => {
             log!("vulkan: a shader of {} words of SPIR-V not compiled: {why}", module.spirv.len());
             Err(vk::Result::ERROR_INVALID_SHADER_NV)
+        }
+    }
+}
+
+/// One of the driver's own shaders - a resolve's (cmd's `resolve`) -
+/// compiled as a pipeline's are, with the bindings the driver gives it,
+/// and placed: where its code is, its registers, its prefetch. Said in
+/// the log like any other compile; None, and why, if it cannot be made.
+pub(crate) fn compile_own(dev: &mut crate::device::Device, spirv: &[u8], bind: shader::Bindings<'_>,
+                          stage: vk::ShaderStageFlags) -> Option<(u64, u32, u32)> {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    match shader::compile_options(&words, bind, &[], shader::Options::default()) {
+        Ok(c) => {
+            let n = DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let bytes = c.bytes();
+            let va = dev.place_code(&bytes)?;
+            log!("vulkan: compiled one of the driver's own shaders (stage {:#x}): {} instructions, {} registers \
+                  (dump {n}), its code at {va:#x}", stage.as_raw(), c.code.len() / 4, c.registers);
+            crate::note_code(va, bytes.len(), 128, n, stage.as_raw());
+            Some((va, c.registers, shaders::prefetch(bytes.len())))
+        }
+        Err(why) => {
+            log!("vulkan: one of the driver's own shaders (stage {:#x}) not compiled: {why}", stage.as_raw());
+            None
         }
     }
 }
@@ -414,6 +472,9 @@ pub struct Pipeline {
     /// How its pixels meet the colour targets; the blend constant is the
     /// command buffer's where `dynamic_constants`.
     pub blend: Blend,
+    /// rasterizationSamples: one or four - what the attachments it draws
+    /// into must have (a draw into others says so and draws with theirs).
+    pub samples: u32,
     pub dynamic_constants: bool,
     pub viewport: Option<vk::Viewport>,
     pub scissor: Option<vk::Rect2D>,
@@ -674,8 +735,12 @@ fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<[vk::Format; M
 /// - a logic op turns blending off for every attachment, as Vulkan says
 ///   ("blending of all attachments is treated as if it were disabled");
 /// - the blend constant, from the pipeline unless dynamic;
-/// - alpha to coverage, and the sample mask's word (one sample: bit 0).
-///   Alpha to one is not reported (alphaToOne) and not done.
+/// - alpha to coverage, and the sample mask's first word: bit s for
+///   sample s of every pixel (maxSampleMaskWords is one; a pipeline with
+///   no mask writes every sample). Alpha to one is not reported
+///   (alphaToOne) and not done;
+/// - how many times the pixel shader runs for a pixel is `create_one`'s
+///   to add, once the shader is compiled.
 fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format; MAX_TARGETS], outputs: u32,
                dynamic: &[vk::DynamicState]) -> Blend {
     use crate::{once, Once};
@@ -747,6 +812,32 @@ fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format;
     b
 }
 
+/// What the pipeline's multisample state says of samples: its
+/// rasterizationSamples - one or four, the counts images are made with
+/// (`format::sample_counts`) - and its sample shading: whether asked for,
+/// and how many runs of the pixel shader a pixel minSampleShading comes
+/// to. A pipeline that discards rasterization has none to say (the
+/// pointer is ignored): one sample, no sample shading.
+fn sampling(info: &vk::GraphicsPipelineCreateInfo<'_>, dynamic: &[vk::DynamicState]) -> Result<Sampling, vk::Result> {
+    let discard = unsafe { info.p_rasterization_state.as_ref() }
+        .is_some_and(|r| r.rasterizer_discard_enable == vk::TRUE)
+        && !dynamic.contains(&vk::DynamicState::RASTERIZER_DISCARD_ENABLE);
+    let Some(ms) = (if discard { None } else { unsafe { info.p_multisample_state.as_ref() } }) else {
+        return Ok(Sampling { samples: 1, forced: false, passes: 1 });
+    };
+    let samples = match ms.rasterization_samples {
+        vk::SampleCountFlags::TYPE_1 => 1,
+        vk::SampleCountFlags::TYPE_4 => 4,
+        other => {
+            log!("vulkan: a pipeline of {} samples - one and four are drawn here", other.as_raw());
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+    };
+    let forced = ms.sample_shading_enable == vk::TRUE;
+    let passes = if forced { shader::shading_passes(samples, ms.min_sample_shading) } else { 1 };
+    Ok(Sampling { samples, forced, passes })
+}
+
 /// Fixed-function state the draw does not do yet, said once each, so a
 /// picture that is wrong is never wrong in silence.
 fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
@@ -756,12 +847,6 @@ fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
             if rs.polygon_mode != vk::PolygonMode::FILL {
                 once(Once::PolygonMode, "vulkan: a pipeline drawing lines or points of polygons - \
                                          not done yet, they fill");
-            }
-        }
-        if let Some(ms) = info.p_multisample_state.as_ref() {
-            if ms.sample_shading_enable == vk::TRUE {
-                once(Once::SampleShading, "vulkan: a pipeline with sample shading - one sample is drawn, \
-                                           not done yet");
             }
         }
     }
@@ -819,6 +904,16 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     let mut draw_params = false;
     let mut early_z = false;
     let mut outputs = 0u32;
+    let mut per_sample = false;
+    let mut dynamic: Vec<vk::DynamicState> = Vec::new();
+    if let Some(d) = unsafe { info.p_dynamic_state.as_ref() } {
+        for i in 0..d.dynamic_state_count as usize {
+            dynamic.push(unsafe { *d.p_dynamic_states.add(i) });
+        }
+    }
+    // What the pixel shader is compiled for: the samples, and the sample
+    // shading the pipeline asks for.
+    let sampling = sampling(info, &dynamic)?;
     for s in 0..info.stage_count as usize {
         let stage = unsafe { &*info.p_stages.add(s) };
         if ![vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::FRAGMENT]
@@ -833,7 +928,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
             return Err(vk::Result::ERROR_INVALID_SHADER_NV);
         };
         let spec = specialization(unsafe { stage.p_specialization_info.as_ref() });
-        let c = compile(&module, layout, &spec)?;
+        let c = compile(&module, layout, &spec, sampling)?;
         let Some(va) = dev.place_code(&c.code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
         log!("vulkan: stage {:#x}'s code ({} bytes) at {:#x}", stage.stage.as_raw(), c.code.len(), va);
         // A graphics stage's blob is its 128-byte program header, then
@@ -853,6 +948,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         } else {
             early_z = early_fragment_tests(&module.spirv);
             outputs = c.color_outputs;
+            per_sample = c.per_sample;
             fs = Some(shader);
         }
     }
@@ -861,12 +957,6 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
         return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
     };
 
-    let mut dynamic: Vec<vk::DynamicState> = Vec::new();
-    if let Some(d) = unsafe { info.p_dynamic_state.as_ref() } {
-        for i in 0..d.dynamic_state_count as usize {
-            dynamic.push(unsafe { *d.p_dynamic_states.add(i) });
-        }
-    }
     let is_dynamic = |s: vk::DynamicState| dynamic.contains(&s);
 
     let mut attributes = [draw::ATTRIBUTE_INACTIVE; draw::ATTRIBUTES];
@@ -906,7 +996,20 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     let restart = ia.is_some_and(|ia| ia.primitive_restart_enable == vk::TRUE);
 
     let colors = rendering(info)?;
-    let blend = blend_state(info, &colors, outputs, &dynamic);
+    let mut blend = blend_state(info, &colors, outputs, &dynamic);
+    let samples = sampling.samples;
+    // How many times the pixel shader runs for a pixel: once a sample
+    // for one that reads which sample it is or where, or has an input
+    // interpolated at the sample, whatever the pipeline says (Vulkan:
+    // such a shader is shaded per sample); else as often as the
+    // pipeline's sample shading asks; else once. NVK's rule for its
+    // SET_ANTI_ALIAS macro (nvk_shader.c: mss 1 for uses_sample_shading,
+    // minSampleShading for sample_shading_enable, 0 otherwise).
+    blend.passes = if per_sample { samples } else if sampling.forced { sampling.passes } else { 1 };
+    if blend.passes > 1 {
+        log!("vulkan: a pipeline whose pixel shader runs {} times a pixel of {samples} samples ({})", blend.passes,
+             if per_sample { "it reads its sample" } else { "sample shading asked for" });
+    }
     let dynamic_constants = is_dynamic(vk::DynamicState::BLEND_CONSTANTS);
     unsupported_state(info);
 
@@ -931,7 +1034,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     // geometry shader, a layer the vertex shader writes is its input.
     let writes_layer = if gs.is_some() { gs_layer } else { vs_layer };
     Ok(Pipeline { vs, dumps, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, colors,
-                  blend, dynamic_constants, viewport, scissor, cull, depth, depth_dynamic, clamp, clip })
+                  blend, samples, dynamic_constants, viewport, scissor, cull, depth, depth_dynamic, clamp, clip })
 }
 
 #[unsafe(no_mangle)]
@@ -995,7 +1098,8 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
     let spec = specialization(unsafe { info.stage.p_specialization_info.as_ref() });
     let check = dev.shared_check.1 != 0
         && !spec.iter().any(|&(id, v)| id == shader::NO_SHARED_CHECK_SPEC_ID && v != 0);
-    let Made { code, registers, compute, dump, sites, .. } = compile_full(&module, layout, &spec, true, check)?;
+    let Made { code, registers, compute, dump, sites, .. } =
+        compile_full(&module, layout, &spec, true, check, Sampling::default())?;
     let Some(info) = compute else {
         log!("vulkan: a compute pipeline whose shader is not a compute shader");
         return Err(vk::Result::ERROR_INVALID_SHADER_NV);

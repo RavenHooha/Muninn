@@ -50,6 +50,11 @@ pub struct Decor {
     pub builtin: Option<u32>,
     pub flat: bool,
     pub no_perspective: bool,
+    /// A pixel shader input interpolated at the centroid of what the
+    /// primitive covers of the pixel, or at each sample (which also
+    /// makes the shader run for each sample).
+    pub centroid: bool,
+    pub sample: bool,
     pub set: Option<u32>,
     pub binding: Option<u32>,
     /// Buffer layout: a member's byte offset, a matrix member's column
@@ -256,6 +261,8 @@ const DECORATION_COMPONENT: u32 = 31;
 const DECORATION_INDEX: u32 = 32;
 const DECORATION_FLAT: u32 = 14;
 const DECORATION_NO_PERSPECTIVE: u32 = 13;
+const DECORATION_CENTROID: u32 = 16;
+const DECORATION_SAMPLE: u32 = 17;
 const DECORATION_BLOCK: u32 = 2;
 const DECORATION_BUFFER_BLOCK: u32 = 3;
 const MODE_LOCAL_SIZE: u32 = 17;
@@ -286,6 +293,8 @@ fn apply(d: &mut Decor, kind: u32, value: Option<u32>) {
         DECORATION_BUILTIN => d.builtin = value,
         DECORATION_FLAT => d.flat = true,
         DECORATION_NO_PERSPECTIVE => d.no_perspective = true,
+        DECORATION_CENTROID => d.centroid = true,
+        DECORATION_SAMPLE => d.sample = true,
         DECORATION_BINDING => d.binding = value,
         DECORATION_DESCRIPTOR_SET => d.set = value,
         DECORATION_BLOCK => d.block = true,

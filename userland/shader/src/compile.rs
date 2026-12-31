@@ -20,7 +20,7 @@
 //!    sets a scoreboard the next one waits on stalls two.
 //! 4. **Header**: what the shader reads and writes, for the hardware.
 
-use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Mem, MuFu, Op, Round, Scope, Src, SuDim, SuOp, TexDim, TexOp};
+use crate::encode::{Atom, AtomTy, Deps, FCmp, Freq, ICmp, Instr, Loc, Mem, MuFu, Op, PixVal, Round, Scope, Src, SuDim, SuOp, TexDim, TexOp};
 use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 
 mod image;
 mod memory;
+mod sample;
 mod shared_check;
 use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
@@ -59,6 +60,16 @@ pub struct Compiled {
     /// at all, and whether target 1 holds a dual-source blend's second
     /// colour (location 0 index 1). Zero for any other stage.
     pub color_outputs: u32,
+    /// A pixel shader that runs once for each sample of a pixel, because
+    /// of what it reads: which sample it is (SampleId), where that is
+    /// (SamplePosition), or an input interpolated at the sample (the
+    /// Sample decoration) - Vulkan's rule, and NIR's uses_sample_shading
+    /// as NVK takes it. The pipeline then runs it as many times a pixel
+    /// as there are samples, whatever it says of sample shading itself.
+    pub per_sample: bool,
+    /// A pixel shader that writes the sample mask (its header's
+    /// OMAP_SAMPLE_MASK): the samples of those it covers that are written.
+    pub writes_sample_mask: bool,
     /// With the shared memory check (`Options::shared_check`), each
     /// site's instruction - the index in `code`, sixteen bytes an
     /// instruction - by site number, the number a record names. Empty
@@ -92,6 +103,72 @@ pub struct Options {
     /// RZ + URZ - and so does the count M&M read as garbage; step 20 asks
     /// for this (`SHARED_PLAIN_SPEC_ID`) to see whether the form is it.
     pub shared_plain: bool,
+    /// A pixel shader's pipeline: the samples a pixel has
+    /// (rasterizationSamples; zero is one). Where a sample is in its
+    /// pixel is Vulkan's standard location for that count
+    /// (`sample_location`), which is where the driver puts them.
+    pub samples: u8,
+    /// The pipeline asks for sample shading (sampleShadingEnable): every
+    /// input is interpolated where this run of the shader shades, not at
+    /// the pixel's centre, and the sample mask read is this run's samples
+    /// (NAK's `force_sample_shading`).
+    pub force_sample_shading: bool,
+    /// With `force_sample_shading`, how many times the shader runs for a
+    /// pixel (`shading_passes` of the samples and minSampleShading; zero
+    /// is one): which samples each run covers follows from it
+    /// (`pass_samples`).
+    pub passes: u8,
+}
+
+/// Vulkan's standard sample locations for one sample and for four, in
+/// sixteenths of a pixel from its upper left: the centre; and (0.375,
+/// 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875). The driver
+/// sets the card's to these with every draw (nvpush's
+/// `blend::sample_locations`, which the driver checks this against), so
+/// what a shader is told of a sample's place is where it is. NVK loads
+/// the same numbers into a table the shader reads; here they are
+/// constants of the compile, since a pipeline's sample count is.
+pub const fn sample_location(samples: u8, s: u32) -> (u32, u32) {
+    if samples == 4 {
+        [(6, 2), (14, 6), (2, 10), (10, 14)][(s & 3) as usize]
+    } else {
+        (8, 8)
+    }
+}
+
+/// How many times a pixel shader runs for a pixel of `samples` samples
+/// when a pipeline asks for sample shading with `min_sample_shading`:
+/// the least power of two that is at least samples x minSampleShading,
+/// as NVK works it out (nvk_mme_anti_alias_min_sample_shading and its
+/// SET_ANTI_ALIAS macro: the samples' log2 less the floor of the log2 of
+/// 1 / minSampleShading, that reciprocal held between 1 and 16, and
+/// never less than one run).
+pub fn shading_passes(samples: u32, min_sample_shading: f32) -> u32 {
+    let samples_log2 = samples.max(1).ilog2();
+    let rcp = (1.0 / min_sample_shading.clamp(0.0, 1.0)).clamp(1.0, 16.0);
+    let rcp_log2 = (rcp as u32).max(1).ilog2();
+    1 << samples_log2.saturating_sub(rcp_log2)
+}
+
+/// The samples of a pixel one run of the pixel shader covers, when it
+/// runs `passes` times for a pixel of `samples`, for the run whose
+/// index (PIXLD's MY_INDEX) is `index` - a bit a sample. What NVK's
+/// SET_ANTI_ALIAS macro loads into the table its shaders read
+/// (nvk_mme_set_anti_alias, nvk_cmd_set_sample_layout): one run a
+/// sample, the sample itself; one run a pixel, all of them; and for two
+/// runs over the 2x2 of four samples the pairs 0x5 and 0xa - samples 0
+/// and 2, then 1 and 3 - its scratch words 0x000a0005, two sixteen-bit
+/// masks a word, by index. None for a combination with no table here.
+pub const fn pass_samples(samples: u32, passes: u32, index: u32) -> Option<u32> {
+    if passes <= 1 {
+        Some(0xffff)
+    } else if passes >= samples {
+        Some(1 << (index & 15))
+    } else if samples == 4 && passes == 2 {
+        Some(if index & 1 == 0 { 0x5 } else { 0xa })
+    } else {
+        None
+    }
 }
 
 /// The specialization constant by which a program asks for
@@ -124,7 +201,7 @@ pub const MAX_COLOR_TARGETS: u32 = 8;
 /// the same answer for one colour word, kept for the tests that state
 /// the rule on its own.
 pub fn output_register(keys: &[u16], key: u16) -> u8 {
-    let (regs, _) = pixel_output_registers(keys.iter().copied().filter(|&k| k != FRAG_DEPTH_KEY));
+    let (regs, _, _) = pixel_output_registers(keys.iter().copied().filter(|&k| k < 32));
     regs[(key / 4) as usize] + (key % 4) as u8
 }
 
@@ -170,7 +247,11 @@ enum Ir {
     /// the vertex whose handle `vtx` holds (a geometry shader's input
     /// vertex, from ISBERD), or the shader's own.
     Ald { dst: Vec<V>, addr: u16, vtx: Option<V> },
-    Ipa { dst: V, addr: u16, freq: Freq },
+    /// Interpolate attribute `addr`, at `loc` of the pixel; with
+    /// `Loc::Offset`, the packed offset in `offset`.
+    Ipa { dst: V, addr: u16, freq: Freq, loc: Loc, offset: Option<V> },
+    /// PIXLD: the samples covered, or this run's index among the pixel's.
+    PixLd { dst: V, val: PixVal },
     /// A special function (reciprocal, square root, exp2, ...).
     MuFu { dst: V, op: MuFu, src: Val },
     /// The smaller (or with `max` the larger) of two values.
@@ -354,13 +435,15 @@ enum TexSrc {
 }
 
 /// A sample's image operands, as far as they are compiled: a bias, a
-/// level, gradients (x then y), constant texel offsets.
+/// level, gradients (x then y), constant texel offsets, and which
+/// sample of a multisampled image a fetch reads.
 #[derive(Default)]
 struct ImageOperands {
     bias: Option<Val>,
     lod: Option<Val>,
     grad: Option<(Vec<Val>, Vec<Val>)>,
     offset: Option<Vec<u32>>,
+    sample: Option<Val>,
 }
 
 /// The coordinate components a shape takes, its array layer included.
@@ -412,6 +495,17 @@ const POINT_SIZE: u16 = 0x6c;
 /// comes from. Where it lands is worked out at the end (`finish`).
 const FRAG_DEPTH_KEY: u16 = 33;
 const FRAG_DEPTH: u16 = GENERIC + 4 * FRAG_DEPTH_KEY;
+/// The sample mask a pixel shader writes is key 32, NAK's
+/// NAK_FS_OUT_SAMPLE_MASK / 4 (0x80 / 4): the register after the colour
+/// targets', before the depth's.
+const FRAG_SAMPLE_MASK_KEY: u16 = 32;
+const FRAG_SAMPLE_MASK: u16 = GENERIC + 4 * FRAG_SAMPLE_MASK_KEY;
+/// SPIR-V's BuiltIn numbers for a pixel shader's sample: which it is,
+/// where it is in its pixel, and the mask of samples (read: those
+/// covered; written: those kept).
+const BUILTIN_SAMPLE_ID: u32 = 18;
+const BUILTIN_SAMPLE_POSITION: u32 = 19;
+const BUILTIN_SAMPLE_MASK: u32 = 20;
 /// SPIR-V's BuiltIn numbers for them.
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_INVOCATION_ID: u32 = 8;
@@ -432,10 +526,22 @@ const INSTANCE_ID: u16 = 0x2f8;
 /// (nvpush's DRAW_PARAMS_SLOT).
 const DRAW_PARAMS_CB: u8 = 16;
 
+/// Where in the pixel a pixel shader's input is interpolated, as its
+/// decorations say: the pixel (neither), the centroid of what is
+/// covered, or each sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    Pixel,
+    Centroid,
+    Sample,
+}
+
 /// Where a pointer points: an interface word, or a local variable.
 #[derive(Clone, Copy, Debug)]
 enum Place {
-    Input { addr: u16, comps: u32, flat: bool, linear: bool },
+    /// `at`: where a pixel shader interpolates it (its Centroid or
+    /// Sample decoration).
+    Input { addr: u16, comps: u32, flat: bool, linear: bool, at: At },
     /// A draw parameter word (base vertex 0, base instance 4, draw index
     /// 8) in the driver's draw-parameter constant buffer; with
     /// `instance`, InstanceIndex: the instance id attribute plus the
@@ -465,8 +571,9 @@ enum Place {
     /// element's (NIR's nir_lower_indirect_derefs_to_if_else_trees, as
     /// selects), the variable staying in registers.
     LocalDyn { var: Id, at: u32, stride: u32, count: u32, idx: Val, inner: u32, ty: Id },
-    /// A combined image and sampler, by descriptor set and binding.
-    Texture { set: u32, binding: u32, dim: TexDim },
+    /// A combined image and sampler, by descriptor set and binding; `ms`
+    /// a multisampled one, which only a fetch and the queries read.
+    Texture { set: u32, binding: u32, dim: TexDim, ms: bool },
     /// An image or a sampler alone (dim None), perhaps one element of
     /// an array of them.
     Part { set: u32, binding: u32, dim: Option<ImageKind>, index: Option<Val> },
@@ -509,8 +616,10 @@ enum Space {
 struct Lower<'a> {
     m: &'a Module,
     bind: Bindings<'a>,
-    /// What each loaded or combined texture value samples through.
+    /// What each loaded or combined texture value samples through, and
+    /// which of them are multisampled images.
     textures: BTreeMap<Id, (TexSrc, TexDim)>,
+    ms_textures: BTreeSet<Id>,
     /// Loaded images (with their kind) and samplers, not yet combined.
     parts: BTreeMap<Id, (Word, Option<ImageKind>)>,
     stage: Stage,
@@ -523,7 +632,13 @@ struct Lower<'a> {
     outputs: BTreeMap<u16, Val>,
     /// Input words read, and the pixel interpolation of each.
     inputs: BTreeMap<u16, PixelImap>,
-    rcp_w: Option<V>,
+    /// 1 / w, interpolated at the pixel's centre and at the centroid.
+    rcp_w: [Option<V>; 2],
+    /// What the pipeline says of samples (`Options`), and whether the
+    /// shader runs for each sample because of what it reads
+    /// (`Compiled::per_sample`).
+    opts: Options,
+    per_sample: bool,
     /// Control flow: whether the shader has more than one block, the
     /// block being lowered, predicate values and the SPIR-V booleans they
     /// hold (negated or not, with their block; a boolean the compiler
@@ -686,7 +801,8 @@ impl Lower<'_> {
             };
             let piece = match self.m.types.get(&element) {
                 Some(Type::SampledImage { image }) if !array => {
-                    return Ok(Place::Texture { set, binding, dim: self.image_dim(*image)? });
+                    let (dim, ms) = self.image_shape(*image)?;
+                    return Ok(Place::Texture { set, binding, dim, ms });
                 }
                 Some(Type::Image { .. }) => Some(self.image_kind(element)?),
                 Some(Type::Sampler) => None,
@@ -703,6 +819,20 @@ impl Lower<'_> {
         }
         if let Some(Type::Struct { .. }) = self.m.types.get(&pointee) {
             return Ok(Place::PerVertex);
+        }
+        // A pixel shader's sample: its number, its place, the mask of
+        // samples covered (an array of one word) - and the mask it
+        // writes, the same shape (`load_sample`, `finish`).
+        if self.stage == Stage::Fragment {
+            match (storage, d.builtin) {
+                (spirv::STORAGE_INPUT, Some(which @ (BUILTIN_SAMPLE_ID | BUILTIN_SAMPLE_POSITION | BUILTIN_SAMPLE_MASK))) => {
+                    return Ok(Place::Builtin { which, comp: None });
+                }
+                (spirv::STORAGE_OUTPUT, Some(BUILTIN_SAMPLE_MASK)) => {
+                    return Ok(Place::Output { addr: FRAG_SAMPLE_MASK, comps: 1 });
+                }
+                _ => {}
+            }
         }
         let comps = self.m.components(pointee).ok_or("an interface variable of a type not carried yet")?;
         let addr = |loc: u32| GENERIC + (loc as u16) * 16 + (d.component.unwrap_or(0) as u16) * 4;
@@ -729,7 +859,7 @@ impl Lower<'_> {
             (spirv::STORAGE_INPUT, Some(b @ (BUILTIN_LAYER | BUILTIN_VIEWPORT_INDEX | BUILTIN_PRIMITIVE_ID)), _)
                 if self.stage == Stage::Fragment =>
             {
-                Ok(Place::Input { addr: system_attr(b), comps: 1, flat: true, linear: false })
+                Ok(Place::Input { addr: system_attr(b), comps: 1, flat: true, linear: false, at: At::Pixel })
             }
             // The vertex's index: the vertex ID attribute (NAK:
             // load_vertex_id at 0x2fc), which counts from
@@ -737,13 +867,13 @@ impl Lower<'_> {
             // vertex or the vertex offset, so this is what Vulkan's
             // VertexIndex is.
             (spirv::STORAGE_INPUT, Some(42), _) if self.stage == Stage::Vertex => {
-                Ok(Place::Input { addr: VERTEX_ID, comps: 1, flat: false, linear: false })
+                Ok(Place::Input { addr: VERTEX_ID, comps: 1, flat: false, linear: false, at: At::Pixel })
             }
             // The pixel's position: x, y and z in the window, w the
             // reciprocal of clip w - all four screen-linear reads of
             // the position attributes, as NAK loads them.
             (spirv::STORAGE_INPUT, Some(15), _) if self.stage == Stage::Fragment => {
-                Ok(Place::Input { addr: POSITION, comps: 4, flat: false, linear: true })
+                Ok(Place::Input { addr: POSITION, comps: 4, flat: false, linear: true, at: At::Pixel })
             }
             // InstanceIndex, BaseVertex, BaseInstance, DrawIndex: NVK
             // reads the base instance and the draw index from its root
@@ -763,6 +893,7 @@ impl Lower<'_> {
             }
             (spirv::STORAGE_INPUT, None, Some(loc)) => Ok(Place::Input {
                 addr: addr(loc), comps, flat: d.flat, linear: d.no_perspective,
+                at: if d.sample { At::Sample } else if d.centroid { At::Centroid } else { At::Pixel },
             }),
             // A pixel shader's colour: target `location + index`, as NAK
             // places it (nak_fs_out_addr: NAK_FS_OUT_COLOR(location +
@@ -793,7 +924,9 @@ impl Lower<'_> {
     /// gl_PerVertex blocks, of the position, or of a located attribute.
     fn geometry_input(&self, pointee: Id, d: spirv::Decor) -> Result<Place, String> {
         match d.builtin {
-            Some(BUILTIN_PRIMITIVE_ID) => return Ok(Place::Input { addr: PRIMITIVE_ID, comps: 1, flat: false, linear: false }),
+            Some(BUILTIN_PRIMITIVE_ID) => {
+                return Ok(Place::Input { addr: PRIMITIVE_ID, comps: 1, flat: false, linear: false, at: At::Pixel });
+            }
             Some(BUILTIN_INVOCATION_ID) => return Ok(Place::Invocation),
             _ => {}
         }
@@ -976,7 +1109,7 @@ impl Lower<'_> {
                 self.ir.push(Ir::IMad { dst: d, a: Val::V(id), b: Val::Imm(1), c: Val::V(word) });
                 Ok(vec![Val::V(d)])
             }
-            Place::Input { addr, comps, flat, linear } => match self.stage {
+            Place::Input { addr, comps, flat, linear, at } => match self.stage {
                 Stage::Vertex => {
                     let dst: Vec<V> = (0..comps).map(|_| self.value()).collect();
                     for c in 0..comps as u16 {
@@ -997,42 +1130,8 @@ impl Lower<'_> {
                     Ok(dst.into_iter().map(Val::V).collect())
                 }
                 Stage::Fragment => {
-                    let mut out = Vec::new();
-                    for c in 0..comps as u16 {
-                        let a = addr + 4 * c;
-                        if flat {
-                            self.inputs.insert(a, PixelImap::Constant);
-                            let d = self.value();
-                            self.ir.push(Ir::Ipa { dst: d, addr: a, freq: Freq::Constant });
-                            out.push(Val::V(d));
-                        } else if linear {
-                            self.inputs.insert(a, PixelImap::ScreenLinear);
-                            let d = self.value();
-                            self.ir.push(Ir::Ipa { dst: d, addr: a, freq: Freq::Pass });
-                            out.push(Val::V(d));
-                        } else {
-                            // Perspective: the attribute over w, w
-                            // interpolated once per shader.
-                            self.inputs.insert(a, PixelImap::Perspective);
-                            let rcp = match self.rcp_w {
-                                Some(r) => r,
-                                None => {
-                                    let w = self.value();
-                                    self.ir.push(Ir::Ipa { dst: w, addr: POSITION_W, freq: Freq::Pass });
-                                    let r = self.value();
-                                    self.ir.push(Ir::MuFu { dst: r, op: MuFu::Rcp, src: Val::V(w) });
-                                    self.rcp_w = Some(r);
-                                    r
-                                }
-                            };
-                            let i = self.value();
-                            self.ir.push(Ir::Ipa { dst: i, addr: a, freq: Freq::Pass });
-                            let d = self.value();
-                            self.ir.push(Ir::FMul { dst: d, a: Val::V(i), b: Val::V(rcp), rnd: Round::Zero, ftz: true });
-                            out.push(Val::V(d));
-                        }
-                    }
-                    Ok(out)
+                    let loc = self.input_loc(addr, at);
+                    Ok(self.interpolate(addr, comps, flat, linear, loc, None))
                 }
                 Stage::Compute => Err("an attribute input in a compute shader".into()),
             },
@@ -2417,8 +2516,8 @@ impl Lower<'_> {
                             Some(i) => Place::Output { addr: addr + 4 * i as u16, comps: 1 },
                             None => return Err("a dynamic index".into()),
                         },
-                        Place::Input { addr, flat, linear, .. } if w.len() == 5 => match index(4) {
-                            Some(i) => Place::Input { addr: addr + 4 * i as u16, comps: 1, flat, linear },
+                        Place::Input { addr, flat, linear, at, .. } if w.len() == 5 => match index(4) {
+                            Some(i) => Place::Input { addr: addr + 4 * i as u16, comps: 1, flat, linear, at },
                             None => return Err("a dynamic index".into()),
                         },
                         _ => return Err("an access chain not carried yet".into()),
@@ -2427,11 +2526,14 @@ impl Lower<'_> {
                 }
                 op::LOAD => {
                     let p = self.place(w[3])?;
-                    if let Place::Texture { set, binding, dim } = p {
+                    if let Place::Texture { set, binding, dim, ms } = p {
                         let (cb, offset) = (self.bind)(set, binding, Kind::Texture).ok_or_else(|| {
                             format!("descriptor set {set} binding {binding} is not in the pipeline layout")
                         })?;
                         self.textures.insert(w[2], (TexSrc::Bound(cb, offset), dim));
+                        if ms {
+                            self.ms_textures.insert(w[2]);
+                        }
                         return Ok(());
                     }
                     if let Place::Part { set, binding, dim, index } = p {
@@ -2481,11 +2583,13 @@ impl Lower<'_> {
                         TexSrc::Bound(cb, offset) => Word { cb, offset, index: None },
                         TexSrc::Pair(image, _) => image,
                     };
-                    self.parts.insert(w[2], (word, Some(ImageKind::Sampled(dim))));
+                    let kind = if self.ms_textures.contains(&w[3]) { ImageKind::Multisampled(dim) }
+                               else { ImageKind::Sampled(dim) };
+                    self.parts.insert(w[2], (word, Some(kind)));
                 }
-                // textureSize (with a level, or of a level-less image)
-                // and textureQueryLevels: TXQ (`query`).
-                103 | 104 | 106 => self.query(inst.opcode, w)?,
+                // textureSize (with a level, or of a level-less image),
+                // textureQueryLevels and textureSamples: TXQ (`query`).
+                103 | 104 | 106 | 107 => self.query(inst.opcode, w)?,
                 // Storage images and storage texel buffers: SULD, SUST,
                 // and the texel an atomic names (compile/image.rs).
                 98 => self.storage_read(w)?,
@@ -3066,8 +3170,13 @@ impl Lower<'_> {
                 op::SAMPLED_IMAGE => {
                     let (image, dim) = *self.parts.get(&w[3]).ok_or("an image that was not loaded")?;
                     let (sampler, _) = *self.parts.get(&w[4]).ok_or("a sampler that was not loaded")?;
-                    let Some(ImageKind::Sampled(dim)) = dim else {
-                        return Err("a sampled image made from something not a sampled image".into());
+                    let dim = match dim {
+                        Some(ImageKind::Sampled(dim)) => dim,
+                        Some(ImageKind::Multisampled(dim)) => {
+                            self.ms_textures.insert(w[2]);
+                            dim
+                        }
+                        _ => return Err("a sampled image made from something not a sampled image".into()),
                     };
                     self.textures.insert(w[2], (TexSrc::Pair(image, sampler), dim));
                 }
@@ -3166,6 +3275,9 @@ impl Lower<'_> {
                     }
                     self.set_conds(w[2], out);
                 }
+                // interpolateAtCentroid, AtSample and AtOffset take the
+                // input itself, not its value (`interpolate_at`).
+                op::EXT_INST if matches!(w[4], 76 | 77 | 78) => self.interpolate_at(w)?,
                 op::EXT_INST => {
                     let mut args = Vec::new();
                     for id in &w[5..] {
@@ -4256,16 +4368,20 @@ impl Lower<'_> {
     }
 
     /// An image type's shape: 1D, 2D, 3D or cube, arrayed or not, with
-    /// or without a depth comparison (the opcode says which). Not
-    /// multisampled, rectangle, buffer or subpass images.
-    fn image_dim(&self, image: Id) -> Result<TexDim, String> {
+    /// or without a depth comparison (the opcode says which) - and
+    /// whether it is multisampled, which a 2D image or a 2D array may be
+    /// (GLSL's sampler2DMS and sampler2DMSArray; NAK takes them as the 2D
+    /// shapes too, with the fetch's multisample bit). Not rectangle,
+    /// buffer or subpass images.
+    fn image_shape(&self, image: Id) -> Result<(TexDim, bool), String> {
         let Some(Type::Image { dim, arrayed, ms, .. }) = self.m.types.get(&image) else {
             return Err("an image of a type that is not an image".into());
         };
-        if *ms {
-            return Err("a multisampled image is not compiled yet".into());
+        if *ms && *dim != 1 {
+            return Err(format!("a multisampled image of dimension {dim} (only 2D ones are)"));
         }
-        Ok(match (dim, arrayed) {
+        let ms = *ms;
+        Ok((match (dim, arrayed) {
             (0, false) => TexDim::D1,
             (0, true) => TexDim::Array1,
             (1, false) => TexDim::D2,
@@ -4274,7 +4390,7 @@ impl Lower<'_> {
             (3, false) => TexDim::Cube,
             (3, true) => TexDim::ArrayCube,
             _ => return Err(format!("an image of dimension {dim}{} is not compiled", if *arrayed { " arrayed" } else { "" })),
-        })
+        }, ms))
     }
 
     /// The image operands from word `at` of an instruction: the mask,
@@ -4313,7 +4429,7 @@ impl Lower<'_> {
             return Err("four gather offsets (ConstOffsets) are not compiled yet".into());
         }
         if mask & 0x40 != 0 {
-            return Err("a multisample index is not compiled yet".into());
+            o.sample = Some(next(self)?[0]);
         }
         if mask & 0x80 != 0 {
             return Err("MinLod is not compiled yet".into());
@@ -4391,6 +4507,9 @@ impl Lower<'_> {
     /// OpImageQueryLod (TMML). Sources as NAK lays them (`Ir::Tex`).
     fn sample(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
         let (src, dim) = *self.textures.get(&w[3]).ok_or("a sample of an image that is not a loaded texture")?;
+        if self.ms_textures.contains(&w[3]) {
+            return Err("a sample of a multisampled image (a fetch names its sample; nothing filters one)".into());
+        }
         let gather = opcode == 96 || opcode == 97;
         let query_lod = opcode == 105;
         let explicit = opcode == 88 || opcode == 90;
@@ -4403,6 +4522,9 @@ impl Lower<'_> {
             _ => (None, 0, 5),
         };
         let o = if query_lod { ImageOperands::default() } else { self.image_operands(w, at)? };
+        if o.sample.is_some() {
+            return Err("a sample index on something that is not a fetch".into());
+        }
         let implicit = !explicit && !gather && o.grad.is_none();
         if implicit && self.stage != Stage::Fragment {
             return Err("an implicit-LOD sample outside a pixel shader".into());
@@ -4544,10 +4666,19 @@ impl Lower<'_> {
     /// OpImageFetch: TLD at integer coordinates, the image's descriptor
     /// word (its TIC index) the handle - level zero needs no source,
     /// any other level an integer after it; offsets packed after that.
+    ///
+    /// From a multisampled image the Sample operand says which sample:
+    /// the last source, after the handle and any offsets, with the
+    /// instruction's multisample bit - a multisampled image has one
+    /// level, so the level is zero and takes no source (NAK's lowering of
+    /// nir_texop_txf_ms: `lod_mode = ZERO`, `PUSH(src1, ms_idx)` last,
+    /// `OpTld { is_ms }`). The texture unit finds the sample from the
+    /// header's MULTI_SAMPLE_COUNT; the coordinates stay pixels.
     fn fetch(&mut self, w: &[u32]) -> Result<(), String> {
         let (image, kind) = *self.parts.get(&w[3]).ok_or("a fetch from an image that was not loaded")?;
-        let dim = match kind {
-            Some(ImageKind::Sampled(dim)) => dim,
+        let (dim, ms) = match kind {
+            Some(ImageKind::Sampled(dim)) => (dim, false),
+            Some(ImageKind::Multisampled(dim)) => (dim, true),
             Some(ImageKind::TexelBuffer) => return self.buffer_fetch(w, image),
             Some(ImageKind::Storage { .. }) => return Err("a fetch from a storage image (OpImageRead reads one)".into()),
             None => return Err("a fetch from a sampler".into()),
@@ -4558,6 +4689,15 @@ impl Lower<'_> {
         let o = self.image_operands(w, 5)?;
         if o.bias.is_some() || o.grad.is_some() {
             return Err("a texel fetch with a bias or gradients".into());
+        }
+        let sample = match (ms, o.sample) {
+            (true, Some(s)) => Some(s),
+            (true, None) => return Err("a fetch from a multisampled image that names no sample".into()),
+            (false, Some(_)) => return Err("a sample index on a fetch from an image of one sample".into()),
+            (false, None) => None,
+        };
+        if ms && !matches!(o.lod, None | Some(Val::Imm(0))) {
+            return Err("a fetch from a level of a multisampled image (it has one)".into());
         }
         let n = coordinates(dim);
         let all = self.get(w[4])?;
@@ -4583,7 +4723,9 @@ impl Lower<'_> {
         src1.extend(level);
         let offset = o.offset.as_ref().map(|v| pack_offsets(v, 4));
         src1.extend(offset.map(Val::Imm));
-        let dst = self.tex(TexOp::Tld, src0, src1, None, dim, lod_mode, false, offset.is_some(), 0xf)?;
+        src1.extend(sample);
+        // `dc` on a fetch is its multisample bit (`Op::Tex`).
+        let dst = self.tex(TexOp::Tld, src0, src1, None, dim, lod_mode, ms, offset.is_some(), 0xf)?;
         self.set_values(w[2], dst.iter().map(|v| Val::V(*v)).collect());
         Ok(())
     }
@@ -4592,17 +4734,28 @@ impl Lower<'_> {
     /// dimension query at a level, the image's descriptor word (its TIC
     /// index) the handle, handle and level together in one register pair
     /// (NAK's build_txq). Width, height, depth, levels come back; the
-    /// size is the first components, as many as the shape has.
+    /// size is the first components, as many as the shape has. A
+    /// multisampled image's size is its pixels (the header's).
+    ///
+    /// OpImageQuerySamples: TXQ's texture type query, the handle alone,
+    /// whose third result is the sample count (NAK's
+    /// build_txq_samples_raw: `nir_texop_tex_type_nv`, channel 2) - the
+    /// count the header's MULTI_SAMPLE_COUNT stands for.
     fn query(&mut self, opcode: u16, w: &[u32]) -> Result<(), String> {
         let (image, kind) = *self.parts.get(&w[3]).ok_or("a query of an image that was not loaded")?;
         let dim = match kind {
-            Some(ImageKind::Sampled(dim)) => dim,
+            Some(ImageKind::Sampled(dim)) | Some(ImageKind::Multisampled(dim)) => dim,
             Some(k) if opcode == 104 => return self.surface_query(w, image, k),
             Some(_) => return Err("a level query of a texel buffer or storage image".into()),
             None => return Err("a query of a sampler".into()),
         };
         let t = self.word(image)?;
         let h = self.int_reg(t);
+        if opcode == 107 {
+            let dst = self.tex(TexOp::Txq(1), vec![Val::V(h)], Vec::new(), None, TexDim::D2, 0, false, false, 0x4)?;
+            self.set_values(w[2], vec![Val::V(dst[0])]);
+            return Ok(());
+        }
         let lod = if opcode == 103 { self.get(w[4])?[0] } else { Val::Imm(0) };
         let dst = self.tex(TexOp::Txq(0), vec![Val::V(h), lod], Vec::new(), None, TexDim::D2, 0, false, false, 0xf)?;
         let pick: &[usize] = match (opcode, dim) {
@@ -4895,13 +5048,19 @@ impl Lower<'_> {
             // The registers the hardware takes a pixel shader's outputs
             // from (NAK's copy_fs_outputs_nv): four for each colour target
             // written, in order of target and with no gaps for targets not
-            // written - RT1 alone is R0..R3 - then, when depth is written,
-            // the sample mask's slot (unwritten here) and the depth.
+            // written - RT1 alone is R0..R3 - then, when either is written,
+            // the sample mask's slot and after it the depth's ("these
+            // always come together", NAK: a mask not written leaves its
+            // slot undefined before the depth).
             Stage::Fragment => {
-                let (regs, depth) = pixel_output_registers(self.outputs.keys().copied());
+                let (regs, mask, depth) = pixel_output_registers(self.outputs.keys().copied());
                 let mut vals = Vec::new();
                 for (k, v) in &self.outputs {
-                    let r = if *k == FRAG_DEPTH_KEY { depth.expect("a depth register") } else { regs[(*k / 4) as usize] + (*k % 4) as u8 };
+                    let r = match *k {
+                        FRAG_DEPTH_KEY => depth.expect("a depth register"),
+                        FRAG_SAMPLE_MASK_KEY => mask.expect("a sample mask register"),
+                        k => regs[(k / 4) as usize] + (k % 4) as u8,
+                    };
                     vals.push((r, *v));
                 }
                 self.ir.push(Ir::Out { vals });
@@ -4930,15 +5089,18 @@ pub fn register_count(highest: u8) -> u32 {
 
 /// Where a pixel shader's outputs go, from the keys it writes (4 *
 /// location + component, FRAG_DEPTH_KEY): each written target's first
-/// register, packed in target order (index by location), and the depth's
-/// register if it writes one - after the targets' registers and the
-/// sample mask's.
-fn pixel_output_registers(keys: impl Iterator<Item = u16>) -> ([u8; 8], Option<u8>) {
+/// register, packed in target order (index by location), the sample
+/// mask's register if it writes one - after the targets' - and the
+/// depth's if it writes one, after the sample mask's whether or not
+/// that is written.
+fn pixel_output_registers(keys: impl Iterator<Item = u16>) -> ([u8; 8], Option<u8>, Option<u8>) {
     let mut written = [false; 8];
-    let mut depth = false;
+    let (mut depth, mut mask) = (false, false);
     for k in keys {
         if k == FRAG_DEPTH_KEY {
             depth = true;
+        } else if k == FRAG_SAMPLE_MASK_KEY {
+            mask = true;
         } else if k < 32 {
             written[(k / 4) as usize] = true;
         }
@@ -4951,7 +5113,7 @@ fn pixel_output_registers(keys: impl Iterator<Item = u16>) -> ([u8; 8], Option<u
             next += 4;
         }
     }
-    (regs, depth.then_some(next + 1))
+    (regs, mask.then_some(next), depth.then_some(next + 1))
 }
 
 /// Output words (by attribute address, in order) as the attribute stores
@@ -5072,7 +5234,8 @@ fn uses(ir: &Ir) -> Vec<V> {
     }).collect::<Vec<_>>();
     match ir {
         Ir::Ald { vtx, .. } => vtx.iter().copied().collect(),
-        Ir::Ipa { .. } => vec![],
+        Ir::Ipa { offset, .. } => offset.iter().copied().collect(),
+        Ir::PixLd { .. } => vec![],
         Ir::Emit { handle, .. } | Ir::OutFinal { handle } => vec![*handle],
         Ir::Isberd { src, .. } => vec![*src],
         Ir::MuFu { src, .. } | Ir::Mov { src, .. } => vals(&[*src]),
@@ -5174,7 +5337,7 @@ fn uses(ir: &Ir) -> Vec<V> {
 fn defs(ir: &Ir) -> Vec<V> {
     match ir {
         Ir::Ald { dst, .. } => dst.clone(),
-        Ir::Ipa { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
+        Ir::Ipa { dst, .. } | Ir::PixLd { dst, .. } | Ir::MuFu { dst, .. } | Ir::FMul { dst, .. } | Ir::FAdd { dst, .. }
         | Ir::FFma { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::IMad { dst, .. }
         | Ir::Shf { dst, .. } | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. }
         | Ir::Shfl { dst, .. } | Ir::FSwzAdd { dst, .. } | Ir::IMulHi { dst, .. }
@@ -5746,7 +5909,8 @@ fn rename_uses(ir: &mut Ir, f: &dyn Fn(V) -> V) {
     };
     match ir {
         Ir::Ald { vtx, .. } => { if let Some(x) = vtx { *x = f(*x) } }
-        Ir::Ipa { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. }
+        Ir::Ipa { offset, .. } => { if let Some(x) = offset { *x = f(*x) } }
+        Ir::PixLd { .. } | Ir::Label(_) | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. }
         | Ir::BClear { .. } | Ir::Nop => {}
         Ir::Emit { handle, .. } | Ir::OutFinal { handle } => *handle = f(*handle),
         Ir::Isberd { src, .. } => *src = f(*src),
@@ -6330,10 +6494,19 @@ impl Alloc {
                     let h = self.reg[handle];
                     self.out.push(Op::OutFinal { handle: h });
                 }
-                Ir::Ipa { dst, addr, freq } => {
+                Ir::Ipa { dst, addr, freq, loc, offset } => {
+                    // The result in a register of its own, not the
+                    // offset's: the offset is read late, as attribute
+                    // loads read theirs.
+                    let o = offset.map_or(255, |o| self.reg[&o]);
                     let r = self.take(1)?;
                     self.assign(*dst, r);
-                    self.out.push(Op::Ipa { dst: r, addr: *addr, freq: *freq });
+                    self.out.push(Op::Ipa { dst: r, addr: *addr, freq: *freq, loc: *loc, offset: o });
+                }
+                Ir::PixLd { dst, val } => {
+                    let r = self.take(1)?;
+                    self.assign(*dst, r);
+                    self.out.push(Op::PixLd { dst: r, val: *val });
                 }
                 Ir::MuFu { dst, op, src } => {
                     let s = self.src(*src);
@@ -6714,7 +6887,8 @@ fn class(op: &Op) -> Class {
         Op::Label(_) | Op::Bra { .. } | Op::Kill { .. } | Op::BSsy { .. } | Op::BSync { .. }
         | Op::Break { .. } | Op::BClear { .. } => Class::Decoupled,
         Op::FMul { .. } | Op::FAdd { .. } | Op::FFma { .. } | Op::IMad { .. } => Class::Fma,
-        Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::Shfl { .. } => Class::Agu,
+        // NAK's sm80 table: Ipa and PixLd are DecoupledAgu.
+        Op::ALd { .. } | Op::ASt { .. } | Op::Ipa { .. } | Op::PixLd { .. } | Op::Shfl { .. } => Class::Agu,
         // NAK's sm80 table: Out, OutFinal and Isberd are DecoupledAgu.
         Op::Out { .. } | Op::OutFinal { .. } | Op::Isberd { .. } => Class::Agu,
         Op::FSwzAdd { .. } => Class::Fma,
@@ -6801,7 +6975,8 @@ fn regs(op: &Op) -> (Vec<u8>, Vec<u8>) {
         Op::Out { dst, handle, .. } => (vec![*dst], vec![*handle]),
         Op::OutFinal { handle } => (vec![], vec![*handle]),
         Op::Isberd { dst, src } => (vec![*dst], vec![*src]),
-        Op::Ipa { dst, .. } => (vec![*dst], vec![]),
+        Op::Ipa { dst, offset, .. } => (vec![*dst], one(*offset)),
+        Op::PixLd { dst, .. } => (vec![*dst], vec![]),
         Op::MuFu { dst, src, .. } => (vec![*dst], r(src)),
         Op::FMul { dst, a, b, .. } | Op::FAdd { dst, a, b, .. } | Op::FMnMx { dst, a, b, .. } => {
             let mut s = r(a);
@@ -7280,8 +7455,9 @@ pub const MAX_GEOMETRY_INVOCATIONS: u32 = 32;
 /// A lowering of module `m`, nothing lowered yet.
 fn lower_new<'a>(m: &'a Module, bind: Bindings<'a>, stage: Stage, emit_keys: Vec<u16>) -> Lower<'a> {
     Lower {
-        m, bind, textures: BTreeMap::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
-        locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: None,
+        m, bind, textures: BTreeMap::new(), ms_textures: BTreeSet::new(), parts: BTreeMap::new(), stage, ir: Vec::new(), next: 0, values: BTreeMap::new(), places: BTreeMap::new(),
+        locals: BTreeMap::new(), outputs: BTreeMap::new(), inputs: BTreeMap::new(), rcp_w: [None; 2],
+        opts: Options::default(), per_sample: false,
         types: BTreeMap::new(), has_cf: false, block: 0, preds: BTreeSet::new(),
         bools: BTreeMap::new(), out_vars: BTreeMap::new(), local_vars: BTreeMap::new(),
         kills: false, next_label: 0x8000_0000, calls: 0,
@@ -7368,7 +7544,33 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     } else {
         Vec::new()
     };
+    // A pixel shader that reads which sample it is or where that is, or
+    // an input interpolated at the sample, runs for each sample - known
+    // before anything is lowered, since it decides where the position is
+    // interpolated. Only what the code uses counts, as for NIR (DXVK's
+    // own pixel shaders all declare SampleId and few read it).
+    // "Uses": the variable as the pointer of a load, the base of an
+    // access chain, or an operand of a call or an extended instruction
+    // (the interpolation functions take the input itself) - the places
+    // an id is an id, so a literal that happens to equal it is not one.
+    let reads = |i: &Inst, var: Id| -> bool {
+        let w = &i.words;
+        match i.opcode {
+            op::LOAD | 65 | 66 | 83 => w.get(3) == Some(&var),
+            op::EXT_INST => w.iter().skip(5).any(|x| *x == var),
+            57 => w.iter().skip(4).any(|x| *x == var),
+            _ => false,
+        }
+    };
+    let per_sample = stage == Stage::Fragment && m.variables.iter().any(|(var, (_, storage))| {
+        let d = m.decor.get(var).copied().unwrap_or_default();
+        *storage == spirv::STORAGE_INPUT
+            && (matches!(d.builtin, Some(BUILTIN_SAMPLE_ID | BUILTIN_SAMPLE_POSITION)) || d.sample)
+            && m.body.iter().chain(m.functions.values().flatten()).any(|i| reads(i, *var))
+    });
     let mut l = lower_new(&m, bind, stage, emit_keys);
+    l.opts = opts;
+    l.per_sample = per_sample;
     l.lay_out_shared()?;
     l.run()?;
     l.finish();
@@ -7483,6 +7685,9 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
             if l.outputs.contains_key(&FRAG_DEPTH_KEY) {
                 h.set_writes_depth();
             }
+            if l.outputs.contains_key(&FRAG_SAMPLE_MASK_KEY) {
+                h.set_writes_sample_mask();
+            }
             if l.kills {
                 h.set_kills_pixels();
             }
@@ -7533,6 +7738,8 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
         color_outputs: if stage == Stage::Fragment {
             l.outputs.keys().filter(|&&k| k != FRAG_DEPTH_KEY && k < 4 * MAX_COLOR_TARGETS as u16).fold(0, |m, k| m | 1 << k)
         } else { 0 },
+        per_sample,
+        writes_sample_mask: stage == Stage::Fragment && l.outputs.contains_key(&FRAG_SAMPLE_MASK_KEY),
         shared_sites,
     })
 }
