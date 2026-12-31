@@ -137,6 +137,12 @@ struct Desk {
     /// The process that asked for the pointer not to be drawn.
     hidden: Option<u64>,
     queues: Vec<(u64, VecDeque<Event>)>,
+    /// For each process: events put in its queue, taken out of it, and
+    /// left out for want of room; and of those put in, how many were keys
+    /// and how many presses of a button. Said when the process ends, since
+    /// a browser stopped taking keys and clicks on the laptop and nothing
+    /// could say whether they had been sent to it (2026-12-31).
+    told: Vec<(u64, [u64; 5])>,
     /// How many times the process last asked found nothing waiting, and
     /// which process that was: how a check knows a program has come back
     /// to its message loop with nothing left to do.
@@ -161,6 +167,7 @@ static DESK: Mutex<Desk> = Mutex::new(Desk {
     front: None,
     hidden: None,
     queues: Vec::new(),
+    told: Vec::new(),
     idle: (0, 0),
     console: VecDeque::new(),
 });
@@ -221,6 +228,15 @@ impl Desk {
                 self.queues.len() - 1
             }
         };
+        let tally = match self.told.iter().position(|t| t.0 == owner) {
+            Some(i) => i,
+            None => {
+                self.told.push((owner, [0; 5]));
+                self.told.len() - 1
+            }
+        };
+        self.told[tally].1[3] += (e.kind == KEY) as u64;
+        self.told[tally].1[4] += (e.kind == BUTTON && e.flags & UP == 0) as u64;
         let q = &mut self.queues[at].1;
         // A pointer that moved twice before anybody looked moved once,
         // by the sum, to where it is now.
@@ -238,6 +254,9 @@ impl Desk {
         }
         if q.len() < QUEUE_MOST {
             q.push_back(e);
+            self.told[tally].1[0] += 1;
+        } else {
+            self.told[tally].1[2] += 1;
         }
     }
 }
@@ -527,6 +546,10 @@ pub fn set_front(window: Option<(usize, u64)>) {
         }
     }
     d.front = window;
+    match window {
+        Some((now, owner)) => crate::log_println!("  desk: window {} of program {} is in front", now, owner),
+        None => crate::log_println!("  desk: no window is in front; keys go to the console"),
+    }
     if let Some((now, owner)) = window {
         d.queue(owner, Event {
             kind: FRONT, window: tag(now), flags: GAINED, x, y, ..Default::default()
@@ -565,6 +588,13 @@ pub fn window_gone(window: usize) -> bool {
 pub fn owner_gone(owner: u64) {
     let _np = crate::thread::NoPreempt::new();
     let mut d = DESK.lock();
+    if let Some(at) = d.told.iter().position(|t| t.0 == owner) {
+        let (_, [put, taken, left_out, keys, presses]) = d.told.swap_remove(at);
+        if put + left_out != 0 {
+            crate::log_println!("  desk: program {} was sent {} event(s), {} of them keys and {} presses of a button; it took {}, and {} were left out for want of room",
+                owner, put + left_out, keys, presses, taken, left_out);
+        }
+    }
     d.queues.retain(|q| q.0 != owner);
     if d.clip.is_some_and(|c| c.1 == owner) {
         d.clip = None;
@@ -695,6 +725,11 @@ pub fn take(owner: u64) -> Option<Event> {
     let _np = crate::thread::NoPreempt::new();
     let mut d = DESK.lock();
     let next = d.queues.iter_mut().find(|q| q.0 == owner).and_then(|q| q.1.pop_front());
+    if next.is_some() {
+        if let Some(t) = d.told.iter_mut().find(|t| t.0 == owner) {
+            t.1[1] += 1;
+        }
+    }
     if next.is_none() {
         d.idle = if d.idle.0 == owner { (owner, d.idle.1 + 1) } else { (owner, 1) };
     }

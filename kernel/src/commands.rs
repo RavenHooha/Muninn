@@ -1009,6 +1009,11 @@ fn sync_cmd(_: &[&str], _: &mut Ctx) {
         crate::serial_println!("  stick {}: {} KiB of it in memory; {} read(s) out of memory, {} from the stick; {} KiB written in {} go(es)",
             i, kept / 1024, hits, misses, bytes / 1024, writes);
     }
+    let [wrote, wrote_ms, wrote_longest, waited, waited_ms, waited_longest] = crate::stick::timings();
+    crate::serial_println!("  sticks: everything owed was written {} time(s), {} ms each and {} at the longest; {} asked for it and waited {} ms each, {} at the longest",
+        wrote, wrote_ms.checked_div(wrote).unwrap_or(0), wrote_longest, waited, waited_ms.checked_div(waited).unwrap_or(0), waited_longest);
+    let (gaps, longest) = crate::usb::unread();
+    crate::serial_println!("  mouse and keyboard: went unread for more than 20 ms {} time(s), {} ms at the longest", gaps, longest);
 }
 
 /// The libraries that are in memory once for everybody.

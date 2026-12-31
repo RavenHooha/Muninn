@@ -904,6 +904,25 @@ pub fn serve_input(stacks: &mut [Stack]) {
 pub fn served() {
     SERVED_SINCE_ASKED.store(true, Ordering::Release);
     INPUT_SERVED.fetch_add(1, Ordering::Relaxed);
+    // How long they went without: a pointer that stands still is this.
+    let now = crate::time::cycles();
+    let last = LAST_SERVED.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        let ms = now.saturating_sub(last) / crate::time::ms(1).max(1);
+        if ms > 20 {
+            UNREAD_TIMES.fetch_add(1, Ordering::Relaxed);
+            UNREAD_LONGEST.fetch_max(ms, Ordering::Relaxed);
+        }
+    }
+}
+static LAST_SERVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static UNREAD_TIMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static UNREAD_LONGEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many times the keyboard and the mouse went unread for more than
+/// twenty milliseconds, and the longest of those.
+pub fn unread() -> (u64, u64) {
+    (UNREAD_TIMES.load(Ordering::Relaxed), UNREAD_LONGEST.load(Ordering::Relaxed))
 }
 
 /// The same for one stack, by its parts: for whoever has its controller

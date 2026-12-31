@@ -172,6 +172,29 @@ pub fn block(stick: usize) -> Option<usize> {
 /// readers go first - somebody is waiting for what they read, and nobody for
 /// what it writes, or they asked and wait for it knowingly.
 static READING: [AtomicU32; STICKS] = [const { AtomicU32::new(0) }; STICKS];
+/// How many reads each stick has done: the writer waits for one of those
+/// that are waiting, and not until none is.
+static READS: [AtomicU64; STICKS] = [const { AtomicU64::new(0) }; STICKS];
+
+/// How many times everything was written (`sync_now`), how long that took
+/// in all and at the longest, in milliseconds; and the same of those who
+/// asked for it and waited (`sync`).
+static WROTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn timed(into: &[AtomicU64; 3], began: u64) {
+    let ms = crate::time::ms_since(began);
+    into[0].fetch_add(1, Ordering::Relaxed);
+    into[1].fetch_add(ms, Ordering::Relaxed);
+    into[2].fetch_max(ms, Ordering::Relaxed);
+}
+
+/// (Writes of everything, their milliseconds in all, the longest; those who
+/// asked and waited, their milliseconds in all, the longest.)
+pub fn timings() -> [u64; 6] {
+    let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    [l(&WROTE[0]), l(&WROTE[1]), l(&WROTE[2]), l(&WAITED[0]), l(&WAITED[1]), l(&WAITED[2])]
+}
 
 /// The same for a range of any length, a piece at a time.
 struct Raw(usize);
@@ -191,6 +214,7 @@ impl Dev for Raw {
             reading.map(|r| r.fetch_add(1, Ordering::AcqRel));
             let read = raw(self.0, |d| d.read_many(lba, chunk)).unwrap_or(false);
             reading.map(|r| r.fetch_sub(1, Ordering::AcqRel));
+            READS.get(self.0).map(|r| r.fetch_add(1, Ordering::AcqRel));
             if !read {
                 return false;
             }
@@ -202,10 +226,17 @@ impl Dev for Raw {
         let bs = self.block();
         let mut lba = lba;
         for chunk in from.chunks((PIECE / bs).max(1) * bs) {
-            // Not for ever: readers that never stop must not keep what is
-            // owed from the stick.
+            // One of them, and not for long: it waited fifty milliseconds
+            // while anybody read at all, and a browser's programs always
+            // do - a write of a megabyte took a second, and whoever had
+            // asked for a file to be safe waited two seconds and sixteen
+            // at the worst (2026-12-31).
             let began = crate::time::cycles();
-            while READING.get(self.0).is_some_and(|r| r.load(Ordering::Acquire) != 0) && crate::time::ms_since(began) < 50 {
+            let done = READS.get(self.0).map_or(0, |r| r.load(Ordering::Acquire));
+            while READING.get(self.0).is_some_and(|r| r.load(Ordering::Acquire) != 0)
+                && READS.get(self.0).is_some_and(|r| r.load(Ordering::Acquire) == done)
+                && crate::time::ms_since(began) < 5
+            {
                 if crate::thread::may_give_up() {
                     crate::thread::yield_now();
                 } else {
@@ -418,6 +449,7 @@ pub fn sync(stick: usize) -> bool {
         crate::thread::arm(s.news());
         if s.done.load(Ordering::Acquire) >= mine {
             crate::thread::disarm();
+            timed(&WAITED, began);
             return s.took.load(Ordering::Acquire);
         }
         // A writer that does not come back is not waited for for ever.
@@ -442,6 +474,7 @@ pub fn catch_up() {
 }
 
 fn sync_now(stick: usize, s: &Stick) -> bool {
+    let began = crate::time::cycles();
     let (_writer, map) = loop {
         // Between two operations, so that none of them goes by halves.
         let between = crate::vfs::between();
@@ -453,6 +486,7 @@ fn sync_now(stick: usize, s: &Stick) -> bool {
     };
     let done = write_all(stick, s, map);
     s.note(&hold(&s.pages));
+    timed(&WROTE, began);
     done
 }
 
