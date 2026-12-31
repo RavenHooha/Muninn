@@ -395,7 +395,11 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// stops the program and names what it called (see `lib.rs`) - so a
 /// program never draws wrongly in silence. Reported but not done yet:
 ///
-/// - fillModeNonSolid, sampleRateShading: a pipeline asking says so.
+/// - fillModeNonSolid: a pipeline asking says so.
+/// - sampleRateShading: a pipeline asking (sampleShadingEnable, with
+///   four samples) says so, and its pixel shader runs once a pixel; a
+///   shader that reads which sample it is or which it covers (SampleId,
+///   SamplePosition, SampleMask) is refused by the compiler, by name.
 /// - tessellationShader: such a pipeline is refused. geometryShader is
 ///   done (`pipeline`, the compiler's GS lowering) but for vertex streams
 ///   past 0, which need transform feedback, and clip and cull distances
