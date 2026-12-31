@@ -294,8 +294,12 @@ pub unsafe extern "win64" fn getaddrinfo(
     hints: *const AddrInfo,
     out: *mut *mut c_void,
 ) -> i32 {
+    // A failure is returned and is also the thread's last error, as on
+    // Windows: Chromium reads it from there. It was only returned, so
+    // what a caller read was whatever an earlier call had left - the
+    // end of some file, for a name that does not exist.
     if out.is_null() {
-        return WSAEINVAL as i32;
+        return gai_fail(WSAEINVAL);
     }
     let mut found = [0u8; 4];
     if !node.is_null() {
@@ -313,7 +317,7 @@ pub unsafe extern "win64" fn getaddrinfo(
                 call(SYS_RESOLVE, node as u64, length as u64, &raw mut found as u64)
             };
             if answered == REFUSED {
-                return WSAHOST_NOT_FOUND as i32;
+                return gai_fail(WSAHOST_NOT_FOUND);
             }
         }
     }

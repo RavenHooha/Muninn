@@ -68,6 +68,7 @@ mod wanted_by_chromium;
 mod ntkeys;
 mod objects;
 mod pipes;
+mod messages;
 use mem::heap_os;
 use mem::{heap_alloc, heap_free, HeapFree};
 use sync::*;
@@ -1211,21 +1212,7 @@ pub unsafe extern "win64" fn LoadLibraryA(name: *const u8) -> Handle {
 
 // They are in env.rs and process.rs.
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn FormatMessageW(
-    _flags: u32,
-    _source: *const c_void,
-    _id: u32,
-    _language: u32,
-    buffer: *mut u16,
-    size: u32,
-    _args: *mut c_void,
-) -> u32 {
-    if !buffer.is_null() && size > 0 {
-        unsafe { *buffer = 0 };
-    }
-    0
-}
+// FormatMessageW and FormatMessageA are in messages.rs.
 
 /// `argc` and `argv`, as the C runtime makes them from the line. Which
 /// kind is asked for - with wildcards expanded or not - makes no
@@ -2751,23 +2738,6 @@ pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const u64, into: *mut c_v
             .write_unaligned(wanted_by_putty::civil_of(ft.read_unaligned()));
     }
     1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn FormatMessageA(
-    _flags: u32, _source: *const c_void, _id: u32, _language: u32,
-    buffer: *mut u8, size: u32, _args: *mut c_void,
-) -> u32 {
-    unsafe {
-        // An empty string rather than a description. A program printing
-        // it gets nothing useful, and a program measuring it gets zero,
-        // which is better than a message claiming to explain an error
-        // this system does not have a description for.
-        if !buffer.is_null() && size > 0 {
-            buffer.write(0);
-        }
-    }
-    0
 }
 
 /// Loading a library on demand. The loader can do this at startup, from

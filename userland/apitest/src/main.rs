@@ -47,6 +47,7 @@ mod handles;
 mod jobs;
 mod k32;
 mod libs;
+mod messages;
 mod net;
 mod nls;
 mod screen;
@@ -222,6 +223,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("k32", k32::run),
     ("traps", traps::run),
     ("chromium", chromium::run),
+    ("messages", messages::run),
     ("start", start::run),
     ("pipes", pipes::run),
     ("wwise", wwise::run),
