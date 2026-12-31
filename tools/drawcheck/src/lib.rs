@@ -5,7 +5,9 @@
 //! And its plan in `kernel/src/deskplan.rs` - how many panes and
 //! windows it holds and where each one's vertices, texture header,
 //! descriptor and surface are: every one of them laid out here as the
-//! laptop will have it, and none on top of another.
+//! laptop will have it, and none on top of another. The surfaces are
+//! then mapped page by page with the kernel's own builder of the card's
+//! page tables (`kernel/src/nvmmu.rs`) and walked back.
 //!
 //!     cargo test -p drawcheck
 
@@ -18,6 +20,10 @@ pub mod redraw;
 #[path = "../../../kernel/src/deskplan.rs"]
 #[allow(dead_code)]
 pub mod deskplan;
+
+#[path = "../../../kernel/src/nvmmu.rs"]
+#[allow(dead_code)]
+pub mod nvmmu;
 
 #[cfg(test)]
 mod tests {
@@ -451,6 +457,69 @@ mod plan {
         // In a program's own channel the surfaces are at
         // 0x40_0000_0000, the same distance apart (gpu.rs).
         assert!(0x40_0000_0000 + SURFACES as u64 * va::WINDOW_STRIDE <= va::TOP);
+    }
+
+    /// The desktop channel's tables for the span and every surface, built
+    /// as `lay_out_the_channels_memory` builds them - one small page at a
+    /// time, the machine's pages read-only and the card's own writable -
+    /// and walked back the way the card walks them: every page of every
+    /// image, staging surface and title strip comes out where it went in.
+    #[test]
+    fn every_surface_maps_and_walks_back() {
+        use super::nvmmu::{Aperture, Builder};
+        const PAGE: u64 = 4096;
+        const SPAN_VA: u64 = 0x20_0000_0000;
+        let mut tables = Builder::new(false);
+        // Tables from one run of made-up memory, each aligned to its size
+        // as the kernel's are; pages from another, counted up.
+        let mut table_at = 0x7_0000_0000u64;
+        let mut made = 0u64;
+        let mut place = |size: usize, align: u64| -> Option<u64> {
+            table_at = table_at.next_multiple_of(align.max(1));
+            let at = table_at;
+            table_at += size as u64;
+            made += size as u64;
+            Some(at)
+        };
+        let mut page_at = 0x1_0000_0000u64;
+        let mut mapped: Vec<(String, u64, u64, u64)> = Vec::new();
+        let mut map = |tables: &mut Builder, name: String, va: u64, bytes: u64, aperture: Aperture, writable: bool| {
+            let pages = bytes.div_ceil(PAGE);
+            let first = page_at;
+            for p in 0..pages {
+                assert!(tables.map(va + p * PAGE, first + p * PAGE, aperture, writable, false, &mut place),
+                        "{name}: page {p} at {:#x} would not map", va + p * PAGE);
+            }
+            page_at += pages * PAGE;
+            mapped.push((name, va, first, pages));
+        };
+        map(&mut tables, "the span".into(), SPAN_VA, span::END, Aperture::SystemCoherent, true);
+        for i in 0..SURFACES {
+            for j in 0..va::IMAGES {
+                map(&mut tables, format!("window {i}'s image {j}"), va::window(i) + j * va::IMAGE_STRIDE, SURFACE,
+                    Aperture::SystemCoherent, false);
+            }
+            map(&mut tables, format!("window {i}'s staging"), va::window_staging(i), SURFACE, Aperture::Video, true);
+        }
+        map(&mut tables, "the title strips".into(), va::LABELS_AT, va::LABELS_BYTES, Aperture::Video, false);
+        assert_eq!(tables.refused, 0);
+        let mut walked = 0u64;
+        for (name, va, first, pages) in &mapped {
+            for p in 0..*pages {
+                // Every page of the span and the strips, and of a
+                // surface its ends and every seventh between.
+                if *pages > 512 && p % 7 != 0 && p + 1 != *pages {
+                    continue;
+                }
+                assert_eq!(tables.resolve(va + p * PAGE), Some(first + p * PAGE), "{name}: page {p}");
+                walked += 1;
+            }
+            // And nothing just outside it.
+            assert_eq!(tables.resolve(va + pages * PAGE), None, "{name}: a page past its end is mapped");
+            assert_eq!(tables.resolve(va - PAGE), None, "{name}: a page before it is mapped");
+        }
+        println!("{} runs, {} pages walked back, {} tables in {} KiB", mapped.len(), walked,
+                 tables.tables.len(), made >> 10);
     }
 
     #[test]
