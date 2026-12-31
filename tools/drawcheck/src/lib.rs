@@ -90,7 +90,7 @@ mod tests {
     }
 
     fn dress(c: Rect, session: u8) -> Shown {
-        Shown { content: c, session, bottom: 0, opaque: session >= 3,
+        Shown { content: c, session, bottom: 0, opaque: session >= 3, front: false,
                 outer: Rect { x0: c.x0 - 2, y0: c.y0 - 5, x1: c.x1 + 2, y1: c.y1 + 2 } }
     }
 

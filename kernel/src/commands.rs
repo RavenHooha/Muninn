@@ -13521,8 +13521,9 @@ fn the_resident_desktop(rig: &mut Rig) {
         let con_gen = crate::screen::GENERATION.load(Ordering::Acquire);
         // Whether some terminal could not say where its view ends.
         let mut unsure = false;
+        let in_front = panes[..shown].iter().rposition(|p| !p.quiet);
         let look = crate::redraw::Look {
-            panes: panes.iter().take(shown).map(|p| {
+            panes: panes.iter().take(shown).enumerate().map(|(i, p)| {
                 use crate::redraw::Rect;
                 let bottom = match p.session as usize {
                     0 => crate::screen::view_bottom(),
@@ -13544,6 +13545,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                     session: p.session,
                     bottom,
                     opaque: p.session >= 10,
+                    front: in_front == Some(i),
                 }
             }).collect(),
             pointer: if rig.mouse {
@@ -13740,7 +13742,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         let mut push: Vec<u32> = Vec::with_capacity(8192);
         // The pane that wears the brighter frame is the one in front,
         // which a quiet one on top of it is not.
-        let front = panes[..shown].iter().rposition(|p| !p.quiet);
+        let front = in_front;
         for (i, p) in panes.iter().take(shown).enumerate() {
             let at = shared_page::pane_verts(i);
             if base.is_some_and(|b| i < b) || !look.panes[i].outer.meets(&damage) {

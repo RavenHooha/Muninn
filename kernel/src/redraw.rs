@@ -72,6 +72,11 @@ pub struct Shown {
     /// Whether the content hides what is under it: a program's window
     /// does, a terminal's is blended.
     pub opaque: bool,
+    /// Whether it is the one in front, which wears the brighter frame.
+    /// It is not always the last: a window shown without being brought
+    /// to the front is above the one that is, and becomes it without
+    /// moving when its program asks.
+    pub front: bool,
 }
 
 /// Everything about a frame that decides what it looks like, besides
