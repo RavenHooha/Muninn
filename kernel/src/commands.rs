@@ -14070,9 +14070,17 @@ pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
         return;
     }
     let mut held = PANES.lock();
-    if held.len() >= PANES_MOST
-        || held.iter().any(|p| p.session as usize == 10 + k)
-    {
+    if held.iter().any(|p| p.session as usize == 10 + k) {
+        return;
+    }
+    // There is a pane for the console, for each session and for each
+    // surface, so this is never so; were it ever, the window would be
+    // on a surface and nowhere on the screen, and nothing would say.
+    if held.len() >= PANES_MOST {
+        let panes = held.len();
+        drop(held);
+        crate::log_println!("  window surface {} has no pane, all {} are in use: its window \
+            is not on the screen", k, panes);
         return;
     }
     held.push(Pane {
