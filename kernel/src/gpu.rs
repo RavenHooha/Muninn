@@ -3510,7 +3510,14 @@ fn settle(k: usize) -> Settled {
 /// before it looks for damage - so a frame is on the glass within a
 /// millisecond of the card finishing it, whatever its program is doing.
 pub fn settle_presents() {
-    for k in 0..crate::window::SURFACES {
+    // Which have one, looked up once: there is a surface for every
+    // window a program may show, most of them with nothing pending most
+    // of the time, and this is asked a thousand times a second.
+    let pending: [bool; crate::window::SURFACES] = {
+        let held = PENDING.lock();
+        core::array::from_fn(|k| held[k].is_some())
+    };
+    for (k, _) in pending.iter().enumerate().filter(|(_, p)| **p) {
         settle(k);
     }
 }

@@ -13759,8 +13759,11 @@ fn the_resident_desktop(rig: &mut Rig) {
             // The whole frame in one draw - six quads, thirty-six
             // vertices - then the corners, the content, the label and
             // the close box. Five draws a pane, in the pane's own order,
-            // so one window laid over another still covers it.
-            let framed = base != Some(i);
+            // so one window laid over another still covers it. A window
+            // with no frame - a menu, a tooltip - is its content and
+            // nothing else: one draw, not four more of quads with
+            // nothing in them.
+            let framed = base != Some(i) && !p.bare;
             if framed {
                 push.extend_from_slice(&rig.coloured_stream(
                     at + shared_page::PANE_CHROME, 36,
