@@ -879,6 +879,11 @@ pub fn hide_pointer(owner: u64, hide: bool) {
     let (x, y, there, show) = {
         let _np = crate::thread::NoPreempt::new();
         let mut d = DESK.lock();
+        // Said, since a browser's window had no pointer on the laptop and
+        // nothing told whether it had asked for that (2026-12-31).
+        if hide != (d.hidden == Some(owner)) {
+            crate::log_println!("  desk: program {} asked for the pointer {}", owner, if hide { "not to be drawn while it is in front" } else { "to be drawn again" });
+        }
         if hide {
             d.hidden = Some(owner);
         } else if d.hidden == Some(owner) {

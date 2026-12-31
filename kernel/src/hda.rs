@@ -268,35 +268,54 @@ impl Controller {
     /// did not, on 2026-12-28 and 2026-12-30, and there was no sound for as
     /// long as the machine was on. What `reset` keeps by leaving the
     /// controller alone is worth nothing then.
+    ///
+    /// One reset was not always enough: on 2026-12-31 the codec said it was
+    /// there after it and answered nothing, three boots in seven. So the
+    /// link is held down longer each time and the codec given longer to
+    /// come up, six times at the most, and what the controller's rings say
+    /// of a command that went unanswered is written down.
     fn start_over(&mut self) -> bool {
-        // Nothing may be under way: neither the rings nor a stream.
-        self.w8(CORBCTL, 0);
-        self.w8(RIRBCTL, 0);
-        let (o, i, b) = self.streams();
-        for s in 0..o + i + b {
-            self.engine(s).run(false);
+        let mut good = false;
+        for attempt in 0..6u32 {
+            let ms = 1u64 << attempt;
+            // Nothing may be under way: neither the rings nor a stream.
+            self.w8(CORBCTL, 0);
+            self.w8(RIRBCTL, 0);
+            let (o, i, b) = self.streams();
+            for s in 0..o + i + b {
+                self.engine(s).run(false);
+            }
+            self.w16(STATESTS, 0x7FFF);
+            self.w32(GCTL, self.r32(GCTL) & !1);
+            if !self.wait(|c| c.r32(GCTL) & 1 == 0) {
+                return false;
+            }
+            // The link's clock has to have been off for a hundred
+            // microseconds; a millisecond the first time, and twice as
+            // long each time after.
+            crate::time::spin_ms(ms);
+            self.w32(GCTL, self.r32(GCTL) | 1);
+            if !self.wait(|c| c.r32(GCTL) & 1 == 1) {
+                return false;
+            }
+            // They have 521 microseconds to say that they are there, and
+            // are given longer; and longer again before they are asked.
+            crate::time::spin_ms(ms);
+            self.wait(|c| c.r16(STATESTS) != 0);
+            self.present = self.r16(STATESTS);
+            self.fresh = true;
+            good = self.rings();
+            crate::time::spin_ms(ms * 4 - 4);
+            let anybody = good && self.anybody();
+            crate::serial_println!("  hda: no codec answered on a controller found running; reset {} (the link down {} ms, {} ms before asking), codecs {:#06x}: {}",
+                attempt + 1, ms, ms * 5 - 4, self.present, if anybody { "one does now" } else { "still none" });
+            if anybody {
+                break;
+            }
+            let (corb_wp, corb_rp, rirb_wp, rirb_sts, corb_ctl, rirb_ctl) = pointers(self);
+            crate::serial_println!("  hda:   its rings: commands written to {} and read to {}, answers written to {}; running {:#04x} and {:#04x}, status {:#04x}",
+                corb_wp, corb_rp, rirb_wp, corb_ctl, rirb_ctl, rirb_sts);
         }
-        self.w16(STATESTS, 0x7FFF);
-        self.w32(GCTL, self.r32(GCTL) & !1);
-        if !self.wait(|c| c.r32(GCTL) & 1 == 0) {
-            return false;
-        }
-        // The link's clock has to have been off for a hundred microseconds.
-        crate::time::spin_ms(1);
-        self.w32(GCTL, self.r32(GCTL) | 1);
-        if !self.wait(|c| c.r32(GCTL) & 1 == 1) {
-            return false;
-        }
-        // They have 521 microseconds to say that they are there, and are
-        // given longer.
-        crate::time::spin_ms(1);
-        self.wait(|c| c.r16(STATESTS) != 0);
-        self.present = self.r16(STATESTS);
-        self.fresh = true;
-        let good = self.rings();
-        let anybody = good && self.anybody();
-        crate::serial_println!("  hda: no codec answered on a controller found running; reset, codecs {:#06x}: {}",
-            self.present, if anybody { "one does now" } else { "still none" });
         good
     }
 

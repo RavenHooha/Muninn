@@ -1012,8 +1012,14 @@ fn sync_cmd(_: &[&str], _: &mut Ctx) {
     let [wrote, wrote_ms, wrote_longest, waited, waited_ms, waited_longest] = crate::stick::timings();
     crate::serial_println!("  sticks: everything owed was written {} time(s), {} ms each and {} at the longest; {} asked for it and waited {} ms each, {} at the longest",
         wrote, wrote_ms.checked_div(wrote).unwrap_or(0), wrote_longest, waited, waited_ms.checked_div(waited).unwrap_or(0), waited_longest);
+    let [emptied, emptied_ms, emptied_longest] = crate::stick::emptyings();
+    crate::serial_println!("  sticks: told to put their own cache on the medium {} time(s), {} ms each and {} at the longest",
+        emptied, emptied_ms.checked_div(emptied).unwrap_or(0), emptied_longest);
     let (gaps, longest) = crate::usb::unread();
     crate::serial_println!("  mouse and keyboard: went unread for more than 20 ms {} time(s), {} ms at the longest", gaps, longest);
+    let [away, away_longest, out, out_longest] = crate::usb::pointer_stood();
+    crate::serial_println!("  the pointer: whoever draws it was more than 50 ms in coming round {} time(s), {} ms at the longest; it came round and found the devices out of reach and unread {} time(s), {} ms at the longest",
+        away, away_longest, out, out_longest);
 }
 
 /// The libraries that are in memory once for everybody.

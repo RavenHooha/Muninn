@@ -919,6 +919,20 @@ static LAST_SERVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 static UNREAD_TIMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static UNREAD_LONGEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+static LAST_ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static OUT_OF_REACH_SINCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static AWAY: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+static OUT_OF_REACH: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How many times whoever draws the pointer was more than fifty milliseconds
+/// in coming round, and the longest; and how many times it came round and
+/// found the devices out of reach and unread for more than twenty, and the
+/// longest of those.
+pub fn pointer_stood() -> [u64; 4] {
+    let l = |a: &core::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    [l(&AWAY[0]), l(&AWAY[1]), l(&OUT_OF_REACH[0]), l(&OUT_OF_REACH[1])]
+}
+
 /// How many times the keyboard and the mouse went unread for more than
 /// twenty milliseconds, and the longest of those.
 pub fn unread() -> (u64, u64) {
@@ -1012,8 +1026,32 @@ pub const STEPS_MOST: usize = STEPS_HELD;
 /// the stack busy and no disk block moved either, which is what the
 /// compositor's starvation alarm is for.
 pub fn poll_steps(into: &mut [Step; STEPS_MOST]) -> Option<usize> {
+    // Two ways for a pointer to stand still, told apart: whoever draws it
+    // did not come round, or came round and found the devices out of reach
+    // and unread by whoever had them.
+    let now = crate::time::cycles();
+    let last = LAST_ASKED.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        let ms = now.saturating_sub(last) / crate::time::ms(1).max(1);
+        if ms > 50 {
+            AWAY[0].fetch_add(1, Ordering::Relaxed);
+            AWAY[1].fetch_max(ms, Ordering::Relaxed);
+        }
+    }
     let reached = serve_if_free();
     let served = SERVED_SINCE_ASKED.swap(false, Ordering::AcqRel);
+    if !(reached || served) {
+        let _ = OUT_OF_REACH_SINCE.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    } else {
+        let since = OUT_OF_REACH_SINCE.swap(0, Ordering::Relaxed);
+        if since != 0 {
+            let ms = now.saturating_sub(since) / crate::time::ms(1).max(1);
+            if ms > 20 {
+                OUT_OF_REACH[0].fetch_add(1, Ordering::Relaxed);
+                OUT_OF_REACH[1].fetch_max(ms, Ordering::Relaxed);
+            }
+        }
+    }
     if !MOUSE_THERE.load(Ordering::Acquire) || !(reached || served) {
         return None;
     }

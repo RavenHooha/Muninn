@@ -181,6 +181,15 @@ static READS: [AtomicU64; STICKS] = [const { AtomicU64::new(0) }; STICKS];
 /// asked for it and waited (`sync`).
 static WROTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// And of the stick being told to put what it holds on its medium, which
+/// is part of every one of those writes, more than once.
+static EMPTIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// (Times a stick was told to empty its own cache, their milliseconds in
+/// all, the longest.)
+pub fn emptyings() -> [u64; 3] {
+    [EMPTIED[0].load(Ordering::Relaxed), EMPTIED[1].load(Ordering::Relaxed), EMPTIED[2].load(Ordering::Relaxed)]
+}
 
 fn timed(into: &[AtomicU64; 3], began: u64) {
     let ms = crate::time::ms_since(began);
@@ -251,7 +260,10 @@ impl Dev for Raw {
         true
     }
     fn flush(&mut self) -> bool {
-        raw(self.0, |d| d.flush()).unwrap_or(false)
+        let began = crate::time::cycles();
+        let done = raw(self.0, |d| d.flush()).unwrap_or(false);
+        timed(&EMPTIED, began);
+        done
     }
 }
 
