@@ -23,66 +23,34 @@ use crate::i2c::{self, I2c};
 
 static RECORDED: AtomicBool = AtomicBool::new(false);
 
-/// A character from whichever bus has one.
-///
-/// Serial is nothing on a machine with no port; the PS/2 controller is
-/// nothing on a laptop whose firmware does not emulate one; USB is
-/// nothing until the controller comes up. Asking all three is how one
-/// piece of code works on every machine, and having one function do it
-/// is how the shell and the screen stay in agreement about what a key
-/// is.
-/// Characters put there by the kernel rather than typed.
-///
-/// For testing the path a program's standard input travels, which is
-/// otherwise only reachable by somebody pressing a key - and a check
-/// that needs a person is a check that does not run. The sources below
-/// are what prove a key arrives at all; this proves what happens to it
-/// after that.
-static INJECTED: crate::lock::Mutex<alloc::collections::VecDeque<char>> =
-    crate::lock::Mutex::new(alloc::collections::VecDeque::new());
-
-/// Queues characters as though they had been typed.
+/// Queues characters as though they had been typed (desk.rs).
 pub fn inject(text: &str) {
-    let mut q = INJECTED.lock();
-    for c in text.chars() {
-        q.push_back(c);
-    }
+    crate::desk::inject(text);
 }
 
-/// Whether anything is waiting, without taking it.
+/// Whether anything injected is waiting, without taking it.
 pub fn pending() -> bool {
-    !INJECTED.lock().is_empty()
+    crate::desk::pending()
 }
-
-/// The last key somebody pressed, whoever it went to, and a count of them
-/// above it so that the same one twice is seen as two.
-static TYPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// How many keys have been pressed, and the last. For a question that is
 /// answered whichever window has the keyboard.
 pub fn typed() -> (u32, Option<char>) {
-    let v = TYPED.load(Ordering::Relaxed);
-    ((v >> 32) as u32, char::from_u32(v as u32).filter(|c| *c != '\0'))
+    crate::desk::typed()
 }
 
+/// A character for the console, from whichever bus has one.
+///
+/// Serial is nothing on a machine with no port; the PS/2 controller is
+/// nothing on a laptop whose firmware does not emulate one; USB is
+/// nothing until the controller comes up. The desk asks all three
+/// (`desk::pump`), which is how one piece of code works on every machine,
+/// and gives the console what is the console's: the serial line's
+/// characters always, and the keyboard's while no program's window is in
+/// front.
 pub fn key() -> Option<char> {
-    if let Some(c) = INJECTED.lock().pop_front() {
-        return Some(c);
-    }
-    let c = pressed()?;
-    let count = (typed().0 as u64).wrapping_add(1) << 32;
-    TYPED.store(count | c as u64, Ordering::Relaxed);
-    Some(c)
-}
-
-fn pressed() -> Option<char> {
-    if let Some(c) = crate::serial::poll() {
-        return Some(c);
-    }
-    if let Some(c) = crate::usb::poll_char() {
-        return Some(c);
-    }
-    crate::i8042::poll_press().and_then(crate::i8042::to_char)
+    crate::desk::pump();
+    crate::desk::console_key()
 }
 
 /// An I2C device that speaks HID.

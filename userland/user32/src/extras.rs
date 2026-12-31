@@ -14,7 +14,7 @@
 //! pointer"; and the window metrics are the screen's real numbers
 //! rather than invented ones.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::wm::{GetWindowLongPtrA, GWL_STYLE};
 use crate::{dialog, Handle};
@@ -86,9 +86,11 @@ pub extern "win64" fn GetCaretBlinkTime() -> u32 {
     530
 }
 
+/// How soon a second press must follow the first to be a double click:
+/// Windows' default, and what events.rs holds a press to.
 #[unsafe(no_mangle)]
 pub extern "win64" fn GetDoubleClickTime() -> u32 {
-    500
+    crate::events::DOUBLE_CLICK_MS
 }
 
 #[unsafe(no_mangle)]
@@ -101,42 +103,7 @@ pub(crate) fn ticks() -> u32 {
     unsafe { GetTickCount() }
 }
 
-// ---- the pointer -------------------------------------------------------
-
-/// Where the pointer is, in the window's own pixels - which is what
-/// this system has instead of a screen position.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetCursorPos(into: *mut i32) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        let now = crate::pointer_now();
-        into.write_unaligned((now & 0xFFFF) as i32);
-        into.add(1).write_unaligned(((now >> 16) & 0xFFFF) as i32);
-        1
-    }
-}
-
-static CAPTURE: AtomicUsize = AtomicUsize::new(0);
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetCapture(window: Handle) -> Handle {
-    CAPTURE.swap(window as usize, Ordering::Relaxed) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetCapture() -> Handle {
-    CAPTURE.load(Ordering::Relaxed) as Handle
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn ReleaseCapture() -> i32 {
-    CAPTURE.store(0, Ordering::Relaxed);
-    1
-}
-
-// ---- what the system says about itself -------------------------------
+// ---- what the system says about itself -------------------------------// ---- what the system says about itself -------------------------------
 
 /// The screen's real numbers where there are any, and the classic
 /// defaults where the idea does not exist here.
@@ -164,6 +131,9 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         // starts from.
         34 => crate::MIN_TRACK.0,
         35 => crate::MIN_TRACK.1,
+        // SM_CXDOUBLECLK, SM_CYDOUBLECLK: how far apart two presses may be
+        // and still be a double click (events.rs).
+        36 | 37 => crate::events::DOUBLE_CLICK_SPAN,
         2 | 3 => 16,  // scrollbar thickness
         4 => 24,    // SM_CYCAPTION
         5 | 6 => 1, // border width and height
@@ -191,30 +161,7 @@ pub extern "win64" fn GetDesktopWindow() -> Handle {
     crate::DESKTOP
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetForegroundWindow() -> Handle {
-    crate::first_window()
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetForegroundWindow(_window: Handle) -> i32 {
-    1
-}
-
-/// Lets another process take the foreground. Every process here may
-/// already - `SetForegroundWindow` refuses nobody - so the permission
-/// asked for is one the process has, and saying so is the truth.
-#[unsafe(no_mangle)]
-pub extern "win64" fn AllowSetForegroundWindow(_process: u32) -> i32 {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetActiveWindow(window: Handle) -> Handle {
-    window
-}
-
-/// The window of the program that is the shell, which draws the desktop
+/// The window of the program that is the shell,/// The window of the program that is the shell, which draws the desktop
 /// and its icons on Windows. The desktop here is the kernel's, and no
 /// program is the shell.
 #[unsafe(no_mangle)]
@@ -320,50 +267,7 @@ pub unsafe extern "win64" fn SetWindowPlacement(window: Handle, placement: *cons
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetKeyboardLayout(_thread: u32) -> Handle {
-    // US English, the layout and the language: the only one here.
-    crate::keyboard::US as Handle
-}
-
-/// Every key's state, as `GetKeyState` would answer each one (see
-/// `keyboard.rs`): all up, but the left mouse button when it is down.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn GetKeyboardState(into: *mut u8) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        crate::keyboard::fill_keyboard_state(into);
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetKeyboardState(_state: *const u8) -> i32 {
-    1
-}
-
-/// No dead keys and no layouts, so a virtual key is its own
-/// character and nothing is composed.
-#[unsafe(no_mangle)]
-pub extern "win64" fn ToAsciiEx(
-    virtual_key: u32, _scan: u32, _state: *const u8, into: *mut u16,
-    _flags: u32, _layout: Handle,
-) -> i32 {
-    unsafe {
-        if into.is_null() {
-            return 0;
-        }
-        if virtual_key >= 0x20 && virtual_key < 0x7F {
-            into.write_unaligned(virtual_key as u16);
-            return 1;
-        }
-        0
-    }
-}
-
-/// A top-level window's menu is the handle it was made with - the place
+/// A top-level window's menu is the handle it was made with/// A top-level window's menu is the handle it was made with - the place
 /// `CreateWindowEx` keeps as the id, since for a child that argument is
 /// the id and for a top-level window it is the menu. A child has no
 /// menu. Nothing draws a menu bar here (see the menus above), which is

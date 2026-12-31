@@ -1069,8 +1069,10 @@ was visible, sends WM_SHOWWINDOW and the position change only when the
 state changes, and keeps WS_VISIBLE in the style, which is what
 `IsWindowVisible` reads; a window's first showing brings its first
 WM_SIZE. A window has no frame, so window and client rectangles are one
-(`AdjustWindowRectEx` agrees), and its place on the glass is the
-desktop's: a program's window is at the origin of its own coordinates.
+(`AdjustWindowRectEx` agrees). A top-level window is where it is on the
+screen - its pane's picture, on the desktop - which is the kernel's to
+say (`SYS_WINDOW` 8) and a program's to change (`SYS_WINDOW` 9), so the
+screen's coordinates are one space for every window and the pointer.
 Every monitor, metric and mode answer comes from one kernel question
 (`SYS_WINDOW` 7): the panel's mode as the firmware set it, its refresh
 rate as the desktop measured it from the head's vertical blank, and the
@@ -1090,11 +1092,112 @@ hiding a window from capture, which is refused).
 **Low-level keyboard and mouse hooks are real** (`user32/src/hooks.rs`):
 called newest first, on the installing thread as it retrieves messages,
 ahead of the window, with `CallNextHookEx` passing the event on and a
-nonzero answer stopping it. They are told what the input path knows -
-a character turned back into its key going down and up, the pointer
-over this program's windows - and LLKHF_INJECTED / LLMHF_INJECTED are
-never set, because nothing here injects input: `SendInput` sends none
-and says so.
+nonzero answer stopping it. They are told what the desk tells their
+program - each key going down and coming up, what the pointer does over
+the program's windows - and not, as on Windows, the whole machine's
+input. LLKHF_INJECTED / LLMHF_INJECTED are never set, because nothing
+here injects input: `SendInput` sends none and says so.
+
+### The keyboard, the pointer and the front (`desk.rs`, `user32/src/events.rs`)
+
+There is one keyboard, one pointer and one window in front, and they are
+the machine's and no program's. Before this a program asked for "a
+character that has been typed" and whoever asked first had it, and the
+pointer was a place with one button that only the card's desktop wrote.
+
+**The devices are read in one place** (`desk::pump`). A USB keyboard's
+reports are states - the modifiers as bits, six keys held - and what
+went down or came up is the difference from the report before, as scan
+codes, by the table Microsoft publishes for a USB keyboard (`usb.rs`
+`scan_of`); a PS/2 keyboard says scan codes itself (`i8042.rs`). The
+mouse's reports are kept as steps - how far, the wheel, the buttons
+after - so that a click made and let go between two looks is a press and
+a release in that order. A held key repeats after half a second, thirty
+times a second, which are Windows' defaults; a PS/2 keyboard repeats by
+itself. The serial line is not the keyboard: it is the console's
+terminal, whatever is in front, so a test can type at the shell while a
+browser has the keys.
+
+**What they did is told as events** (`desk::Event`, thirty-two bytes),
+each to the process it concerns, which takes them with `SYS_INPUT`:
+
+- a key, by its scan code, to the process whose window is in front - and
+  with no window in front to the console, as the character the US layout
+  makes of it;
+- what the pointer did - moving, a button, the wheel - to the process
+  whose window it is over or that captured it, and to the process in
+  front as well when that is another, as the mouse's own motion: a game
+  reads the mouse wherever the pointer is;
+- the front gained or lost; the pointer gone from a window; and what the
+  user asked of a window through the desktop, to close or to be a size.
+
+Which keys and buttons are held this instant is kept for the machine
+(`desk::Now`), whoever was told. On the bare console the desk owns the
+pointer's place, draws an arrow on the glass - never in the picture
+programs draw into (`screen::pointer`) - and the windows have an order,
+the one in front drawn last (`window.rs` `ORDER`). On the card's desktop
+the compositor owns the pointer and the panes' order and tells the desk
+where the pointer is and which pane is on top; a press inside a window's
+picture is left for its program to answer, and a press on the frame
+raises the pane as before. A program asks for the front, the pointer
+captured, moved, confined or hidden with the same call.
+
+**An event becomes messages in two steps, because Windows does it in
+two** (`user32/src/events.rs`). When it arrives - whichever thread looks
+for input brings it in - the low-level hooks are called, a registered
+hot key is taken, raw input is recorded for a program that registered
+(`input.rs`: a mouse's motion as the mouse counted it, every button and
+the wheel; a key's scan code with RI_KEY_E0 and RI_KEY_E1, virtual key
+and message), and the rest waits in the queue of the thread whose window
+it is for, still as the event. When that thread comes to it, it is made
+the message it is *then*: a key for the window with the focus -
+WM_KEYDOWN and WM_KEYUP, or WM_SYSKEYDOWN and WM_SYSKEYUP while Alt is
+held without Ctrl, for F10, for Alt let go with nothing typed, and for
+every key when no window has the focus - with the scan code, extended
+bit, context code, previous state and transition in lParam; the
+pointer's doing for the window that captured it, or the innermost
+enabled child under it, which is sent WM_NCHITTEST, WM_SETCURSOR and -
+for a press in a window that is not the active one - WM_MOUSEACTIVATE,
+before the mouse message itself with the buttons and Shift and Ctrl held
+in wParam and the place in the window's own coordinates in lParam. A
+second press in the same window within half a second and four pixels is
+a double click for a class that asked for them. The wheel goes to the
+window under the pointer, which is what Windows 11 does as it comes.
+`TranslateMessage` posts WM_CHAR or WM_SYSCHAR for a key that types.
+
+**The layout is US English as Windows has it** (`keyboard.rs`,
+`layout.rs`): every table - scan code to virtual key and back, the
+character each key makes alone and with Shift, Ctrl and Ctrl+Shift, what
+key types each character, every key's name - is what Windows 11 on the
+build machine answered for the layout 00000409, written into the source
+by a tool and not by hand. Its answers settled what the documentation
+does not: `ToUnicode` reads Shift, Ctrl and Alt only from the three keys
+that do not tell left from right; `MapVirtualKey` says 0x48 and not
+0xE048 for VK_UP; Alt with a keypad digit makes no character. There are
+no dead keys on this layout, so WM_DEADCHAR never comes.
+
+**Two pictures of the keys are kept, as on Windows.** `GetKeyState` and
+`GetKeyboardState` answer from the thread's own, which moves when the
+thread takes an input message; `GetAsyncKeyState` asks the kernel what is
+held now. A thread that gains the front is given the machine's.
+
+**Activation and focus are a thread's** (`focus.rs`): its active window,
+the one with the keyboard, the one that captured the pointer, kept in
+its queue. The messages come in Windows' order - WM_NCACTIVATE and
+WM_ACTIVATE to the window losing, WM_ACTIVATEAPP to every top-level
+window when the program gains or loses the front, WM_NCACTIVATE and
+WM_ACTIVATE (WA_CLICKACTIVE for a press) to the window gaining, and
+WM_KILLFOCUS then WM_SETFOCUS as `DefWindowProc` answers WM_ACTIVATE by
+taking the focus. A program that loses the front has no active window
+and no focus, as on Windows. That order is Microsoft's documentation and
+what its tools show; nothing may put a window up on the build machine,
+so it has not been asked of Windows itself.
+
+`userland/inputtest` is the check: a program that writes down every such
+message with its parameters and the key-state answers, a piece played to
+it on the desk by the kernel's checks (`the_desk`), and the two held
+against each other message by message. It is an ordinary Windows
+program, and running it on Windows is the capture still owed.
 
 **The compositor is one function: redraw every visible window after any
 change.** The console and the windows share one buffer, so a line of text
@@ -1183,8 +1286,18 @@ its headline is how a gap survives.
   Windows' system libraries have tables.
 - **`StretchDIBits` does not stretch.** It copies the overlapping part. A
   program scaling a small buffer up to a window gets a small picture.
-- **No mouse at all**, and no focus: every key goes to the first window
-  there is.
+- **A window's handle means something in its own process only.** The
+  desk is the machine's - one pointer, one front, one order of windows
+  across every program - but `EnumWindows`, `FindWindow`,
+  `GetForegroundWindow` and `WindowFromPoint` answer with this process's
+  windows, and a message cannot be posted to another's.
+- **Input not done:** no horizontal wheel (no device here reports one);
+  RIDEV_INPUTSINK is taken and gives no input in the background; the
+  low-level hooks see their own program's input, not the machine's; a
+  window dragged by the desktop is where `GetWindowRect` says and hears
+  no WM_MOVE; the cursor a program sets is remembered and not drawn - the
+  pointer is always the arrow; Shift with the keypad under Num Lock does
+  not lift Shift for the key, and Ctrl+Pause is Pause, not Break.
 - **One core runs user code.** The current process, the syscall stacks
   and the GS block are single-valued; they become per-CPU with the run
   queues.

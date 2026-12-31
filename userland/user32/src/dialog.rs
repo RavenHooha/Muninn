@@ -1587,51 +1587,37 @@ pub fn by_id(d: usize, id: u16) -> Option<usize> {
     None
 }
 
-/// One turn of a dialog's own loop: the pointer, the keyboard, and a
-/// repaint if anything moved. True while the dialog is still open.
+/// One turn of a dialog's own loop, which is a message loop like any
+/// other: the thread's messages are taken, the dialog's own are the
+/// dialog manager's to act on, and the rest go to the windows they are
+/// for - a program's other windows go on being painted and told things
+/// while its dialog is up. True while the dialog is still open.
 pub fn pump(d: usize) -> bool {
     unsafe {
         let Some(dlg) = with_dialog(d, |x| *x) else { return false };
         if dlg.ended {
             return false;
         }
-        let mut dirty = false;
-
-        // The pointer, as events rather than as a state.
-        let mut msg = Msg {
-            window: core::ptr::null_mut(),
-            message: 0,
-            wparam: 0,
-            lparam: 0,
-            time: 0,
-            x: 0,
-            y: 0,
-            private: 0,
-        };
-        // Another thread may be waiting on this one.
-        crate::queue::answer_sent();
-        if crate::mouse_message(&mut msg) && mouse_event(d, msg.message, msg.x, msg.y) {
-            dirty = true;
-        }
-
-        // And the keyboard.
-        let ch = crate::muninn_key();
-        if ch != 0 {
-            let code = (ch & 0xFFFF_FFFF) as u32;
-            // Asked to close: what a dialog does with that is Cancel.
-            let code = if code == crate::CLOSE_CODE { 0x1B } else { code };
-            // The same Return translation as the message loop's.
-            let code = if code == 10 { 13 } else { code };
-            if key(d, code) {
-                dirty = true;
+        const WM_QUIT: u32 = 0x0012;
+        let window = crate::wm::handle_of(dlg.window);
+        for _ in 0..32 {
+            let Some(m) = crate::queue::take() else { break };
+            if m.message == WM_QUIT {
+                // The program is ending: the dialog ends, and the loop
+                // that started it hears the quit in its turn.
+                crate::queue::PostQuitMessage(m.wparam as i32);
+                with_dialog(d, |x| x.ended = true);
+                break;
+            }
+            if IsDialogMessageA(window, &m) == 0 {
+                crate::events::TranslateMessage(&m);
+                crate::queue::DispatchMessageW(&m);
+            }
+            if with_dialog(d, |x| x.ended).unwrap_or(true) {
+                break;
             }
         }
-
-        let ended = with_dialog(d, |x| x.ended).unwrap_or(true);
-        if dirty && !ended {
-            paint(d);
-        }
-        if ended {
+        if with_dialog(d, |x| x.ended).unwrap_or(true) {
             return false;
         }
         SwitchToThread();
@@ -1697,7 +1683,7 @@ fn destroy(d: usize) {
             }
         }
         if let Some(window) = with_dialog(d, |x| x.window) {
-            crate::clear_active(window);
+            crate::focus::leaving(crate::wm::handle_of(window));
             // Gone for good, so the kernel can give its surface to the
             // next window - a hide would keep it.
             muninn_window(RELEASE, window as u64, 0, 0);
@@ -1739,7 +1725,7 @@ pub unsafe extern "win64" fn DialogBoxIndirectParamA(
         let handle = crate::wm::handle_of(window);
         crate::say(&[b"modal dialog ", b" opens in window "], &[d as i64, window as i64]);
         muninn_window(SHOW, window as u64, 1, 0);
-        crate::set_active(window);
+        crate::focus::activate(handle, crate::focus::WA_ACTIVE, true);
 
         // The focus starts on the first thing that can take it, which
         // is what a dialog does before it tells the program anything.
@@ -1824,7 +1810,7 @@ pub unsafe extern "win64" fn CreateDialogParamA(
         let window = with_dialog(d, |x| x.window).unwrap_or(0);
         let handle = crate::wm::handle_of(window);
         muninn_window(SHOW, window as u64, 1, 0);
-        crate::set_active(window);
+        crate::focus::activate(handle, crate::focus::WA_ACTIVE, true);
         let first = next_focus(d, usize::MAX, true);
         with_dialog(d, |x| x.focus = first);
         let f: extern "win64" fn(Handle, u32, usize, isize) -> isize =
@@ -1871,6 +1857,11 @@ pub unsafe extern "win64" fn IsDialogMessageA(
         return 0;
     }
     match m.message {
+        // A key going down is the character it types, which is what the
+        // dialog manager acts on: Tab, Enter, Escape, Space and text.
+        0x0100 | 0x0104 => {
+            unsafe { crate::events::TranslateMessage(&m) };
+        }
         crate::WM_CHAR => {
             if key(d, m.wparam as u32) {
                 paint(d);
@@ -2242,29 +2233,22 @@ pub unsafe extern "win64" fn DefDlgProcA(
     }
 }
 
-/// Which control has the focus, as a handle.
-#[unsafe(no_mangle)]
-pub extern "win64" fn GetFocus() -> Handle {
-    unsafe {
-        for d in 0..MAX_DIALOGS {
-            let dlg = (&raw const DIALOGS as *const Dialog).add(d).read();
-            if dlg.used && dlg.focus != usize::MAX {
-                return control_handle(dlg.focus);
-            }
-        }
-    }
-    core::ptr::null_mut()
+/// The control a dialog has the focus on, when the window with the
+/// keyboard is that dialog's: what `GetFocus` answers there.
+pub(crate) fn focus_control(focus: Handle) -> Option<Handle> {
+    let d = dialog_of_window(focus)?;
+    let at = with_dialog(d, |x| x.focus).filter(|&i| i != usize::MAX)?;
+    Some(control_handle(at))
 }
 
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetFocus(control: Handle) -> Handle {
-    let was = GetFocus();
-    if let Some(i) = control_index(control) {
-        if let Some(d) = with_control(i, |c| c.dialog) {
-            with_dialog(d, |dlg| dlg.focus = i);
-        }
+/// Gives a control of a dialog the focus. False for a handle that is no
+/// control, which is `SetFocus`'s to deal with.
+pub(crate) fn set_focus_control(control: Handle) -> bool {
+    let Some(i) = control_index(control) else { return false };
+    if let Some(d) = with_control(i, |c| c.dialog) {
+        with_dialog(d, |dlg| dlg.focus = i);
     }
-    was
+    true
 }
 
 /// A control's own rectangle, in the dialog's pixels. Windows gives

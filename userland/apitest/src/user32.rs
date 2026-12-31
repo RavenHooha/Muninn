@@ -133,7 +133,9 @@ unsafe extern "system" {
 
     fn TrackMouseEvent(track: *mut TrackMouse) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn GetCursorPos(point: *mut i32) -> i32;
     fn ClipCursor(rect: *const Rect) -> i32;
+    fn GetClipCursor(rect: *mut Rect) -> i32;
 
     fn AllowSetForegroundWindow(process: u32) -> i32;
     fn GetThreadDesktop(thread: u32) -> Handle;
@@ -641,8 +643,11 @@ unsafe fn keyboard() {
               b"MAPVK_VSC_TO_VK_EX tells the shifts apart");
         check(MapVirtualKeyW(0xA3, 0) == 0x1D && MapVirtualKeyW(0xA3, 4) == 0xE01D,
               b"VK_RCONTROL is 0x1D, and 0xE01D with the prefix");
-        check(MapVirtualKeyW(0x26, 4) == 0xE048 && MapVirtualKeyW(0xE048, 3) == 0x26,
-              b"VK_UP is the extended 0x48, and back");
+        // Windows answers the keypad's 8 for VK_UP, which comes first in
+        // its table, and not the arrow with its prefix; the arrow's own
+        // scan code is still VK_UP coming back.
+        check(MapVirtualKeyW(0x26, 4) == 0x48 && MapVirtualKeyW(0xE048, 3) == 0x26 && MapVirtualKeyW(0x13, 4) == 0xE11D,
+              b"VK_UP is 0x48 as Windows answers, 0xE048 is VK_UP, and Pause is 0xE11D");
         check(MapVirtualKeyA(0x0D, 0) == 0x1C, b"MapVirtualKeyA(VK_RETURN, MAPVK_VK_TO_VSC) is 0x1C");
         check(MapVirtualKeyExA(0x5A, 0, 0x0409 as Handle) == 0x2C, b"MapVirtualKeyExA(VK_Z) on 0409 is 0x2C");
         check(MapVirtualKeyW(0x41, 9) == 0 && MapVirtualKeyW(0x07, 0) == 0,
@@ -686,15 +691,16 @@ unsafe fn keyboard() {
               b"GetKeyNameTextW(scan 0x36, left and right alike) is \"Shift\"");
         check(GetKeyNameTextW(0x0E << 16, name.as_mut_ptr(), 3) == 2 && wide_eq(name.as_ptr(), "Ba"),
               b"GetKeyNameTextW cuts \"Backspace\" to fit three characters, NUL included");
-        check(GetKeyNameTextW(0x7F << 16, name.as_mut_ptr(), 32) == 0, b"GetKeyNameTextW of no key is 0");
+        check(GetKeyNameTextW(0x55 << 16, name.as_mut_ptr(), 32) == 0, b"GetKeyNameTextW of no key is 0");
 
         let mut layout = [0u16; 9];
         check(GetKeyboardLayoutNameW(layout.as_mut_ptr()) != 0 && wide_eq(layout.as_ptr(), "00000409"),
               b"GetKeyboardLayoutNameW is \"00000409\"");
 
-        // The kernel delivers characters, not keys held, so no key is down.
+        // Nobody is typing while this runs. What the two say of a key
+        // that is held is INPUTT.EXE's to check, with the kernel pressing.
         check(GetKeyState(0x41) == 0 && GetKeyState(0x10) == 0 && GetAsyncKeyState(0x41) == 0,
-              b"GetKeyState and GetAsyncKeyState: no key is held");
+              b"GetKeyState and GetAsyncKeyState: no key is held when none is");
         check(GetAsyncKeyState(0x01) as u16 & 0x7FFF == 0,
               b"GetAsyncKeyState(VK_LBUTTON) carries at most the down bit");
         check(GetKeyState(0x1234) == 0, b"GetKeyState of no key is 0");
@@ -736,7 +742,7 @@ unsafe fn raw_input() {
                 check(info[2] == 4 && info[5] == 12,
                       b"the keyboard is the enhanced 101/102-key type, twelve function keys");
             } else {
-                check(info[3] == 1, b"the mouse has the one button the kernel reports");
+                check(info[3] == 3, b"the mouse has the three buttons a mouse's first report format has");
             }
             let mut chars = 0u32;
             let asked = GetRawInputDeviceInfoW(device, 0x2000_0007, core::ptr::null_mut(), &mut chars);
@@ -764,13 +770,21 @@ unsafe fn raw_input() {
 
 unsafe fn cursor_and_resources() {
     unsafe {
-        set_last_error(0);
-        check(refused(SetCursorPos(1, 1) == 0, ERROR_NOT_SUPPORTED),
-              b"SetCursorPos fails with ERROR_NOT_SUPPORTED: nothing can move the pointer");
+        let mut was = [0i32; 2];
+        let mut at = [0i32; 2];
+        check(GetCursorPos(was.as_mut_ptr()) != 0 && SetCursorPos(3, 5) != 0 && GetCursorPos(at.as_mut_ptr()) != 0
+              && at == [3, 5], b"SetCursorPos puts the pointer where it says, and GetCursorPos finds it there");
+        SetCursorPos(was[0], was[1]);
+        // The pointer is the machine's: only the program in front may
+        // confine it, and this one has no window up.
         let area = Rect { left: 0, top: 0, right: 100, bottom: 100 };
         set_last_error(0);
-        check(refused(ClipCursor(&area) == 0, ERROR_NOT_SUPPORTED),
-              b"ClipCursor to a rectangle fails with ERROR_NOT_SUPPORTED");
+        check(refused(ClipCursor(&area) == 0, 5),
+              b"ClipCursor from a program that is not in front fails with ERROR_ACCESS_DENIED");
+        let mut held = Rect { left: 1, top: 1, right: 1, bottom: 1 };
+        check(GetClipCursor(&mut held) != 0 && held.left == 0 && held.top == 0
+              && held.right == GetSystemMetrics(0) && held.bottom == GetSystemMetrics(1),
+              b"GetClipCursor is the whole screen while the pointer is not confined");
         check(ClipCursor(core::ptr::null()) != 0, b"ClipCursor(NULL) succeeds: the pointer is not confined");
 
         const IDI_APPLICATION: usize = 32512;

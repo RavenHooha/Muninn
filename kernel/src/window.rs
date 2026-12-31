@@ -3,9 +3,10 @@
 //! The smallest thing that deserves the name. A program asks for a
 //! window, is handed a buffer of its own in its own address space,
 //! writes pixels into it, and asks for it to be shown. The kernel copies
-//! that buffer onto the screen. There is no decoration, no dragging, no
-//! overlap management and no compositor - a window that covers another
-//! simply covers it, in the order they were last shown.
+//! that buffer onto the screen. On the bare console there is no
+//! decoration and no dragging; windows are drawn in an order, the one in
+//! front last (`ORDER`), and which one the pointer is over and which has
+//! the keyboard is the desk's to say (desk.rs).
 //!
 //! What makes it a window rather than a program writing to the
 //! framebuffer:
@@ -144,83 +145,6 @@ pub fn adopt_image(i: usize, j: usize, fb: &'static mut [u8]) {
 pub static WIN_EXTENT: [AtomicU64; SURFACES] =
     [const { AtomicU64::new(0) }; SURFACES];
 
-/// Keys typed at a window that is on the glass and focused.
-///
-/// The compositor owns stacking, so it owns focus, so it decides
-/// where a keystroke goes: a session's queue, or one of these. A
-/// program reads its own through the key syscall, which finds the
-/// queue by the window's owner - so two programs with windows do not
-/// read each other's typing, which the old shared path could not
-/// promise.
-static KEYS: crate::lock::Mutex<[alloc::collections::VecDeque<char>; SURFACES]> =
-    crate::lock::Mutex::new(
-        [const { alloc::collections::VecDeque::new() }; SURFACES]);
-
-/// A key for whoever owns this surface.
-pub fn push_key(surface: usize, c: char) {
-    if surface >= SURFACES {
-        return;
-    }
-    let mut held = KEYS.lock();
-    // Bounded: a program that never pumps its messages must not
-    // become the heap's problem.
-    if held[surface].len() < 128 {
-        held[surface].push_back(c);
-    }
-    drop(held);
-    // The first few keys, for tracing a key that never reached PuTTY's
-    // terminal on the laptop: queued here, then taken by key_for_owner.
-    static TOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    if TOLD.fetch_add(1, Ordering::Relaxed) < 12 {
-        crate::log_println!("  key {:?} queued for surface {}", c, surface);
-    }
-}
-
-/// Where the pointer is over each window, and which buttons are down.
-///
-/// A state rather than a queue, because that is what a pointer is: a
-/// program asking twice in a row should get the same answer, and a
-/// program that stops asking for a second should not come back to a
-/// thousand stale movements. The compositor writes the position in
-/// the window's own coordinates - it is the one that knows where the
-/// pane was dragged to - and a program reads the latest.
-///
-/// Packed into one word so reading it is one atomic load and can
-/// never catch half of a move: x and y are sixteen bits each, the
-/// buttons three, and the top bit says the pointer is over this
-/// window at all.
-pub static POINTER: [AtomicU64; SURFACES] =
-    [const { AtomicU64::new(0) }; SURFACES];
-
-pub const POINTER_HERE: u64 = 1 << 63;
-
-/// The compositor's end of it.
-pub fn point_at(surface: usize, x: i32, y: i32, buttons: u8) {
-    if surface >= SURFACES {
-        return;
-    }
-    let packed = POINTER_HERE
-        | ((buttons as u64 & 7) << 32)
-        | (((y.clamp(0, 0xFFFF)) as u64) << 16)
-        | (x.clamp(0, 0xFFFF)) as u64;
-    POINTER[surface].store(packed, Ordering::Release);
-}
-
-/// And the pointer leaving, when the pane loses focus or goes away.
-pub fn point_away(surface: usize) {
-    if surface < SURFACES {
-        POINTER[surface].store(0, Ordering::Release);
-    }
-}
-
-/// Where the pointer is for a process, by the windows it owns: the one
-/// the pointer is over, if it is over any of them. A program with a
-/// main window and a dialog up asks once and must hear about the
-/// dialog, not about whichever window it made first.
-/// A key code meaning "the user asked this window to close" - past the
-/// end of Unicode, so no character can be mistaken for it.
-pub const CLOSE_CODE: u32 = 0x11_0000;
-
 /// Per surface: when the user asked the window on it to close (a
 /// cycle-counter reading), if the program has not yet been told; zero
 /// when nothing is asked.
@@ -287,12 +211,11 @@ pub fn ask_close(surface: usize) -> Closing {
     }
 }
 
-/// A surface's keys and requests, gone with the window they were for.
+/// A surface's requests, gone with the window they were for.
 /// Kept, a close asked of a program that was then ended - which never
 /// took it - would close the next program's window the moment it
 /// appeared on the same surface.
 fn forget_asks(k: usize) {
-    KEYS.lock()[k].clear();
     CLOSE_ASKED_AT[k].store(0, Ordering::Release);
     RESIZE_ASKED[k].store(0, Ordering::Release);
 }
@@ -307,90 +230,156 @@ fn owned_surfaces(owner: u64) -> Vec<(usize, usize)> {
         .collect()
 }
 
-pub fn pointer_for_owner(owner: u64) -> u64 {
-    const HERE: u64 = 1 << 63;
-    // Which window, as its handle plus one in bits 48..55, so that the
-    // program can address the click to the window it landed in rather
-    // than to whichever it made first.
-    let named = |v: u64, h: usize| v | ((h as u64 + 1) & 0xFF) << 48;
-    let mut first = 0;
-    for (n, &(h, k)) in owned_surfaces(owner).iter().enumerate() {
-        let v = POINTER[k].load(Ordering::Acquire);
-        if v & HERE != 0 {
-            return named(v, h);
-        }
-        if n == 0 {
-            first = named(v, h);
-        }
-    }
-    first
-}
-
-/// The pointer has left every surface but one - the one it is over.
-/// Called before the one it is over is told where, so that a window
-/// the pointer used to be over does not go on believing it.
-pub fn point_away_except(surface: usize) {
-    for k in 0..SURFACES {
-        if k != surface {
-            POINTER[k].store(0, Ordering::Release);
-        }
-    }
-}
-
-/// The pointer is over no window at all.
-pub fn point_away_all() {
-    for k in 0..SURFACES {
-        POINTER[k].store(0, Ordering::Release);
-    }
-}
-
-/// The next key for a process, by the window it owns. None when it
-/// owns no window on the glass, or nobody has typed at it.
-/// The next key for a process, from whichever of its windows has one -
-/// keys are queued only for the window whose pane has the focus, so
-/// that is the window they come from - and that window's handle. A
-/// request to close comes first, as CLOSE_CODE.
-///
-/// This took the first window with a surface, once: PuTTY makes a
-/// hidden window before its configuration box, and every key typed
-/// into the box sat in the box's queue while PuTTY was handed the
-/// hidden window's, which was empty.
-pub fn key_for_owner(owner: u64) -> Option<(u32, usize)> {
+/// What the user has asked of one of a process's windows through the
+/// desktop and the process has not yet been told: the window, what
+/// (`desk::CLOSE` or `desk::SIZE`), and for a size its width and height.
+/// Taken once. A request to close comes before a size.
+pub fn asked_of(owner: u64) -> Option<(usize, u8, i32, i32)> {
     let owned = owned_surfaces(owner);
     for &(h, k) in owned.iter() {
         if CLOSE_ASKED_AT[k].swap(0, Ordering::AcqRel) != 0 {
-            return Some((CLOSE_CODE, h));
+            return Some((h, crate::desk::CLOSE, 0, 0));
         }
         let size = RESIZE_ASKED[k].swap(0, Ordering::AcqRel);
         if size != 0 {
-            let (w, ht) = (size >> 16, size & 0xFFFF);
-            return Some((RESIZE_FLAG | (w & 0xFFF) << 12 | (ht & 0xFFF), h));
-        }
-    }
-    let mut keys = KEYS.lock();
-    for &(h, k) in owned.iter() {
-        if let Some(c) = keys[k].pop_front() {
-            drop(keys);
-            static TOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-            if TOLD.fetch_add(1, Ordering::Relaxed) < 12 {
-                crate::log_println!("  key {:?} taken by process {} for its window {} (surface {})",
-                                    c, owner, h, k);
-            }
-            return Some((c as u32, h));
-        }
-    }
-    // Keys waiting on a surface this process does not own, said once:
-    // the other way a key can be lost.
-    static STRAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    for k in 0..SURFACES {
-        if !keys[k].is_empty() && !owned.iter().any(|&(_, ok)| ok == k)
-            && STRAY.fetch_add(1, Ordering::Relaxed) < 3
-        {
-            crate::log_println!("  process {} asked for keys; {} wait on surface {}, which it does not own (it owns {:?})",
-                                owner, keys[k].len(), k, owned);
+            return Some((h, crate::desk::SIZE, (size >> 16) as i32, (size & 0xFFFF) as i32));
         }
     }
     None
+}
+
+/// The windows on the bare console's screen, the one on top last. On the
+/// desktop the panes have the order.
+static ORDER: crate::lock::Mutex<Vec<usize>> = crate::lock::Mutex::new(Vec::new());
+
+/// The window a place on the screen is in - the one on top there - and
+/// its process. On the desktop that is the pane's own picture, and not
+/// the frame the desktop draws round it.
+pub fn at(x: usize, y: usize) -> Option<(usize, u64)> {
+    if crate::commands::desktop_routes_input() {
+        let k = crate::commands::pane_window_at(x as i32, y as i32)?;
+        return on_surface(k);
+    }
+    let order = ORDER.lock().clone();
+    let windows = WINDOWS.lock();
+    order.iter().rev().find_map(|&h| {
+        let w = windows.get(h)?.as_ref()?;
+        (h < 255 && w.visible && x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height)
+            .then_some((h, w.owner))
+    })
+}
+
+/// Whether a window is a process's own.
+pub fn owned(handle: usize, owner: u64) -> bool {
+    WINDOWS.lock().get(handle).is_some_and(|w| w.as_ref().is_some_and(|w| w.owner == owner))
+}
+
+/// The window on a surface, and its process.
+pub fn on_surface(k: usize) -> Option<(usize, u64)> {
+    let windows = WINDOWS.lock();
+    windows.iter().enumerate()
+        .find_map(|(h, w)| w.as_ref().filter(|w| h < 255 && w.surface == Some(k)).map(|w| (h, w.owner)))
+}
+
+/// Where a window is on the screen, and its size: its pane's place on
+/// the desktop, its own on the bare console.
+pub fn place(handle: usize) -> Option<(i32, i32, usize, usize)> {
+    let (x, y, w, h, surface) = {
+        let windows = WINDOWS.lock();
+        let w = windows.get(handle)?.as_ref()?;
+        (w.x as i32, w.y as i32, w.width, w.height, w.surface)
+    };
+    if crate::commands::desktop_routes_input() {
+        if let Some((px, py)) = surface.and_then(crate::commands::pane_place) {
+            return Some((px, py, w, h));
+        }
+    }
+    Some((x, y, w, h))
+}
+
+/// Puts a process's window in front of every other and gives it the
+/// keyboard. False when it is not that process's, or is not shown.
+pub fn bring_front(handle: usize, owner: u64) -> bool {
+    let surface = {
+        let windows = WINDOWS.lock();
+        match windows.get(handle) {
+            Some(Some(w)) if w.owner == owner && w.visible && handle < 255 => w.surface,
+            _ => return false,
+        }
+    };
+    if crate::commands::desktop_routes_input() {
+        if let Some(k) = surface {
+            crate::commands::win_pane_raise(k);
+        }
+    } else {
+        let raised = {
+            let mut order = ORDER.lock();
+            let top = order.last() == Some(&handle);
+            order.retain(|&h| h != handle);
+            order.push(handle);
+            !top
+        };
+        if raised {
+            paint(handle);
+            crate::screen::flush();
+        }
+    }
+    crate::desk::set_front(Some((handle, owner)));
+    true
+}
+
+/// Moves a process's window on the screen. Its picture goes with it; what
+/// it covered is put back.
+pub fn move_to(handle: usize, owner: u64, x: i32, y: i32) -> bool {
+    let (x, y) = (x.max(0) as usize, y.max(0) as usize);
+    let (was, surface) = {
+        let mut windows = WINDOWS.lock();
+        let Some(Some(w)) = windows.get_mut(handle) else { return false };
+        if w.owner != owner {
+            return false;
+        }
+        let was = (w.x, w.y, w.width, w.height, w.visible);
+        w.x = x;
+        w.y = y;
+        (was, w.surface)
+    };
+    if crate::commands::desktop_routes_input() {
+        if let Some(k) = surface {
+            crate::commands::win_pane_move(k, x as i32, y as i32);
+        }
+        return true;
+    }
+    if was.4 && (was.0, was.1) != (x, y) {
+        crate::screen::compose_rect(was.0, was.1, was.2, was.3);
+        redraw_all();
+        crate::screen::flush_all();
+    }
+    true
+}
+
+/// A window is on the bare console's screen, on top of the others, or is
+/// off it. One that leaves while it was in front hands the front to the
+/// one now on top, if there is one.
+fn ordered(handle: usize, shown: bool) {
+    {
+        let mut order = ORDER.lock();
+        let there = order.contains(&handle);
+        if shown && !there {
+            order.push(handle);
+        } else if !shown && there {
+            order.retain(|&h| h != handle);
+        }
+    }
+    if !shown && crate::desk::window_gone(handle) && !crate::commands::desktop_routes_input() {
+        let top = ORDER.lock().last().copied();
+        let next = top.and_then(|h| {
+            let windows = WINDOWS.lock();
+            windows.get(h)?.as_ref().map(|w| (h, w.owner))
+        });
+        if next.is_some() {
+            crate::desk::set_front(next);
+        }
+    }
 }
 
 /// Takes a carved surface in, after the channel's memory is laid out.
@@ -593,11 +582,6 @@ pub fn resize(handle: usize, width: usize, height: usize) -> bool {
     true
 }
 
-/// A key code meaning "the user resized this window's pane": the flag,
-/// then the width in bits 12..23 and the height in bits 0..11. Past the
-/// end of Unicode, like CLOSE_CODE.
-pub const RESIZE_FLAG: u32 = 0x4000_0000;
-
 /// Per surface: a size the user gave the window's pane, packed width
 /// << 16 | height, not yet told to the program. Zero for none.
 static RESIZE_ASKED: [core::sync::atomic::AtomicU32; SURFACES] =
@@ -707,10 +691,12 @@ pub fn show(handle: usize, visible: bool) {
                 // the slot is anyone else's.
                 crate::gpu::forget_surface(k);
                 crate::commands::win_pane_close(k);
-                point_away(k);
                 forget_asks(k);
             }
             None => {}
+        }
+        if !visible {
+            crate::desk::window_gone(handle);
         }
         return;
     }
@@ -732,6 +718,7 @@ pub fn show(handle: usize, visible: bool) {
             _ => None,
         }
     };
+    ordered(handle, visible);
     if let Some((x, y, width, height)) = restore {
         crate::screen::compose_rect(x, y, width, height);
         redraw_all();
@@ -747,6 +734,17 @@ pub fn show(handle: usize, visible: bool) {
 /// address means nothing then. The frames are the same either way.
 pub fn present(handle: usize) -> bool {
     let drawn = paint(handle);
+    // And the windows on top of it, which it has just drawn over.
+    let above: Vec<usize> = {
+        let order = ORDER.lock();
+        match order.iter().position(|&h| h == handle) {
+            Some(i) => order[i + 1..].to_vec(),
+            None => Vec::new(),
+        }
+    };
+    for h in above {
+        paint(h);
+    }
     // Only the rows the window occupies - `blit_bgra` marks them - rather
     // than the whole screen, which on this laptop is 43 ms a time.
     crate::screen::flush();
@@ -780,14 +778,13 @@ pub fn redraw_all() -> bool {
     if !any {
         return false;
     }
+    // From the bottom up, so that the one on top is drawn last.
     let order: Vec<usize> = {
+        let order = ORDER.lock().clone();
         let windows = WINDOWS.lock();
-        windows
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.as_ref()
-                .is_some_and(|w| w.visible && w.surface.is_none()))
-            .map(|(i, _)| i)
+        order.into_iter()
+            .filter(|&h| windows.get(h).is_some_and(|w| w.as_ref()
+                .is_some_and(|w| w.visible && w.surface.is_none())))
             .collect()
     };
     for handle in order {
@@ -926,7 +923,6 @@ pub fn release(handle: usize) {
     };
     if let Some(k) = freed {
         crate::gpu::forget_surface(k);
-        point_away(k);
     }
 }
 
@@ -939,6 +935,7 @@ pub fn destroy(handle: usize) {
         }
     };
     let Some(w) = taken else { return };
+    ordered(handle, false);
 
     // A pane window folds its pane; the surface slot frees with the
     // window and the console was never involved.
@@ -984,6 +981,7 @@ pub fn close_all(owner: u64) {
     for handle in mine {
         destroy(handle);
     }
+    crate::desk::owner_gone(owner);
 }
 
 /// How many windows exist, for the prompt and for a check.

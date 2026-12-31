@@ -12634,15 +12634,47 @@ impl Rig {
         if !self.mouse {
             return None;
         }
-        let report = crate::usb::poll_mouse()?;
-        let (dx, dy, _, _, _) = report;
-        self.cx = (self.cx + dx).clamp(0, self.sc_w as i32 - 1);
-        self.cy = (self.cy + dy).clamp(0, self.sc_h as i32 - 1);
+        let mut steps = [crate::usb::Step::default(); crate::usb::STEPS_MOST];
+        let n = crate::usb::poll_steps(&mut steps)?;
+        // Each step of the mouse moves the pointer, and the desk is told
+        // where it went - step by step, so that a click made and let go
+        // between two frames is a press and a release to the program
+        // under it, in that order and at that place. A program may have
+        // asked for the pointer to be put somewhere, or kept in a
+        // rectangle (`SetCursorPos`, `ClipCursor`): the pointer is the
+        // desktop's, so here is where that is done.
+        let held = |x: i32, y: i32| match crate::desk::clip() {
+            Some(r) => (x.clamp(r[0], (r[2] - 1).max(r[0])), y.clamp(r[1], (r[3] - 1).max(r[1]))),
+            None => (x, y),
+        };
+        let warped = crate::desk::warped();
+        if let Some((x, y)) = warped {
+            self.cx = x.clamp(0, self.sc_w as i32 - 1);
+            self.cy = y.clamp(0, self.sc_h as i32 - 1);
+        }
+        if n == 0 {
+            (self.cx, self.cy) = held(self.cx, self.cy);
+            if warped.is_some() {
+                crate::desk::pointer(
+                    crate::usb::Step { buttons: crate::usb::fold(&[]).3, ..Default::default() },
+                    Some((self.cx, self.cy)));
+            }
+        }
+        for s in &steps[..n] {
+            self.cx = (self.cx + s.dx).clamp(0, self.sc_w as i32 - 1);
+            self.cy = (self.cy + s.dy).clamp(0, self.sc_h as i32 - 1);
+            (self.cx, self.cy) = held(self.cx, self.cy);
+            crate::desk::pointer(*s, Some((self.cx, self.cy)));
+        }
+        let report = crate::usb::fold(&steps[..n]);
+        // Not drawn while the program in front asked for it hidden: its
+        // two triangles are given no size.
+        let (cw, ch) = if crate::desk::pointer_shown() { (32, 48) } else { (0, 0) };
         let x0 = self.cx as f32 / self.sc_w as f32 * 2.0 - 1.0;
         let y0 = self.cy as f32 / self.sc_h as f32 * 2.0 - 1.0;
-        let x1 = (self.cx + 32).min(self.sc_w as i32) as f32
+        let x1 = (self.cx + cw).min(self.sc_w as i32) as f32
             / self.sc_w as f32 * 2.0 - 1.0;
-        let y1 = (self.cy + 48).min(self.sc_h as i32) as f32
+        let y1 = (self.cy + ch).min(self.sc_h as i32) as f32
             / self.sc_h as f32 * 2.0 - 1.0;
         let verts = [
             x0, y0, 0.0, 0.0,  x1, y0, 1.0, 0.0,  x0, y1, 0.0, 1.0,
@@ -13209,19 +13241,22 @@ fn the_resident_desktop(rig: &mut Rig) {
         // DESKTOP_RUN went up, and reads its queue like everyone
         // else.
         {
-            let mut sid = usize::MAX;
+            // The pane on top is the window in front. The desk is told
+            // every time round and says nothing when nothing changed;
+            // when it has, the program that lost the front and the one
+            // that gained it both hear.
+            let sid = PANES.lock().last().map_or(0, |p| p.session as usize);
+            crate::desk::set_front(if sid >= 10 {
+                crate::window::on_surface(sid - 10)
+            } else {
+                None
+            });
             while let Some(ch) = crate::input::key() {
-                if sid == usize::MAX {
-                    sid = PANES.lock().last()
-                        .map_or(0, |p| p.session as usize);
-                }
-                if sid >= 10 {
-                    // A program's window has the focus: its own
-                    // queue, which the key syscall reads back.
-                    crate::window::push_key(sid - 10, ch);
-                } else {
-                    crate::terminal::push(sid, ch);
-                }
+                // With a program's window in front the keyboard's keys
+                // are that program's and never come here as characters;
+                // what does come is the serial line's, which is the
+                // console's own.
+                crate::terminal::push(if sid >= 10 { 0 } else { sid }, ch);
             }
         }
         // Frames the card has finished since the last pass, shown:
@@ -13282,44 +13317,22 @@ fn the_resident_desktop(rig: &mut Rig) {
             }
         }
 
-        // Where the pointer sits over the focused pane, told to the
-        // program if that pane is a window's. The pane shows its
-        // surface top-left and texel for pixel, so the window's own
-        // coordinates are the pointer's minus the pane's corner - no
-        // scaling, which is the whole reason the crop is 1:1.
-        {
-            let focus = PANES.lock().last().copied();
-            match focus {
-                Some(p) if (p.session as usize) >= 10 => {
-                    let k = p.session as usize - 10;
-                    let (lx, ly) = (rig.cx - p.x, rig.cy - p.y);
-                    if lx >= 0 && ly >= 0 && lx < p.w && ly < p.h {
-                        // Over this one, so over no other: a window
-                        // the pointer left must stop saying it is here,
-                        // or a program with two asks and hears the
-                        // stale one.
-                        crate::window::point_away_except(k);
-                        crate::window::point_at(k, lx, ly,
-                                                if left { 1 } else { 0 });
-                    } else {
-                        crate::window::point_away(k);
-                    }
-                }
-                // The focus is a console's, or nothing's: over no
-                // window, and every window should know it.
-                _ => crate::window::point_away_all(),
-            }
-        }
-
         let mut dragged = false;
         if left && !was_left {
             let (cx, cy) = (rig.cx, rig.cy);
             let mut held = PANES.lock();
+            // A press inside a window's own picture, when its pane is not
+            // the one on top, is the program's to answer: it is told of
+            // the press and brings its window to the front if it takes
+            // it, as a Windows program is asked (WM_MOUSEACTIVATE). The
+            // frame round it - the title, the edges, the grip - is the
+            // desktop's, and a press there raises the pane as before.
+            let top = held.len().wrapping_sub(1);
             if let Some(i) = (0..held.len()).rev().find(|&i| {
                 let p = held[i];
                 cx >= p.x - 6 && cx <= p.x + p.w + 6
                     && cy >= p.y - PANE_TITLE && cy <= p.y + p.h + 6
-            }) {
+            }).filter(|&i| i == top || !in_picture(&held[i], cx, cy)) {
                 // Raised by moving to the end of the list, which is
                 // the top of the stack and the focused frame.
                 let p = held.remove(i);
@@ -13940,6 +13953,55 @@ pub fn desktop_routes_input() -> bool {
     DESKTOP_RUN.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether a place is in a window pane's own picture: inside the pane,
+/// and not on the grip in its corner, which is the desktop's.
+fn in_picture(p: &Pane, x: i32, y: i32) -> bool {
+    p.session >= 10 && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h
+        && !(x >= p.x + p.w - PANE_GRIP && y >= p.y + p.h - PANE_GRIP)
+}
+
+/// The window surface whose picture a place on the screen is in: the
+/// pane on top there, if it is a window's and the place is in its picture
+/// and not on the frame the desktop draws round it.
+pub fn pane_window_at(x: i32, y: i32) -> Option<usize> {
+    let held = PANES.lock();
+    let p = held.iter().rev().find(|p| {
+        x >= p.x - 6 && x <= p.x + p.w + 6 && y >= p.y - PANE_TITLE && y <= p.y + p.h + 6
+    })?;
+    in_picture(p, x, y).then(|| p.session as usize - 10)
+}
+
+/// Where a window surface's pane has its picture on the screen.
+pub fn pane_place(k: usize) -> Option<(i32, i32)> {
+    PANES.lock().iter().find(|p| p.session as usize == 10 + k).map(|p| (p.x, p.y))
+}
+
+/// A program brought its window to the front: its pane goes on top.
+pub fn win_pane_raise(k: usize) {
+    let mut held = PANES.lock();
+    let Some(i) = held.iter().position(|p| p.session as usize == 10 + k) else { return };
+    if i + 1 != held.len() {
+        let p = held.remove(i);
+        held.push(p);
+        drop(held);
+        panes_bump();
+    }
+}
+
+/// A program moved its window: its pane goes there, kept where its title
+/// can still be caught, as a drag keeps it.
+pub fn win_pane_move(k: usize, x: i32, y: i32) {
+    let (sw, sh, _) = crate::screen::panel();
+    let (sw, sh) = (sw as i32, sh as i32);
+    let mut held = PANES.lock();
+    if let Some(p) = held.iter_mut().find(|p| p.session as usize == 10 + k) {
+        p.x = x.clamp(120 - p.w, sw - 120);
+        p.y = y.clamp(PANE_TITLE, sh - 24);
+    }
+    drop(held);
+    panes_bump();
+}
+
 /// A win32 window took surface `k`: give it a pane. Codes 10 and up
 /// in Pane::session are window surfaces; the compositor samples
 /// their TICs and anchors their crop to the top, where a window's
@@ -13981,7 +14043,6 @@ pub fn win_pane_fit(k: usize, w: usize, h: usize) {
 /// The window hid or died; its pane goes, its surface stays claimed
 /// by whoever owns it.
 pub fn win_pane_close(k: usize) {
-    crate::window::point_away(k);
     let mut held = PANES.lock();
     held.retain(|p| p.session as usize != 10 + k);
     drop(held);

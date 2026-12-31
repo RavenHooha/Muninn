@@ -96,6 +96,7 @@ pub mod hpet;
 pub mod interrupts;
 pub mod i2c;
 pub mod i8042;
+pub mod desk;
 pub mod input;
 pub mod lease;
 pub mod lock;
@@ -5255,6 +5256,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     gdi_measures_and_draws(frames);
     a_dialog(frames);
     a_window();
+    the_desk();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
@@ -7831,7 +7833,7 @@ fn input_reached_while_a_file_is_written() {
             break;
         }
         // As the compositor polls: keys, then the pointer, then a nap.
-        let _ = usb::poll_char();
+        let _ = usb::poll_key();
         let _ = usb::poll_mouse();
         let now = usb::input_served();
         if now != last {
@@ -8216,6 +8218,153 @@ fn a_dialog(
             serial_println!("  it did not finish the way it said it \
                 would: {:?}", other);
             check::record(NAME, false, "the program did not finish");
+        }
+    }
+}
+
+/// The keyboard and the pointer, played to a program and written down by
+/// it.
+///
+/// INPUTT.EXE puts up a window with a child in it and records every
+/// message input and activation bring it, with their parameters and what
+/// the key-state calls answer. This plays a fixed piece on the desk - the
+/// place a real keyboard's and mouse's reports arrive (desk.rs) - and the
+/// program holds what it was sent against what Windows sends for the same
+/// piece: keys alone and with Shift, Ctrl and Alt, a key repeating, the
+/// lock keys, the keypad both ways; the pointer moving, every button, a
+/// double click, the wheel, a child window, the pointer captured and
+/// leaving; a click off the window, which loses it the front, and back on,
+/// which gains it; a second window taking the focus and giving it back.
+/// The program's source has the piece message by message.
+///
+/// Each step waits for the program to come back to its message loop with
+/// nothing left, so that two steps are never one to it - a pointer that
+/// moves twice before anybody looks has moved once.
+fn the_desk() {
+    const NAME: &str = "a program is told of keys, the pointer and the front as Windows tells it";
+    const PROGRAM: &str = "INPUTT.EXE";
+    serial_println!("");
+    serial_println!("  ---- the desk ----");
+    if crate::vfs::read(PROGRAM).is_none() {
+        check::absent(NAME, "INPUTT.EXE is not on this disk");
+        return;
+    }
+    let (screen_w, screen_h) = screen::dimensions();
+    if commands::desktop_routes_input() || screen_w < 640 || screen_h < 300 {
+        check::absent(NAME, "the piece is written for the bare console, and a screen it fits on");
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, "INPUTT.EXE check") }) else {
+        check::record(NAME, false, "it would not start");
+        return;
+    };
+    // Its window in front is the program ready.
+    let began = time::cycles();
+    let owner = loop {
+        if let Some((_, owner)) = desk::front() {
+            break owner;
+        }
+        if thread::finished(slot) || time::ms_since(began) > 15_000 {
+            serial_println!("  its window never came to the front");
+            check::record(NAME, false, "the program's window never came to the front");
+            return;
+        }
+        thread::yield_now();
+    };
+    let settle = || {
+        let began = time::cycles();
+        let (_, asked) = desk::settled(owner);
+        while time::ms_since(began) < 3000 && !thread::finished(slot) {
+            let (empty, now) = desk::settled(owner);
+            if empty && now >= asked + 6 {
+                break;
+            }
+            thread::yield_now();
+        }
+    };
+    settle();
+    let key = |scan: u16, down: bool| {
+        desk::key(scan, down, false);
+        settle();
+    };
+    let tap = |scan: u16| {
+        key(scan, true);
+        key(scan, false);
+    };
+    let held = core::cell::Cell::new(0u8);
+    let mouse = |dx: i32, dy: i32, wheel: i32, buttons: u8| {
+        held.set(buttons);
+        desk::pointer(usb::Step { dx, dy, wheel, buttons }, None);
+        settle();
+    };
+    let to = |x: i32, y: i32| {
+        let (px, py, _) = desk::pointer_at();
+        mouse(x - px, y - py, 0, held.get());
+    };
+    let click = |button: u8| {
+        mouse(0, 0, 0, button);
+        mouse(0, 0, 0, 0);
+    };
+    let had_pointer = desk::pointer_at().2;
+
+    // The keyboard.
+    tap(0x1E);
+    key(0x2A, true); tap(0x1E); key(0x2A, false);
+    key(0x30, true); key(0x30, true); key(0x30, false);
+    key(0xE01D, true); tap(0x2E); key(0xE01D, false);
+    key(0x38, true); tap(0x21); key(0x38, false);
+    tap(0x38);
+    tap(0x44);
+    tap(0xE048);
+    tap(0x45); tap(0x47); tap(0x45); tap(0x47);
+    tap(0x3A); tap(0x1E); tap(0x3A);
+    tap(0xE11D);
+
+    // The pointer: the window is at 64, 64, its child at 264, 84.
+    to(74, 74);
+    click(1); click(1);
+    to(80, 80);
+    click(2);
+    click(8);
+    mouse(0, 0, 1, 0);
+    mouse(0, 0, -2, 0);
+    key(0x2A, true); click(1); key(0x2A, false);
+    to(274, 94);
+    click(1);
+    to(80, 80);
+    mouse(0, 0, 0, 4);
+    to(10, 10);
+    mouse(0, 0, 0, 0);
+    to(11, 11);
+
+    // The front: a press on the console's ground, and one on the window.
+    click(1);
+    to(74, 74);
+    click(1);
+    // A second window, shown and destroyed, and the end.
+    tap(0x3C);
+    tap(0x3D);
+    key(0x58, true);
+    desk::key(0x58, false, false);
+
+    let waited = time::cycles();
+    while !thread::finished(slot) && time::ms_since(waited) < 10_000 {
+        thread::yield_now();
+    }
+    if !had_pointer {
+        desk::put_pointer_away();
+    }
+    if !thread::finished(slot) {
+        check::record(NAME, false, "the program did not end when F12 was pressed");
+        return;
+    }
+    match thread::status(slot) {
+        7 => check::record(NAME, true,
+            "key down, up and repeat with scan code, extended, context and previous-state bits; WM_CHAR and WM_SYSCHAR              through Shift, Ctrl, Alt, Caps Lock and Num Lock; every button, a double click, the wheel, a child, capture              and leave; raw input for both; WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE and the focus in order"),
+        46 => check::record(NAME, false, "a message was not the one expected - the lines above say which"),
+        other => {
+            serial_println!("  it ended with {}", other);
+            check::record(NAME, false, "the program ended for its own reason");
         }
     }
 }

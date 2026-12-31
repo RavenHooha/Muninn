@@ -345,7 +345,7 @@ fn deed(kind: Event, a: u64) -> Option<Chord> {
             s::SYS_SOCKET..=s::SYS_NETINFO | s::SYS_SOCKREADY | s::SYS_ADDRESS
             | s::SYS_SENDTO..=s::SYS_ACCEPTINTO => Some(Chord::Network),
             s::SYS_SOUND => Some(Chord::Sound),
-            s::SYS_WINDOW | s::SYS_GPU | s::SYS_GLYPH | s::SYS_MOUSE | s::SYS_KEY => Some(Chord::Screen),
+            s::SYS_WINDOW | s::SYS_GPU | s::SYS_GLYPH | s::SYS_INPUT => Some(Chord::Screen),
             s::SYS_EXIT | s::SYS_SPAWN..=s::SYS_LEAVE | s::SYS_LIBRARY | s::SYS_MODULE | s::SYS_FUNCTIONS
             | crate::start::SYS_CREATE | crate::life::SYS_PROCESS | crate::job::SYS_JOB => Some(Chord::Programs),
             s::SYS_YIELD | s::SYS_REST | crate::signals::SYS_SYNC | crate::wait::SYS_WAIT => Some(Chord::Waiting),
