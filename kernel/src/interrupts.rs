@@ -678,7 +678,17 @@ extern "C" fn timer_entry(f: *mut Frame) {
         // out below, and anyone suspending this thread may read them.
         crate::thread::came_from_user(f);
     }
+    // A kernel thread's registers are on its own stack from here until it
+    // is back, which may be a long time and on another core, and nothing
+    // may touch them meanwhile. They are compared when it is (`own.rs`).
+    let kept = (!from_ring3).then(|| unsafe { core::ptr::read_volatile(f as *const [u64; 21]) });
     timer_body();
+    if let Some(kept) = kept {
+        let now = unsafe { core::ptr::read_volatile(f as *const [u64; 21]) };
+        if now != kept {
+            crate::own::frame_changed(f as u64, &kept, &now);
+        }
+    }
     if from_ring3 {
         back_to_user();
     }

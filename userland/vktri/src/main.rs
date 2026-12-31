@@ -60,6 +60,7 @@ unsafe extern "system" {
                        param: *mut c_void) -> Handle;
     fn ShowWindow(window: Handle, how: i32) -> i32;
     fn PeekMessageA(msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageA(msg: *const Msg) -> isize;
     fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: i32);
@@ -249,6 +250,8 @@ fn pump() -> bool {
         if msg.message == WM_QUIT {
             return false;
         }
+        // A key becomes the character `q` only when it is translated, as on Windows.
+        unsafe { TranslateMessage(&msg) };
         unsafe { DispatchMessageA(&msg) };
     }
 }

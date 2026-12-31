@@ -108,6 +108,7 @@ unsafe extern "system" {
     fn BeginPaint(window: Handle, paint: *mut PaintStruct) -> Handle;
     fn EndPaint(window: Handle, paint: *const PaintStruct) -> i32;
     fn PeekMessageA(msg: *mut Msg, window: Handle, first: u32, last: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageA(msg: *const Msg) -> isize;
     fn DefWindowProcA(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     fn PostQuitMessage(code: i32);
@@ -411,6 +412,8 @@ pub extern "win64" fn start() -> ! {
                 if msg.message == WM_QUIT {
                     break;
                 }
+                // A key becomes the character `q` only when it is translated, as on Windows.
+                unsafe { TranslateMessage(&msg) };
                 unsafe { DispatchMessageA(&msg) };
             }
             if unsafe { GetTickCount() }.wrapping_sub(began) > 30_000 {

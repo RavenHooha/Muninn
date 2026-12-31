@@ -257,6 +257,39 @@ pub fn instruction(rip: u64) -> Option<([u8; 16], Option<[u8; 16]>)> {
     Some((now, built))
 }
 
+/// How many times a thread's saved registers were not what they were.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub fn frames() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// A thread of the kernel's own was taken off its core by the timer and is
+/// back: `kept` is what the processor and the stub put on its stack then,
+/// `at` is where, and what is there now is not the same. Nothing changes a
+/// kernel thread's saved registers while it waits - a program's may be
+/// rewritten (`SetThreadContext`), which is why only the kernel's are looked
+/// at. Said word by word, and put back.
+///
+/// The laptop stopped twice on 2026-12-31 in the desktop's thread: once
+/// resuming a byte before the instruction it had been stopped at, once with
+/// flags the instruction before could not have left.
+#[cold]
+#[inline(never)]
+pub fn frame_changed(at: u64, kept: &[u64; 21], now: &[u64; 21]) {
+    const NAMES: [&str; 21] = ["r15", "r14", "r13", "r12", "r11", "r10", "r9", "r8", "rbp", "rdi", "rsi", "rdx", "rcx",
+        "rbx", "rax", "error", "rip", "cs", "rflags", "rsp", "ss"];
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    crate::serial_println!("  own: a kernel thread's saved registers were changed while it waited: thread {} on core {}, saved at {:#x}",
+        crate::thread::current_slot(), crate::percpu::core_index(), at);
+    for i in 0..21 {
+        if kept[i] != now[i] {
+            crate::serial_println!("  own:   {:<6} was {:#018x} and is {:#018x} (bits {:#x}); put back", NAMES[i], kept[i], now[i], kept[i] ^ now[i]);
+            unsafe { core::ptr::write_volatile((at + i as u64 * 8) as *mut u64, kept[i]) };
+        }
+    }
+}
+
 /// Changes one bit of a line nothing reads and sees that it is found and put
 /// back: the looking is looked at.
 pub fn check() -> Result<(), &'static str> {
