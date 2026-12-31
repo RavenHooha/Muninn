@@ -34,7 +34,13 @@ use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Si
 /// that claims one is copied there instead of into the console's
 /// shadow, and the compositor shows it as a pane of its own - the
 /// desktop and the win32 layer meeting.
-pub const SURFACES: usize = 2;
+///
+/// As many as there may be programs' windows on the desktop at once.
+/// There were two: Chrome's browser window and a small one it keeps
+/// held both, and its third - the list under the address bar - had none
+/// and was never seen. How many there are, and where everything that
+/// follows from the count is kept, is `deskplan`'s to say.
+pub const SURFACES: usize = crate::deskplan::SURFACES;
 
 /// (buffer address, length, stride in pixels) per adopted surface.
 static SURFACE: crate::lock::Mutex<[Option<(usize, usize, usize)>; SURFACES]> =
@@ -60,8 +66,8 @@ pub static WIN_STAGED: [AtomicU64; SURFACES] =
 /// others are carved beside it at boot and mapped into the desktop's
 /// channel `IMAGE_STRIDE` apart, so nothing on that channel changes at
 /// runtime.
-pub const IMAGES: usize = 3;
-pub const IMAGE_STRIDE: u64 = 0x4000_0000;
+pub const IMAGES: usize = crate::deskplan::va::IMAGES as usize;
+pub const IMAGE_STRIDE: u64 = crate::deskplan::va::IMAGE_STRIDE;
 
 /// Each slot's images, by address; zero where one could not be carved.
 static IMAGE_AT: crate::lock::Mutex<[[usize; IMAGES]; SURFACES]> =
@@ -426,7 +432,21 @@ pub struct Window {
     /// The card draws this window straight into its surface: a present
     /// copies nothing, it only says the surface changed.
     pub gpu_drawn: bool,
+    /// How it was last shown, for the desktop: without being made the
+    /// window in front, and with no frame round it.
+    quiet: bool,
+    bare: bool,
+    /// Shown on the desktop while every surface was another window's,
+    /// and still without one: its turn among those waiting, the lowest
+    /// first. Zero when it is not waiting.
+    waiting: u64,
+    /// That it has no surface has been said in the log. Said once, not
+    /// each time a tooltip that cannot be seen is shown again.
+    refused: bool,
 }
+
+/// Turns handed to the windows waiting for a surface.
+static WAITS: AtomicU64 = AtomicU64::new(0);
 
 static WINDOWS: crate::lock::Mutex<Vec<Option<Window>>> = crate::lock::Mutex::new(Vec::new());
 
@@ -481,6 +501,10 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         visible: false,
         surface: None,
         gpu_drawn: false,
+        quiet: false,
+        bare: false,
+        waiting: 0,
+        refused: false,
     });
     Some(slot)
 }
@@ -628,6 +652,123 @@ pub fn by_buffer(at: u64) -> Option<(usize, usize, usize)> {
     None
 }
 
+/// A window on the desktop, and the surface it is shown in.
+struct Seat {
+    handle: usize,
+    owner: u64,
+    k: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    quiet: bool,
+    bare: bool,
+    /// How many surfaces are in use with this one, and how many there
+    /// are.
+    used: usize,
+    carved: usize,
+}
+
+/// What became of a window that asked to be on the desktop.
+enum Seated {
+    /// It is on a surface: taken just now, or its own already.
+    On(Seat, bool),
+    /// Every surface is another window's. `first`: not yet said in the
+    /// log. `carved`: how many surfaces there are.
+    Waiting { owner: u64, first: bool, carved: usize },
+    /// There is no such window, or it is not shown.
+    Not,
+}
+
+/// Finds a window its surface: the one it has, or the first that is
+/// carved and nobody's. `shown_as` is how it has just been shown -
+/// without being brought to the front, with no frame; None for a window
+/// that was shown before and has waited for a surface since.
+fn seat(handle: usize, shown_as: Option<(bool, bool)>) -> Seated {
+    let mut windows = WINDOWS.lock();
+    let taken: Vec<usize> = windows.iter().flatten().filter_map(|w| w.surface).collect();
+    let (free, carved) = {
+        let held = SURFACE.lock();
+        ((0..SURFACES).find(|&k| held[k].is_some() && !taken.contains(&k)),
+         held.iter().filter(|s| s.is_some()).count())
+    };
+    let Some(Some(w)) = windows.get_mut(handle) else { return Seated::Not };
+    if let Some((quiet, bare)) = shown_as {
+        w.visible = true;
+        w.quiet = quiet;
+        w.bare = bare;
+    }
+    if !w.visible {
+        return Seated::Not;
+    }
+    let (k, new) = match (w.surface, free) {
+        (Some(k), _) => (k, false),
+        (None, Some(k)) => {
+            w.surface = Some(k);
+            w.waiting = 0;
+            w.refused = false;
+            (k, true)
+        }
+        (None, None) => {
+            if w.waiting == 0 {
+                w.waiting = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            let first = !core::mem::replace(&mut w.refused, true);
+            return Seated::Waiting { owner: w.owner, first, carved };
+        }
+    };
+    Seated::On(Seat { handle, owner: w.owner, k, x: w.x, y: w.y, width: w.width, height: w.height,
+                      quiet: w.quiet, bare: w.bare, used: taken.len() + new as usize, carved }, new)
+}
+
+/// A window's surface made ready and its pane opened.
+fn put_on(s: &Seat) {
+    WIN_EXTENT[s.k].store((s.width as u64) << 32 | s.height as u64, Ordering::Release);
+    // Cleared before the window paints into it: the surface
+    // may have held a bigger window before, and a pane made
+    // larger than this window showed what was left of that
+    // one below it - PuTTY's settings box under its terminal.
+    clear_images(s.k, true);
+    forget_asks(s.k);
+    paint(s.handle);
+    crate::commands::win_pane_open(s.k, s.x, s.y, s.width, s.height, s.quiet, s.bare);
+}
+
+/// Which surface a window took, in the log: the first question about a
+/// window that cannot be seen is whether it was given anywhere to be.
+fn say_seated(s: &Seat, how: &str) {
+    crate::log_println!("  window {} (process {}) is on surface {}{}: {}x{} at ({}, {}); {} of {} surfaces in use",
+        s.handle, s.owner, s.k, how, s.width, s.height, s.x, s.y, s.used, s.carved);
+}
+
+/// A surface came free: the windows shown while there was none take it,
+/// the one that has waited longest first. A window is never left
+/// without a pane for want of a surface that is there.
+fn seat_waiting() {
+    if !crate::commands::desktop_routes_input() {
+        return;
+    }
+    loop {
+        let next = {
+            let windows = WINDOWS.lock();
+            windows.iter().enumerate()
+                .filter_map(|(h, w)| w.as_ref()
+                    .filter(|w| w.visible && w.waiting != 0 && w.surface.is_none())
+                    .map(|w| (w.waiting, h)))
+                .min()
+        };
+        let Some((_, handle)) = next else { return };
+        match seat(handle, None) {
+            Seated::On(s, true) => {
+                say_seated(&s, ", which came free");
+                put_on(&s);
+            }
+            // Still none, so none for anyone behind it either.
+            _ => return,
+        }
+    }
+}
+
 /// Puts a window on the screen or takes it off.
 ///
 /// `quiet` shows it without making it the window in front, and `bare`
@@ -635,79 +776,60 @@ pub fn by_buffer(at: u64) -> Option<(usize, usize, usize)> {
 /// nothing when it is hidden.
 pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
     // On the desktop, a first show claims a GPU surface and opens a
-    // pane; a hide closes the pane and keeps the surface, so showing
-    // again is cheap. Without a desktop - or with every slot taken -
-    // the legacy path paints into the console's shadow as always.
+    // pane; a hide closes the pane and gives the surface back. A window
+    // shown while every surface is another window's waits for one and
+    // the log says so. Until it has one it has no pane: what it
+    // presents is painted into the console's shadow as it is without a
+    // desktop, and a window the card draws is not seen at all.
     if crate::commands::desktop_routes_input() {
-        let claim = {
+        if visible {
+            match seat(handle, Some((quiet, bare))) {
+                Seated::On(s, new) => {
+                    if new {
+                        say_seated(&s, "");
+                    }
+                    put_on(&s);
+                }
+                Seated::Waiting { owner, first: true, carved: 0 } => {
+                    crate::log_println!("  window {} (process {}) has no surface, none was carved when the \
+                        machine started: it has no pane", handle, owner);
+                }
+                Seated::Waiting { owner, first: true, carved } => {
+                    crate::log_println!("  window {} (process {}) has no surface, all {} are in use: it has \
+                        no pane until one comes free", handle, owner, carved);
+                }
+                Seated::Waiting { .. } | Seated::Not => {}
+            }
+            return;
+        }
+        let gave = {
             let mut windows = WINDOWS.lock();
             match windows.get_mut(handle) {
                 Some(Some(w)) => {
-                    w.visible = visible;
-                    if visible && w.surface.is_none() {
-                        let taken: Vec<usize> = windows.iter()
-                            .filter_map(|o| o.as_ref()
-                                .and_then(|w| w.surface))
-                            .collect();
-                        let free = {
-                            let held = SURFACE.lock();
-                            (0..SURFACES).find(|&k| {
-                                held[k].is_some() && !taken.contains(&k)
-                            })
-                        };
-                        let Some(Some(w)) = windows.get_mut(handle)
-                        else {
-                            return;
-                        };
-                        if let Some(k) = free {
-                            w.surface = Some(k);
-                            Some((k, true, w.x, w.y, w.width,
-                                  w.height))
-                        } else {
-                            None
-                        }
-                    } else if visible {
-                        w.surface.map(|k| (k, visible, w.x, w.y,
-                                           w.width, w.height))
-                    } else {
-                        // Hidden, so the surface goes back: there are
-                        // two, and a program that hides a window it may
-                        // never show again - PuTTY does, before its
-                        // configuration box - would otherwise hold one
-                        // forever. Its pixels are in its own frames, so
-                        // showing it again only claims a surface and
-                        // paints.
-                        w.gpu_drawn = false;
-                        w.surface.take().map(|k| (k, false, w.x, w.y,
-                                                  w.width, w.height))
-                    }
+                    w.visible = false;
+                    w.waiting = 0;
+                    // Hidden, so the surface goes back: a program that
+                    // hides a window it may never show again - PuTTY
+                    // does, before its configuration box - would
+                    // otherwise hold one forever. Its pixels are in its
+                    // own frames, so showing it again only claims a
+                    // surface and paints.
+                    w.gpu_drawn = false;
+                    w.surface.take()
                 }
                 _ => None,
             }
         };
-        match claim {
-            Some((k, true, x, y, wd, ht)) => {
-                WIN_EXTENT[k].store((wd as u64) << 32 | ht as u64, Ordering::Release);
-                // Cleared before the window paints into it: the surface
-                // may have held a bigger window before, and a pane made
-                // larger than this window showed what was left of that
-                // one below it - PuTTY's settings box under its terminal.
-                clear_images(k, true);
-                forget_asks(k);
-                paint(handle);
-                crate::commands::win_pane_open(k, x, y, wd, ht, quiet, bare);
-            }
-            Some((k, false, ..)) => {
-                // The card may be mapped onto it; it stops being before
-                // the slot is anyone else's.
-                crate::gpu::forget_surface(k);
-                crate::commands::win_pane_close(k);
-                forget_asks(k);
-            }
-            None => {}
+        if let Some(k) = gave {
+            // The card may be mapped onto it; it stops being before
+            // the slot is anyone else's.
+            crate::gpu::forget_surface(k);
+            crate::commands::win_pane_close(k);
+            forget_asks(k);
         }
-        if !visible {
-            crate::desk::window_gone(handle);
+        crate::desk::window_gone(handle);
+        if gave.is_some() {
+            seat_waiting();
         }
         return;
     }
@@ -906,20 +1028,12 @@ fn paint(handle: usize) -> bool {
     true
 }
 
-/// Closes a window and gives its frames back.
-///
-/// The owner's mapping of them is not undone: the process is either
-/// about to be released, which takes its tables with it, or still
-/// running with a mapping to frames that are no longer its own. The
-/// second is a real hazard and is why `destroy` is only reached from
-/// `release`, never from a program.
 /// Takes a window off the screen for good: hidden, its pane closed and
 /// its surface slot given back, so that the next window to show can
-/// have it. A hide keeps the surface so that showing again is cheap;
-/// a dialog that has ended is never shown again, and with two surfaces
-/// the third dialog would otherwise never appear. The buffer stays
-/// mapped until the process goes, because the program may still hold
-/// a pointer into it.
+/// have it - a dialog that has ended is never shown again, and one that
+/// kept its surface would in the end leave none for the next. The
+/// buffer stays mapped until the process goes, because the program may
+/// still hold a pointer into it.
 pub fn release(handle: usize) {
     show(handle, false, false, false);
     let freed = {
@@ -934,10 +1048,24 @@ pub fn release(handle: usize) {
     };
     if let Some(k) = freed {
         crate::gpu::forget_surface(k);
+        seat_waiting();
     }
 }
 
+/// Closes a window and gives its frames back, and its surface to a
+/// window that was waiting for one.
+///
+/// The owner's mapping of them is not undone: the process is either
+/// about to be released, which takes its tables with it, or still
+/// running with a mapping to frames that are no longer its own. The
+/// second is a real hazard and is why `destroy` is only reached from
+/// `release`, never from a program.
 pub fn destroy(handle: usize) {
+    destroy_one(handle);
+    seat_waiting();
+}
+
+fn destroy_one(handle: usize) {
     let taken = {
         let mut windows = WINDOWS.lock();
         match windows.get_mut(handle) {
@@ -989,9 +1117,12 @@ pub fn close_all(owner: u64) {
             .map(|(i, _)| i)
             .collect()
     };
+    // All of them first, and only then their surfaces to whoever waits:
+    // one of the process's own windows may be among those waiting.
     for handle in mine {
-        destroy(handle);
+        destroy_one(handle);
     }
+    seat_waiting();
     crate::desk::owner_gone(owner);
 }
 
