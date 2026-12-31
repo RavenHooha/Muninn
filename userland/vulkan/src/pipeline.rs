@@ -976,8 +976,8 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
             let desc = unsafe { &*vi.p_vertex_attribute_descriptions.add(a) };
             let loc = desc.location as usize;
             match format::vertex(desc.format) {
-                Some((widths, numerical)) if loc < draw::ATTRIBUTES && desc.offset <= 2047 => {
-                    attributes[loc] = draw::attribute_on(desc.binding, desc.offset, widths, numerical);
+                Some(v) if loc < draw::ATTRIBUTES && desc.offset <= 2047 => {
+                    attributes[loc] = v.attribute(desc.binding, desc.offset);
                 }
                 _ => {
                     log!("vulkan: vertex format {} at location {}, offset {} is not spoken yet",

@@ -1458,14 +1458,36 @@ t.blend.emit(&mut m);
         pub const fn attribute_on(stream: u32, offset: u32, widths: u32, numerical: u32) -> u32 {
             stream | attribute(offset, widths, numerical)
         }
+        /// The same with the first and third components changed places
+        /// (SWAP_R_AND_B, bit 31): how a B8G8R8A8 or A2R10G10B10 attribute
+        /// is read out of the widths that name it red first.
+        pub const ATTRIBUTE_SWAP_R_AND_B: u32 = 1 << 31;
+        /// COMPONENT_BIT_WIDTHS, every value the class has but X8B8G8R8,
+        /// G8R8 and A8, which no Vulkan vertex format is.
         pub const WIDTHS_R32_G32_B32_A32: u32 = 0x01;
         pub const WIDTHS_R32_G32_B32: u32 = 0x02;
+        pub const WIDTHS_R16_G16_B16_A16: u32 = 0x03;
         pub const WIDTHS_R32_G32: u32 = 0x04;
+        pub const WIDTHS_R16_G16_B16: u32 = 0x05;
+        pub const WIDTHS_R8_G8_B8_A8: u32 = 0x0a;
+        pub const WIDTHS_R16_G16: u32 = 0x0f;
         pub const WIDTHS_R32: u32 = 0x12;
+        pub const WIDTHS_R8_G8_B8: u32 = 0x13;
+        pub const WIDTHS_R8_G8: u32 = 0x18;
+        pub const WIDTHS_R16: u32 = 0x1b;
+        pub const WIDTHS_R8: u32 = 0x1d;
         pub const WIDTHS_A8B8G8R8: u32 = 0x2f;
+        pub const WIDTHS_A2B10G10R10: u32 = 0x30;
+        pub const WIDTHS_B10G11R11: u32 = 0x31;
+        /// NUMERICAL_TYPE: what the fetch makes of the bits - a
+        /// normalised or a scaled one arrives in the shader as a float,
+        /// an integer one as the integer, sign- or zero-extended.
+        pub const NUM_SNORM: u32 = 0x01;
         pub const NUM_UNORM: u32 = 0x02;
         pub const NUM_SINT: u32 = 0x03;
         pub const NUM_UINT: u32 = 0x04;
+        pub const NUM_USCALED: u32 = 0x05;
+        pub const NUM_SSCALED: u32 = 0x06;
         pub const NUM_FLOAT: u32 = 0x07;
         /// SET_PRIMITIVE_TOPOLOGY and SET_DRAW_CONTROL_A's topology, by
         /// shape: points, lines, line strip, triangles, strip, fan.
