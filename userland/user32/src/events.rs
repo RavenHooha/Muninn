@@ -103,10 +103,12 @@ pub(crate) struct Now {
     pub front: u32,
     pub clipped: u32,
     pub clip: [i32; 4],
+    /// Whether a mouse is attached.
+    pub mouse: u32,
 }
 
 pub(crate) fn now() -> Now {
-    let mut n = Now { down: [0; 8], toggles: 0, buttons: 0, x: 0, y: 0, front: 0, clipped: 0, clip: [0; 4] };
+    let mut n = Now { down: [0; 8], toggles: 0, buttons: 0, x: 0, y: 0, front: 0, clipped: 0, clip: [0; 4], mouse: 0 };
     unsafe { muninn_input(1, &raw mut n as u64, 0, 0) };
     n
 }

@@ -131,6 +131,11 @@ pub extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         // starts from.
         34 => crate::MIN_TRACK.0,
         35 => crate::MIN_TRACK.1,
+        // SM_MOUSEPRESENT and SM_MOUSEWHEELPRESENT, and SM_CMOUSEBUTTONS:
+        // what the kernel says of a mouse being attached - three buttons
+        // and a wheel, which is what it reads of one (input.rs).
+        19 | 75 => (crate::events::now().mouse != 0) as i32,
+        43 => if crate::events::now().mouse != 0 { 3 } else { 0 },
         // SM_CXDOUBLECLK, SM_CYDOUBLECLK: how far apart two presses may be
         // and still be a double click (events.rs).
         36 | 37 => crate::events::DOUBLE_CLICK_SPAN,

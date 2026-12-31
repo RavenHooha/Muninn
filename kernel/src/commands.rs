@@ -12647,7 +12647,12 @@ impl Rig {
             Some(r) => (x.clamp(r[0], (r[2] - 1).max(r[0])), y.clamp(r[1], (r[3] - 1).max(r[1]))),
             None => (x, y),
         };
-        let warped = crate::desk::warped();
+        // The desk is told where the pointer begins, once: a program that
+        // asks before the mouse has moved is told the truth.
+        static BEGUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        let warped = crate::desk::warped().or_else(|| {
+            (!BEGUN.swap(true, core::sync::atomic::Ordering::Relaxed)).then_some((self.cx, self.cy))
+        });
         if let Some((x, y)) = warped {
             self.cx = x.clamp(0, self.sc_w as i32 - 1);
             self.cy = y.clamp(0, self.sc_h as i32 - 1);

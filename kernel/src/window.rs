@@ -252,6 +252,11 @@ pub fn asked_of(owner: u64) -> Option<(usize, u8, i32, i32)> {
 /// desktop the panes have the order.
 static ORDER: crate::lock::Mutex<Vec<usize>> = crate::lock::Mutex::new(Vec::new());
 
+/// Whether any window is on the bare console's screen.
+pub fn any_shown() -> bool {
+    !ORDER.lock().is_empty()
+}
+
 /// The window a place on the screen is in - the one on top there - and
 /// its process. On the desktop that is the pane's own picture, and not
 /// the frame the desktop draws round it.
@@ -370,6 +375,7 @@ fn ordered(handle: usize, shown: bool) {
             order.retain(|&h| h != handle);
         }
     }
+    crate::desk::windows_changed();
     if !shown && crate::desk::window_gone(handle) && !crate::commands::desktop_routes_input() {
         let top = ORDER.lock().last().copied();
         let next = top.and_then(|h| {

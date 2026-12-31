@@ -966,6 +966,11 @@ pub fn poll_key() -> Option<(u16, bool)> {
     Some(key)
 }
 
+/// Whether a mouse has been found on a stack that was served.
+pub fn mouse_there() -> bool {
+    MOUSE_THERE.load(Ordering::Acquire)
+}
+
 /// How many steps `poll_steps` can hand over at once.
 pub const STEPS_MOST: usize = STEPS_HELD;
 

@@ -116,7 +116,10 @@ pub(crate) unsafe fn activate(window: Handle, how: usize, front: bool) -> bool {
 /// of what went down and came up while another program had the keyboard
 /// does not go on believing Alt is held because it was when it left.
 fn came_to_front() {
-    with(|s| crate::keyboard::as_now(&mut s.held));
+    with(|s| {
+        crate::keyboard::as_now(&mut s.held);
+        s.alt_alone = false;
+    });
     queue::state(|q| {
         crate::keyboard::as_now(&mut q.keys);
         q.cooked = q.keys;

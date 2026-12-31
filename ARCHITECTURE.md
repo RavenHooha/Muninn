@@ -1133,8 +1133,9 @@ each to the process it concerns, which takes them with `SYS_INPUT`:
 
 Which keys and buttons are held this instant is kept for the machine
 (`desk::Now`), whoever was told. On the bare console the desk owns the
-pointer's place, draws an arrow on the glass - never in the picture
-programs draw into (`screen::pointer`) - and the windows have an order,
+pointer's place, draws an arrow on the glass while a window is up -
+never in the picture programs draw into (`screen::pointer`) - and the
+windows have an order,
 the one in front drawn last (`window.rs` `ORDER`). On the card's desktop
 the compositor owns the pointer and the panes' order and tells the desk
 where the pointer is and which pane is on top; a press inside a window's

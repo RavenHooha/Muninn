@@ -432,7 +432,9 @@ pub fn pointer(step: Step, at: Option<(i32, i32)>) {
     };
     let desktop = crate::commands::desktop_routes_input();
     if !desktop {
-        crate::screen::pointer(x, y, show);
+        // Drawn while there is a window to point at: the bare console
+        // has no use for an arrow, and its checks read the glass.
+        crate::screen::pointer(x, y, show && crate::window::any_shown());
     }
     let target = capture.or_else(|| crate::window::at(x as usize, y as usize));
     // A press on the bare console's own ground gives the console the
@@ -708,6 +710,20 @@ pub fn settled(owner: u64) -> (bool, u64) {
     (empty, if d.idle.0 == owner { d.idle.1 } else { 0 })
 }
 
+/// A window came onto the bare console's screen or left it: the arrow
+/// is drawn while there is one to point at, and is taken off with the
+/// last.
+pub fn windows_changed() {
+    let (x, y, show) = {
+        let _np = crate::thread::NoPreempt::new();
+        let d = DESK.lock();
+        (d.x, d.y, d.pointer && d.hidden.is_none_or(|h| d.front.is_none_or(|f| f.1 != h)))
+    };
+    if !crate::commands::desktop_routes_input() {
+        crate::screen::pointer(x, y, show && crate::window::any_shown());
+    }
+}
+
 /// Where the pointer is, and whether there is one to see.
 pub fn pointer_at() -> (i32, i32, bool) {
     let _np = crate::thread::NoPreempt::new();
@@ -733,8 +749,8 @@ pub fn put_pointer_away() {
 /// rather than waits to be told (`GetAsyncKeyState`, `GetCursorPos`):
 /// which keys are down, by scan code; the locks; the buttons; where the
 /// pointer is; whether a window of the asking process is in front, and
-/// which; and the rectangle the pointer is kept in. A hundred and four
-/// bytes, the same in `user32`.
+/// which; the rectangle the pointer is kept in; and whether there is a
+/// mouse at all. A hundred and eight bytes, the same in `user32`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Now {
@@ -749,6 +765,8 @@ pub struct Now {
     /// Whether the pointer is kept in `clip`.
     pub clipped: u32,
     pub clip: [i32; 4],
+    /// Whether a mouse is attached.
+    pub mouse: u32,
 }
 
 pub fn now(owner: u64) -> Now {
@@ -770,6 +788,7 @@ pub fn now(owner: u64) -> Now {
         },
         clipped: d.clip.is_some() as u32,
         clip: d.clip.map_or([0; 4], |c| c.0),
+        mouse: (d.pointer || crate::usb::mouse_there()) as u32,
     }
 }
 
@@ -834,6 +853,6 @@ pub fn hide_pointer(owner: u64, hide: bool) {
         (d.x, d.y, d.pointer, show)
     };
     if there && !crate::commands::desktop_routes_input() {
-        crate::screen::pointer(x, y, show);
+        crate::screen::pointer(x, y, show && crate::window::any_shown());
     }
 }
