@@ -147,6 +147,7 @@ PROGRAMS = [
     ("vklayer", "x86_64-pc-windows-msvc", "vklayer.exe", "VKLAYER.EXE"),
     ("vkblend", "x86_64-pc-windows-msvc", "vkblend.exe", "VKBLEND.EXE"),
     ("vkpress", "x86_64-pc-windows-msvc", "vkpress.exe", "VKPRESS.EXE"),
+    ("vkmsaa", "x86_64-pc-windows-msvc", "vkmsaa.exe", "VKMSAA.EXE"),
     # And one that faults four calls deep on purpose, so the stack walk
     # has something with a known shape to walk.
     ("faulter", "x86_64-pc-windows-msvc", "faulter.exe", "FAULTER.EXE"),

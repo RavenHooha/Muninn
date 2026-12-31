@@ -1,0 +1,13 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # No C runtime, no startup code, nothing but what is written here.
+    # Whatever this links against has to come out of the import table,
+    # which is exactly what the loader is being built to read.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:start",
+    "-C", "link-arg=/SUBSYSTEM:CONSOLE",
+    "-C", "link-arg=/DYNAMICBASE",
+]

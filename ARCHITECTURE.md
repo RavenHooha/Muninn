@@ -1103,6 +1103,65 @@ anything after showing a window without moving the window. Redrawing
 everything on every change is the simplest thing that works and not the
 cheapest; nothing here draws enough for that to matter.
 
+## The graphics card and Vulkan (`userland/vulkan`, `userland/nvpush`, `userland/shader`)
+
+Muninn's Vulkan driver is its own, for one card: an RTX 3060, whose 3D
+engine is class C797. It is `WINEVULKAN.DLL`, the name DXVK asks for;
+`VULKAN-1.DLL` (`userland/vulkan1`) has the same functions and says they
+are the driver's. Direct3D 11 programs reach it through DXVK, unmodified.
+
+**Three crates, one below the other.** `nvpush` is the words the card
+runs: every method number and field in it is checked by a test against
+NVIDIA's published class headers (`nvpush/tests/nvidia`), and where
+every level, layer and sample of an image lies in memory is Mesa's nil
+library's layout, worked by hand in the tests. `shader` is the compiler,
+SPIR-V to the card's machine code, with NVK's compiler as its reference
+for every encoding. `vulkan` is the API over the two and over the
+kernel's GPU system call: a device is a channel, memory is memory both
+sides see or the card's own, a submit is a pushbuffer and a fence.
+
+**What is said is what is done.** Which formats can be what is one table
+(`format.rs`), and both the answers to a program's questions and the
+refusals when it asks anyway are read from it. A function DXVK names
+that the driver does not do is a stub that says so in the log and stops
+the program; it is never a null to jump through.
+
+**Recording is building the card's words** (`cmd.rs`). Everything for
+the 3D engine goes through a shadow of the engine's state, so only what
+changed is sent; a fuzz records random sequences both ways and requires
+the same state at every draw. Copies are the copy engine's; clears are
+the 3D engine's.
+
+**An image may have four samples a pixel**, when it is a 2D image of
+optimal tiling in a format that is drawn into, and not a cube or a
+storage image (`format::sample_counts`, which is also what the device
+answers when asked). It is laid out as the image of its samples: a pixel
+is a 2x2 square of them, sample `s` at `(s & 1, s >> 1)` in it, so the
+memory is that of an image twice as wide and twice as tall. Two and
+eight samples have layouts on the card too; nothing here makes them, so
+nothing here offers them.
+
+- A pass draws into attachments of four samples with the engine told the
+  sample layout (`SET_ANTI_ALIAS`), each target's height its rows of
+  samples; the render area, viewports and scissors stay pixels. Every
+  draw says where the samples are in a pixel - Vulkan's standard
+  locations - and that the pixel shader runs once a pixel.
+- A shader reads one sample by number (`texelFetch` on a `sampler2DMS`:
+  the fetch instruction's multisample bit, the sample its last source)
+  and asks the sample count. The texture header names the layout.
+- A resolve makes one sample of four (`cmd/resolve.rs`). Colour is drawn:
+  a pixel shader of the driver's own fetches the four samples and writes
+  their mean, or sample zero for an integer format. Depth and stencil
+  are sample zero, which is every other element of every other row, and
+  the copy engine takes them in two copies. vkCmdResolveImage does the
+  first; a pass's resolve attachments do either when the pass ends.
+- A copy between two images of four samples is a rectangle of samples.
+  A copy between a buffer and one is not Vulkan, and is said and not
+  done.
+
+`VKMSAA.EXE` draws a triangle with a slanted edge into four samples,
+with depth, and reads all of this back.
+
 ## Decisions that cannot be walked back
 
 These were made deliberately and early because retrofitting them is a
@@ -1161,6 +1220,15 @@ Written down because a plan that marks a phase done on the strength of
 its headline is how a gap survives.
 
 - **No PCID.** Every address-space switch flushes the TLB.
+- **A pixel shader runs once a pixel, never once a sample.** Sample
+  shading is asked for by a pipeline (`sampleShadingEnable`) or by a
+  shader that reads which sample it is (`gl_SampleID`,
+  `gl_SamplePosition`) or the samples it covers (`gl_SampleMask`). The
+  first is said in the log and drawn once a pixel; a shader of the
+  second kind is refused by the compiler, by name, and its pipeline is
+  not made. `sampleRateShading` is reported all the same, because DXVK
+  will not start without it. Images have one sample or four, not two or
+  eight.
 - **A window whose program has exited cannot be redrawn.** Its buffer went
   with it, so anything underneath shows through. Windows do not outlive
   their programs, which is the right end of that trade and is why a check
