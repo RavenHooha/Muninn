@@ -3,7 +3,7 @@
 //! to exactly NAK's headers. Every number here is copied from
 //! tools/tridump/capture-2026-12-21/tridump.stderr.log.
 
-use shader::encode::{encode, encode_all, Deps, Freq, Instr, MuFu, Op, Round, Src, TexDim, TexOp};
+use shader::encode::{encode, encode_all, Deps, Freq, Instr, Loc, MuFu, Op, Round, Src, TexDim, TexOp};
 use shader::sph::{Header, PixelImap, Stage};
 
 fn d(delay: u8, wr: Option<u8>, rd: Option<u8>, wait: u8) -> Deps {
@@ -127,9 +127,9 @@ fn quad_frag_interpolation() {
     // r1 = fmul.rz.ftz r1 r0            // delay=1 wt=000011
     // r0 = fmul.rz.ftz r2 r0            // delay=4 wt=000100
     let code = [
-        Instr { op: Op::Ipa { dst: 0, addr: 0x7c, freq: Freq::Pass }, deps: d(1, Some(0), None, 0) },
-        Instr { op: Op::Ipa { dst: 1, addr: 0x80, freq: Freq::Pass }, deps: d(1, Some(1), None, 0) },
-        Instr { op: Op::Ipa { dst: 2, addr: 0x84, freq: Freq::Pass }, deps: d(1, Some(2), None, 0) },
+        Instr { op: Op::Ipa { dst: 0, addr: 0x7c, freq: Freq::Pass, loc: Loc::Default, offset: 255 }, deps: d(1, Some(0), None, 0) },
+        Instr { op: Op::Ipa { dst: 1, addr: 0x80, freq: Freq::Pass, loc: Loc::Default, offset: 255 }, deps: d(1, Some(1), None, 0) },
+        Instr { op: Op::Ipa { dst: 2, addr: 0x84, freq: Freq::Pass, loc: Loc::Default, offset: 255 }, deps: d(1, Some(2), None, 0) },
         Instr { op: Op::MuFu { dst: 0, op: MuFu::Rcp, src: Src::R(0) }, deps: d(2, Some(0), None, 1) },
         Instr { op: Op::FMul { dst: 1, a: Src::R(1), b: Src::R(0), rnd: Round::Zero, ftz: true }, deps: d(1, None, None, 0b11) },
         Instr { op: Op::FMul { dst: 0, a: Src::R(2), b: Src::R(0), rnd: Round::Zero, ftz: true }, deps: d(4, None, None, 0b100) },

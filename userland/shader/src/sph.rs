@@ -177,6 +177,14 @@ impl Header {
         self.set(609, 1, 1);
     }
 
+    /// A pixel shader that writes the sample mask (SPHV3T2_OMAP_SAMPLE_MASK,
+    /// bit 608, cla097sph.h; NAK's set_omap_sample_mask). Its value is
+    /// the register after the colour targets'.
+    pub fn set_writes_sample_mask(&mut self) {
+        assert!(self.stage == Stage::Fragment);
+        self.set(608, 1, 1);
+    }
+
     /// Colour components a pixel shader writes, four bits a target
     /// (OMAP_TARGET, bits 607:576).
     pub fn set_pixel_outputs(&mut self, mask: u32) {
