@@ -8137,7 +8137,10 @@ fn colour_in_the_console() {
 /// brush, a pen, a pixel and opaque text - and then reads every one
 /// of them back out of the surface. It reports which test failed as
 /// a bit per test, so a failure names itself here rather than
-/// needing a debugger over there.
+/// needing a debugger over there. Fonts asked for by name are held
+/// to what they say of themselves - the height asked, the face
+/// really drawn, widths that add up to what is drawn - and each of
+/// those that fails says so on a line of its own.
 fn gdi_measures_and_draws(
     frames: &mut (impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>
               + x86_64::structures::paging::FrameDeallocator<x86_64::structures::paging::Size4KiB>),
@@ -8161,8 +8164,8 @@ fn gdi_measures_and_draws(
     };
     match user::run_pe(memory::phys_offset(), frames, &image, &bytes) {
         Some(7) => check::record(NAME, true,
-            "metrics, char widths, extents, a brush, a pen, a pixel \
-             and opaque text all read back as asked"),
+            "metrics, char widths, extents, a brush, a pen, a pixel, \
+             opaque text and fonts by name all read back as asked"),
         Some(40) => check::record(NAME, false,
             "a measurement or a drawing did not read back - the line \
              above says which"),

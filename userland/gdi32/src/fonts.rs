@@ -297,7 +297,10 @@ impl Fonts {
                 continue;
             }
             let a = Asked { height: -32, weight: l.weight as i32, italic: l.italic, charset: face::DEFAULT_CHARSET, ..Asked::default() };
-            let vdmx = if l.info.at.is_empty() || l.info.at.iter().all(|v| *v == 0.0) { self.table(l, b"VDMX") } else { Vec::new() };
+            // The heights a font carries are for its design as it is in
+            // the file, which a font with axes to move along is not
+            // asked for.
+            let vdmx = if l.info.at.is_empty() { self.table(l, b"VDMX") } else { Vec::new() };
             let tables = Tables { head: &l.small.0, hhea: &l.small.1, os2: &l.small.2, vdmx: &vdmx };
             let choice = face::Choice { font: 0, bolder: false, slant: false };
             out.push((l.clone(), face::sized(&tables, l, choice, &a), l.small.2.clone()));
