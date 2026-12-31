@@ -45,6 +45,28 @@
 //!   resolved into an image cleared to depth 0 and stencil 0x33: the
 //!   depths as before, every stencil still 0x33.
 //!
+//! Then the pixel shader and its samples, each case drawn over the whole
+//! four-sample colour image (cleared to blue) and each sample of one
+//! pixel read back by texelFetch:
+//!
+//! - gl_SampleID and gl_SamplePosition: a shader writing its sample's
+//!   number and its place in sixteenths. Sample s of pixel (30,30) holds
+//!   s, and (6,2), (14,6), (2,10), (10,14) - the shader ran once for
+//!   each sample, and each run wrote its own.
+//! - gl_SampleMask written as 0x5: samples 0 and 2 take the colour, 1
+//!   and 3 keep the clear.
+//! - a `sample` input beside a plain one, both given pixel coordinates:
+//!   the fraction of the first is the sample's place in its pixel -
+//!   four different values - and of the second a half in every sample.
+//! - a `centroid` input on the triangle's edge: the centre of pixel
+//!   (20,43) is on the edge itself, and the centroid's fractions are a
+//!   place inside the triangle.
+//! - sample shading by the pipeline, with a shader that knows nothing of
+//!   samples but the mask of those it covers: with none it writes one
+//!   value and the mask 15 to all four; with minSampleShading 0.5 two
+//!   values, each to the samples its mask names; with 1.0 four, each
+//!   the sample's own place, the masks 1, 2, 4, 8.
+//!
 //! Exit codes: 0 every case right; 3 no card or no desktop; 5 a case
 //! came back wrong; 10 and up name the call that failed.
 
@@ -276,6 +298,12 @@ static VERT: &[u8] = include_bytes!("../shaders/scene.vert.spv");
 static SCENE: &[u8] = include_bytes!("../shaders/scene.frag.spv");
 static FETCH: &[u8] = include_bytes!("../shaders/fetch.frag.spv");
 static COUNT: &[u8] = include_bytes!("../shaders/count.frag.spv");
+static RAMP: &[u8] = include_bytes!("../shaders/ramp.vert.spv");
+static SAMPLE_ID: &[u8] = include_bytes!("../shaders/sampleid.frag.spv");
+static MASK_OUT: &[u8] = include_bytes!("../shaders/maskout.frag.spv");
+static SAMPLE_IN: &[u8] = include_bytes!("../shaders/sample.frag.spv");
+static CENTROID_IN: &[u8] = include_bytes!("../shaders/centroid.frag.spv");
+static FORCED: &[u8] = include_bytes!("../shaders/forced.frag.spv");
 
 const SIDE: u32 = 64;
 /// R, G, B, A bytes in memory: what the linear images are read as.
@@ -294,12 +322,25 @@ const EDGE: (u32, u32) = (20, 43);
 const BEYOND: (u32, u32) = (21, 43);
 
 /// The vertices: the red triangle at depth 0.25, then two triangles of
-/// green over everything at 0.5 (which the fetch passes draw with too).
-const VERTICES: [[f32; 6]; 9] = [
+/// green over everything at 0.5 (which the fetch passes draw with too);
+/// then the same two shapes again with pixel coordinates for a colour -
+/// (0,0) at the upper left, (64,64) at the lower right - so that what a
+/// pixel shader is given there is where it was interpolated.
+const VERTICES: [[f32; 6]; 18] = [
     [-1.0, -1.0, 0.25, 1.0, 0.0, 0.0], [1.0, -1.0, 0.25, 1.0, 0.0, 0.0], [-1.0, 1.0, 0.25, 1.0, 0.0, 0.0],
     [-1.0, -1.0, 0.5, 0.0, 1.0, 0.0], [1.0, -1.0, 0.5, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.5, 0.0, 1.0, 0.0],
     [1.0, -1.0, 0.5, 0.0, 1.0, 0.0], [1.0, 1.0, 0.5, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.5, 0.0, 1.0, 0.0],
+    [-1.0, -1.0, 0.5, 0.0, 0.0, 0.0], [1.0, -1.0, 0.5, 64.0, 0.0, 0.0], [-1.0, 1.0, 0.5, 0.0, 64.0, 0.0],
+    [1.0, -1.0, 0.5, 64.0, 0.0, 0.0], [1.0, 1.0, 0.5, 64.0, 64.0, 0.0], [-1.0, 1.0, 0.5, 0.0, 64.0, 0.0],
+    [-1.0, -1.0, 0.5, 0.0, 0.0, 0.0], [1.0, -1.0, 0.5, 64.0, 0.0, 0.0], [-1.0, 1.0, 0.5, 0.0, 64.0, 0.0],
 ];
+/// Where each shape starts in them, and its vertices.
+const TRIANGLE: (u32, u32) = (0, 3);
+const QUAD: (u32, u32) = (3, 6);
+const RAMP_QUAD: (u32, u32) = (9, 6);
+const RAMP_TRIANGLE: (u32, u32) = (15, 3);
+/// A pixel well inside everything, for the cases that cover the image.
+const MIDDLE: (u32, u32) = (30, 30);
 
 struct Gpu {
     device: vk::Device,
@@ -437,6 +478,8 @@ struct Recipe<'a> {
     samples: vk::SampleCountFlags,
     /// The depth format, test and write; None, no depth attachment.
     depth: Option<(vk::Format, bool, vk::CompareOp, bool)>,
+    /// Sample shading asked for, with this minSampleShading.
+    shading: Option<f32>,
     name: &'a [u8],
 }
 
@@ -466,7 +509,10 @@ unsafe fn pipeline(g: &Gpu, vertex: vk::ShaderModule, r: &Recipe<'_>) -> vk::Pip
     let raster = vk::PipelineRasterizationStateCreateInfo {
         polygon_mode: vk::PolygonMode::FILL, cull_mode: vk::CullModeFlags::NONE, line_width: 1.0, ..Default::default()
     };
-    let multisample = vk::PipelineMultisampleStateCreateInfo { rasterization_samples: r.samples, ..Default::default() };
+    let multisample = vk::PipelineMultisampleStateCreateInfo {
+        rasterization_samples: r.samples, sample_shading_enable: r.shading.is_some() as vk::Bool32,
+        min_sample_shading: r.shading.unwrap_or(0.0), ..Default::default()
+    };
     let blend_attachment = vk::PipelineColorBlendAttachmentState {
         color_write_mask: vk::ColorComponentFlags::RGBA, ..Default::default()
     };
@@ -772,9 +818,9 @@ pub extern "win64" fn start() -> ! {
 
         // ---- the pipelines that read samples ------------------------------
         let fetching = pipeline(&g, vert, &Recipe { fragment: fetch, layout: sampling, samples: ONE, depth: None,
-                                                    name: b"fetches one sample (fetch.frag)" });
+                                                    shading: None, name: b"fetches one sample (fetch.frag)" });
         let counting = pipeline(&g, vert, &Recipe { fragment: count, layout: sampling, samples: ONE, depth: None,
-                                                    name: b"asks the sample count (count.frag)" });
+                                                    shading: None, name: b"asks the sample count (count.frag)" });
 
         let viewport = |w: u32, h: u32| vk::Viewport {
             x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 };
@@ -795,11 +841,11 @@ pub extern "win64" fn start() -> ! {
             let depth_one = picture(&g, format, ONE, vk::ImageTiling::OPTIMAL, one_usage, aspect, SIDE, SIDE);
             let less = pipeline(&g, vert, &Recipe {
                 fragment: scene, layout: plain, samples: FOUR, depth: Some((format, true, vk::CompareOp::LESS, true)),
-                name: b"draws the red triangle into four samples" });
+                shading: None, name: b"draws the red triangle into four samples" });
             let greater = pipeline(&g, vert, &Recipe {
                 fragment: scene, layout: plain, samples: FOUR,
                 depth: Some((format, true, vk::CompareOp::GREATER, false)),
-                name: b"draws green where depth was written" });
+                shading: None, name: b"draws green where depth was written" });
 
             for image in [&by_pass, &by_command, &of_copy, &strip] {
                 image.spoil();
@@ -833,9 +879,9 @@ pub extern "win64" fn start() -> ! {
             vkCmdSetScissor(g.cmd, 0, 1, &WHOLE);
             vkCmdBindVertexBuffers(g.cmd, 0, 1, &vb, &zero);
             vkCmdBindPipeline(g.cmd, vk::PipelineBindPoint::GRAPHICS, less);
-            vkCmdDraw(g.cmd, 3, 1, 0, 0);
+            vkCmdDraw(g.cmd, TRIANGLE.1, 1, TRIANGLE.0, 0);
             vkCmdBindPipeline(g.cmd, vk::PipelineBindPoint::GRAPHICS, greater);
-            vkCmdDraw(g.cmd, 6, 1, 3, 0);
+            vkCmdDraw(g.cmd, QUAD.1, 1, QUAD.0, 0);
             vkCmdEndRendering(g.cmd);
             submit(&g);
             all_right &= resolved(name, b"pass resolve (AVERAGE, as the pass ends)", &by_pass);
@@ -889,7 +935,7 @@ pub extern "win64" fn start() -> ! {
                 vkCmdBindDescriptorSets(g.cmd, vk::PipelineBindPoint::GRAPHICS, sampling, 0, 1,
                                         &sets[if row == 1 { 1 } else { 0 }], 0, core::ptr::null());
                 vkCmdPushConstants(g.cmd, sampling, vk::ShaderStageFlags::FRAGMENT, 0, 16, at.as_ptr() as *const c_void);
-                vkCmdDraw(g.cmd, 6, 1, 3, 0);
+                vkCmdDraw(g.cmd, QUAD.1, 1, QUAD.0, 0);
             }
             vkCmdEndRendering(g.cmd);
             submit(&g);
@@ -1048,6 +1094,166 @@ pub extern "win64" fn start() -> ! {
                 all_right &= depths(b"depth resolved alone into an image cleared to depth 0, stencil 0x33", Some(0x33));
             }
         }
+
+        // ---- the pixel shader and its samples ----------------------------
+        //
+        // One case: the four-sample image cleared to blue, a shape drawn
+        // over it with a pipeline, and each sample of one pixel fetched.
+        let shade = |p: vk::Pipeline, shape: (u32, u32), at: (u32, u32)| -> [[u8; 3]; 4] {
+            strip.spoil();
+            begin(&g);
+            let colour_at = vk::RenderingAttachmentInfo {
+                image_view: drawn.view, image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                load_op: vk::AttachmentLoadOp::CLEAR, store_op: vk::AttachmentStoreOp::STORE,
+                clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 1.0, 1.0] } },
+                ..Default::default()
+            };
+            vkCmdBeginRendering(g.cmd, &vk::RenderingInfo {
+                render_area: WHOLE, layer_count: 1, color_attachment_count: 1, p_color_attachments: &colour_at,
+                ..Default::default()
+            });
+            vkCmdSetViewport(g.cmd, 0, 1, &viewport(SIDE, SIDE));
+            vkCmdSetScissor(g.cmd, 0, 1, &WHOLE);
+            vkCmdBindVertexBuffers(g.cmd, 0, 1, &vb, &zero);
+            vkCmdBindPipeline(g.cmd, vk::PipelineBindPoint::GRAPHICS, p);
+            vkCmdDraw(g.cmd, shape.1, 1, shape.0, 0);
+            vkCmdEndRendering(g.cmd);
+            barrier(&g);
+            let strip_at = vk::RenderingAttachmentInfo {
+                image_view: strip.picture.view, image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                load_op: vk::AttachmentLoadOp::CLEAR, store_op: vk::AttachmentStoreOp::STORE,
+                clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [1.0, 0.0, 0.0, 1.0] } },
+                ..Default::default()
+            };
+            let line = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 4, height: 1 } };
+            vkCmdBeginRendering(g.cmd, &vk::RenderingInfo {
+                render_area: line, layer_count: 1, color_attachment_count: 1, p_color_attachments: &strip_at,
+                ..Default::default()
+            });
+            vkCmdSetViewport(g.cmd, 0, 1, &viewport(4, 3));
+            vkCmdSetScissor(g.cmd, 0, 1, &line);
+            vkCmdBindVertexBuffers(g.cmd, 0, 1, &vb, &zero);
+            vkCmdBindPipeline(g.cmd, vk::PipelineBindPoint::GRAPHICS, fetching);
+            vkCmdBindDescriptorSets(g.cmd, vk::PipelineBindPoint::GRAPHICS, sampling, 0, 1, &sets[0], 0,
+                                    core::ptr::null());
+            let pixel = [at.0 as i32, at.1 as i32, 0, 0];
+            vkCmdPushConstants(g.cmd, sampling, vk::ShaderStageFlags::FRAGMENT, 0, 16, pixel.as_ptr() as *const c_void);
+            vkCmdDraw(g.cmd, QUAD.1, 1, QUAD.0, 0);
+            vkCmdEndRendering(g.cmd);
+            submit(&g);
+            [strip.rgb(0, 0), strip.rgb(1, 0), strip.rgb(2, 0), strip.rgb(3, 0)]
+        };
+        // A case's line: what was wanted of each sample, where it is
+        // known ahead, and what each holds.
+        let told = |what: &[u8], want: &[u8], got: &[[u8; 3]; 4]| {
+            say(b"  sample shading: ");
+            say(what);
+            if !want.is_empty() {
+                say(b": want ");
+                say(want);
+            }
+            say(b" got");
+            for (k, c) in got.iter().enumerate() {
+                say(if k == 0 { b" " } else { b", " });
+                for (i, v) in c.iter().enumerate() {
+                    if i > 0 {
+                        say(b" ");
+                    }
+                    number(*v as u64);
+                }
+            }
+        };
+        let within = |got: u8, want: i32, by: i32| (got as i32 - want).abs() <= by;
+        let near = |got: [u8; 3], want: [u8; 3]| (0..3).all(|c| (got[c] as i32 - want[c] as i32).abs() <= 2);
+        let distinct = |got: &[[u8; 3]; 4], of: fn(&[u8; 3]) -> [u8; 2]| -> u64 {
+            let mut n = 0;
+            for k in 0..4 {
+                if (0..k).all(|j| of(&got[j]) != of(&got[k])) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let colour_of: fn(&[u8; 3]) -> [u8; 2] = |c| [c[0], c[1]];
+        let ramp = module(RAMP, 19);
+        let four = |vertex: vk::ShaderModule, spirv: &[u8], shading: Option<f32>, name: &[u8]| {
+            pipeline(&g, vertex, &Recipe { fragment: module(spirv, 19), layout: plain, samples: FOUR, depth: None,
+                                           shading, name })
+        };
+        // Sixteenths of a pixel as bytes of a fraction: 6, 14, 2, 10 are
+        // 0.375, 0.875, 0.125, 0.625 - 96, 223, 32, 159 of 255.
+        let place = |sixteenths: i32| (sixteenths * 255 + 8) / 16;
+        const X: [i32; 4] = [6, 14, 2, 10];
+        const Y: [i32; 4] = [2, 6, 10, 14];
+
+        // gl_SampleID and gl_SamplePosition.
+        let p = four(vert, SAMPLE_ID, None, b"writes gl_SampleID and gl_SamplePosition (sampleid.frag)");
+        let got = shade(p, QUAD, MIDDLE);
+        told(b"gl_SampleID and gl_SamplePosition (in sixteenths) of each sample of pixel (30,30)",
+             b"0 6 2, 1 14 6, 2 2 10, 3 10 14", &got);
+        all_right &= verdict((0..4).all(|s| got[s][0] == s as u8 && within(got[s][1], X[s], 1) && within(got[s][2], Y[s], 1)));
+
+        // gl_SampleMask written.
+        let p = four(vert, MASK_OUT, None, b"writes gl_SampleMask (maskout.frag)");
+        let got = shade(p, QUAD, MIDDLE);
+        told(b"green drawn with gl_SampleMask written as 5, each sample of pixel (30,30)",
+             b"0 255 0, 0 0 255, 0 255 0, 0 0 255", &got);
+        all_right &= verdict((0..4).all(|s| near(got[s], if s % 2 == 0 { GREEN } else { BLUE })));
+
+        // A sample input beside a plain one.
+        let p = four(ramp, SAMPLE_IN, None, b"has a sample input and a plain one (sample.frag)");
+        let got = shade(p, RAMP_QUAD, MIDDLE);
+        told(b"a `sample` input's x, a plain input's x, the `sample` input's y - fractions of pixel coordinates - in \
+               each sample of pixel (30,30)", b"96 128 32, 223 128 96, 32 128 159, 159 128 223", &got);
+        let at_sample = (0..4).all(|s| within(got[s][0], place(X[s]), 3) && within(got[s][2], place(Y[s]), 3));
+        let at_pixel = (0..4).all(|s| within(got[s][1], 128, 2));
+        say(b"; the `sample` input ");
+        say(if at_sample { b"is each sample's own place" } else { b"is NOT each sample's own place" });
+        say(b", the plain one ");
+        say(if at_pixel { b"the pixel's centre in all four" } else { b"NOT the pixel's centre in all four" });
+        all_right &= verdict(at_sample && at_pixel);
+
+        // A centroid input where the pixel's centre is on the edge.
+        let p = four(ramp, CENTROID_IN, None, b"has a centroid input and a plain one (centroid.frag)");
+        let got = shade(p, RAMP_TRIANGLE, EDGE);
+        told(b"a `centroid` input's x and y and a plain input's x - fractions of pixel coordinates - in each sample \
+               of edge pixel (20,43), whose centre is on the triangle's edge", b"", &got);
+        let covered = got[0] == got[2] && got[0][0] as u32 + got[0][1] as u32 <= 250 && within(got[0][2], 128, 2);
+        let clear = near(got[1], BLUE) && near(got[3], BLUE);
+        say(b" - want samples 0 and 2 alike, their first two under 255 together (a place inside the triangle) and \
+              their third 127..128 (the centre's), samples 1 and 3 the clear 0 0 255");
+        all_right &= verdict(covered && clear);
+
+        // Sample shading by the pipeline: none, half, all.
+        let p = four(ramp, FORCED, None, b"reads gl_SampleMaskIn, no sample shading (forced.frag)");
+        let got = shade(p, RAMP_QUAD, MIDDLE);
+        told(b"no sample shading: a plain input's x and y (fractions) and gl_SampleMaskIn, each sample of pixel \
+               (30,30)", b"128 128 15 in all four", &got);
+        all_right &= verdict((0..4).all(|s| within(got[s][0], 128, 2) && within(got[s][1], 128, 2) && got[s][2] == 15));
+
+        let p = four(ramp, FORCED, Some(0.5), b"reads gl_SampleMaskIn, minSampleShading 0.5 (forced.frag)");
+        let got = shade(p, RAMP_QUAD, MIDDLE);
+        told(b"minSampleShading 0.5: the same three in each sample of pixel (30,30)", b"", &got);
+        // Each sample's value came from a run whose mask names it, and
+        // samples of one mask hold one value.
+        let values = distinct(&got, colour_of);
+        let masks = (0..4).all(|s| (got[s][2] >> s) & 1 == 1
+            && (0..4).all(|t| ((got[s][2] >> t) & 1 == 1) == (colour_of(&got[s]) == colour_of(&got[t]))));
+        say(b" - ");
+        number(values);
+        say(b" distinct values, want 2; each sample ");
+        say(if masks { b"in" } else { b"NOT in" });
+        say(b" the mask its run read, and the samples of a mask alike (5 and 10 if the runs take samples 0 and 2, \
+              then 1 and 3)");
+        all_right &= verdict(values == 2 && masks);
+
+        let p = four(ramp, FORCED, Some(1.0), b"reads gl_SampleMaskIn, minSampleShading 1 (forced.frag)");
+        let got = shade(p, RAMP_QUAD, MIDDLE);
+        told(b"minSampleShading 1: the same three in each sample of pixel (30,30)",
+             b"96 32 1, 223 96 2, 32 159 4, 159 223 8", &got);
+        all_right &= verdict((0..4).all(|s| within(got[s][0], place(X[s]), 3) && within(got[s][1], place(Y[s]), 3)
+                                             && got[s][2] == 1 << s));
+
         vkDestroyDevice(device, null);
         if all_right {
             say(b"  every multisample case as worked out by hand\n");

@@ -1145,7 +1145,15 @@ nothing here offers them.
   sample layout (`SET_ANTI_ALIAS`), each target's height its rows of
   samples; the render area, viewports and scissors stay pixels. Every
   draw says where the samples are in a pixel - Vulkan's standard
-  locations - and that the pixel shader runs once a pixel.
+  locations - and how many times the pixel shader runs for a pixel.
+- That is once, unless the shader reads which sample it is or where, or
+  has an input interpolated at the sample - then once for each sample,
+  whatever the pipeline says - or the pipeline enables sample shading,
+  then as often as its minSampleShading asks (one, two or four times
+  for four samples). The card works the centroid out for each run, so
+  an input interpolated there is at the run's own samples. A shader is
+  compiled for its pipeline, so where a sample is and which samples a
+  run covers are constants in it (`shader/src/compile/sample.rs`).
 - A shader reads one sample by number (`texelFetch` on a `sampler2DMS`:
   the fetch instruction's multisample bit, the sample its last source)
   and asks the sample count. The texture header names the layout.
@@ -1220,15 +1228,8 @@ Written down because a plan that marks a phase done on the strength of
 its headline is how a gap survives.
 
 - **No PCID.** Every address-space switch flushes the TLB.
-- **A pixel shader runs once a pixel, never once a sample.** Sample
-  shading is asked for by a pipeline (`sampleShadingEnable`) or by a
-  shader that reads which sample it is (`gl_SampleID`,
-  `gl_SamplePosition`) or the samples it covers (`gl_SampleMask`). The
-  first is said in the log and drawn once a pixel; a shader of the
-  second kind is refused by the compiler, by name, and its pipeline is
-  not made. `sampleRateShading` is reported all the same, because DXVK
-  will not start without it. Images have one sample or four, not two or
-  eight.
+- **Images have one sample or four, not two or eight**, and nothing
+  about samples has run on the card yet but through `VKMSAA.EXE`.
 - **A window whose program has exited cannot be redrawn.** Its buffer went
   with it, so anything underneath shows through. Windows do not outlive
   their programs, which is the right end of that trade and is why a check
