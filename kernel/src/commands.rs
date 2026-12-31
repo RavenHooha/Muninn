@@ -1027,6 +1027,17 @@ fn watch_cmd(args: &[&str], _: &mut Ctx) {
     let (looks, ago, stuck) = crate::watch::state();
     crate::serial_println!("  looked {} time(s), last {:.0} ms ago; {} thing(s) called stuck; {} switch(es) the timer was owed",
         looks, ms(ago), stuck, crate::thread::paid());
+    let taken: alloc::vec::Vec<(usize, u64)> = crate::smi::seen().collect();
+    if !taken.is_empty() {
+        crate::serial_println!("  times the firmware took each core away (`smi.rs`):");
+        for row in taken.chunks(8) {
+            let mut line = alloc::string::String::new();
+            for (core, n) in row {
+                let _ = core::fmt::Write::write_fmt(&mut line, format_args!("  core {:>2} {:>8}", core, n));
+            }
+            crate::serial_println!("  {}", line);
+        }
+    }
     crate::serial_println!("  the longest each core has been silent, in ms:");
     for (core, longest, ended, rip) in crate::watch::silences() {
         crate::serial_println!("    core {:>2}  {:>9.1}   {:.1} s ago{}", core, ms(longest), ms(crate::time::cycles().saturating_sub(ended)) / 1000.0,

@@ -116,6 +116,7 @@ pub mod smfault;
 mod redraw;
 pub mod nvme;
 pub mod own;
+pub mod smi;
 pub mod pager;
 pub mod pci;
 mod process;

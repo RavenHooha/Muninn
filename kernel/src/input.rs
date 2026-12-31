@@ -165,6 +165,25 @@ pub fn survey(
     // undisturbed shot at the controller before the experiment runs.
     let ps2 = crate::i8042::gentle();
     crate::println!("  ps/2   {}", crate::i8042::describe());
+    // Who answers at its ports, and what that costs (`i8042::weigh`). Once:
+    // this runs again whenever the shell asks.
+    static WEIGHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if ps2 != crate::i8042::State::Missing && !WEIGHED.swap(true, Ordering::Relaxed) {
+        let w = crate::i8042::weigh();
+        match w.firmware {
+            Some((during, without)) => crate::println!(
+                "  ps/2   a look at it takes {} ns (the longest of {}, {} ns); the processor was taken into the firmware {} time(s) during them and {} in as long without",
+                w.middle, w.looks, w.longest, during, without),
+            None => crate::println!("  ps/2   a look at it takes {} ns (the longest of {}, {} ns); how often the firmware is entered cannot be counted here",
+                w.middle, w.looks, w.longest),
+        }
+        if w.pretended() && usb_keyboard {
+            crate::i8042::leave_alone();
+            crate::println!("  ps/2   it is the firmware that answers there, and the keyboard is a USB one read here: the controller is left alone from now on");
+        } else if w.pretended() {
+            crate::println!("  ps/2   it is the firmware that answers there, and there is no other keyboard: it goes on being looked at");
+        }
+    }
 
     let found = scan_i2c(mapper, frames);
     if found.controllers.is_empty() {

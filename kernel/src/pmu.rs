@@ -304,6 +304,17 @@ pub const CYCLES: AmdEvent = AmdEvent {
     name: "cycles not halted",
 };
 
+/// Times the processor was taken into system management mode: the
+/// firmware's own code, run with the machine stopped and nothing of the
+/// system's able to see it (PMCx02B). A keyboard controller the firmware
+/// only pretends is there costs one of these every time it is looked at
+/// (`i8042::weigh`).
+pub const SMIS: AmdEvent = AmdEvent {
+    event: 0x02B,
+    umask: 0x00,
+    name: "times taken into the firmware",
+};
+
 /// Instructions retired.
 pub const RETIRED: AmdEvent = AmdEvent {
     event: 0x0C0,

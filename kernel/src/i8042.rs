@@ -338,8 +338,91 @@ pub fn watch(seconds: u64) {
                          else { "the device acks everything and sends nothing" });
 }
 
+/// The controller is the firmware pretending, and is not looked at again.
+static LEFT_ALONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn left_alone() -> bool {
+    LEFT_ALONE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a look at the controller costs, and who answers it.
+pub struct Weighed {
+    pub looks: u64,
+    /// Nanoseconds a look takes: the middle one of them, and the longest.
+    pub middle: u64,
+    pub longest: u64,
+    /// Times the processor went into the firmware during the looks, and
+    /// during as long a time with none; None where that cannot be counted.
+    pub firmware: Option<(u64, u64)>,
+}
+
+impl Weighed {
+    /// Whether it is the firmware that answers: most looks took the
+    /// processor into it, and as long without a look took it there far
+    /// less often.
+    pub fn pretended(&self) -> bool {
+        self.firmware.is_some_and(|(during, without)| during >= self.looks / 2 && during >= without * 4 + 8)
+    }
+}
+
+/// Looks at the controller's status two hundred times and says what that
+/// cost.
+///
+/// On 2026-12-31 the laptop stopped three times in three boots, each time in
+/// the desktop's thread, which had begun the day before to look at this
+/// controller on every pass: once at an instruction that was valid, twice a
+/// single byte before the instruction it should have been at, with the
+/// kernel's code in memory as it was built and the thread's saved registers
+/// untouched (`own.rs`). A look is `in al, dx`, one byte. On a laptop whose
+/// keyboard is a USB device the controller at these ports may be nothing but
+/// the firmware, which is told of each look by the chipset, stops the
+/// machine, and answers - and may put the processor back a byte early to
+/// have the look done again, by then somewhere else. Whether that is so
+/// here is measured and not supposed: this says how often the firmware was
+/// entered, and the desk leaves alone a controller that is the firmware when
+/// the keyboard is one it reads itself.
+pub fn weigh() -> Weighed {
+    const LOOKS: usize = 200;
+    // This core's own count of them (`smi.rs`), before and after.
+    let entered = crate::smi::here();
+    let mut took = [0u64; LOOKS];
+    let began = crate::time::cycles();
+    for t in took.iter_mut() {
+        let from = crate::time::cycles();
+        let _ = unsafe { Port::<u8>::new(STATUS).read() };
+        *t = crate::time::cycles() - from;
+    }
+    let lasted = crate::time::cycles() - began;
+    let after = crate::smi::here();
+    // As long again with no look, for what the firmware does anyway.
+    let began = crate::time::cycles();
+    while crate::time::cycles() - began < lasted {
+        core::hint::spin_loop();
+    }
+    let later = crate::smi::here();
+    took.sort_unstable();
+    let ns = |cycles: u64| cycles * 1_000 / crate::time::us(1).max(1);
+    Weighed {
+        looks: LOOKS as u64,
+        middle: ns(took[LOOKS / 2]),
+        longest: ns(took[LOOKS - 1]),
+        firmware: match (entered, after, later) {
+            (Some(a), Some(b), Some(c)) => Some((b.saturating_sub(a), c.saturating_sub(b))),
+            _ => None,
+        },
+    }
+}
+
+/// From now on nothing here touches the controller's ports.
+pub fn leave_alone() {
+    LEFT_ALONE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A scancode if one is waiting, otherwise nothing. Never blocks.
 pub fn poll_raw() -> Option<u8> {
+    if left_alone() {
+        return None;
+    }
     unsafe {
         let status = Port::<u8>::new(STATUS).read();
         if status == 0xFF || status & OUTPUT_FULL == 0 {

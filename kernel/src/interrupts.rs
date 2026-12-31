@@ -733,6 +733,7 @@ fn timer_body() {
     apic::rearm();
     apic::eoi();
     crate::watch::beat();
+    crate::smi::tick();
     crate::song::tick();
     crate::thread::preempt();
 }
@@ -1124,6 +1125,9 @@ fn registers(f: &Frame) {
     serial_println!("");
     let (cr3, _) = x86_64::registers::control::Cr3::read();
     serial_println!("  cr3        {:#018x}", cr3.start_address().as_u64());
+    if let Some(n) = crate::smi::here() {
+        serial_println!("  firmware   took this core away {} time(s) since it started (`smi.rs`)", n);
+    }
     serial_println!("  ring       {}", f.cs & 3);
     stack_trace(f);
 }
