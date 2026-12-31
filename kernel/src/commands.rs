@@ -1020,6 +1020,10 @@ fn sync_cmd(_: &[&str], _: &mut Ctx) {
     let [wrote, wrote_ms, wrote_longest, waited, waited_ms, waited_longest] = crate::stick::file_timings();
     crate::serial_println!("  sticks: what somebody's file was owed was written {} time(s), {} ms each and {} at the longest; {} asked for it and waited {} ms each, {} at the longest",
         wrote, wrote_ms.checked_div(wrote).unwrap_or(0), wrote_longest, waited, waited_ms.checked_div(waited).unwrap_or(0), waited_longest);
+    let (pages, goes, without) = crate::stick::journals();
+    let [sent, commands] = crate::stick::sent();
+    crate::serial_println!("  sticks: {} page(s) that say where files are went by way of the journal, in {} go(es), and {} without it; {} KiB went to the sticks in all, in {} command(s)",
+        pages, goes, without, sent / 1024, commands);
     let [emptied, emptied_ms, emptied_longest] = crate::stick::emptyings();
     crate::serial_println!("  sticks: told to put their own cache on the medium {} time(s), {} ms each and {} at the longest",
         emptied, emptied_ms.checked_div(emptied).unwrap_or(0), emptied_longest);

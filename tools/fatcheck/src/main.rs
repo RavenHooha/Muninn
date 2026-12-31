@@ -1138,6 +1138,50 @@ mod tests {
         assert_eq!(sum(b"123456789"), 0xCBF4_3926);
     }
 
+    /// The last boot was a kernel from before 2026-12-31, and left its
+    /// journal written down and not done, with every page whole as it wrote
+    /// them: it is finished all the same.
+    #[test]
+    fn a_journal_with_every_page_whole_is_still_finished() {
+        use crate::journal::*;
+        let mut d = Mortal { bytes: vec![0u8; SIZE + (1 << 20)], log: Vec::new() };
+        let place = Place(vec![(2048, (SIZE / 512) as u64)]);
+        // A page of who and how many, a page of which, and the pages.
+        let pages: [(u64, u8); 3] = [(3, 0b11), (4, 0b1000_0000), (9, 0b101)];
+        let mut all = vec![0u8; 4096 + 4096 + pages.len() * 4096];
+        for (i, (page, sectors)) in pages.iter().enumerate() {
+            let e = &mut all[4096 + i * 48..][..48];
+            e[..8].copy_from_slice(&page.to_le_bytes());
+            (e[8], e[9]) = (*sectors, *sectors);
+            for before in e[16..].chunks_exact_mut(4) {
+                before.copy_from_slice(&sum(&[0u8; 512]).to_le_bytes());
+            }
+            all[8192 + i * 4096..][..4096].fill(*page as u8 + 1);
+        }
+        let rest = sum(&all[4096..]);
+        all[..32].copy_from_slice(b"MUNINN JOURNAL 1: do not change\n");
+        all[32..40].copy_from_slice(&7u64.to_le_bytes());
+        all[40..44].copy_from_slice(&(pages.len() as u32).to_le_bytes());
+        all[44..48].copy_from_slice(&rest.to_le_bytes());
+        let own = sum(&all[..48]);
+        all[48..52].copy_from_slice(&own.to_le_bytes());
+        d.bytes[2048 * 512..][..all.len()].copy_from_slice(&all);
+        assert_eq!(recover(&mut d, &place), Found::Finished(3));
+        let sector = |d: &Mortal, page: usize, s: usize| d.bytes[page * 4096 + s * 512..][..512].to_vec();
+        assert!(sector(&d, 3, 0) == [4u8; 512] && sector(&d, 3, 1) == [4u8; 512] && sector(&d, 3, 2) == [0u8; 512]);
+        assert!(sector(&d, 4, 7) == [5u8; 512] && sector(&d, 4, 6) == [0u8; 512]);
+        assert!(sector(&d, 9, 0) == [10u8; 512] && sector(&d, 9, 1) == [0u8; 512] && sector(&d, 9, 2) == [10u8; 512]);
+        assert_eq!(recover(&mut d, &place), Found::Nothing);
+        // And from then on it is written as it is now.
+        assert!(claim(&mut d, &place, 8));
+        let owed = Owed { page: 20, sectors: 0b10, data: Box::new([6; 4096]), known: 0, before: [0; 8] };
+        d.log.clear();
+        assert_eq!(write_down(&mut d, &place, 8, &[owed]), Ok(()));
+        assert_eq!(d.log.len(), 3, "a sector of who, one of which, and the one that changes");
+        assert_eq!(recover(&mut d, &place), Found::Finished(1));
+        assert!(sector(&d, 20, 1) == [6u8; 512] && sector(&d, 20, 0) == [0u8; 512]);
+    }
+
     /// Forty thousand reads and writes of all sizes through a cache a
     /// quarter the size of the disk, with its writer always half way
     /// through something and sometimes refused, and every byte read is what

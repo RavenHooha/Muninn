@@ -87,6 +87,9 @@ pub struct File {
     /// Deleted while open, with every handle sharing delete: it goes when
     /// the last of them closes, as on Windows.
     delete_pending: AtomicBool,
+    /// `FAT_GEN` as it was when this file was last found to be where
+    /// `inner` says it is.
+    seen: AtomicU64,
 }
 
 struct FileInner {
@@ -97,12 +100,13 @@ struct FileInner {
 enum Backing {
     /// A directory: opens, holds no bytes (see `open`).
     Nothing,
-    /// A FAT file: its first cluster and the runs its chain makes. `gen`
-    /// is `FAT_GEN` when the runs were made; a change to any FAT volume
-    /// by name since then (a whole file rewritten, removed, renamed)
-    /// means the file may be somewhere else now, so the runs are made
-    /// again from the name before the next read or write. Changes made
-    /// through a handle keep these up to date themselves and do not
+    /// A FAT file: its first cluster and the runs its chain makes.
+    /// `stamp` is `FAT_GEN` when the runs were made. A change to any FAT
+    /// volume by name since the file was last looked for (`File.seen`: a
+    /// whole file rewritten, removed, renamed) means it may be somewhere
+    /// else now, so before the next read or write its record is looked at
+    /// again, and the runs are made again if it is (`refresh`). Changes
+    /// made through a handle keep these up to date themselves and do not
     /// count.
     Fat { first: u32, runs: Vec<(u32, u32)>, stamp: u64 },
     /// A file on the Windows volume, which nothing can change while
@@ -1136,6 +1140,7 @@ fn file_for(open: &Tables, found: Found, name: &str) -> Arc<File> {
         place: Mutex::new(found.place),
         inner: crate::lock::Shared::new(FileInner { size: found.body.size, backing }),
         delete_pending: AtomicBool::new(false),
+        seen: AtomicU64::new(FAT_GEN.load(Ordering::Acquire)),
     })
 }
 
@@ -1277,6 +1282,7 @@ fn open_windows(name: &str) -> Option<File> {
         place: Mutex::new(None),
         inner: crate::lock::Shared::new(FileInner { size, backing }),
         delete_pending: AtomicBool::new(false),
+        seen: AtomicU64::new(0),
     };
     with_windows(|fs, dev| {
         let f = fs.walk(dev, name).ok()?;
@@ -1611,16 +1617,16 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
     for _ in 0..16 {
         let inner = current(file)?;
         let got = read_as_it_is(file, &inner, offset, into);
-        let Backing::Fat { first, runs, stamp } = &inner.backing else { return got };
-        if *stamp == FAT_GEN.load(Ordering::Acquire) {
+        let Backing::Fat { stamp, .. } = &inner.backing else { return got };
+        if file.seen.load(Ordering::Acquire) == FAT_GEN.load(Ordering::Acquire) {
             return got;
         }
         // Something was changed by name meanwhile. Nearly always something
-        // else: read again only if this file is not where it was.
-        let was = (*first, runs.clone(), inner.size);
+        // else: read again only if this file's runs were made again.
+        let made = *stamp;
         drop(inner);
         let inner = current(file)?;
-        if matches!(&inner.backing, Backing::Fat { first, runs, .. } if (*first, runs, inner.size) == (was.0, &was.1, was.2)) {
+        if matches!(&inner.backing, Backing::Fat { stamp, .. } if *stamp == made) {
             return got;
         }
     }
@@ -1628,15 +1634,47 @@ fn read_file_at(file: &File, offset: u64, into: &mut [u8]) -> Option<usize> {
 }
 
 /// A file's size and where its bytes are, to look at, as they are now.
+///
+/// Something changed by name since the file was last looked for is nearly
+/// always another file, and to see that looking is enough. Every read
+/// after such a change used to have the file alone, look it up and walk
+/// its whole chain again - eighty-eight thousand clusters for a browser's
+/// library - with everybody else who read the file waiting, behind the
+/// one of them that was reading from the stick (2026-12-31).
 fn current(file: &File) -> Option<crate::lock::Looking<'_, FileInner>> {
     loop {
         let inner = file.inner.look();
-        if !matches!(&inner.backing, Backing::Fat { stamp, .. } if *stamp != FAT_GEN.load(Ordering::Acquire)) {
+        let Backing::Fat { first, .. } = &inner.backing else { return Some(inner) };
+        let now = FAT_GEN.load(Ordering::Acquire);
+        if file.seen.load(Ordering::Acquire) == now {
+            return Some(inner);
+        }
+        if found_again(file).is_some_and(|(place, e)| unmoved(file, &place, &e, *first, inner.size)) {
+            file.seen.store(now, Ordering::Release);
             return Some(inner);
         }
         drop(inner);
         refresh(file, &mut file.inner.alone())?;
     }
+}
+
+/// The record a file's name finds now, and where it is. None if there is
+/// no such file any more.
+fn found_again(file: &File) -> Option<(crate::fat::Place, crate::fat::Entry)> {
+    let name = file.name.lock().clone();
+    let mounts = MOUNTS.look();
+    let m = mounts.get(file.volume)?;
+    with_disk(m.disk, |b| m.fs.locate(b, &name))?.filter(|(_, e)| !e.directory)
+}
+
+/// Whether that record is the one the file was opened by, and still says
+/// what is known of the file: its first cluster and its size. A file
+/// written whole by name has another first cluster - the old one's were
+/// still its own while the new ones were found - and nothing else changes
+/// a file's chain but the file's own handles, which keep what is known up
+/// to date themselves.
+fn unmoved(file: &File, place: &crate::fat::Place, e: &crate::fat::Entry, first: u32, size: u64) -> bool {
+    e.cluster == first && e.size as u64 == size && file.place.lock().is_some_and(|was| was.same(place))
 }
 
 fn read_as_it_is(file: &File, inner: &FileInner, offset: u64, into: &mut [u8]) -> Option<usize> {
@@ -1691,24 +1729,21 @@ fn read_as_it_is(file: &File, inner: &FileInner, offset: u64, into: &mut [u8]) -
 /// since they were made - it may have been rewritten elsewhere on its
 /// volume, or removed. None if it no longer exists.
 fn refresh(file: &File, inner: &mut FileInner) -> Option<()> {
-    let Backing::Fat { stamp, .. } = &inner.backing else { return Some(()) };
+    let Backing::Fat { first, .. } = &inner.backing else { return Some(()) };
     let now = FAT_GEN.load(Ordering::Acquire);
-    if *stamp == now {
+    if file.seen.load(Ordering::Acquire) == now {
         return Some(());
     }
-    let name = file.name.lock().clone();
-    let mounts = MOUNTS.look();
-    let m = mounts.get(file.volume)?;
-    let (place, body) = with_disk(m.disk, |b| {
-        let (place, e) = m.fs.locate(b, &name)?;
-        if e.directory {
-            return None;
-        }
-        Some((place, crate::fat::Body::of(&m.fs, b, &e)))
-    })??;
-    inner.size = body.size;
-    inner.backing = Backing::Fat { first: body.first, runs: body.runs, stamp: now };
-    *file.place.lock() = Some(place);
+    let (place, e) = found_again(file)?;
+    if !unmoved(file, &place, &e, *first, inner.size) {
+        let mounts = MOUNTS.look();
+        let m = mounts.get(file.volume)?;
+        let body = with_disk(m.disk, |b| crate::fat::Body::of(&m.fs, b, &e))?;
+        inner.size = body.size;
+        inner.backing = Backing::Fat { first: body.first, runs: body.runs, stamp: now };
+        *file.place.lock() = Some(place);
+    }
+    file.seen.store(now, Ordering::Release);
     Some(())
 }
 

@@ -281,6 +281,14 @@ static WAITED_FILE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// And of the stick being told to put what it holds on its medium, which
 /// is part of every one of those writes, more than once.
 static EMPTIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Every byte that went to a stick, whatever for, and in how many
+/// commands: what its speed is to be held against.
+static SENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// (Bytes sent to the sticks, in how many commands.)
+pub fn sent() -> [u64; 2] {
+    [SENT[0].load(Ordering::Relaxed), SENT[1].load(Ordering::Relaxed)]
+}
 
 /// (Times a stick was told to empty its own cache, their milliseconds in
 /// all, the longest.)
@@ -400,6 +408,8 @@ impl Dev for Taken {
             if !raw(self.stick, |d| d.write_many(lba, chunk)).unwrap_or(false) {
                 return false;
             }
+            SENT[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            SENT[1].fetch_add(1, Ordering::Relaxed);
             lba += chunk.len().div_ceil(bs) as u64;
         }
         true
@@ -821,20 +831,26 @@ fn pass(stick: usize, s: &Stick) -> bool {
     let began = crate::time::cycles();
     let all = s.asked_all.load(Ordering::Acquire);
     let mut took = true;
+    // Whether a piece has gone out since the last write that was asked for:
+    // programs that ask one behind the other are not to keep everything
+    // else from the stick for as long as they do.
+    let mut piece = true;
     'rounds: for _ in 0..4 {
         let mut from = 0;
         loop {
-            let asked = || s.asked_for_a_file() && crate::time::ms_since(s.served.load(Ordering::Relaxed)) >= REST_MS;
-            if asked() {
+            if s.asked_for_a_file() && piece {
+                rest(stick, s);
                 serve(stick, s);
+                piece = false;
             }
             // Unless somebody who asked for everything waits for this too.
             if !s.asked_for_all() {
-                give_way(stick, asked);
-                if asked() {
+                give_way(stick, || s.asked_for_a_file());
+                if s.asked_for_a_file() && piece {
                     continue;
                 }
             }
+            piece = true;
             let _writer = hold(&s.writer);
             let Some(batch) = hold(&s.pages).take(from, PIECE, Which::Files) else { break };
             from = batch.sector + (batch.data.len() / SECTOR) as u64;
@@ -936,7 +952,7 @@ pub fn is_journal(path: &str) -> bool {
 }
 
 /// How long the stick is left to those who read it between two writes that
-/// were asked for.
+/// were asked for, if anybody reads it.
 ///
 /// A browser asks for its files to be safe some fourteen times a second,
 /// and each asking was answered at once with a write and a flush of the
@@ -944,9 +960,30 @@ pub fn is_journal(path: &str) -> bool {
 /// the other, the stick never free, and its programs waited 208 seconds
 /// between them for a stick that was doing that (2026-12-31). Whoever asks
 /// waits for a write that began after they asked, as before; the writes
-/// are now this far apart, so each serves more askers and the stick reads
-/// in between.
+/// were then this far apart always, so that each served more askers and
+/// the stick read in between.
+///
+/// Now each of those writes is a file's own pages and what says where
+/// files are, and a program that asks three times for one change to a
+/// database waited three of these rests for nobody. So only while
+/// somebody reads; with nobody reading, the next asking is answered when
+/// the last is done with, and serves all who asked meanwhile.
 const REST_MS: u64 = 150;
+
+/// Whether the next write that was asked for may begin.
+fn rested(stick: usize, s: &Stick) -> bool {
+    crate::time::ms_since(s.served.load(Ordering::Relaxed)) >= REST_MS || !read(stick, true)
+}
+
+/// The stick is left to those who read it until then. Asleep a moment at a
+/// time, and not for an asking to wake.
+fn rest(stick: usize, s: &Stick) {
+    while !rested(stick, s) {
+        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(2)));
+        crate::thread::sleep();
+        crate::thread::disarm();
+    }
+}
 
 extern "C" fn writer() -> ! {
     WRITER.store(true, Ordering::Release);
@@ -966,11 +1003,6 @@ extern "C" fn writer() -> ! {
             keep();
             next = crate::time::cycles() + crate::time::ms(1000);
         }
-        // Not woken by an asking: that is what the rest is from.
-        let until = crate::time::cycles() + crate::time::ms(REST_MS);
-        crate::thread::arm(crate::thread::Wait::Until(until));
-        crate::thread::sleep();
-        crate::thread::disarm();
     }
 }
 
@@ -1014,6 +1046,7 @@ fn turn(i: usize, s: &Stick, due: bool) {
         let took = if s.asked_for_all() || due && hold(&s.pages).size().1 != 0 {
             pass(i, s)
         } else if s.asked_for_a_file() {
+            rest(i, s);
             serve(i, s)
         } else {
             true

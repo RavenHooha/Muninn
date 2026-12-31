@@ -328,9 +328,10 @@ quietly started landing somewhere nobody could carry away.
 **Opening a file does not read it.** A handle is the file's place - FAT
 cluster runs walked once at open, or the NTFS run list - and a read at
 offset N reads the 128 KiB blocks around N through a block cache bounded
-at eight megabytes. A FAT write anywhere bumps a generation number;
-cached blocks and open files' runs made under an older one are made
-again, because a rewrite can move a file.
+at eight megabytes. A FAT write by name anywhere bumps a generation
+number, because a rewrite can move a file: an open file then looks at
+its own record again before its next read, and only one that was itself
+rewritten has its runs and its cached blocks made again.
 
 **Who waits for whom** (`lock.rs` `Shared`, `stick.rs`, `pages.rs`).
 The table of volumes is looked at by any number at once and had alone
@@ -355,7 +356,9 @@ holds either while a stick is busy, in so far as it can be helped:
   milliseconds, and then has the stick for the whole of it, a tenth of
   a second at a time, with those who read standing back in their turn:
   the lock on the stick is had for one command and goes to whoever asks
-  at the right moment, which is no order at all;
+  at the right moment, which is no order at all. Between two such
+  writes the stick is left to those who read it for 150 ms, if anybody
+  is reading;
 - the writer takes what says where files are between two changes to
   them, and for that it keeps out those who change files and not those
   who look (`vfs.rs` `CHANGING`);
@@ -374,8 +377,9 @@ their threads wait 890 seconds for each other in a run of 110, and 58
 after. `MUNINN_SLOW=2` is the laptop's own stick as it was timed, a
 megabyte a second written. There the calls of those three starts that
 took more than a quarter of a second came to 573 seconds between them
-while every asking was for everything, and to 161 after; whoever asked
-for a file to be safe waited 930 ms then and 195 now.
+while every asking was for everything, and to 129 after; those among
+them that asked for a file to be safe to 282 seconds and to 11, and
+each asking waited 930 ms then and 133 now.
 
 ### What a power cut leaves (`stick.rs`, `journal.rs`, `pages.rs`)
 
@@ -391,8 +395,11 @@ later. What is promised of that "later", on the stick with the journal:
   returns - or a write through a handle opened to write through - the
   file's bytes, its length, its name and its place are on the medium.
   The call returns once the journal has what says so, which may be
-  before each page of it is in its place; the next boot puts them
-  there.
+  before each sector of it is in its place; the next boot puts them
+  there. (The journal has the sectors that change and not their pages
+  since 2026-12-31. A kernel from before that does not know such a
+  journal and leaves it: it is not to be started on a stick whose last
+  boot was cut off under this one.)
 - **A file is there before its name is.** One that is renamed, or
   written whole over one that was there (`vfs::write`), has its bytes
   on the stick before the change of names is written down
