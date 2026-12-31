@@ -13,6 +13,12 @@
 //! Reading its own memory is not a weaker test for that - it is the
 //! same pixels the screen would have been given.
 //!
+//! The font a context begins with is whatever this machine makes of
+//! Windows' "System" - a face of a font file, or the kernel's cell font
+//! where there is no file - so the checks on it are of what holds for
+//! any font: a string is as wide as its characters together. Fonts asked
+//! for by name are `fonts.rs`.
+//!
 //! Exit 7 if everything agreed, 40 if anything did not, and the line
 //! it prints says which.
 
@@ -21,6 +27,8 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
+
+mod fonts;
 
 type Handle = *mut c_void;
 
@@ -104,8 +112,8 @@ pub extern "win64" fn start() -> ! {
         //
         // A terminal lays itself out on these numbers before it draws
         // anything, so they have to be internally consistent: the
-        // cell width the metrics report must be the width a string of
-        // n characters actually takes.
+        // widths of its characters must add up to the width a string
+        // of them actually takes.
         let mut tm = [0u8; 64];
         if GetTextMetricsA(dc, tm.as_mut_ptr()) == 0 {
             trouble |= 1;
@@ -118,26 +126,31 @@ pub extern "win64" fn start() -> ! {
             trouble |= 2;
         }
 
-        let mut widths = [0i32; 3];
-        if GetCharWidth32A(dc, b'A' as u32, b'C' as u32,
+        // A run of characters asked about together and one alone must
+        // be told the same width.
+        let mut widths = [0i32; 8];
+        let mut alone = 0i32;
+        if GetCharWidth32A(dc, b'a' as u32, b'h' as u32,
                            widths.as_mut_ptr()) == 0
-            || widths[0] != ave || widths[2] != ave
+            || GetCharWidth32A(dc, b'c' as u32, b'c' as u32, &mut alone) == 0
+            || widths.iter().any(|&w| w <= 0) || widths[2] != alone
         {
             trouble |= 4;
         }
+        let reach = |n: usize| widths[..n].iter().sum::<i32>();
 
-        // Eight characters must measure eight cells, and the fit must
-        // be the number that gets there - the arithmetic a terminal
-        // breaks lines with.
+        // Eight characters must measure what the eight are wide, and
+        // the fit must be the number that gets there - the arithmetic
+        // a terminal breaks lines with.
         let text = b"abcdefgh";
         let mut dx = [0i32; 8];
         let mut size = [0i32; 2];
         let mut fit = 0i32;
-        if GetTextExtentExPointA(dc, text.as_ptr(), 8, ave * 3,
+        if GetTextExtentExPointA(dc, text.as_ptr(), 8, reach(3),
                                  &mut fit, dx.as_mut_ptr(),
                                  size.as_mut_ptr()) == 0
-            || size[0] != ave * 8 || size[1] != height
-            || dx[0] != ave || dx[2] != ave * 3
+            || size[0] != reach(8) || size[1] != height
+            || dx[0] != reach(1) || dx[2] != reach(3)
             // Windows says how far the ones that fit reach, and no more.
             || dx[3] != 0 || fit != 3
         {
@@ -194,11 +207,13 @@ pub extern "win64" fn start() -> ! {
         SetTextColor(dc, 0x00FF_FFFF);
         SetBkColor(dc, 0x0000_8080);
         SetTextAlign(dc, 0);
-        let box_ = [10i32, 50, 10 + ave * 4, 50 + height];
+        let mut wide = 0i32;
+        GetCharWidth32A(dc, b'M' as u32, b'M' as u32, &mut wide);
+        let box_ = [10i32, 50, 10 + wide * 4, 50 + height];
         ExtTextOutA(dc, 10, 50, ETO_OPAQUE, box_.as_ptr(),
                     b"MMMM".as_ptr(), 4, core::ptr::null());
         // The corner of the opaque box belongs to the background.
-        if !same(GetPixel(dc, 10 + ave * 4 - 1, 50 + height - 1),
+        if !same(GetPixel(dc, 10 + wide * 4 - 1, 50 + height - 1),
                  0x0000_8080) {
             trouble |= 1024;
         }
@@ -206,7 +221,7 @@ pub extern "win64" fn start() -> ! {
         // brighter than the background it sits on.
         let mut ink = false;
         for y in 50..50 + height {
-            for x in 10..10 + ave * 4 {
+            for x in 10..10 + wide * 4 {
                 if same(GetPixel(dc, x, y), 0x00FF_FFFF) {
                     ink = true;
                 }
@@ -217,14 +232,22 @@ pub extern "win64" fn start() -> ! {
         }
 
         // ---- and the font describes itself -----------------------
+        //
+        // The stock font is asked for by the height of its cell, and
+        // the font it comes to is as near under that as it has.
         let mut lf = [0u8; 64];
         if GetObjectA(GetStockObject(13), 60, lf.as_mut_ptr()) != 60 {
             trouble |= 4096;
         } else {
             let lfh = (lf.as_ptr() as *const i32).read_unaligned();
-            if lfh != height {
+            if height > lfh || height < lfh - 2 || lf[28] == 0 {
                 trouble |= 8192;
             }
+        }
+
+        // ---- fonts by name, each failure on a line of its own ------
+        if !fonts::checks(dc) {
+            trouble |= 0x8000;
         }
 
         // ---- a handle is good until its object is deleted --------
@@ -235,8 +258,8 @@ pub extern "win64" fn start() -> ! {
     }
 
     if trouble == 0 {
-        say("  gditest: metrics, brush, pen, pixel and opaque text all \
-             agreed\n");
+        say("  gditest: metrics, brush, pen, pixel, opaque text and \
+             fonts by name all agreed\n");
         unsafe { ExitProcess(7) }
     }
     // Which ones failed, as a bit per test, so a failure names itself
@@ -251,6 +274,38 @@ pub extern "win64" fn start() -> ! {
     }
     say(unsafe { core::str::from_utf8_unchecked(&digits) });
     unsafe { ExitProcess(40) }
+}
+
+// The compiler calls for these when it copies, clears or compares more
+// than a few bytes, and there is no C runtime here to have them. They
+// read and write volatile, so that the compiler does not see in each a
+// call to itself.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(to: *mut c_void, from: *const c_void, n: usize) -> *mut c_void {
+    for i in 0..n {
+        unsafe { (to as *mut u8).add(i).write_volatile((from as *const u8).add(i).read_volatile()) };
+    }
+    to
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(to: *mut c_void, value: i32, n: usize) -> *mut c_void {
+    for i in 0..n {
+        unsafe { (to as *mut u8).add(i).write_volatile(value as u8) };
+    }
+    to
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    for i in 0..n {
+        let (x, y) = unsafe { ((a as *const u8).add(i).read_volatile(), (b as *const u8).add(i).read_volatile()) };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+    }
+    0
 }
 
 #[panic_handler]

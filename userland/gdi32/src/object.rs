@@ -18,7 +18,7 @@ use crate::dc::Dc;
 use crate::paint::{Brush, Pen};
 use crate::region::Region;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -42,7 +42,7 @@ pub fn fail(code: u32) {
 }
 
 /// What a font was asked to be: `LOGFONTW`, given back when asked. What
-/// is drawn is the one font there is (text.rs).
+/// it comes to when it is drawn is settled then (text.rs).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LogFont {
@@ -99,8 +99,8 @@ pub struct Gdi {
     /// How many there are that a program made, and the most there were.
     live: u32,
     peak: u32,
-    /// The shapes of the characters drawn so far (text.rs).
-    pub glyphs: BTreeMap<u32, Box<[u8]>>,
+    /// The machine's fonts, and each as it has been asked for.
+    pub fonts: crate::fonts::Fonts,
 }
 
 struct Global {
@@ -111,7 +111,7 @@ unsafe impl Sync for Global {}
 
 static GLOBAL: Global = Global {
     lock: UnsafeCell::new(0),
-    gdi: UnsafeCell::new(Gdi { slots: Vec::new(), free: VecDeque::new(), stock: [0; 22], live: 0, peak: 0, glyphs: BTreeMap::new() }),
+    gdi: UnsafeCell::new(Gdi { slots: Vec::new(), free: VecDeque::new(), stock: [0; 22], live: 0, peak: 0, fonts: crate::fonts::Fonts::new() }),
 };
 
 /// The table and all in it, for as long as `f` runs.
@@ -165,7 +165,7 @@ impl Gdi {
                 6 => pen(0, 0xFF_FFFF),
                 7 => pen(0, 0),
                 8 => pen(5, 0),
-                10..=14 | 16 | 17 => Object::Font(Box::new(crate::text::own_font())),
+                10..=14 | 16 | 17 => Object::Font(Box::new(crate::text::stock_font(i))),
                 DEFAULT_PALETTE => Object::Palette(crate::bitmap::system_colours()),
                 DC_BRUSH => Object::Brush(Box::new(Brush::of_dc())),
                 DC_PEN => Object::Pen(Pen { style: crate::paint::PEN_OF_DC, width: 0, colour: 0, more: None }),
@@ -410,13 +410,18 @@ pub extern "win64" fn GetObjectType(h: Handle) -> u32 {
 unsafe fn describe(h: Handle, room: i32, out: *mut u8, wide: bool) -> i32 {
     let mut said = [0u8; 104];
     let r = with(|g| {
+        // A stock font is Windows' own by name where there are font files
+        // to draw one from, and where there are none it is the cell font,
+        // which is then what it is described as.
+        let cell = matches!(g.object(h), Some(Object::Font(_))) && Gdi::is_stock(number(h)) && !g.fonts.any();
         let mut put = |bytes: &[u8]| {
             said[..bytes.len()].copy_from_slice(bytes);
             bytes.len() as i32
         };
         Some(match g.object(h)? {
             Object::Font(f) => {
-                let whole = unsafe { core::slice::from_raw_parts(&raw const **f as *const u8, 92) };
+                let f = if cell { crate::text::own_font() } else { **f };
+                let whole = unsafe { core::slice::from_raw_parts(&raw const f as *const u8, 92) };
                 let n = if wide {
                     put(whole)
                 } else {

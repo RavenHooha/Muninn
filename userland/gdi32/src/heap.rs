@@ -8,9 +8,9 @@ use core::ffi::c_void;
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetProcessHeap() -> Handle;
-    fn HeapAlloc(heap: Handle, flags: u32, n: usize) -> *mut u8;
+    fn HeapAlloc(heap: Handle, flags: u32, n: usize) -> *mut c_void;
     fn HeapReAlloc(heap: Handle, flags: u32, p: *mut u8, n: usize) -> *mut u8;
-    fn HeapFree(heap: Handle, flags: u32, p: *mut u8) -> i32;
+    fn HeapFree(heap: Handle, flags: u32, p: *mut c_void) -> i32;
 }
 
 struct Heap;
@@ -19,13 +19,13 @@ unsafe impl core::alloc::GlobalAlloc for Heap {
     // The heap gives sixteen-byte alignment, and nothing here asks for
     // more.
     unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
-        unsafe { HeapAlloc(GetProcessHeap(), 0, l.size()) }
+        unsafe { HeapAlloc(GetProcessHeap(), 0, l.size()) as *mut u8 }
     }
     unsafe fn alloc_zeroed(&self, l: core::alloc::Layout) -> *mut u8 {
-        unsafe { HeapAlloc(GetProcessHeap(), 8, l.size()) }
+        unsafe { HeapAlloc(GetProcessHeap(), 8, l.size()) as *mut u8 }
     }
     unsafe fn dealloc(&self, p: *mut u8, _: core::alloc::Layout) {
-        unsafe { HeapFree(GetProcessHeap(), 0, p) };
+        unsafe { HeapFree(GetProcessHeap(), 0, p as *mut c_void) };
     }
     unsafe fn realloc(&self, p: *mut u8, _: core::alloc::Layout, n: usize) -> *mut u8 {
         unsafe { HeapReAlloc(GetProcessHeap(), 0, p, n) }
@@ -87,6 +87,14 @@ pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) ->
         }
     }
     0
+}
+
+/// The handler named by the unwinding tables of Rust's own `alloc`, which
+/// is built to unwind. This library is built to stop at a panic, so
+/// nothing here ever unwinds and it is never called.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __CxxFrameHandler3() -> ! {
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
 /// The linker wants this from any object that touches a float.
