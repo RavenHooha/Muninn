@@ -49,6 +49,8 @@ STICK = os.environ.get("MUNINN_STICK", f"{ROOT}/target/muninn-stick.img")
 SLOW = ",".join(["", "throttling.iops-read=800", "throttling.bps-read=60000000",
                  "throttling.iops-write=120", "throttling.bps-write=12000000"]) if os.environ.get("MUNINN_SLOW") else ""
 WAV = os.environ.get("MUNINN_WAV", "")
+FORWARD = "".join(f",hostfwd=tcp:127.0.0.1:{a}-:{b}" for a, b in
+                  (pair.split(":") for pair in os.environ.get("MUNINN_FWD", "").split(",") if pair))
 if UEFI:
     sys.argv.remove("--uefi")
 FIRMWARE = "uefi" if UEFI else "bios"
@@ -104,7 +106,10 @@ args = [
     # a PC somebody is using.
     "-device", "hda-duplex,audiodev=snd0",
     "-audiodev", (f"wav,id=snd0,path={WAV},out.frequency=48000" if WAV else "none,id=snd0"),
-    "-netdev", "user,id=net0",
+    # MUNINN_FWD=9333:9223: a port of this machine, on its loopback address
+    # only, carried to that port of the guest - how a test here reaches a
+    # program listening in Muninn. Unset, nothing reaches in.
+    "-netdev", "user,id=net0" + FORWARD,
     # The 82574L, for it interrupts by a message, as the laptop's card
     # does. MUNINN_NIC=e1000 has the older one, which can only be asked.
     "-device", os.environ.get("MUNINN_NIC", "e1000e") + ",netdev=net0",
