@@ -62,6 +62,9 @@ pub struct Device {
     pub shared_check: (u64, u64),
     /// The card's clock, measured now and then (clock.rs).
     pub clock: crate::clock::Probe,
+    /// The driver's own shaders for a resolve, once one is asked for
+    /// (cmd's `resolve`); set under `lock`.
+    pub resolve: crate::cmd::ResolvePrograms,
 }
 
 /// `MUNINN_VK_STATE`: how draws send the 3D engine's state.
@@ -318,7 +321,7 @@ pub unsafe extern "system" fn vkCreateDevice(
         queue: Queue { device: core::ptr::null_mut() }, last: 0, state: State::from_environment(),
         draws: AtomicU64::new(0), draw_words: AtomicU64::new(0), violations: AtomicU64::new(0),
         events: crate::query::Slab::default(), shared_check: crate::shared_check::allocate(),
-        clock: crate::clock::Probe::default(),
+        clock: crate::clock::Probe::default(), resolve: crate::cmd::ResolvePrograms::default(),
     }));
     unsafe { crate::image::put_null_descriptors(&mut *device) };
     unsafe {

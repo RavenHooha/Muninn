@@ -181,15 +181,21 @@ fn limits() -> vk::PhysicalDeviceLimits {
     // dimension of up to the image's layers (`cmd::pass_targets`); NVK
     // reports 2048, as many as an image may have here.
     l.max_framebuffer_layers = 2048;
-    l.framebuffer_color_sample_counts = vk::SampleCountFlags::TYPE_1;
-    l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
-    l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+    // One sample and four: what `format::sample_counts` lets an image be
+    // made with, a pass draw into (`cmd`) and a shader fetch a sample of
+    // (the compiler's TLD.MS). Two and eight have layouts on the card
+    // that nothing here makes. A pass with no attachment at all draws
+    // nothing here, and no multisampled image is a storage image.
+    let samples = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
+    l.framebuffer_color_sample_counts = samples;
+    l.framebuffer_depth_sample_counts = samples;
+    l.framebuffer_stencil_sample_counts = samples;
     l.framebuffer_no_attachments_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.max_color_attachments = 8;
-    l.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
-    l.sampled_image_integer_sample_counts = vk::SampleCountFlags::TYPE_1;
-    l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
-    l.sampled_image_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+    l.sampled_image_color_sample_counts = samples;
+    l.sampled_image_integer_sample_counts = samples;
+    l.sampled_image_depth_sample_counts = samples;
+    l.sampled_image_stencil_sample_counts = samples;
     l.storage_image_sample_counts = vk::SampleCountFlags::TYPE_1;
     l.max_sample_mask_words = 1;
     // Timestamps are the 3D engine's four-word release, which carries
@@ -206,6 +212,8 @@ fn limits() -> vk::PhysicalDeviceLimits {
     l.point_size_granularity = 0.0;
     l.line_width_granularity = 0.0;
     l.strict_lines = vk::FALSE;
+    // Every draw sets them: Vulkan's standard locations for one sample
+    // and for four (nvpush's `blend::sample_positions`).
     l.standard_sample_locations = vk::TRUE;
     l.optimal_buffer_copy_offset_alignment = 256;
     l.optimal_buffer_copy_row_pitch_alignment = 256;
@@ -296,10 +304,18 @@ unsafe fn fill_properties(mut next: *mut vk::BaseOutStructure<'_>) {
                     max_descriptor_set_update_after_bind_storage_buffers_dynamic: draw::DYNAMIC_WORDS as u32 / 2,
                     max_descriptor_set_update_after_bind_sampled_images: 16384,
                     max_descriptor_set_update_after_bind_storage_images: 4096,
-                    supported_depth_resolve_modes: vk::ResolveModeFlags::NONE,
-                    supported_stencil_resolve_modes: vk::ResolveModeFlags::NONE,
+                    // A depth or stencil attachment of four samples is
+                    // resolved as sample zero, by the copy engine, either
+                    // aspect alone or both (cmd's `resolve`); no other
+                    // mode is done. (Colour resolves as its mean or as
+                    // sample zero; no property reports those.)
+                    supported_depth_resolve_modes: vk::ResolveModeFlags::SAMPLE_ZERO,
+                    supported_stencil_resolve_modes: vk::ResolveModeFlags::SAMPLE_ZERO,
+                    independent_resolve_none: vk::TRUE,
+                    independent_resolve: vk::TRUE,
                     max_timeline_semaphore_value_difference: u64::MAX >> 1,
-                    framebuffer_integer_color_sample_counts: vk::SampleCountFlags::TYPE_1,
+                    framebuffer_integer_color_sample_counts: vk::SampleCountFlags::TYPE_1
+                        | vk::SampleCountFlags::TYPE_4,
                     ..Default::default()
                 }),
                 S::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => fill(next, vk::PhysicalDeviceVulkan13Properties {
@@ -800,7 +816,9 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFormatProperties2(
 ///   2048 with one, a full mip chain, cube compatible for 2D, 2D-array
 ///   compatible for 3D;
 /// - linear tiling: one 2D level of one layer;
-/// - one sample, no sparse residency;
+/// - one sample, or four for a 2D image of optimal tiling that is drawn
+///   into (`format::sample_counts`, which is also what `image::shape`
+///   makes); no sparse residency;
 ///
 /// and only for the uses the format's features for that tiling allow -
 /// unless EXTENDED_USAGE says a view in another format carries them.
@@ -857,7 +875,7 @@ fn image_format(format: vk::Format, ty: vk::ImageType, tiling: vk::ImageTiling, 
         max_extent: extent,
         max_mip_levels: if linear_tiling { 1 } else { 32 - longest.leading_zeros() },
         max_array_layers: if linear_tiling { 1 } else { layers },
-        sample_counts: vk::SampleCountFlags::TYPE_1,
+        sample_counts: format::sample_counts(format, ty, tiling, usage, flags),
         // The largest allocation (maxMemoryAllocationSize).
         max_resource_size: heap_bytes(),
     })

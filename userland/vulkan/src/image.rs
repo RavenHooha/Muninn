@@ -12,6 +12,15 @@
 //! swapchain's images are linear too, at an address and pitch the kernel
 //! gives.
 //!
+//! An image of four samples is a 2D image of optimal tiling and one
+//! level, in a format that is drawn into, laid out as the image of its
+//! samples (nvpush's `Layout::multisampled`): drawn into with the 3D
+//! engine told the sample layout, read a sample at a time through a
+//! header that names the layout, copied to another of four samples as a
+//! rectangle of samples, and resolved to one sample (`resolve`). Which
+//! images may have four is `format::sample_counts`, and that is also
+//! what the device says of them.
+//!
 //! Depth images are block-linear, their pages seen by the card with
 //! their format's PTE kind through an alias the kernel makes when memory
 //! is bound (nvpush's `depth` says why). A linear colour image drawn
@@ -78,6 +87,11 @@ pub struct Image {
     /// Whether it is: the kind `gpu` is seen through is a compressible
     /// one. The 3D engine is told so with each target.
     pub squeezed: bool,
+    /// Texture headers the driver made to read its samples for a
+    /// resolve, one for each format it has been resolved as: the image
+    /// as a 2D array of all its layers. Made when first needed (`cmd`'s
+    /// resolve), under the device's lock, and freed with the image.
+    pub resolve_headers: alloc::vec::Vec<(vk::Format, u32)>,
 }
 
 /// A block-linear copy of a linear colour image, drawn into when a depth
@@ -102,7 +116,12 @@ impl Image {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         Some(Image { gpu, format, info, layout, alias: None, shadow: None, usage, id: crate::capture::new_id(), cpu: 0,
-                     squeezable: None, squeezed: false })
+                     squeezable: None, squeezed: false, resolve_headers: alloc::vec::Vec::new() })
+    }
+
+    /// Samples a pixel: one or four.
+    pub fn samples(&self) -> u32 {
+        self.layout.samples
     }
 
     pub fn width(&self) -> u32 {
@@ -145,8 +164,19 @@ impl Image {
 /// The image a create info describes, or why not.
 fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
     let f = format::info(info.format).ok_or("its format is not one made here")?;
-    if info.samples != vk::SampleCountFlags::TYPE_1 {
-        return Err("multisampled images are not made here");
+    // One sample, or four where `format::sample_counts` says so - the
+    // same answer vkGetPhysicalDeviceImageFormatProperties gives.
+    let samples = match info.samples {
+        vk::SampleCountFlags::TYPE_1 => 1,
+        vk::SampleCountFlags::TYPE_4 => 4,
+        _ => return Err("a sample count other than one or four"),
+    };
+    if !format::sample_counts(info.format, info.image_type, info.tiling, info.usage, info.flags).contains(info.samples) {
+        return Err("four samples are for a 2D image of optimal tiling that is drawn into, not a cube or a storage \
+                    image");
+    }
+    if samples > 1 && info.mip_levels != 1 {
+        return Err("a multisampled image has one level");
     }
     if info.flags.intersects(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY
                                  | vk::ImageCreateFlags::SPARSE_ALIASED) {
@@ -195,12 +225,16 @@ fn shape(info: &vk::ImageCreateInfo<'_>) -> Result<Image, &'static str> {
         // deep (nil's IMAGE_USAGE_2D_VIEW_BIT).
         let view_2d = info.flags.intersects(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE
                                                 | vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT);
-        Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
+        if samples > 1 {
+            Layout::multisampled(f.el, width, height, layers, samples).ok_or("a layout of that many samples")?
+        } else {
+            Layout::tiled(dim, f.el, width, height, depth, layers, levels, view_2d)
+        }
     };
     let squeezable = compression()
         .filter(|c| c.groups >> group(info, &f) & 1 != 0 && may_squeeze(info, &f, &layout, c.page)).map(|c| c.page);
     Ok(Image { gpu: 0, format: info.format, info: f, layout, alias: None, shadow: None, usage: info.usage, id: 0,
-               cpu: 0, squeezable, squeezed: false })
+               cpu: 0, squeezable, squeezed: false, resolve_headers: alloc::vec::Vec::new() })
 }
 
 /// What an image is drawn into through.
@@ -250,10 +284,10 @@ pub unsafe extern "system" fn vkCreateImage(
             vk::Result::SUCCESS
         }
         Err(why) => {
-            log!("vulkan: an image of format {}, type {}, {}x{}x{}, {} levels, {} layers, tiling {}, flags {:#x} \
-                  - not made: {why}", info.format.as_raw(), info.image_type.as_raw(), info.extent.width,
-                 info.extent.height, info.extent.depth, info.mip_levels, info.array_layers, info.tiling.as_raw(),
-                 info.flags.as_raw());
+            log!("vulkan: an image of format {}, type {}, {}x{}x{}, {} levels, {} layers, {} samples, tiling {}, \
+                  flags {:#x}, usage {:#x} - not made: {why}", info.format.as_raw(), info.image_type.as_raw(),
+                 info.extent.width, info.extent.height, info.extent.depth, info.mip_levels, info.array_layers,
+                 info.samples.as_raw(), info.tiling.as_raw(), info.flags.as_raw(), info.usage.as_raw());
             vk::Result::ERROR_FORMAT_NOT_SUPPORTED
         }
     }
@@ -277,9 +311,10 @@ fn image_requirements(image: &Image) -> vk::MemoryRequirements {
 }
 
 /// An image goes: its alias and its shadow with it - each waits, in the
-/// kernel, for the card to finish what was submitted.
+/// kernel, for the card to finish what was submitted - and the headers a
+/// resolve read it through.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn vkDestroyImage(_d: vk::Device, i: vk::Image, _: *const Callbacks) {
+pub unsafe extern "system" fn vkDestroyImage(d: vk::Device, i: vk::Image, _: *const Callbacks) {
     unsafe {
         if let Some(image) = object::<_, Image>(i) {
             crate::capture::forget(image);
@@ -288,6 +323,12 @@ pub unsafe extern "system" fn vkDestroyImage(_d: vk::Device, i: vk::Image, _: *c
             }
             if let Some(s) = image.shadow.take() {
                 muninn_gpu(op::FREE, s.given, 0);
+            }
+            if let (false, Some(dev)) = (image.resolve_headers.is_empty(), device(d)) {
+                let _held = dev.lock.hold();
+                for (_, tic) in image.resolve_headers.drain(..) {
+                    dev.tic.free(tic);
+                }
             }
         }
         release::<_, Image>(i)
@@ -671,6 +712,9 @@ fn storage_header(img: &Image, info: &vk::ImageViewCreateInfo<'_>, level: u32, l
     }
     if img.layout.linear {
         return Err("a storage view of a linear image is not made here");
+    }
+    if img.samples() != 1 {
+        return Err("a storage view of a multisampled image is not made here");
     }
     let f = vf.tic.ok_or("its format has no texture header")?;
     let l = &img.layout;

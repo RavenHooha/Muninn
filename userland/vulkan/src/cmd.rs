@@ -39,6 +39,15 @@
 //! engine's, a level bound as a layered target and each layer or slice
 //! cleared by index, or for a format it cannot draw, the copy engine
 //! writing the packed value.
+//!
+//! A pass into attachments of four samples binds them as nil lays them
+//! out - each target's height its rows of samples, its width its row
+//! stride in samples - and says the sample layout with the targets
+//! (nvpush's `depth::Targets`); the render area, viewports and scissors
+//! stay pixels. Every attachment of a pass has the same count, which is
+//! the pipeline's rasterizationSamples. A copy between two images of four
+//! samples is a rectangle of their samples. A resolve - vkCmdResolveImage,
+//! or a pass's resolve attachments when it ends - is `resolve`'s.
 
 use crate::descriptor::{uniform_buffer, DescriptorSet};
 use crate::device::{Buffer, Device, Piece, State, COPY_AT, DRAW_AT, PUSH_AT, REPORT_AT, ZERO_AT};
@@ -58,6 +67,9 @@ use nvpush::image::Dim;
 use nvpush::gpfifo::{draw, ClearTarget};
 use nvpush::report;
 use nvpush::state::{Recorder, Shadow};
+
+mod resolve;
+pub use resolve::Programs as ResolvePrograms;
 
 pub struct CommandPool {
     device: *mut Device,
@@ -185,6 +197,9 @@ pub struct CommandBuffer {
     /// and the last dispatch's groups (zero for an indirect one).
     profile: bool,
     grid: u32,
+    /// Card memory a depth resolve copies through (`resolve`): given
+    /// back when the command buffer begins again or goes.
+    scratch: resolve::Scratch,
 }
 
 /// What a pass renders into.
@@ -212,6 +227,14 @@ struct Pass {
     /// than every attachment's view has): a shader that writes the layer
     /// picks one of them, and a CLEAR load clears them all.
     layers: u32,
+    /// Samples a pixel of every attachment has: one or four.
+    samples: u32,
+    /// Where each colour attachment is resolved to when the pass ends,
+    /// and whether as the mean of its samples (else sample zero).
+    resolves: [Option<(Attach, bool)>; MAX_TARGETS],
+    /// Where the depth and stencil attachment is resolved to, and which
+    /// of the two aspects (sample zero of each).
+    zs_resolve: Option<(Attach, bool, bool)>,
 }
 
 impl CommandBuffer {
@@ -233,6 +256,7 @@ impl CommandBuffer {
             shadow: None, state: unsafe { (*device).state },
             inserts: Vec::new(), stats_cs: None,
             bound: [[core::ptr::null(); draw::SETS]; 2], trace: None, profile: false, grid: 0,
+            scratch: resolve::Scratch::default(),
         }
     }
 
@@ -387,6 +411,9 @@ pub unsafe extern "system" fn vkBeginCommandBuffer(
             marks.clear();
             inserts.clear();
             uploads.rewind();
+            // What a depth resolve copied through (`scratch`) goes back
+            // with the old command buffer below: it is not pending
+            // either, when the command buffer begins again.
             if let Some(s) = &mut shadow {
                 s.forget();
             }
@@ -473,7 +500,9 @@ fn surface_va(image: &Image, level: u32, layer: u32) -> Option<u64> {
 /// One level and layer of a colour image as the colour target, in
 /// `format` (a view's): a linear image pitched, a tiled one block-linear
 /// - width in elements, its row stride over the element size, since the
-/// target has no tile width (NVK). And its size in texels.
+/// target has no tile width (NVK), and its height the level's rows of
+/// samples (NVK's `level_extent_sa.height`): the level's height, or
+/// twice it for an image of four samples. And its size in pixels.
 fn color_target(image: &Image, format: vk::Format, level: u32, layer: u32) -> Option<(ClearTarget, u32, u32, u32, u32)> {
     let target = format::info(format).and_then(|i| i.target)?;
     let l = &image.layout;
@@ -483,15 +512,16 @@ fn color_target(image: &Image, format: vk::Format, level: u32, layer: u32) -> Op
         return Some((surface, target, nvpush::gpfifo::GR_LAYOUT_PITCH, w, h));
     }
     let lv = l.level[level as usize];
-    let surface = ClearTarget { va: surface_va(image, level, layer)?, pitch: lv.row_stride / l.el.bytes, height: h };
+    let (_, rows, _) = l.level_extent_sa(level);
+    let surface = ClearTarget { va: surface_va(image, level, layer)?, pitch: lv.row_stride / l.el.bytes, height: rows };
     Some((surface, target, lv.tiling.block_size(), w, h))
 }
 
 /// One level and layer of a depth image as the zeta target: the layer
-/// is its address, as for colour.
+/// is its address, as for colour, and its height its rows of samples.
 fn zeta_of(image: &Image, level: u32, layer: u32) -> Option<Zeta> {
     let z = image.info.zeta?;
-    let (_, h, _) = image.layout.level_extent(level);
+    let (_, h, _) = image.layout.level_extent_sa(level);
     Some(Zeta {
         va: image.gpu + image.layout.level_layer_offset(level, layer), format: z.zt,
         layout: zdepth::BlockLinear::of_level(&image.layout, level), texel: z.texel, height: h, layer: 0,
@@ -507,6 +537,7 @@ fn zeta_of(image: &Image, level: u32, layer: u32) -> Option<Zeta> {
 fn pass_targets(pass: &Pass) -> Option<(Targets, u32, u32)> {
     let mut size = (u32::MAX, u32::MAX);
     let mut targets = Targets::new(ClearTarget { va: 0, pitch: 64, height: 0 }, 0, 0, None);
+    targets.samples = pass.samples;
     targets.count = pass.count.clamp(1, MAX_TARGETS as u32);
     for i in 0..targets.count as usize {
         targets.colors[i] = match pass.colors[i] {
@@ -650,9 +681,16 @@ unsafe fn attached(a: Option<&vk::RenderingAttachmentInfo<'_>>) -> Option<(Attac
 /// attachment is linear; otherwise each linear one is drawn through its
 /// tiled shadow - NVK's rule (nvk_rendering_linear), since the hardware
 /// binds a zeta target only beside block-linear colour targets and the
-/// targets of one pass share a layout. A resolve needs a multisampled
-/// attachment, which nothing here can be: one asked for is said and not
-/// done.
+/// targets of one pass share a layout.
+///
+/// Every attachment has the same number of samples, one or four (Vulkan
+/// requires it, and the 3D engine has one sample layout for all its
+/// targets): a pass whose attachments disagree is said and not begun. An
+/// attachment of four samples may name a view of one sample to be
+/// resolved into when the pass ends (`vkCmdEndRendering`): a colour
+/// attachment as the mean of its samples (AVERAGE) or as sample zero
+/// (SAMPLE_ZERO, and whatever is asked of an integer format), the depth
+/// and the stencil each as sample zero - the modes the device reports.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdBeginRendering(
     cb: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>,
@@ -672,10 +710,6 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         .collect();
     let mut colors: [Option<(Attach, vk::AttachmentLoadOp)>; MAX_TARGETS] = [None; MAX_TARGETS];
     for (i, a) in infos.iter().enumerate() {
-        if a.resolve_mode != vk::ResolveModeFlags::NONE && a.resolve_image_view != vk::ImageView::null() {
-            once(Once::Resolve, "vulkan: a resolve of a colour attachment - attachments are single-sampled \
-                                 here, so there is nothing to resolve");
-        }
         let mut c = unsafe { attached(Some(a)) };
         if let Some((at, _)) = c {
             if format::info(at.format).and_then(|i| i.target).is_none() {
@@ -702,6 +736,34 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         b.note(|| alloc::string::String::from("begin - no attachment drawn here, nothing bound"));
         return;
     }
+    // One sample count for every attachment.
+    let mut samples = 0;
+    for a in colors.iter().flatten().map(|c| c.0).chain(depth) {
+        let n = a.image().samples();
+        if samples != 0 && samples != n {
+            log!("vulkan: rendering into attachments of {samples} and of {n} samples in one pass - every \
+                  attachment of a pass has the same count; the pass is not begun and its draws draw nothing");
+            b.note(|| alloc::string::String::from("begin - attachments of different sample counts, nothing bound"));
+            return;
+        }
+        samples = n;
+    }
+    // What is resolved when the pass ends, unless it is suspended - the
+    // pass that resumes it names the same attachments, and ends it.
+    let ends = !info.flags.contains(vk::RenderingFlags::SUSPENDING);
+    let mut resolves: [Option<(Attach, bool)>; MAX_TARGETS] = [None; MAX_TARGETS];
+    for (i, a) in infos.iter().enumerate() {
+        if let (Some((from, _)), true) = (colors[i], ends) {
+            resolves[i] = unsafe { resolve::colour_target(a, &from, samples) };
+        }
+    }
+    let zs_resolve = match (depth, ends) {
+        (Some(from), true) => unsafe {
+            resolve::depth_target(info.p_depth_attachment.as_ref().filter(|_| depth_at.is_some()),
+                                  info.p_stencil_attachment.as_ref().filter(|_| has_stencil), &from, samples)
+        },
+        _ => None,
+    };
     let dev = unsafe { &*b.device };
     // Pitch-linear only if every colour attachment is and there is no
     // depth; otherwise the linear ones through their shadows, and if one
@@ -750,6 +812,9 @@ pub unsafe extern "system" fn vkCmdBeginRendering(
         has_stencil: depth.is_some() && has_stencil,
         area: info.render_area,
         layers,
+        samples,
+        resolves,
+        zs_resolve,
     };
     b.pass = Some(pass);
     if b.trace.is_some() {
@@ -838,7 +903,9 @@ fn trace_begin(info: &vk::RenderingInfo<'_>, infos: &[&vk::RenderingAttachmentIn
 }
 
 /// Rendering ends: each colour image drawn through its shadow gets the
-/// render area back, if its store op stores.
+/// render area back, if its store op stores; and each attachment of four
+/// samples that named a resolve view is resolved into it - the render
+/// area, in each layer the pass drew (`resolve`).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdEndRendering(cb: vk::CommandBuffer) {
     let _profiled = Profiled::new(cb, crate::profile::What::PassEnd);
@@ -850,6 +917,7 @@ pub unsafe extern "system" fn vkCmdEndRendering(cb: vk::CommandBuffer) {
                 shadow_copy(b, a.image(), pass.area, false);
             }
         }
+        resolve::pass(b, &pass);
     }
 }
 
@@ -871,7 +939,8 @@ fn range_of(image: &Image, r: &vk::ImageSubresourceRange) -> (core::ops::Range<u
 /// third dimension) cleared by RT_ARRAY_INDEX. A format it does not
 /// speak (twelve-byte RGB, shared-exponent, 4-bit) is written by the copy
 /// engine with the value packed here. A compressed format cannot be
-/// cleared (Vulkan forbids it).
+/// cleared (Vulkan forbids it). An image of four samples is cleared with
+/// the engine told so: every sample of every pixel.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkCmdClearColorImage(
     cb: vk::CommandBuffer, image: vk::Image, _layout: vk::ImageLayout, color: *const vk::ClearColorValue,
@@ -917,7 +986,8 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
                 clear_targets(b, &targets, (0, 0, w, h), &c);
                 continue;
             }
-            let surface = ClearTarget { va: image.gpu + lv.offset, pitch: lv.row_stride / l.el.bytes, height: h };
+            let (_, rows, _) = l.level_extent_sa(level);
+            let surface = ClearTarget { va: image.gpu + lv.offset, pitch: lv.row_stride / l.el.bytes, height: rows };
             // The level as a layered target: its layers at the layer
             // stride, or a 3D level's slices as its depth.
             // ARRAY_PITCH the layer stride either way, as NVK binds it.
@@ -931,6 +1001,7 @@ pub unsafe extern "system" fn vkCmdClearColorImage(
             targets.colors[0].third = third;
             targets.colors[0].array_pitch = pitch;
             targets.colors[0].compressed = image.squeezed;
+            targets.samples = image.samples();
             for layer in slices {
                 let c = zdepth::Clear { rgba: Some(rgba), layer, ..Default::default() };
                 clear_targets(b, &targets, (0, 0, w, h), &c);
@@ -1049,6 +1120,7 @@ pub unsafe extern "system" fn vkCmdClearDepthStencilImage(
                 let Some(zeta) = zeta_of(image, level, layer) else { continue };
                 let mut targets = Targets::new(ClearTarget { va: 0, pitch: 64, height: 0 }, 0, 0, Some(zeta));
                 targets.colors[0] = Color::none(1);
+                targets.samples = image.samples();
                 clear_targets(b, &targets, (0, 0, w, h), &c);
             }
         }
@@ -1411,6 +1483,10 @@ fn record_draw(b: &mut CommandBuffer, first_vertex: u32, vertex_count: u32, inst
                      pipeline.colors[i].as_raw(), a.format.as_raw());
             }
         }
+    }
+    if pipeline.samples != pass.samples {
+        once(Once::Samples, "vulkan: a pipeline made for one sample count drawing into attachments of \
+                             another - drawn with the attachments' count; rasterizationSamples must be theirs");
     }
     let dev = unsafe { &*b.device };
     // How the pixels meet the targets: the pipeline's, the blend constant
@@ -2360,8 +2436,15 @@ fn region1(r: &vk::BufferImageCopy2<'_>) -> vk::BufferImageCopy {
 /// layers - or each slice of a 3D level - as a rectangle of elements.
 /// The buffer's rows and images are its row length and image height in
 /// texels (zero: the extent's), in elements for a compressed format, as
-/// Vulkan's buffer addressing defines them.
+/// Vulkan's buffer addressing defines them. An image of four samples has
+/// no such copy (Vulkan requires one sample of both commands): said, and
+/// nothing copied.
 fn buffer_image(b: &mut CommandBuffer, buf: &Buffer, image: &Image, r: &vk::BufferImageCopy, to_image: bool) {
+    if image.samples() != 1 {
+        once(Once::MultisampleCopy, "vulkan: a copy between a buffer and an image of four samples - Vulkan has \
+                                     none (the image must have one sample); nothing is copied");
+        return;
+    }
     let sub = &r.image_subresource;
     let Some(el) = buffer_texel(image, sub.aspect_mask, to_image) else { return };
     let l = &image.layout;
@@ -2477,12 +2560,27 @@ pub unsafe extern "system" fn vkCmdCopyImageToBuffer2(
 /// includes a compressed image and an uncompressed one whose texel is
 /// its block, the extent counted in the source's texels (Vulkan's
 /// size-compatible copies).
+///
+/// Between two images of four samples the rectangle is of samples: each
+/// pixel is two elements across and two down, so the offsets and the
+/// extent double (NVK copies a multisampled image the same way -
+/// nvk_cmd_copy.c takes every offset and extent through nil's
+/// px_to_el with the sample layout; nil's `msaa_as_samples` is that
+/// image). Both have the same count, as Vulkan requires; a copy between
+/// counts is said and not done.
 fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy, what: &str) {
     let el = src.layout.el.bytes;
     if el != dst.layout.el.bytes {
         log!("vulkan: an image copy between element sizes {el} and {}", dst.layout.el.bytes);
         return;
     }
+    if src.samples() != dst.samples() {
+        log!("vulkan: an image copy from {} samples to {} - a copy is between images of one count; nothing is \
+              copied", src.samples(), dst.samples());
+        return;
+    }
+    // Samples a pixel across and down: one, or two for four samples.
+    let (px, py) = src.layout.px_sa();
     let (s, d) = (&r.src_subresource, &r.dst_subresource);
     if s.mip_level >= src.layout.levels || d.mip_level >= dst.layout.levels {
         return;
@@ -2500,15 +2598,15 @@ fn copy_image(b: &mut CommandBuffer, src: &Image, dst: &Image, r: &vk::ImageCopy
     }
     let (sbw, sbh) = (src.layout.el.block_w, src.layout.el.block_h);
     let (dbw, dbh) = (dst.layout.el.block_w, dst.layout.el.block_h);
-    let w = r.extent.width.div_ceil(sbw);
-    let h = r.extent.height.div_ceil(sbh);
+    let w = (r.extent.width * px).div_ceil(sbw);
+    let h = (r.extent.height * py).div_ceil(sbh);
     let (s3, d3) = (src.layout.dim == Dim::Three, dst.layout.dim == Dim::Three);
     let layers = if s.layer_count == vk::REMAINING_ARRAY_LAYERS { src.layout.layers - s.base_array_layer }
                  else { s.layer_count };
     // A 3D side counts slices; the other side's layers match them.
     let count = if s3 || d3 { r.extent.depth.max(1).max(if s3 && d3 { 1 } else { layers }) } else { layers };
-    let (sx, sy) = (r.src_offset.x.max(0) as u32 / sbw, r.src_offset.y.max(0) as u32 / sbh);
-    let (dx, dy) = (r.dst_offset.x.max(0) as u32 / dbw, r.dst_offset.y.max(0) as u32 / dbh);
+    let (sx, sy) = (r.src_offset.x.max(0) as u32 * px / sbw, r.src_offset.y.max(0) as u32 * py / sbh);
+    let (dx, dy) = (r.dst_offset.x.max(0) as u32 * px / dbw, r.dst_offset.y.max(0) as u32 * py / dbh);
     let (sz, dz) = (r.src_offset.z.max(0) as u32, r.dst_offset.z.max(0) as u32);
     if w == 0 || h == 0 {
         return;
@@ -3119,19 +3217,28 @@ pub unsafe extern "system" fn vkCmdCopyQueryPoolResults(
 
 // ---- resolves ------------------------------------------------------------------
 
-/// A resolve. Every image here has one sample (the formats report no
-/// other count, and an image asking for more is refused), and a resolve
-/// of one sample is that sample: a copy, region by region.
-fn resolve(b: &mut CommandBuffer, src: vk::Image, dst: vk::Image, regions: &[vk::ImageResolve]) {
+/// vkCmdResolveImage: each region of a colour image of four samples
+/// into an image of one, a pixel the mean of its four samples - or
+/// sample zero for an integer format, which has no mean (`resolve`).
+/// A source of one sample has nothing to resolve: Vulkan requires more,
+/// and a resolve of one sample is that sample - a copy, as it was here
+/// when no image had more.
+fn resolve_regions(b: &mut CommandBuffer, src: vk::Image, dst: vk::Image, regions: &[vk::ImageResolve]) {
     let (Some(src), Some(dst)) = (unsafe { object::<_, Image>(src) }, unsafe { object::<_, Image>(dst) }) else {
         return;
     };
+    if src.samples() == 1 {
+        for r in regions {
+            let c = vk::ImageCopy {
+                src_subresource: r.src_subresource, src_offset: r.src_offset,
+                dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
+            };
+            copy_image(b, src, dst, &c, "resolve");
+        }
+        return;
+    }
     for r in regions {
-        let c = vk::ImageCopy {
-            src_subresource: r.src_subresource, src_offset: r.src_offset,
-            dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
-        };
-        copy_image(b, src, dst, &c, "resolve");
+        resolve::region(b, src, dst, r);
     }
 }
 
@@ -3142,7 +3249,7 @@ pub unsafe extern "system" fn vkCmdResolveImage(
 ) {
     let _profiled = Profiled::new(cb, crate::profile::What::Resolve);
     if let Some(b) = unsafe { buffer(cb) } {
-        resolve(b, src, dst, unsafe { slice(regions, count) });
+        resolve_regions(b, src, dst, unsafe { slice(regions, count) });
     }
 }
 
@@ -3155,5 +3262,5 @@ pub unsafe extern "system" fn vkCmdResolveImage2(cb: vk::CommandBuffer, info: *c
         src_subresource: r.src_subresource, src_offset: r.src_offset,
         dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent,
     }).collect();
-    resolve(b, i.src_image, i.dst_image, &regions);
+    resolve_regions(b, i.src_image, i.dst_image, &regions);
 }

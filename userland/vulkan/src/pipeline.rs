@@ -290,6 +290,30 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     }
 }
 
+/// One of the driver's own shaders - a resolve's (cmd's `resolve`) -
+/// compiled as a pipeline's are, with the bindings the driver gives it,
+/// and placed: where its code is, its registers, its prefetch. Said in
+/// the log like any other compile; None, and why, if it cannot be made.
+pub(crate) fn compile_own(dev: &mut crate::device::Device, spirv: &[u8], bind: shader::Bindings<'_>,
+                          stage: vk::ShaderStageFlags) -> Option<(u64, u32, u32)> {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    match shader::compile_options(&words, bind, &[], shader::Options::default()) {
+        Ok(c) => {
+            let n = DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let bytes = c.bytes();
+            let va = dev.place_code(&bytes)?;
+            log!("vulkan: compiled one of the driver's own shaders (stage {:#x}): {} instructions, {} registers \
+                  (dump {n}), its code at {va:#x}", stage.as_raw(), c.code.len() / 4, c.registers);
+            crate::note_code(va, bytes.len(), 128, n, stage.as_raw());
+            Some((va, c.registers, shaders::prefetch(bytes.len())))
+        }
+        Err(why) => {
+            log!("vulkan: one of the driver's own shaders (stage {:#x}) not compiled: {why}", stage.as_raw());
+            None
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkDestroyShaderModule(_d: vk::Device, m: vk::ShaderModule, _: *const Callbacks) {
     unsafe { release::<_, ShaderModule>(m) };
@@ -414,6 +438,9 @@ pub struct Pipeline {
     /// How its pixels meet the colour targets; the blend constant is the
     /// command buffer's where `dynamic_constants`.
     pub blend: Blend,
+    /// rasterizationSamples: one or four - what the attachments it draws
+    /// into must have (a draw into others says so and draws with theirs).
+    pub samples: u32,
     pub dynamic_constants: bool,
     pub viewport: Option<vk::Viewport>,
     pub scissor: Option<vk::Rect2D>,
@@ -674,8 +701,10 @@ fn rendering(info: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<[vk::Format; M
 /// - a logic op turns blending off for every attachment, as Vulkan says
 ///   ("blending of all attachments is treated as if it were disabled");
 /// - the blend constant, from the pipeline unless dynamic;
-/// - alpha to coverage, and the sample mask's word (one sample: bit 0).
-///   Alpha to one is not reported (alphaToOne) and not done.
+/// - alpha to coverage, and the sample mask's first word: bit s for
+///   sample s of every pixel (maxSampleMaskWords is one; a pipeline with
+///   no mask writes every sample). Alpha to one is not reported
+///   (alphaToOne) and not done.
 fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format; MAX_TARGETS], outputs: u32,
                dynamic: &[vk::DynamicState]) -> Blend {
     use crate::{once, Once};
@@ -747,6 +776,25 @@ fn blend_state(info: &vk::GraphicsPipelineCreateInfo<'_>, formats: &[vk::Format;
     b
 }
 
+/// The pipeline's rasterizationSamples: one or four, the counts images
+/// are made with (`format::sample_counts`). A pipeline that discards
+/// rasterization has none to say (the pointer is ignored): one.
+fn rasterization_samples(info: &vk::GraphicsPipelineCreateInfo<'_>, dynamic: &[vk::DynamicState])
+                         -> Result<u32, vk::Result> {
+    let discard = unsafe { info.p_rasterization_state.as_ref() }
+        .is_some_and(|r| r.rasterizer_discard_enable == vk::TRUE)
+        && !dynamic.contains(&vk::DynamicState::RASTERIZER_DISCARD_ENABLE);
+    let ms = if discard { None } else { unsafe { info.p_multisample_state.as_ref() } };
+    match ms.map(|m| m.rasterization_samples) {
+        None | Some(vk::SampleCountFlags::TYPE_1) => Ok(1),
+        Some(vk::SampleCountFlags::TYPE_4) => Ok(4),
+        Some(other) => {
+            log!("vulkan: a pipeline of {} samples - one and four are drawn here", other.as_raw());
+            Err(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+        }
+    }
+}
+
 /// Fixed-function state the draw does not do yet, said once each, so a
 /// picture that is wrong is never wrong in silence.
 fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
@@ -759,9 +807,10 @@ fn unsupported_state(info: &vk::GraphicsPipelineCreateInfo<'_>) {
             }
         }
         if let Some(ms) = info.p_multisample_state.as_ref() {
-            if ms.sample_shading_enable == vk::TRUE {
-                once(Once::SampleShading, "vulkan: a pipeline with sample shading - one sample is drawn, \
-                                           not done yet");
+            if ms.sample_shading_enable == vk::TRUE && ms.rasterization_samples != vk::SampleCountFlags::TYPE_1 {
+                once(Once::SampleShading, "vulkan: a pipeline with sample shading - not done yet: its pixel \
+                                           shader runs once a pixel, and every sample the pixel covers gets \
+                                           that one result");
             }
         }
     }
@@ -907,6 +956,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
 
     let colors = rendering(info)?;
     let blend = blend_state(info, &colors, outputs, &dynamic);
+    let samples = rasterization_samples(info, &dynamic)?;
     let dynamic_constants = is_dynamic(vk::DynamicState::BLEND_CONSTANTS);
     unsupported_state(info);
 
@@ -931,7 +981,7 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
     // geometry shader, a layer the vertex shader writes is its input.
     let writes_layer = if gs.is_some() { gs_layer } else { vs_layer };
     Ok(Pipeline { vs, dumps, gs, writes_layer, draw_params, fs, bindings, attributes, topology, restart, early_z, colors,
-                  blend, dynamic_constants, viewport, scissor, cull, depth, depth_dynamic, clamp, clip })
+                  blend, samples, dynamic_constants, viewport, scissor, cull, depth, depth_dynamic, clamp, clip })
 }
 
 #[unsafe(no_mangle)]

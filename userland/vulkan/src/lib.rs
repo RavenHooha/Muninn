@@ -254,6 +254,9 @@ pub(crate) enum Once {
     AlphaToOne,
     BlendFormat,
     DualSource,
+    Samples,
+    ResolveMode,
+    MultisampleCopy,
 }
 
 static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
