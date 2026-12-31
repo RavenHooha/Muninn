@@ -29,6 +29,7 @@ mod audio;
 mod chromium;
 mod com;
 mod pipes;
+mod pointer;
 mod game;
 mod gdi;
 #[path = "../../common/com.rs"]
@@ -224,6 +225,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("traps", traps::run),
     ("chromium", chromium::run),
     ("messages", messages::run),
+    ("pointer", pointer::run),
     ("start", start::run),
     ("pipes", pipes::run),
     ("wwise", wwise::run),
