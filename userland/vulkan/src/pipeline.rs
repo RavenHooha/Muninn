@@ -976,8 +976,8 @@ unsafe fn create_one(dev: &mut crate::device::Device, info: &vk::GraphicsPipelin
             let desc = unsafe { &*vi.p_vertex_attribute_descriptions.add(a) };
             let loc = desc.location as usize;
             match format::vertex(desc.format) {
-                Some((widths, numerical)) if loc < draw::ATTRIBUTES && desc.offset <= 2047 => {
-                    attributes[loc] = draw::attribute_on(desc.binding, desc.offset, widths, numerical);
+                Some(v) if loc < draw::ATTRIBUTES && desc.offset <= 2047 => {
+                    attributes[loc] = v.attribute(desc.binding, desc.offset);
                 }
                 _ => {
                     log!("vulkan: vertex format {} at location {}, offset {} is not spoken yet",
@@ -1050,6 +1050,13 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
         match unsafe { create_one(dev, &*infos.add(n)) } {
             Ok(p) => unsafe { *out.add(n) = handle(AnyPipeline::Graphics(p)) },
             Err(e) => {
+                // Why is the line above this one. This one is the same
+                // words every time, to be looked for: DXVK goes on
+                // without the pipeline and leaves out every draw that
+                // would have used it, which is how Chrome came to draw
+                // everything but its text.
+                log!("vulkan: a graphics pipeline was refused (result {}) - whatever the program would have \
+                      drawn with it is not drawn", e.as_raw());
                 unsafe { *out.add(n) = vk::Pipeline::null() };
                 result = e;
             }
@@ -1141,6 +1148,8 @@ pub unsafe extern "system" fn vkCreateComputePipelines(
         match unsafe { create_compute(dev, &*infos.add(n)) } {
             Ok(p) => unsafe { *out.add(n) = handle(AnyPipeline::Compute(p)) },
             Err(e) => {
+                log!("vulkan: a compute pipeline was refused (result {}) - whatever the program would have \
+                      computed with it is not computed", e.as_raw());
                 unsafe { *out.add(n) = vk::Pipeline::null() };
                 result = e;
             }

@@ -450,6 +450,7 @@ fn build_programs(root: &Path) {
         ("vkblend.exe", "userland/vkblend"),
         ("vkpress.exe", "userland/vkpress"),
         ("vkmsaa.exe", "userland/vkmsaa"),
+        ("vkatlas.exe", "userland/vkatlas"),
         ("nettest.exe", "userland/nettest"),
         ("httpstest.exe", "userland/httpstest"),
         ("regtest.exe", "userland/regtest"),

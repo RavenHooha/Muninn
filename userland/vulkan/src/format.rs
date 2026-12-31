@@ -291,26 +291,160 @@ pub fn info(format: vk::Format) -> Option<Info> {
     })
 }
 
-/// The 3D class's component widths and numerical type for a vertex
-/// attribute format, or None for a format the vertex fetch does not
-/// speak yet.
-pub fn vertex(format: vk::Format) -> Option<(u32, u32)> {
-    Some(match format {
-        vk::Format::R32G32B32A32_SFLOAT => (draw::WIDTHS_R32_G32_B32_A32, draw::NUM_FLOAT),
-        vk::Format::R32G32B32_SFLOAT => (draw::WIDTHS_R32_G32_B32, draw::NUM_FLOAT),
-        vk::Format::R32G32_SFLOAT => (draw::WIDTHS_R32_G32, draw::NUM_FLOAT),
-        vk::Format::R32_SFLOAT => (draw::WIDTHS_R32, draw::NUM_FLOAT),
-        vk::Format::R32G32B32A32_UINT => (draw::WIDTHS_R32_G32_B32_A32, draw::NUM_UINT),
-        vk::Format::R32G32B32_UINT => (draw::WIDTHS_R32_G32_B32, draw::NUM_UINT),
-        vk::Format::R32G32_UINT => (draw::WIDTHS_R32_G32, draw::NUM_UINT),
-        vk::Format::R32_UINT => (draw::WIDTHS_R32, draw::NUM_UINT),
-        vk::Format::R32G32B32A32_SINT => (draw::WIDTHS_R32_G32_B32_A32, draw::NUM_SINT),
-        vk::Format::R32G32B32_SINT => (draw::WIDTHS_R32_G32_B32, draw::NUM_SINT),
-        vk::Format::R32G32_SINT => (draw::WIDTHS_R32_G32, draw::NUM_SINT),
-        vk::Format::R32_SINT => (draw::WIDTHS_R32, draw::NUM_SINT),
-        vk::Format::R8G8B8A8_UNORM => (draw::WIDTHS_A8B8G8R8, draw::NUM_UNORM),
+/// How the vertex fetch reads an attribute of a format: the 3D class's
+/// component widths and numerical type, and whether its first and third
+/// components change places.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Vertex {
+    pub widths: u32,
+    pub numerical: u32,
+    pub swap_rb: bool,
+}
+
+/// The vertex fetch's reading of a Vulkan format, or None for one it
+/// does not have. The rows are NVK's (nvk_format.c's nvk_vf_formats,
+/// MIT), every one but the 64-bit formats, which take two attributes
+/// each and a shader with doubles: 8-, 16- and 32-bit components, one to
+/// four of them, as UNORM, SNORM, USCALED, SSCALED, UINT, SINT or float
+/// where the format has that; the two packed 10-10-10-2 orders and
+/// B10G11R11. A format named blue first is the red-first widths with R
+/// and B changed places.
+///
+/// R8G8B8A8_UNORM keeps A8B8G8R8, the widths this driver has always
+/// given it and every colour attribute drawn so far has come through
+/// (NVK gives it R8_G8_B8_A8, the same four bytes); the other RGBA8
+/// types are NVK's R8_G8_B8_A8.
+///
+/// Skia's text is why the 16-bit integers are here: Chrome's glyph quads
+/// carry their atlas coordinates as R16G16_UINT, and a pipeline with a
+/// format this table lacks is refused whole.
+pub fn vertex(format: vk::Format) -> Option<Vertex> {
+    use vk::Format as F;
+    let (widths, numerical, swap_rb) = match format {
+        F::R8_UNORM => (draw::WIDTHS_R8, draw::NUM_UNORM, false),
+        F::R8_SNORM => (draw::WIDTHS_R8, draw::NUM_SNORM, false),
+        F::R8_USCALED => (draw::WIDTHS_R8, draw::NUM_USCALED, false),
+        F::R8_SSCALED => (draw::WIDTHS_R8, draw::NUM_SSCALED, false),
+        F::R8_UINT => (draw::WIDTHS_R8, draw::NUM_UINT, false),
+        F::R8_SINT => (draw::WIDTHS_R8, draw::NUM_SINT, false),
+
+        F::R8G8_UNORM => (draw::WIDTHS_R8_G8, draw::NUM_UNORM, false),
+        F::R8G8_SNORM => (draw::WIDTHS_R8_G8, draw::NUM_SNORM, false),
+        F::R8G8_USCALED => (draw::WIDTHS_R8_G8, draw::NUM_USCALED, false),
+        F::R8G8_SSCALED => (draw::WIDTHS_R8_G8, draw::NUM_SSCALED, false),
+        F::R8G8_UINT => (draw::WIDTHS_R8_G8, draw::NUM_UINT, false),
+        F::R8G8_SINT => (draw::WIDTHS_R8_G8, draw::NUM_SINT, false),
+
+        F::R8G8B8_UNORM => (draw::WIDTHS_R8_G8_B8, draw::NUM_UNORM, false),
+        F::R8G8B8_SNORM => (draw::WIDTHS_R8_G8_B8, draw::NUM_SNORM, false),
+        F::R8G8B8_USCALED => (draw::WIDTHS_R8_G8_B8, draw::NUM_USCALED, false),
+        F::R8G8B8_SSCALED => (draw::WIDTHS_R8_G8_B8, draw::NUM_SSCALED, false),
+        F::R8G8B8_UINT => (draw::WIDTHS_R8_G8_B8, draw::NUM_UINT, false),
+        F::R8G8B8_SINT => (draw::WIDTHS_R8_G8_B8, draw::NUM_SINT, false),
+
+        F::B8G8R8_UNORM => (draw::WIDTHS_R8_G8_B8, draw::NUM_UNORM, true),
+        F::B8G8R8_SNORM => (draw::WIDTHS_R8_G8_B8, draw::NUM_SNORM, true),
+        F::B8G8R8_USCALED => (draw::WIDTHS_R8_G8_B8, draw::NUM_USCALED, true),
+        F::B8G8R8_SSCALED => (draw::WIDTHS_R8_G8_B8, draw::NUM_SSCALED, true),
+        F::B8G8R8_UINT => (draw::WIDTHS_R8_G8_B8, draw::NUM_UINT, true),
+        F::B8G8R8_SINT => (draw::WIDTHS_R8_G8_B8, draw::NUM_SINT, true),
+
+        F::R8G8B8A8_UNORM => (draw::WIDTHS_A8B8G8R8, draw::NUM_UNORM, false),
+        F::R8G8B8A8_SNORM => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SNORM, false),
+        F::R8G8B8A8_USCALED => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_USCALED, false),
+        F::R8G8B8A8_SSCALED => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SSCALED, false),
+        F::R8G8B8A8_UINT => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_UINT, false),
+        F::R8G8B8A8_SINT => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SINT, false),
+
+        F::B8G8R8A8_UNORM => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_UNORM, true),
+        F::B8G8R8A8_SNORM => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SNORM, true),
+        F::B8G8R8A8_USCALED => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_USCALED, true),
+        F::B8G8R8A8_SSCALED => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SSCALED, true),
+        F::B8G8R8A8_UINT => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_UINT, true),
+        F::B8G8R8A8_SINT => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SINT, true),
+
+        F::A8B8G8R8_UNORM_PACK32 => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_UNORM, false),
+        F::A8B8G8R8_SNORM_PACK32 => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SNORM, false),
+        F::A8B8G8R8_USCALED_PACK32 => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_USCALED, false),
+        F::A8B8G8R8_SSCALED_PACK32 => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SSCALED, false),
+        F::A8B8G8R8_UINT_PACK32 => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_UINT, false),
+        F::A8B8G8R8_SINT_PACK32 => (draw::WIDTHS_R8_G8_B8_A8, draw::NUM_SINT, false),
+
+        F::A2R10G10B10_UNORM_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_UNORM, true),
+        F::A2R10G10B10_SNORM_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_SNORM, true),
+        F::A2R10G10B10_USCALED_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_USCALED, true),
+        F::A2R10G10B10_SSCALED_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_SSCALED, true),
+        F::A2R10G10B10_UINT_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_UINT, true),
+        F::A2R10G10B10_SINT_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_SINT, true),
+
+        F::A2B10G10R10_UNORM_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_UNORM, false),
+        F::A2B10G10R10_SNORM_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_SNORM, false),
+        F::A2B10G10R10_USCALED_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_USCALED, false),
+        F::A2B10G10R10_SSCALED_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_SSCALED, false),
+        F::A2B10G10R10_UINT_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_UINT, false),
+        F::A2B10G10R10_SINT_PACK32 => (draw::WIDTHS_A2B10G10R10, draw::NUM_SINT, false),
+
+        F::B10G11R11_UFLOAT_PACK32 => (draw::WIDTHS_B10G11R11, draw::NUM_FLOAT, false),
+
+        F::R16_UNORM => (draw::WIDTHS_R16, draw::NUM_UNORM, false),
+        F::R16_SNORM => (draw::WIDTHS_R16, draw::NUM_SNORM, false),
+        F::R16_USCALED => (draw::WIDTHS_R16, draw::NUM_USCALED, false),
+        F::R16_SSCALED => (draw::WIDTHS_R16, draw::NUM_SSCALED, false),
+        F::R16_UINT => (draw::WIDTHS_R16, draw::NUM_UINT, false),
+        F::R16_SINT => (draw::WIDTHS_R16, draw::NUM_SINT, false),
+        F::R16_SFLOAT => (draw::WIDTHS_R16, draw::NUM_FLOAT, false),
+
+        F::R16G16_UNORM => (draw::WIDTHS_R16_G16, draw::NUM_UNORM, false),
+        F::R16G16_SNORM => (draw::WIDTHS_R16_G16, draw::NUM_SNORM, false),
+        F::R16G16_USCALED => (draw::WIDTHS_R16_G16, draw::NUM_USCALED, false),
+        F::R16G16_SSCALED => (draw::WIDTHS_R16_G16, draw::NUM_SSCALED, false),
+        F::R16G16_UINT => (draw::WIDTHS_R16_G16, draw::NUM_UINT, false),
+        F::R16G16_SINT => (draw::WIDTHS_R16_G16, draw::NUM_SINT, false),
+        F::R16G16_SFLOAT => (draw::WIDTHS_R16_G16, draw::NUM_FLOAT, false),
+
+        F::R16G16B16_UNORM => (draw::WIDTHS_R16_G16_B16, draw::NUM_UNORM, false),
+        F::R16G16B16_SNORM => (draw::WIDTHS_R16_G16_B16, draw::NUM_SNORM, false),
+        F::R16G16B16_USCALED => (draw::WIDTHS_R16_G16_B16, draw::NUM_USCALED, false),
+        F::R16G16B16_SSCALED => (draw::WIDTHS_R16_G16_B16, draw::NUM_SSCALED, false),
+        F::R16G16B16_UINT => (draw::WIDTHS_R16_G16_B16, draw::NUM_UINT, false),
+        F::R16G16B16_SINT => (draw::WIDTHS_R16_G16_B16, draw::NUM_SINT, false),
+        F::R16G16B16_SFLOAT => (draw::WIDTHS_R16_G16_B16, draw::NUM_FLOAT, false),
+
+        F::R16G16B16A16_UNORM => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_UNORM, false),
+        F::R16G16B16A16_SNORM => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_SNORM, false),
+        F::R16G16B16A16_USCALED => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_USCALED, false),
+        F::R16G16B16A16_SSCALED => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_SSCALED, false),
+        F::R16G16B16A16_UINT => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_UINT, false),
+        F::R16G16B16A16_SINT => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_SINT, false),
+        F::R16G16B16A16_SFLOAT => (draw::WIDTHS_R16_G16_B16_A16, draw::NUM_FLOAT, false),
+
+        F::R32_UINT => (draw::WIDTHS_R32, draw::NUM_UINT, false),
+        F::R32_SINT => (draw::WIDTHS_R32, draw::NUM_SINT, false),
+        F::R32_SFLOAT => (draw::WIDTHS_R32, draw::NUM_FLOAT, false),
+
+        F::R32G32_UINT => (draw::WIDTHS_R32_G32, draw::NUM_UINT, false),
+        F::R32G32_SINT => (draw::WIDTHS_R32_G32, draw::NUM_SINT, false),
+        F::R32G32_SFLOAT => (draw::WIDTHS_R32_G32, draw::NUM_FLOAT, false),
+
+        F::R32G32B32_UINT => (draw::WIDTHS_R32_G32_B32, draw::NUM_UINT, false),
+        F::R32G32B32_SINT => (draw::WIDTHS_R32_G32_B32, draw::NUM_SINT, false),
+        F::R32G32B32_SFLOAT => (draw::WIDTHS_R32_G32_B32, draw::NUM_FLOAT, false),
+
+        F::R32G32B32A32_UINT => (draw::WIDTHS_R32_G32_B32_A32, draw::NUM_UINT, false),
+        F::R32G32B32A32_SINT => (draw::WIDTHS_R32_G32_B32_A32, draw::NUM_SINT, false),
+        F::R32G32B32A32_SFLOAT => (draw::WIDTHS_R32_G32_B32_A32, draw::NUM_FLOAT, false),
         _ => return None,
-    })
+    };
+    Some(Vertex { widths, numerical, swap_rb })
+}
+
+impl Vertex {
+    /// SET_VERTEX_ATTRIBUTE_A's word for an attribute of this format at
+    /// `offset` in stream `stream`.
+    pub fn attribute(&self, stream: u32, offset: u32) -> u32 {
+        draw::attribute_on(stream, offset, self.widths, self.numerical)
+            | if self.swap_rb { draw::ATTRIBUTE_SWAP_R_AND_B } else { 0 }
+    }
 }
 
 /// The features of a format, as VkFormatProperties3 states them:
@@ -445,6 +579,152 @@ pub fn features1(format: vk::Format) -> vk::FormatProperties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 3D class's header, as published (MIT).
+    const CLC797: &str = include_str!("../../nvpush/tests/nvidia/clc797.h");
+
+    /// What the header defines `NVC797_SET_VERTEX_ATTRIBUTE_A_<name>` as.
+    fn attribute_define(name: &str) -> &'static str {
+        let full = format!("NVC797_SET_VERTEX_ATTRIBUTE_A_{name}");
+        for line in CLC797.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() == Some("#define") && it.next() == Some(full.as_str()) {
+                return it.next().unwrap();
+            }
+        }
+        panic!("{full} is not in clc797.h");
+    }
+
+    fn attribute_value(name: &str) -> u32 {
+        u32::from_str_radix(attribute_define(name).trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// A field's lowest bit: `26:21` is 21.
+    fn attribute_field(name: &str) -> u32 {
+        attribute_define(name).split(':').nth(1).unwrap().parse().unwrap()
+    }
+
+    /// NVK's rows (nvk_format.c, nvk_vf_formats), a family a line: the
+    /// formats in the order UNORM, SNORM, USCALED, SSCALED, UINT, SINT and
+    /// then float where there is one, the widths' name in the class
+    /// header, and whether R and B change places.
+    fn nvk_rows() -> Vec<(vk::Format, &'static str, &'static str, bool)> {
+        use vk::Format as F;
+        const TYPES: [&str; 7] = ["UNORM", "SNORM", "USCALED", "SSCALED", "UINT", "SINT", "FLOAT"];
+        let families: [(&[vk::Format], &str, bool); 13] = [
+            (&[F::R8_UNORM, F::R8_SNORM, F::R8_USCALED, F::R8_SSCALED, F::R8_UINT, F::R8_SINT], "R8", false),
+            (&[F::R8G8_UNORM, F::R8G8_SNORM, F::R8G8_USCALED, F::R8G8_SSCALED, F::R8G8_UINT, F::R8G8_SINT],
+             "R8_G8", false),
+            (&[F::R8G8B8_UNORM, F::R8G8B8_SNORM, F::R8G8B8_USCALED, F::R8G8B8_SSCALED, F::R8G8B8_UINT,
+               F::R8G8B8_SINT], "R8_G8_B8", false),
+            (&[F::B8G8R8_UNORM, F::B8G8R8_SNORM, F::B8G8R8_USCALED, F::B8G8R8_SSCALED, F::B8G8R8_UINT,
+               F::B8G8R8_SINT], "R8_G8_B8", true),
+            (&[F::R8G8B8A8_UNORM, F::R8G8B8A8_SNORM, F::R8G8B8A8_USCALED, F::R8G8B8A8_SSCALED, F::R8G8B8A8_UINT,
+               F::R8G8B8A8_SINT], "R8_G8_B8_A8", false),
+            (&[F::B8G8R8A8_UNORM, F::B8G8R8A8_SNORM, F::B8G8R8A8_USCALED, F::B8G8R8A8_SSCALED, F::B8G8R8A8_UINT,
+               F::B8G8R8A8_SINT], "R8_G8_B8_A8", true),
+            (&[F::A8B8G8R8_UNORM_PACK32, F::A8B8G8R8_SNORM_PACK32, F::A8B8G8R8_USCALED_PACK32,
+               F::A8B8G8R8_SSCALED_PACK32, F::A8B8G8R8_UINT_PACK32, F::A8B8G8R8_SINT_PACK32], "R8_G8_B8_A8", false),
+            (&[F::A2R10G10B10_UNORM_PACK32, F::A2R10G10B10_SNORM_PACK32, F::A2R10G10B10_USCALED_PACK32,
+               F::A2R10G10B10_SSCALED_PACK32, F::A2R10G10B10_UINT_PACK32, F::A2R10G10B10_SINT_PACK32],
+             "A2B10G10R10", true),
+            (&[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_USCALED_PACK32,
+               F::A2B10G10R10_SSCALED_PACK32, F::A2B10G10R10_UINT_PACK32, F::A2B10G10R10_SINT_PACK32],
+             "A2B10G10R10", false),
+            (&[F::R16_UNORM, F::R16_SNORM, F::R16_USCALED, F::R16_SSCALED, F::R16_UINT, F::R16_SINT, F::R16_SFLOAT],
+             "R16", false),
+            (&[F::R16G16_UNORM, F::R16G16_SNORM, F::R16G16_USCALED, F::R16G16_SSCALED, F::R16G16_UINT,
+               F::R16G16_SINT, F::R16G16_SFLOAT], "R16_G16", false),
+            (&[F::R16G16B16_UNORM, F::R16G16B16_SNORM, F::R16G16B16_USCALED, F::R16G16B16_SSCALED,
+               F::R16G16B16_UINT, F::R16G16B16_SINT, F::R16G16B16_SFLOAT], "R16_G16_B16", false),
+            (&[F::R16G16B16A16_UNORM, F::R16G16B16A16_SNORM, F::R16G16B16A16_USCALED, F::R16G16B16A16_SSCALED,
+               F::R16G16B16A16_UINT, F::R16G16B16A16_SINT, F::R16G16B16A16_SFLOAT], "R16_G16_B16_A16", false),
+        ];
+        let mut rows = Vec::new();
+        for (formats, widths, swap) in families {
+            for (k, f) in formats.iter().enumerate() {
+                rows.push((*f, widths, TYPES[k], swap));
+            }
+        }
+        // The 32-bit ones have no normalised or scaled kinds.
+        for (formats, widths) in [([F::R32_UINT, F::R32_SINT, F::R32_SFLOAT], "R32"),
+                                  ([F::R32G32_UINT, F::R32G32_SINT, F::R32G32_SFLOAT], "R32_G32"),
+                                  ([F::R32G32B32_UINT, F::R32G32B32_SINT, F::R32G32B32_SFLOAT], "R32_G32_B32"),
+                                  ([F::R32G32B32A32_UINT, F::R32G32B32A32_SINT, F::R32G32B32A32_SFLOAT],
+                                   "R32_G32_B32_A32")] {
+            for (f, t) in formats.iter().zip(["UINT", "SINT", "FLOAT"]) {
+                rows.push((*f, widths, t, false));
+            }
+        }
+        rows.push((F::B10G11R11_UFLOAT_PACK32, "B10G11R11", "FLOAT", false));
+        rows
+    }
+
+    /// Every row of NVK's vertex format table is a row here, with the
+    /// numbers clc797.h gives the names: ninety-five formats, where there
+    /// were thirteen. R8G8B8A8_UNORM alone differs in name - A8B8G8R8,
+    /// the same bytes.
+    #[test]
+    fn the_vertex_fetch_reads_what_nvk_s_does() {
+        let rows = nvk_rows();
+        assert_eq!(rows.len(), 95);
+        for (f, widths, ty, swap) in rows {
+            let v = vertex(f).unwrap_or_else(|| panic!("format {} is not fetched", f.as_raw()));
+            let widths = if f == vk::Format::R8G8B8A8_UNORM { "A8B8G8R8" } else { widths };
+            assert_eq!(v.widths, attribute_value(&format!("COMPONENT_BIT_WIDTHS_{widths}")), "widths of {}", f.as_raw());
+            assert_eq!(v.numerical, attribute_value(&format!("NUMERICAL_TYPE_NUM_{ty}")), "type of {}", f.as_raw());
+            assert_eq!(v.swap_rb, swap, "swap of {}", f.as_raw());
+            // And it is offered as a vertex buffer format.
+            assert!(features(f).2.contains(vk::FormatFeatureFlags2::VERTEX_BUFFER), "{}", f.as_raw());
+        }
+        // What is not fetched: 64-bit components, and what is no vertex
+        // format at all.
+        for f in [vk::Format::R64_SFLOAT, vk::Format::R64G64B64A64_UINT, vk::Format::D32_SFLOAT,
+                  vk::Format::BC1_RGB_UNORM_BLOCK, vk::Format::R5G6B5_UNORM_PACK16, vk::Format::UNDEFINED] {
+            assert!(vertex(f).is_none(), "{}", f.as_raw());
+            assert!(!features(f).2.contains(vk::FormatFeatureFlags2::VERTEX_BUFFER), "{}", f.as_raw());
+        }
+    }
+
+    /// The pipeline Chrome draws its text with (Skia's glyph quads through
+    /// ANGLE and DXVK), which was refused on 2026-12-31 for its third
+    /// attribute: four attributes, each alone in its own binding at
+    /// offset 0 - the position as R32G32_SFLOAT (103), the colour as
+    /// R8G8B8A8_UNORM (37), the atlas coordinates as R16G16_UINT (81) and
+    /// a rectangle as R16G16B16A16_SINT (96). Each word is the stream in
+    /// STREAM, source ACTIVE, the offset, the widths and the numerical
+    /// type where clc797.h puts them.
+    #[test]
+    fn chrome_s_glyph_quad_is_fetched() {
+        let word = |stream: u32, offset: u32, widths: &str, ty: &str, swap: bool| {
+            (stream << attribute_field("STREAM"))
+                | (attribute_value("SOURCE_ACTIVE") << attribute_field("SOURCE"))
+                | (offset << attribute_field("OFFSET"))
+                | (attribute_value(&format!("COMPONENT_BIT_WIDTHS_{widths}")) << attribute_field("COMPONENT_BIT_WIDTHS"))
+                | (attribute_value(&format!("NUMERICAL_TYPE_NUM_{ty}")) << attribute_field("NUMERICAL_TYPE"))
+                | ((swap as u32) << attribute_field("SWAP_R_AND_B"))
+        };
+        assert_eq!((vk::Format::R32G32_SFLOAT.as_raw(), vk::Format::R8G8B8A8_UNORM.as_raw(),
+                    vk::Format::R16G16_UINT.as_raw(), vk::Format::R16G16B16A16_SINT.as_raw()), (103, 37, 81, 96));
+        let at = |f: vk::Format, stream: u32, offset: u32| vertex(f).map(|v| v.attribute(stream, offset));
+        assert_eq!(at(vk::Format::R32G32_SFLOAT, 0, 0), Some(word(0, 0, "R32_G32", "FLOAT", false)));
+        assert_eq!(at(vk::Format::R8G8B8A8_UNORM, 1, 0), Some(word(1, 0, "A8B8G8R8", "UNORM", false)));
+        assert_eq!(at(vk::Format::R16G16_UINT, 2, 0), Some(word(2, 0, "R16_G16", "UINT", false)));
+        assert_eq!(at(vk::Format::R16G16B16A16_SINT, 3, 0), Some(word(3, 0, "R16_G16_B16_A16", "SINT", false)));
+        // The first two as the driver logged them on the card that day.
+        assert_eq!(at(vk::Format::R32G32_SFLOAT, 0, 0), Some(0x3880_0000));
+        assert_eq!(at(vk::Format::R8G8B8A8_UNORM, 1, 0), Some(0x15e0_0001));
+        assert_eq!(at(vk::Format::R16G16_UINT, 2, 0), Some(0x21e0_0002));
+        assert_eq!(at(vk::Format::R16G16B16A16_SINT, 3, 0), Some(0x1860_0003));
+        // Skia's other renderer (Graphite, through Dawn) packs a glyph's
+        // instance into one binding: three R16G16_UINT at 0, 4 and 16, a
+        // R32G32_SFLOAT at 8, two R32_SFLOAT and a R32_UINT behind them.
+        assert_eq!(at(vk::Format::R16G16_UINT, 0, 16), Some(word(0, 16, "R16_G16", "UINT", false)));
+        assert_eq!(at(vk::Format::R32_UINT, 0, 28), Some(word(0, 28, "R32", "UINT", false)));
+        // Blue first: the red-first widths and the swap bit, bit 31.
+        assert_eq!(at(vk::Format::B8G8R8A8_UNORM, 5, 12), Some(word(5, 12, "R8_G8_B8_A8", "UNORM", true)));
+        assert_eq!(attribute_field("SWAP_R_AND_B"), 31);
+    }
 
     /// The rows the driver's old two-format table had, word for word:
     /// R8G8B8A8 IN_R..IN_A, B8G8R8A8 IN_B, IN_G, IN_R, IN_A, over

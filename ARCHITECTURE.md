@@ -1293,6 +1293,18 @@ nothing here offers them.
 `VKMSAA.EXE` draws a triangle with a slanted edge into four samples,
 with depth, and reads all of this back.
 
+**A vertex attribute is any format NVK fetches** (`format::vertex`):
+8-, 16- and 32-bit components, one to four, normalised, scaled, integer
+or float, the packed 10-10-10-2 orders, and blue-first by the class's
+swap bit - not the 64-bit ones. A pipeline with a format outside the
+table is refused whole, and DXVK then leaves its draws out without
+another word: Chrome's text was that for a day, its glyph quads carrying
+their atlas coordinates as R16G16_UINT. `VKATLAS.EXE` does what that
+text asks - glyphs copied into R8 and R5G6B5 atlases at odd places,
+quads of shorts sampled from them and blended, R8 masks drawn and
+resolved - and compares every texel and pixel with its own arithmetic.
+It runs on Windows too, where NVIDIA's driver gets every line right.
+
 ## Decisions that cannot be walked back
 
 These were made deliberately and early because retrofitting them is a
