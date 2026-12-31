@@ -1084,6 +1084,24 @@ fn registers(f: &Frame) {
     serial_println!("  rip        {:#018x}   cs  {:#x}", f.rip, f.cs);
     serial_println!("  rsp        {:#018x}   ss  {:#x}", f.rsp, f.ss);
     serial_println!("  rflags     {:#018x}{}", f.rflags, flag_names(f.rflags));
+    // The instruction as it is in memory, and as it was built. The laptop
+    // stopped at an invalid opcode where the kernel has a plain jump
+    // (2026-12-31), and nothing said which of the two was there.
+    if let Some((now, built)) = crate::own::instruction(f.rip) {
+        let line = |b: &[u8; 16]| {
+            let mut s = alloc::string::String::new();
+            for v in b {
+                let _ = core::fmt::Write::write_fmt(&mut s, format_args!(" {:02x}", v));
+            }
+            s
+        };
+        serial_println!("  there now {}", line(&now));
+        match built {
+            Some(b) if b == now => serial_println!("  as built    the same: memory holds what the kernel was made of"),
+            Some(b) => serial_println!("  as built  {}   NOT the same: memory was changed", line(&b)),
+            None => serial_println!("  as built    not to be had just now"),
+        }
+    }
     serial_println!("");
     serial_println!("  rax {:#018x}  rbx {:#018x}", f.rax, f.rbx);
     serial_println!("  rcx {:#018x}  rdx {:#018x}", f.rcx, f.rdx);

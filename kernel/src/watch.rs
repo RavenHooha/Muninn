@@ -291,6 +291,7 @@ fn rounds(late_ms: u64) -> ! {
         look();
         crate::fence::tell_later();
         crate::arith::tell();
+        crate::own::look();
         if let Some(b) = buffer.as_mut() {
             crate::blackbox::write_now(b);
         }

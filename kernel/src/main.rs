@@ -115,6 +115,7 @@ pub mod gpu;
 pub mod smfault;
 mod redraw;
 pub mod nvme;
+pub mod own;
 pub mod pager;
 pub mod pci;
 mod process;
@@ -314,6 +315,17 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     println!("  frames        {} MiB of {} MiB free, reachable from a system call",
              free / (1024 * 1024), total / (1024 * 1024));
     let frames = &mut memory::GlobalFrames;
+
+    // What the kernel is made of, kept from here on to be compared with
+    // (`own.rs`): as early as there is memory to keep it in.
+    own::remember(boot_info.kernel_addr, boot_info.kernel_len, boot_info.kernel_image_offset);
+    match own::check() {
+        Ok(()) => {
+            println!("  own           {} KiB of the kernel that never changes, kept to be compared with", own::state().0 / 1024);
+            check::record("the kernel notices a change to its own code", true, "a bit changed on purpose was found and put back");
+        }
+        Err(why) => check::record("the kernel notices a change to its own code", false, why),
+    }
 
     gdt::init();
     percpu::enable_vector_instructions();

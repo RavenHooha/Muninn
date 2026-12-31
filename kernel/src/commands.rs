@@ -55,6 +55,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "aml", help: "aml [name | find <word> | read <name> | run <name> | trace <name>] - the firmware's bytecode", run: aml_cmd },
     Command { name: "gpu", help: "gpu [sweep | read <offset> | rom | gsp | intr | ask | memory | channel | compress [on | off] | power [auto | ceiling <1-5> | watch <seconds>] | display [ask | on | take | core | window | same | desktop | ours]] - what the graphics card says about itself; ask puts a question to the running firmware, memory tests the after-boot heap, channel builds a second channel, proves it and takes it down, compress says whether programs get compressed render targets, power says how fast the card runs and whether it slows down by itself with nothing to do", run: gpu_cmd },
     Command { name: "asus", help: "asus [list | names | read <id> | set <id> <value>] - the vendor interface, through WMNB", run: asus_cmd },
+    Command { name: "own", help: "own [all | trip] - the kernel's own code against the copy kept of it: how much is watched and what was found changed; all compares everything now; trip changes one bit of a line nothing reads, for the watcher to find", run: own_cmd },
     Command { name: "arith", help: "arith [seconds | trip] - whether the processor multiplies right: the sum the mixer once got wrong, millions of times, with the cores asleep in between and not, with boost and without", run: arith_cmd },
     Command { name: "boost", help: "boost [auto | on | off | cap <MHz> | sweep <seconds>] - whether the processor may run above its rated clock, and how fast it runs; auto, as at boot, gives it up while the card is too hot; sweep tries a few limits under the next program that draws", run: boost_cmd },
     Command { name: "fan", help: "fan [auto | silent | balanced | turbo] - how hot the processor is and how fast the fans turn; with a mode, that curve of ASUS's until there is heavy work, and again after; auto, leave them to the controller", run: fan_cmd },
@@ -2718,6 +2719,20 @@ fn asus_cmd(words: &[&str], _ctx: &mut Ctx) {
             crate::println!("  <id> may be a name from `asus names`, or 0x... , or decimal");
         }
     }
+}
+
+/// The kernel's own code against the copy kept of it.
+fn own_cmd(words: &[&str], _ctx: &mut Ctx) {
+    match words.first().copied() {
+        Some("trip") => crate::println!("  own: one bit of a line nothing reads {}", if crate::own::trip() { "is changed; the watcher finds it within seconds" } else { "could not be changed" }),
+        Some("all") => match crate::own::look_at_all() {
+            Some(n) => crate::println!("  own: everything compared, {} byte(s) changed", n),
+            None => crate::println!("  own: there is no copy to compare with"),
+        },
+        _ => {}
+    }
+    let (watched, times, bytes) = crate::own::state();
+    crate::println!("  own: {} KiB of the kernel watched; found changed {} time(s), {} byte(s) in all", watched / 1024, times, bytes);
 }
 
 /// Counts wrong answers under each way of running the processor.
