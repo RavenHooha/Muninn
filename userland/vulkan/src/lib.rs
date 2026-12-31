@@ -247,7 +247,6 @@ pub(crate) enum Once {
     DepthCopy,
     Layered,
     PolygonMode,
-    SampleShading,
     InputAttachments,
     IndirectInvocations,
     Resolve,

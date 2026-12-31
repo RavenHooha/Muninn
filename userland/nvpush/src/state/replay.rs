@@ -683,6 +683,7 @@ fn blend_state(rng: &mut Rng) -> Blend {
     b.logic = rng.chance(10);
     b.logic_op = rng.below(16) as u32;
     b.alpha_to_coverage = rng.chance(10);
+    b.passes = rng.pick(&[0, 0, 0, 1, 2, 4]);
     b.sample_mask = rng.pick(&[0xffff, 0xffff, 0x1, 0]);
     b
 }

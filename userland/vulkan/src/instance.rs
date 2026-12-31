@@ -396,10 +396,6 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// program never draws wrongly in silence. Reported but not done yet:
 ///
 /// - fillModeNonSolid: a pipeline asking says so.
-/// - sampleRateShading: a pipeline asking (sampleShadingEnable, with
-///   four samples) says so, and its pixel shader runs once a pixel; a
-///   shader that reads which sample it is or which it covers (SampleId,
-///   SamplePosition, SampleMask) is refused by the compiler, by name.
 /// - tessellationShader: such a pipeline is refused. geometryShader is
 ///   done (`pipeline`, the compiler's GS lowering) but for vertex streams
 ///   past 0, which need transform feedback, and clip and cull distances
@@ -423,7 +419,13 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
 /// buffers written from a pixel shader); shaderStorageImageReadWithoutFormat
 /// and shaderStorageImageWriteWithoutFormat - the surface instructions
 /// convert by the view's texture header, so a shader needs no format
-/// (NVK on Maxwell and later, likewise).
+/// (NVK on Maxwell and later, likewise); sampleRateShading - a pixel
+/// shader runs once for each sample when it reads which sample it is or
+/// where (SampleId, SamplePosition) or has an input interpolated at the
+/// sample, and as often as minSampleShading asks when a pipeline enables
+/// sample shading (`pipeline::create_one`, the compiler's
+/// `compile/sample.rs`, nvpush's `blend`), with the sample mask read and
+/// written and the interpolation functions.
 ///
 /// robustBufferAccess is the hardware's: constant buffers and vertex
 /// streams are bound with their sizes and read zeros past them.
