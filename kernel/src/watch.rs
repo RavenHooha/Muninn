@@ -256,6 +256,7 @@ pub fn start() {
     }
     LOOKED.store(crate::time::cycles(), Ordering::Relaxed);
     crate::stick::start();
+    crate::cooling::start();
     crate::mca::report();
     let cores = crate::thread::cores_ready().max(1);
     if crate::thread::spawn_on(1 % cores, "watcher", first).is_none() {

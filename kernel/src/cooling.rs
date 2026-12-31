@@ -24,6 +24,14 @@
 //!   are worth nothing here, so it stays on or off. What looks like boost
 //!   being worth more, in the first half minute, is a card still warming.
 //!
+//! Since 2026-12-31 the fans give all they have for any work at all, and from
+//! the moment the machine is up and not from when the desktop starts. Left
+//! to the controller's judgement through the boot's own checks, the
+//! processor was at 93 to 95 degrees within a minute at 28 watts, on every
+//! boot, with the fans still quiet to the ear; and the laptop stopped four
+//! times in four boots that day, sooner each time as it warmed. Quiet is
+//! for a machine with nothing to do.
+//!
 //! The deciding is plain arithmetic, held to account on the build machine
 //! by tools/amlcheck; the thread at the bottom is what looks and does.
 
@@ -54,10 +62,8 @@ pub enum Rule {
 /// When a fan curve handed over gives way, to what, and when it comes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fans {
-    /// Looks in a row that saw something hot, that saw work, and that saw
-    /// neither.
+    /// Looks in a row that saw warmth or work, and that saw neither.
     hot: u32,
-    heavy: u32,
     light: u32,
     rule: Rule,
 }
@@ -73,15 +79,13 @@ impl Fans {
     pub fn look(&mut self, l: Look) -> Option<Rule> {
         let card_over = |limit| l.card.is_some_and(|c| c >= limit);
         let power_over = |limit| l.power.is_some_and(|p| p >= limit);
-        let hot = l.processor >= 92 || card_over(80);
-        let heavy = hot || power_over(200);
-        let light = l.processor < 82 && !card_over(75) && !power_over(150);
+        // Warm, or working: twenty watts is work, and work is warm soon.
+        let hot = l.processor >= 85 || card_over(78) || power_over(200);
+        let light = l.processor < 78 && !card_over(75) && !power_over(150);
         self.hot = if hot { self.hot + 1 } else { 0 };
-        self.heavy = if heavy { self.heavy + 1 } else { 0 };
         self.light = if light { self.light + 1 } else { 0 };
         let now = match self.rule {
             _ if self.hot >= 2 => Rule::Full,
-            Rule::Curve if self.heavy >= 2 => Rule::Controller,
             _ if self.light >= 15 => Rule::Curve,
             as_it_is => as_it_is,
         };
@@ -92,19 +96,35 @@ impl Fans {
     }
 }
 
-/// When the processor's boost gives way to the card, and comes back.
+/// When the processor's boost gives way, and comes back: to the card, which
+/// shares its cooler, and to the processor's own limit.
+///
+/// It used to be the card alone, the processor left to hold itself at 95
+/// degrees as it is built to. On 2026-12-31 the laptop stopped four times
+/// in four boots, each time with one core a byte from where it should have
+/// been or with a register that nothing had written, each time after the
+/// processor had been at 93 to 95 degrees, and sooner each time as the
+/// machine warmed: 549, 334, 151 and 125 seconds. That is no proof that the
+/// heat did it. It is reason enough not to sit at the limit with the clock
+/// and the voltage at their highest, and what happens next says more.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Boost {
     hot: u32,
     cool: u32,
 }
 
+/// The processor at its limit, and well under it.
+pub const PROCESSOR_HOT: u32 = 92;
+pub const PROCESSOR_COOL: u32 = 80;
+
 impl Boost {
     /// Whether it should be on from now on, if that changes. The card
     /// slows itself at 87 degrees and sits at 86 and 87 while it does.
     pub fn look(&mut self, l: Look, on: bool) -> Option<bool> {
-        self.hot = if l.card.is_some_and(|c| c >= 85) { self.hot + 1 } else { 0 };
-        self.cool = if l.card.is_none_or(|c| c < 76) { self.cool + 1 } else { 0 };
+        let hot = l.card.is_some_and(|c| c >= 85) || l.processor >= PROCESSOR_HOT;
+        let cool = l.card.is_none_or(|c| c < 76) && l.processor < PROCESSOR_COOL;
+        self.hot = if hot { self.hot + 1 } else { 0 };
+        self.cool = if cool { self.cool + 1 } else { 0 };
         let want = if on { self.hot < 5 } else { self.cool >= 5 };
         (want != on).then(|| {
             *self = Boost::default();
@@ -114,16 +134,40 @@ impl Boost {
 }
 
 #[cfg(target_os = "none")]
-pub use looking::start;
+pub use looking::{last, start};
 
 #[cfg(target_os = "none")]
 mod looking {
     use super::*;
     use crate::{boost, fan};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    /// Once, when the desktop starts: before it there is no card to look
-    /// at. Nothing on a machine with neither thing to decide.
+    /// What it last saw, for a fault to say: degrees of the processor and of
+    /// the card, tenths of a watt, the two fans' turns, each in sixteen bits
+    /// but the watts; and how many looks ago the processor was last hot.
+    static SAW: AtomicU64 = AtomicU64::new(0);
+    static FANS: AtomicU64 = AtomicU64::new(0);
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    static HOT_AT: AtomicU64 = AtomicU64::new(0);
+
+    /// A line for a fault report, with no lock taken and nothing asked of
+    /// the machine: what the last look saw. None before the first.
+    pub fn last() -> Option<alloc::string::String> {
+        let looks = LOOKS.load(Ordering::Relaxed);
+        if looks == 0 {
+            return None;
+        }
+        let (saw, fans, hot) = (SAW.load(Ordering::Relaxed), FANS.load(Ordering::Relaxed), HOT_AT.load(Ordering::Relaxed));
+        Some(alloc::format!("processor {} C at {} W, card {} C, fans {} and {} turns, boost {}; the processor was last at {} C or more {}",
+            saw & 0xFFFF, (saw >> 32) / 10, saw >> 16 & 0xFFFF, fans & 0xFFFF_FFFF, fans >> 32,
+            if boost::there() { if boost::is_off() { "off" } else { "on" } } else { "not there" }, PROCESSOR_HOT,
+            if hot == 0 { alloc::string::String::from("never") } else { alloc::format!("{} s before the last look", (looks - hot) * EVERY_MS / 1000) }))
+    }
+
+    /// Once, as soon as there are threads: the boot's own checks are work,
+    /// and heat the machine before any desktop is asked for. The card is
+    /// looked at from when there is one. Nothing on a machine with neither
+    /// thing to decide.
     pub fn start() {
         static STARTED: AtomicBool = AtomicBool::new(false);
         if (fan::known() || boost::there()) && !STARTED.swap(true, Ordering::AcqRel) {
@@ -146,8 +190,20 @@ mod looking {
                     .map(|t| t as u32 / 10),
                 power: crate::power::tenths_of_a_watt(),
             };
-            let say = |what: &str| crate::log_println!("  cooling: {} - processor {} C at {} W, card {} C",
-                what, l.processor, l.power.unwrap_or(0) / 10, l.card.unwrap_or(0));
+            let turns = fan::turns().unwrap_or([0, 0]);
+            let looks = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+            SAW.store(l.processor as u64 & 0xFFFF | (l.card.unwrap_or(0) as u64 & 0xFFFF) << 16 | l.power.unwrap_or(0) << 32, Ordering::Relaxed);
+            FANS.store(turns[0] as u64 | (turns[1] as u64) << 32, Ordering::Relaxed);
+            if l.processor >= PROCESSOR_HOT {
+                HOT_AT.store(looks, Ordering::Relaxed);
+            }
+            let say = |what: &str| crate::log_println!("  cooling: {} - processor {} C at {} W, card {} C, fans {} and {} turns",
+                what, l.processor, l.power.unwrap_or(0) / 10, l.card.unwrap_or(0), turns[0], turns[1]);
+            // While it is at its limit, every ten seconds: how long it stays
+            // there is what is wanted to be known.
+            if l.processor >= PROCESSOR_HOT && looks % 5 == 0 {
+                say("still at its limit");
+            }
             match fans.look(l) {
                 Some(Rule::Curve) => say("the fans are quiet"),
                 Some(Rule::Controller) => say("work to do, the controller has the fans"),
@@ -158,7 +214,9 @@ mod looking {
                 if let Some(on) = boosting.look(l, !boost::is_off()) {
                     let (agreed, cores) = boost::set(on);
                     say(if agreed != cores { "boost was not set on every core" }
-                        else if on { "boost on" } else { "boost off, the card needs the cooler" });
+                        else if on { "boost on" }
+                        else if l.processor >= PROCESSOR_HOT { "boost off, the processor is at its limit" }
+                        else { "boost off, the card needs the cooler" });
                 }
             }
         }

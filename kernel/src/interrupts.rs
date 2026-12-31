@@ -377,6 +377,15 @@ macro_rules! fault_stub {
 /// registers) leave it eight off; the `sub` puts the call on a boundary.
 macro_rules! trap_stub {
     ($stub:ident -> $body:path) => {
+        // The body, with what a kernel thread had on its stack looked at
+        // before and after it (`around`).
+        mod $stub {
+            #[allow(unused_imports)]
+            use super::*;
+            pub(super) extern "C" fn around(f: *mut Frame) {
+                super::around(f, stringify!($stub), $body)
+            }
+        }
         #[unsafe(naked)]
         unsafe extern "C" fn $stub() {
             core::arch::naked_asm!(
@@ -404,10 +413,75 @@ macro_rules! trap_stub {
                 "swapgs",
                 "3:",
                 "iretq",
-                body = sym $body,
+                body = sym $stub::around,
             )
         }
     };
+}
+
+/// What each core last came back from into the kernel: which interrupt, the
+/// instruction it had stopped the kernel at, the instruction it gave back,
+/// and when.
+#[repr(align(64))]
+struct Last {
+    what: AtomicU64,
+    stopped_at: AtomicU64,
+    back_to: AtomicU64,
+    when: AtomicU64,
+}
+static LAST: [Last; crate::percpu::MAX_CPUS] = [const {
+    Last { what: AtomicU64::new(0), stopped_at: AtomicU64::new(0), back_to: AtomicU64::new(0), when: AtomicU64::new(0) }
+}; crate::percpu::MAX_CPUS];
+
+/// An interrupt's body, for one that returns. When it stopped the kernel
+/// and not a program, the registers it found on that thread's stack are
+/// kept and compared once it is done: nothing may change them, whichever
+/// interrupt it was and however long the thread was away (`own.rs`). And
+/// what the core is going back to is written down, for a fault to say.
+///
+/// The laptop stopped four times in four boots on 2026-12-31 with the
+/// desktop's thread a byte away from an instruction it had been at. It was
+/// not the kernel's code that had changed, not the timer's frame while the
+/// thread waited, and not the firmware; this asks every other interrupt.
+#[inline(always)]
+fn around(f: *mut Frame, name: &'static str, body: impl FnOnce(*mut Frame)) {
+    if unsafe { (*f).cs } & 3 != 0 {
+        return body(f);
+    }
+    let kept = unsafe { core::ptr::read_volatile(f as *const [u64; 21]) };
+    body(f);
+    let now = unsafe { core::ptr::read_volatile(f as *const [u64; 21]) };
+    if now != kept {
+        if name == "stub_unmaskable" {
+            // Where nothing may be said: put back, and counted.
+            unsafe { core::ptr::write_volatile(f as *mut [u64; 21], kept) };
+            crate::own::frame_changed_unsaid();
+        } else {
+            crate::own::frame_changed(f as u64, &kept, &now);
+        }
+    }
+    let mut tag = [0u8; 8];
+    let short = name.strip_prefix("stub_").unwrap_or(name).as_bytes();
+    tag[..short.len().min(8)].copy_from_slice(&short[..short.len().min(8)]);
+    if let Some(l) = LAST.get(crate::percpu::core_index()) {
+        l.what.store(u64::from_le_bytes(tag), Ordering::Relaxed);
+        l.stopped_at.store(kept[16], Ordering::Relaxed);
+        l.back_to.store(unsafe { (*f).rip }, Ordering::Relaxed);
+        l.when.store(crate::time::cycles(), Ordering::Relaxed);
+    }
+}
+
+/// For a fault: what this core last came back from.
+fn say_last() {
+    let Some(l) = LAST.get(crate::percpu::core_index()) else { return };
+    let when = l.when.load(Ordering::Relaxed);
+    if when == 0 {
+        return;
+    }
+    let what = l.what.load(Ordering::Relaxed).to_le_bytes();
+    let name = core::str::from_utf8(&what).unwrap_or("?").trim_end_matches('\0');
+    serial_println!("  before     this core last came back into the kernel from `{}`: it had stopped it at {:#x} and gave back {:#x}, {} cycles before this",
+        name, l.stopped_at.load(Ordering::Relaxed), l.back_to.load(Ordering::Relaxed), crate::time::cycles().saturating_sub(when));
 }
 
 trap_stub!(stub_timer -> timer_entry);
@@ -678,17 +752,7 @@ extern "C" fn timer_entry(f: *mut Frame) {
         // out below, and anyone suspending this thread may read them.
         crate::thread::came_from_user(f);
     }
-    // A kernel thread's registers are on its own stack from here until it
-    // is back, which may be a long time and on another core, and nothing
-    // may touch them meanwhile. They are compared when it is (`own.rs`).
-    let kept = (!from_ring3).then(|| unsafe { core::ptr::read_volatile(f as *const [u64; 21]) });
     timer_body();
-    if let Some(kept) = kept {
-        let now = unsafe { core::ptr::read_volatile(f as *const [u64; 21]) };
-        if now != kept {
-            crate::own::frame_changed(f as u64, &kept, &now);
-        }
-    }
     if from_ring3 {
         back_to_user();
     }
@@ -1127,6 +1191,10 @@ fn registers(f: &Frame) {
     serial_println!("  cr3        {:#018x}", cr3.start_address().as_u64());
     if let Some(n) = crate::smi::here() {
         serial_println!("  firmware   took this core away {} time(s) since it started (`smi.rs`)", n);
+    }
+    say_last();
+    if let Some(line) = crate::cooling::last() {
+        serial_println!("  cooling    {}", line);
     }
     serial_println!("  ring       {}", f.cs & 3);
     stack_trace(f);

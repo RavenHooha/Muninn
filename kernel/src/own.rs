@@ -290,6 +290,17 @@ pub fn frame_changed(at: u64, kept: &[u64; 21], now: &[u64; 21]) {
     }
 }
 
+/// The same, found where nothing may be said: counted, for `own` to show.
+pub fn frame_changed_unsaid() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    UNSAID.fetch_add(1, Ordering::Relaxed);
+}
+static UNSAID: AtomicU64 = AtomicU64::new(0);
+
+pub fn unsaid() -> u64 {
+    UNSAID.load(Ordering::Relaxed)
+}
+
 /// Changes one bit of a line nothing reads and sees that it is found and put
 /// back: the looking is looked at.
 pub fn check() -> Result<(), &'static str> {

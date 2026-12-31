@@ -332,6 +332,12 @@ pub fn known() -> bool {
     GAUGES.get().is_some()
 }
 
+/// How fast the two fans turn, the processor's and the card's.
+#[cfg(target_os = "none")]
+pub fn turns() -> Option<[u32; 2]> {
+    GAUGES.get().map(|g| g.read(&mut crate::aml::Real::new(crate::memory::phys_offset())).rpm)
+}
+
 /// How hot the processor is.
 #[cfg(target_os = "none")]
 pub fn degrees() -> Option<u32> {

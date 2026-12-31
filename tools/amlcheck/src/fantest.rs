@@ -213,7 +213,7 @@ const fn at(processor: u32, card: Option<u32>, power: Option<u64>) -> Look {
 }
 const DESK: Look = at(71, Some(65), Some(85));
 const GAME: Look = at(95, Some(86), Some(300));
-const BETWEEN: Look = at(85, Some(78), Some(170));
+const BETWEEN: Look = at(80, Some(76), Some(170));
 
 /// Quiet at a desk, all they have when something is hot, quiet again a
 /// while after, and no back and forth in between.
@@ -234,9 +234,10 @@ fn a_curve_gives_way_to_work() {
     assert_eq!(k.look(DESK), Some(Rule::Curve));
     for _ in 0..100 { assert_eq!(k.look(BETWEEN), None) }
     // Any one of the three is enough, and what cannot be read is no work.
-    // Work that heats nothing is the controller's to judge, until it does.
+    // Work is enough by itself: it is warm soon, and the controller left to
+    // judge that was minutes late.
     let busy = at(50, None, Some(200));
-    for (one, rule) in [(at(92, None, None), Rule::Full), (at(50, Some(80), None), Rule::Full), (busy, Rule::Controller)] {
+    for (one, rule) in [(at(85, None, None), Rule::Full), (at(50, Some(78), None), Rule::Full), (busy, Rule::Full)] {
         let mut k = Fans::default();
         assert_eq!((k.look(one), k.look(one)), (None, Some(rule)));
         for _ in 0..100 { assert_eq!(k.look(one), None) }
@@ -249,13 +250,13 @@ fn a_curve_gives_way_to_work() {
     assert_eq!(k.look(DESK), Some(Rule::Curve));
 }
 
-/// Boost goes when the card has been hot for ten seconds, whatever the
-/// processor says, and is back ten seconds after the card has cooled.
+/// Boost goes when the card has been hot for ten seconds, and is back ten
+/// seconds after the card has cooled.
 #[test]
 fn boost_gives_way_to_the_card() {
     let mut b = Boost::default();
-    let hot = |c| at(80, Some(c), Some(170));
-    for _ in 0..100 { assert_eq!(b.look(at(95, Some(84), Some(400)), true), None) }
+    let hot = |c| at(81, Some(c), Some(170));
+    for _ in 0..100 { assert_eq!(b.look(at(91, Some(84), Some(400)), true), None) }
     for _ in 0..4 { assert_eq!(b.look(hot(86), true), None) }
     assert_eq!(b.look(hot(84), true), None);
     for _ in 0..4 { assert_eq!(b.look(hot(86), true), None) }
@@ -266,10 +267,28 @@ fn boost_gives_way_to_the_card() {
     assert_eq!(b.look(DESK, false), Some(true));
     // No card to read is no card to make room for.
     let mut b = Boost::default();
-    for _ in 0..100 { assert_eq!(b.look(at(95, None, None), true), None) }
+    for _ in 0..100 { assert_eq!(b.look(at(91, None, None), true), None) }
     let mut b = Boost::default();
-    for _ in 0..4 { assert_eq!(b.look(at(95, None, None), false), None) }
-    assert_eq!(b.look(at(95, None, None), false), Some(true));
+    for _ in 0..4 { assert_eq!(b.look(at(79, None, None), false), None) }
+    assert_eq!(b.look(at(79, None, None), false), Some(true));
+}
+
+/// And it goes when the processor itself has been at its limit for ten
+/// seconds, card or no card, and is back when it has been well under it for
+/// ten: between the two it stays as it is.
+#[test]
+fn boost_gives_way_to_the_processors_own_limit() {
+    let mut b = Boost::default();
+    for _ in 0..4 { assert_eq!(b.look(at(94, Some(64), Some(280)), true), None) }
+    assert_eq!(b.look(at(91, Some(64), Some(280)), true), None);
+    for _ in 0..4 { assert_eq!(b.look(at(92, None, None), true), None) }
+    assert_eq!(b.look(at(95, None, None), true), Some(false));
+    for _ in 0..100 { assert_eq!(b.look(at(85, Some(64), Some(150)), false), None) }
+    for _ in 0..4 { assert_eq!(b.look(at(79, Some(64), Some(150)), false), None) }
+    assert_eq!(b.look(at(79, Some(64), Some(150)), false), Some(true));
+    // A processor that cannot be read is no reason for anything.
+    let mut b = Boost::default();
+    for _ in 0..100 { assert_eq!(b.look(at(0, Some(64), None), true), None) }
 }
 
 /// The card slows down after five still seconds and not before, and the

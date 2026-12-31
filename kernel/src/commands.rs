@@ -2744,7 +2744,7 @@ fn own_cmd(words: &[&str], _ctx: &mut Ctx) {
     }
     let (watched, times, bytes) = crate::own::state();
     crate::println!("  own: {} KiB of the kernel watched; found changed {} time(s), {} byte(s) in all", watched / 1024, times, bytes);
-    crate::println!("  own: a kernel thread's saved registers found changed {} time(s)", crate::own::frames());
+    crate::println!("  own: a kernel thread's saved registers found changed {} time(s), {} of them inside the interrupt nothing puts off", crate::own::frames(), crate::own::unsaid());
 }
 
 /// Counts wrong answers under each way of running the processor.
