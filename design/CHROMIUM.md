@@ -204,6 +204,14 @@ way, in the order it was met:
    browser process' window. A window here is known to its own process alone,
    so `GetDC` said there is none. `--in-process-gpu` draws from the browser
    process.
+6. **Labels twice the size.** Its tabs, address bar and bars are written
+   in the font Windows says messages are in (`lfMessageFont` of
+   `SPI_GETNONCLIENTMETRICS`): it makes that font, selects it into the
+   screen's context, takes the name from `GetObject` and for the size
+   `tmHeight - tmInternalLeading`. user32 named no face and no height, and
+   gdi32 had one font, the console's, so the size was that font's cell.
+   GDI draws with the machine's font files now and user32 answers what
+   Windows answers, -12, with a face that is there: twelve pixels.
 
 What is wrong still:
 
@@ -213,8 +221,5 @@ What is wrong still:
 - **Windows are one process' own.** They have to be the machine's, for the
   graphics process to have its own again, and for anything that looks for
   another program's window.
-- **The labels of its tabs and menus are twice the size.** They are in the
-  system's font, whose height it asks of `GetTextMetrics`; gdi32 has one
-  font, the console's, at one size.
 - `PEB->Ldr`, the list of libraries that crashpad reads from outside, is
   empty.

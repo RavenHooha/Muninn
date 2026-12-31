@@ -26,6 +26,15 @@ PART_START = 2048
 # under its own name, or several with semicolons between: how a downloaded program too large for Muninn's own
 # volume is tried in the emulator. The volume grows by as much.
 ADD = [f.rstrip("/\\") for f in os.environ.get("MUNINN_ADD", "").split(";") if f]
+# The fonts the real stick carries (tools/stick.py puts them there, from
+# tools/fonts/fetch.py) are on this one too, in the same folder, so that
+# text in the emulator is drawn with what it is drawn with on the laptop's
+# own volume. MUNINN_NO_FONTS leaves them off: a machine with no font
+# file, where GDI draws with the kernel's cell font.
+FONTS = os.path.join("target", "fonts", "Fonts")
+if (os.path.isdir(FONTS) and not os.environ.get("MUNINN_NO_FONTS")
+        and not any(os.path.basename(f).lower() == "fonts" for f in ADD)):
+    ADD.append(FONTS)
 added = sum(os.path.getsize(os.path.join(d, f)) + 4096
             for top in ADD for d, _, fs in os.walk(top) for f in fs)
 VOLUME_SECTORS = (256 * 1024 * 1024 + added * 9 // 8) // SECTOR

@@ -1053,6 +1053,25 @@ drawn round, made the clipping or a region. What each call puts into one
 was asked of Windows. Printing and metafiles are not there, and their
 calls say so (`absent.rs`).
 
+**Text** is drawn with the machine's font files. A `LOGFONT` is matched
+to a face of a file as Windows' mapper matches it - by its name, by a
+name that stands for it, by pitch and family, then a default
+(`gdi32/src/face.rs`) - and measured and drawn at the size asked:
+`GetTextMetrics`, `GetTextFace` and the extents say what `ExtTextOut`
+then draws, in grey, a whole number of pixels to a letter. The files are
+read and their letters drawn by DirectWrite's code (`userland/dwrite`),
+which gdi32 takes in by path, so there is one reader of fonts. The rules
+gdi32 adds - which pixel size a height means, what `TEXTMETRIC` says,
+when a bold is made up - were asked of Windows and are held to its GDI on
+the build machine (`tools/gdicheck`). The fonts are those of the Windows
+folder's `Fonts`: the laptop's own Windows fonts where its volume is
+there, else the Liberation fonts the stick carries, which stand for
+Arial, Times New Roman and Courier New and the names that go by them.
+Where there is no font file at all the kernel's cell font is the one font,
+and says so. What is not done - fitting letters to pixels by a font's own
+instructions, scripts that need ordering, a second font for a character
+the first lacks, ClearType - is at the head of `gdi32/src/text.rs`.
+
 **A device context here is the address of the pixels, not an opaque
 handle.** Unusual, stated rather than hidden, and it has a cost:
 `SelectObject` cannot attach a bitmap to a context, so a program that

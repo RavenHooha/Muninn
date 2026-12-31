@@ -75,6 +75,9 @@ def checks():
     # is not followed: so the whole library is named here.
     out.append(Check("tools/dwritecheck tests", "tools/dwritecheck", ["cargo", "test", "-q", "-p", "dwritecheck"],
                      "workspace", needs=["userland/dwrite"]))
+    # GDI's fonts: gdi32's own file for them, on DirectWrite's font code.
+    out.append(Check("tools/gdicheck tests", "tools/gdicheck", ["cargo", "test", "-q", "-p", "gdicheck"],
+                     "workspace", needs=["userland/dwrite", "userland/gdi32/src/face.rs"]))
     out.append(Check("tools/intrcheck", "tools/intrcheck", ["cargo", "run", "-q", "-p", "intrcheck"], "workspace"))
     out.append(Check("xtask", "xtask", ["cargo", "build", "-q", "-p", "xtask"], "workspace"))
     out.append(Check("tools/hivecheck", "tools/hivecheck", ["cargo", "build", "--release", "-q"], "tools/hivecheck"))
