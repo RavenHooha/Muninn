@@ -36,7 +36,7 @@ extern crate alloc;
 
 use core::ffi::c_void;
 
-use wm::{WS_CHILD, WS_POPUP, WS_THICKFRAME, WS_VISIBLE};
+use wm::{WS_CAPTION, WS_CHILD, WS_POPUP, WS_THICKFRAME, WS_VISIBLE};
 
 mod clip;
 mod dialog;
@@ -258,16 +258,24 @@ pub struct WindowPos {
 /// style bit is what IsWindowVisible and GetWindowLong report. A child is
 /// drawn by its parent, and a message-only window by nobody: for them the
 /// bit is all there is.
-unsafe fn set_shown(window: Handle, show: bool) -> bool {
+///
+/// `quiet` is a window shown without being activated (SWP_NOACTIVATE,
+/// SW_SHOWNOACTIVATE, SW_SHOWNA): the desktop puts it on top and leaves
+/// the front where it was. A window with WS_POPUP and no caption is one
+/// with no frame, and the desktop is told that too.
+unsafe fn set_shown(window: Handle, show: bool, quiet: bool) -> bool {
     let glass = if show { wm::glass_made(window) } else { wm::glass(window) };
+    let mut bare = false;
     let changed = wm::with(|s| s.window(window).is_some_and(|w| {
         w.style = if show { w.style | WS_VISIBLE } else { w.style & !WS_VISIBLE };
         if show { w.dirty = true; }
+        bare = w.style & WS_POPUP != 0 && w.style & WS_CAPTION != WS_CAPTION;
         core::mem::replace(&mut w.shown, show) != show
     }));
     if let Some(g) = glass.filter(|_| changed) {
         unsafe {
-            muninn_window(SHOW, g as u64, show as u64, 0);
+            let how = if show { 1 | (quiet as u64) << 1 | (bare as u64) << 2 } else { 0 };
+            muninn_window(SHOW, g as u64, how, 0);
             if show {
                 muninn_window(PRESENT, g as u64, 0, 0);
             }
@@ -353,9 +361,9 @@ pub(crate) unsafe fn set_window_pos(window: Handle, x: i32, y: i32, w: i32, h: i
         } else {
             changed |= SWP_NOSIZE | SWP_NOCLIENTSIZE;
         }
-        if pos.flags & SWP_SHOWWINDOW != 0 && set_shown(window, true) {
+        if pos.flags & SWP_SHOWWINDOW != 0 && set_shown(window, true, pos.flags & SWP_NOACTIVATE != 0) {
             changed |= SWP_SHOWWINDOW;
-        } else if pos.flags & SWP_HIDEWINDOW != 0 && set_shown(window, false) {
+        } else if pos.flags & SWP_HIDEWINDOW != 0 && set_shown(window, false, false) {
             changed |= SWP_HIDEWINDOW;
         }
         if pos.flags & SWP_NOACTIVATE == 0 && !child && wm::style(window) & WS_VISIBLE != 0 {

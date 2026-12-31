@@ -2707,8 +2707,13 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             // no console output is otherwise silent from the outside, and
             // "did it get as far as showing something" is the first
             // question about one.
-            crate::log_println!("  window {} {}", a, if b != 0 { "shown" } else { "hidden" });
-            crate::window::show(a as usize, b != 0);
+            // `b` is whether it is shown, and with it two things about
+            // how: 2 for shown without being made the window in front,
+            // 4 for a window with no frame.
+            crate::log_println!("  window {} {}{}{}", a, if b & 1 != 0 { "shown" } else { "hidden" },
+                if b & 3 == 3 { ", not brought to the front" } else { "" },
+                if b & 5 == 5 { ", with no frame" } else { "" });
+            crate::window::show(a as usize, b & 1 != 0, b & 2 != 0, b & 4 != 0);
             0
         }
         // Which window a buffer address belongs to. `a` is the address;

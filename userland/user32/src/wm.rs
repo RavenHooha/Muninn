@@ -627,8 +627,11 @@ pub(crate) const WS_POPUP: u32 = 0x8000_0000;
 pub(crate) const WS_DISABLED: u32 = 0x0800_0000;
 pub(crate) const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-const WS_CAPTION: u32 = 0x00C0_0000;
+pub(crate) const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_EX_NOPARENTNOTIFY: u32 = 4;
+/// A top-level window that a press of a button does not make the active
+/// one: a tooltip, a list dropped from a box, an on-screen keyboard.
+pub(crate) const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
 pub(crate) const HWND_MESSAGE: Handle = -3isize as Handle;
 /// The window every message-only window is a child of.

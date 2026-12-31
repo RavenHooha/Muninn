@@ -266,13 +266,13 @@ fn open_session_pane() -> Result<(usize, bool), &'static str> {
         held[last].w = lw;
         Pane { x: top.x + lw + 40, y: top.y,
                w: top.w - lw - 40, h: top.h,
-               session: sid as u8 }
+               session: sid as u8, quiet: false, bare: false }
     } else {
         let th = top.h / 2 - 24;
         held[last].h = th;
         Pane { x: top.x, y: top.y + th + 48,
                w: top.w, h: top.h - th - 48,
-               session: sid as u8 }
+               session: sid as u8, quiet: false, bare: false }
     };
     held.push(p);
     drop(held);
@@ -12416,7 +12416,7 @@ impl Rig {
         };
         // The six chrome quads, back to back, so one draw carries
         // the whole frame.
-        let bands: [(i32, i32, i32, i32, [f32; 3]); 6] = [
+        let mut bands: [(i32, i32, i32, i32, [f32; 3]); 6] = [
             // the title's top strip, short by a radius at each end
             (p.x - 6 + R, p.y - PANE_TITLE, p.x + p.w + 6 - R,
              p.y - PANE_TITLE + R, title),
@@ -12430,6 +12430,13 @@ impl Rig {
             (p.x + p.w, p.y, p.x + p.w + 6, p.y + p.h + 6, frame),
             (p.x, p.y + p.h, p.x + p.w, p.y + p.h + 6, frame),
         ];
+        // A window with no frame: the same quads with nothing in them,
+        // so the draw that carries a frame carries none.
+        if p.bare {
+            for b in bands.iter_mut() {
+                *b = (p.x, p.y, p.x, p.y, b.4);
+            }
+        }
         for (n, (x0, y0, x1, y1, c)) in bands.iter().enumerate() {
             let (x0, y0) = (nx(*x0), ny(*y0));
             let (x1, y1) = (nx(*x1), ny(*y1));
@@ -12453,8 +12460,9 @@ impl Rig {
             (p.x + p.w + 6 - R, p.y - PANE_TITLE, cell + 0.5, cell),
         ];
         for (n, (x, y, u0, u1)) in corners.iter().enumerate() {
+            let r = if p.bare { 0 } else { R };
             let (x0, y0) = (nx(*x), ny(*y));
-            let (x1, y1) = (nx(*x + R), ny(*y + R));
+            let (x1, y1) = (nx(*x + r), ny(*y + r));
             self.write_floats(
                 at + shared_page::PANE_CORNERS + n as u64 * 96, &[
                 x0, y0, *u0, 0.0,  x1, y0, *u1, 0.0,
@@ -12464,7 +12472,7 @@ impl Rig {
             ]);
         }
         // The label, left-aligned in the strip and clipped to it.
-        let lw = (p.w - 44).clamp(0, 512);
+        let lw = if p.bare { 0 } else { (p.w - 44).clamp(0, 512) };
         let (lx0, ly0) = (nx(p.x + 10), ny(p.y - PANE_TITLE + 2));
         let (lx1, ly1) = (nx(p.x + 10 + lw), ny(p.y - 2));
         let lu = lw as f32 / 512.0;
@@ -12475,7 +12483,7 @@ impl Rig {
         // The close box: a red square at the right end of the strip,
         // brighter on the focused pane.
         {
-            let (bx0, by0, bx1, by1) = close_box(p);
+            let (bx0, by0, bx1, by1) = if p.bare { (p.x, p.y, p.x, p.y) } else { close_box(p) };
             let c = if focused { [0.80f32, 0.20, 0.22] } else { [0.40f32, 0.16, 0.16] };
             let (x0, y0, x1, y1) = (nx(bx0), ny(by0), nx(bx1), ny(by1));
             self.write_floats(at + shared_page::PANE_CLOSE, &[
@@ -12944,6 +12952,43 @@ struct Pane {
     /// Which terminal the pane shows: 0 the console, 1.. a session
     /// with its own canvas and its own shell.
     session: u8,
+    /// Shown without being made the window in front: a tooltip, a menu,
+    /// a list that drops from a box. It is on top of what it was opened
+    /// over and the pointer reaches it, and the keys stay with the
+    /// window that had them - until its program brings it to the front.
+    quiet: bool,
+    /// Drawn with nothing round it: no title, no edges, no close box,
+    /// no grip. A program's window that asked for no frame.
+    bare: bool,
+}
+
+impl Pane {
+    /// How far the frame reaches above the picture.
+    fn title(&self) -> i32 {
+        if self.bare { 0 } else { PANE_TITLE }
+    }
+
+    /// How far the frame reaches past the picture's other three sides.
+    fn edge(&self) -> i32 {
+        if self.bare { 0 } else { 6 }
+    }
+
+    /// The square at the bottom-right that resizes, if there is one.
+    fn grip(&self) -> i32 {
+        if self.bare { 0 } else { PANE_GRIP }
+    }
+
+    /// Whether a place on the screen is on the pane, frame and all.
+    fn holds(&self, x: i32, y: i32) -> bool {
+        let e = self.edge();
+        x >= self.x - e && x <= self.x + self.w + e && y >= self.y - self.title() && y <= self.y + self.h + e
+    }
+}
+
+/// The pane whose window is in front: the one highest in the stack that
+/// was not shown quietly.
+fn front_pane(held: &[Pane]) -> Option<&Pane> {
+    held.iter().rev().find(|p| !p.quiet)
 }
 
 /// How many panes fit: the console, two sessions, and two win32
@@ -13172,6 +13217,8 @@ fn the_resident_desktop(rig: &mut Rig) {
                 w: rig.sc_w as i32 * 84 / 100,
                 h: rig.sc_h as i32 * 83 / 100,
                 session: 0,
+                quiet: false,
+                bare: false,
             });
         }
     }
@@ -13284,11 +13331,15 @@ fn the_resident_desktop(rig: &mut Rig) {
         // DESKTOP_RUN went up, and reads its queue like everyone
         // else.
         {
-            // The pane on top is the window in front. The desk is told
+            // The pane on top is the window in front - the highest that
+            // was not shown quietly, which a tooltip or a dropped list
+            // is: Chrome's took the front from the window they were
+            // opened over, which Chrome answered by closing them, forty
+            // times a minute. The desk is told
             // every time round and says nothing when nothing changed;
             // when it has, the program that lost the front and the one
             // that gained it both hear.
-            let sid = PANES.lock().last().map_or(0, |p| p.session as usize);
+            let sid = front_pane(&PANES.lock()).map_or(0, |p| p.session as usize);
             crate::desk::set_front(if sid >= 10 {
                 crate::window::on_surface(sid - 10)
             } else {
@@ -13371,18 +13422,16 @@ fn the_resident_desktop(rig: &mut Rig) {
             // frame round it - the title, the edges, the grip - is the
             // desktop's, and a press there raises the pane as before.
             let top = held.len().wrapping_sub(1);
-            if let Some(i) = (0..held.len()).rev().find(|&i| {
-                let p = held[i];
-                cx >= p.x - 6 && cx <= p.x + p.w + 6
-                    && cy >= p.y - PANE_TITLE && cy <= p.y + p.h + 6
-            }).filter(|&i| i == top || !in_picture(&held[i], cx, cy)) {
+            if let Some(i) = (0..held.len()).rev().find(|&i| held[i].holds(cx, cy))
+                .filter(|&i| (i == top && !held[i].quiet) || !in_picture(&held[i], cx, cy))
+            {
                 // Raised by moving to the end of the list, which is
                 // the top of the stack and the focused frame.
                 let p = held.remove(i);
                 held.push(p);
                 let top = *held.last().unwrap();
                 let (bx0, by0, bx1, by1) = close_box(&top);
-                if cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1 {
+                if !top.bare && cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1 {
                     // The close box. A program's window is asked, as
                     // `close` asks it - the program decides; a terminal
                     // pane folds, as `pane close` folds it, unless it is
@@ -13404,7 +13453,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                     was_left = left;
                     continue;
                 }
-                drag = if cx >= top.x + top.w - PANE_GRIP
+                drag = if !top.bare && cx >= top.x + top.w - PANE_GRIP
                     && cy >= top.y + top.h - PANE_GRIP
                 {
                     Some(Drag::Resize)
@@ -13537,8 +13586,8 @@ fn the_resident_desktop(rig: &mut Rig) {
                     .unwrap_or(rig.con_h as i32);
                 crate::redraw::Shown {
                     content: Rect::new(p.x, p.y, p.w, p.h),
-                    outer: Rect { x0: p.x - 6, y0: p.y - PANE_TITLE,
-                                  x1: p.x + p.w + 6, y1: p.y + p.h + 6 },
+                    outer: Rect { x0: p.x - p.edge(), y0: p.y - p.title(),
+                                  x1: p.x + p.w + p.edge(), y1: p.y + p.h + p.edge() },
                     session: p.session,
                     bottom,
                     opaque: p.session >= 10,
@@ -13734,6 +13783,9 @@ fn the_resident_desktop(rig: &mut Rig) {
         st_pixels += (damage.x1 - damage.x0) as u64 * (damage.y1 - damage.y0) as u64;
 
         let mut push: Vec<u32> = Vec::with_capacity(2048);
+        // The pane that wears the brighter frame is the one in front,
+        // which a quiet one on top of it is not.
+        let front = panes[..shown].iter().rposition(|p| !p.quiet);
         for (i, p) in panes.iter().take(shown).enumerate() {
             let at = shared_page::PANE_VERTS_AT
                 + i as u64 * shared_page::PANE_VERT_STRIDE;
@@ -13741,7 +13793,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                 continue;
             }
             let bottom = look.panes[i].bottom;
-            rig.pane_verts(at, p, i + 1 == shown, bottom);
+            rig.pane_verts(at, p, front == Some(i), bottom);
             // The console's descriptor, or the pane's session's.
             let desc = match p.session as usize {
                 0 => 0x40b00,
@@ -14000,7 +14052,7 @@ pub fn desktop_routes_input() -> bool {
 /// and not on the grip in its corner, which is the desktop's.
 fn in_picture(p: &Pane, x: i32, y: i32) -> bool {
     p.session >= 10 && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h
-        && !(x >= p.x + p.w - PANE_GRIP && y >= p.y + p.h - PANE_GRIP)
+        && !(x >= p.x + p.w - p.grip() && y >= p.y + p.h - p.grip())
 }
 
 /// The window surface whose picture a place on the screen is in: the
@@ -14008,9 +14060,7 @@ fn in_picture(p: &Pane, x: i32, y: i32) -> bool {
 /// and not on the frame the desktop draws round it.
 pub fn pane_window_at(x: i32, y: i32) -> Option<usize> {
     let held = PANES.lock();
-    let p = held.iter().rev().find(|p| {
-        x >= p.x - 6 && x <= p.x + p.w + 6 && y >= p.y - PANE_TITLE && y <= p.y + p.h + 6
-    })?;
+    let p = held.iter().rev().find(|p| p.holds(x, y))?;
     in_picture(p, x, y).then(|| p.session as usize - 10)
 }
 
@@ -14023,12 +14073,16 @@ pub fn pane_place(k: usize) -> Option<(i32, i32)> {
 pub fn win_pane_raise(k: usize) {
     let mut held = PANES.lock();
     let Some(i) = held.iter().position(|p| p.session as usize == 10 + k) else { return };
+    // Asked for by its program, so it is quiet no longer.
+    let was_quiet = core::mem::replace(&mut held[i].quiet, false);
     if i + 1 != held.len() {
         let p = held.remove(i);
         held.push(p);
-        drop(held);
-        panes_bump();
+    } else if !was_quiet {
+        return;
     }
+    drop(held);
+    panes_bump();
 }
 
 /// A program moved its window: its pane goes there, kept where its title
@@ -14038,8 +14092,15 @@ pub fn win_pane_move(k: usize, x: i32, y: i32) {
     let (sw, sh) = (sw as i32, sh as i32);
     let mut held = PANES.lock();
     if let Some(p) = held.iter_mut().find(|p| p.session as usize == 10 + k) {
-        p.x = x.clamp(120 - p.w, sw - 120);
-        p.y = y.clamp(PANE_TITLE, sh - 24);
+        // A window with no frame has no title to catch it by and is its
+        // program's to place: only kept on the screen.
+        if p.bare {
+            p.x = x.clamp(1 - p.w, sw - 1);
+            p.y = y.clamp(0, sh - 1);
+        } else {
+            p.x = x.clamp(120 - p.w, sw - 120);
+            p.y = y.clamp(PANE_TITLE, sh - 24);
+        }
     }
     drop(held);
     panes_bump();
@@ -14049,8 +14110,11 @@ pub fn win_pane_move(k: usize, x: i32, y: i32) {
 /// in Pane::session are window surfaces; the compositor samples
 /// their TICs and anchors their crop to the top, where a window's
 /// pixels start.
+///
+/// `quiet` is a window shown without being made the one in front, and
+/// `bare` one with no frame round it.
 pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
-                     h: usize) {
+                     h: usize, quiet: bool, bare: bool) {
     use core::sync::atomic::Ordering;
     if !DESKTOP_RUN.load(Ordering::Acquire) {
         return;
@@ -14063,10 +14127,12 @@ pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
     }
     held.push(Pane {
         x: x as i32,
-        y: (y as i32).max(PANE_TITLE),
+        y: (y as i32).max(if bare { 0 } else { PANE_TITLE }),
         w: w as i32,
         h: h as i32,
         session: (10 + k) as u8,
+        quiet,
+        bare,
     });
     drop(held);
     panes_bump();

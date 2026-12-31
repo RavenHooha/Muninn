@@ -628,7 +628,12 @@ pub fn by_buffer(at: u64) -> Option<(usize, usize, usize)> {
     None
 }
 
-pub fn show(handle: usize, visible: bool) {
+/// Puts a window on the screen or takes it off.
+///
+/// `quiet` shows it without making it the window in front, and `bare`
+/// with no frame round it; both are the desktop's to honour and say
+/// nothing when it is hidden.
+pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
     // On the desktop, a first show claims a GPU surface and opens a
     // pane; a hide closes the pane and keeps the surface, so showing
     // again is cheap. Without a desktop - or with every slot taken -
@@ -690,7 +695,7 @@ pub fn show(handle: usize, visible: bool) {
                 clear_images(k, true);
                 forget_asks(k);
                 paint(handle);
-                crate::commands::win_pane_open(k, x, y, wd, ht);
+                crate::commands::win_pane_open(k, x, y, wd, ht, quiet, bare);
             }
             Some((k, false, ..)) => {
                 // The card may be mapped onto it; it stops being before
@@ -916,7 +921,7 @@ fn paint(handle: usize) -> bool {
 /// mapped until the process goes, because the program may still hold
 /// a pointer into it.
 pub fn release(handle: usize) {
-    show(handle, false);
+    show(handle, false, false, false);
     let freed = {
         let mut windows = WINDOWS.lock();
         match windows.get_mut(handle) {

@@ -516,7 +516,11 @@ unsafe fn cook_pointer(m: Msg) -> Option<Msg> {
             let active = queue::state(|q| q.active).unwrap_or(0) as Handle;
             if root != active || !crate::focus::in_front(root) {
                 let answer = queue::send(target, WM_MOUSEACTIVATE, root as usize, (hit & 0xFFFF) | (said as isize) << 16, true);
-                if answer != MA_NOACTIVATE && answer != MA_NOACTIVATEANDEAT {
+                // A WS_EX_NOACTIVATE window is not made active by a press
+                // whatever it answers: the press is its own, and the keys
+                // stay with the window that had them.
+                let never = with(|s| s.window(root).is_some_and(|w| w.ex & wm::WS_EX_NOACTIVATE != 0));
+                if !never && answer != MA_NOACTIVATE && answer != MA_NOACTIVATEANDEAT {
                     crate::focus::activate(root, crate::focus::WA_CLICKACTIVE, true);
                 }
                 eaten = answer == MA_ACTIVATEANDEAT || answer == MA_NOACTIVATEANDEAT;
