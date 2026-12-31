@@ -895,6 +895,21 @@ pub fn input_served() -> u64 {
 pub fn serve_input(stacks: &mut [Stack]) {
     for stack in stacks.iter_mut() {
         let Stack { c, kbd, mouse, .. } = stack;
+        serve_one(c, kbd, mouse);
+    }
+    served();
+}
+
+/// Says that the devices were reached: the pointer's reader goes by it.
+pub fn served() {
+    SERVED_SINCE_ASKED.store(true, Ordering::Release);
+    INPUT_SERVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The same for one stack, by its parts: for whoever has its controller
+/// borrowed for something else meanwhile (`stick::raw`).
+pub fn serve_one(c: &mut Xhci, kbd: &mut Option<Keyboard>, mouse: &mut Option<Mouse>) {
+    {
         if let Some(m) = mouse.as_mut() {
             m.drain(c, |step| {
                 // Not preemptible while the ring is held: the reader
@@ -933,8 +948,6 @@ pub fn serve_input(stacks: &mut [Stack]) {
             });
         }
     }
-    SERVED_SINCE_ASKED.store(true, Ordering::Release);
-    INPUT_SERVED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Serves the devices if the stack is free this instant. Never waits.

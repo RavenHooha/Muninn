@@ -4,7 +4,7 @@
 use crate::aml::{Machine, Namespace};
 use crate::fan::{self, Curve, Fan, Mode};
 use crate::asus;
-use crate::cooling::{Boost, Fans, Look, Rule};
+use crate::cooling::{Boost, Clock, Fans, Look, Rule, STEPS};
 use std::collections::BTreeMap;
 
 /// Where the DSDT puts the controller: ERAM, and ERM2 with the curves.
@@ -273,22 +273,32 @@ fn boost_gives_way_to_the_card() {
     assert_eq!(b.look(at(79, None, None), false), Some(true));
 }
 
-/// And it goes when the processor itself has been at its limit for ten
-/// seconds, card or no card, and is back when it has been well under it for
-/// ten: between the two it stays as it is.
+/// The processor at its own limit comes down a clock at a time, six seconds
+/// for each, as far as no boost at all; and comes back up a clock at a time
+/// once it has been well under the limit for ten. Between the two it stays
+/// where it is.
 #[test]
-fn boost_gives_way_to_the_processors_own_limit() {
-    let mut b = Boost::default();
-    for _ in 0..4 { assert_eq!(b.look(at(94, Some(64), Some(280)), true), None) }
-    assert_eq!(b.look(at(91, Some(64), Some(280)), true), None);
-    for _ in 0..4 { assert_eq!(b.look(at(92, None, None), true), None) }
-    assert_eq!(b.look(at(95, None, None), true), Some(false));
-    for _ in 0..100 { assert_eq!(b.look(at(85, Some(64), Some(150)), false), None) }
-    for _ in 0..4 { assert_eq!(b.look(at(79, Some(64), Some(150)), false), None) }
-    assert_eq!(b.look(at(79, Some(64), Some(150)), false), Some(true));
-    // A processor that cannot be read is no reason for anything.
-    let mut b = Boost::default();
-    for _ in 0..100 { assert_eq!(b.look(at(0, Some(64), None), true), None) }
+fn the_clock_comes_down_a_step_at_a_time() {
+    let mut c = Clock::default();
+    let (hot, warm, cool) = (at(94, Some(64), Some(280)), at(88, Some(64), Some(200)), at(84, None, Some(150)));
+    // Not for a moment at the limit.
+    assert_eq!((c.look(hot), c.look(hot), c.look(warm), c.look(hot), c.look(hot)), (None, None, None, None, None));
+    for step in 1..=STEPS.len() + 1 {
+        assert_eq!(c.look(hot), Some(step));
+        assert_eq!((c.look(hot), c.look(hot)), (None, None));
+    }
+    // No lower than no boost.
+    for _ in 0..100 { assert_eq!(c.look(hot), None) }
+    for _ in 0..100 { assert_eq!(c.look(warm), None) }
+    for step in (0..=STEPS.len()).rev() {
+        for _ in 0..4 { assert_eq!(c.look(cool), None) }
+        assert_eq!(c.look(cool), Some(step));
+    }
+    for _ in 0..100 { assert_eq!(c.look(cool), None) }
+    // A processor that cannot be read is a reason for neither.
+    let mut c = Clock::default();
+    for _ in 0..100 { assert_eq!(c.look(at(0, Some(64), None)), None) }
+    assert_eq!(c.step(), 0);
 }
 
 /// The card slows down after five still seconds and not before, and the

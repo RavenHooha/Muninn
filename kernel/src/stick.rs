@@ -118,11 +118,36 @@ fn work() -> crate::thread::Wait {
 /// between blocks, the next block took it back within a microsecond
 /// (MISTAKES.md, 2026-12-23). So whoever has it serves the keyboard and the
 /// mouse on the way out.
+///
+/// And during: a block of a slow stick can take a second, and the mouse is
+/// often on the same controller, its reports put aside until the block is
+/// done. So every millisecond of waiting for the stick, every keyboard and
+/// mouse is read (`Xhci::meanwhile`).
 pub fn raw<T>(stick: usize, f: impl FnOnce(&mut crate::msc::UsbDisk) -> T) -> Option<T> {
     let mut stacks = hold(&crate::usb::STACK);
-    let stack = stacks.get_mut(stick)?;
-    let s = stack.disk.as_mut()?;
-    let done = f(&mut crate::msc::UsbDisk { c: &mut stack.c, s });
+    let done = {
+        if stick >= stacks.len() {
+            return None;
+        }
+        let (before, rest) = stacks.split_at_mut(stick);
+        let (stack, after) = rest.split_first_mut()?;
+        let crate::usb::Stack { c, kbd, mouse, disk, .. } = stack;
+        let s = disk.as_mut()?;
+        let mut meanwhile = |c: &mut crate::xhci::Xhci| {
+            crate::usb::serve_one(c, kbd, mouse);
+            for other in before.iter_mut().chain(after.iter_mut()) {
+                let crate::usb::Stack { c, kbd, mouse, .. } = other;
+                crate::usb::serve_one(c, kbd, mouse);
+            }
+            crate::usb::served();
+        };
+        // The closure lives until after the last wait: it is taken away
+        // from the controller before this block ends.
+        unsafe { c.meanwhile(Some(&mut meanwhile)) };
+        let done = f(&mut crate::msc::UsbDisk { c, s });
+        unsafe { stack.c.meanwhile(None) };
+        done
+    };
     crate::usb::serve_input(&mut stacks);
     Some(done)
 }
@@ -501,6 +526,19 @@ pub fn is_journal(path: &str) -> bool {
     leaf.eq_ignore_ascii_case(journal::NAME) && has_journal()
 }
 
+/// How long the stick is left to those who read it between two writes that
+/// were asked for.
+///
+/// A browser asks for its files to be safe some fourteen times a second,
+/// and each asking was answered at once with a write and a flush of the
+/// stick's own cache: 3,606 of them in one boot of the laptop, one behind
+/// the other, the stick never free, and its programs waited 208 seconds
+/// between them for a stick that was doing that (2026-12-31). Whoever asks
+/// waits for a write that began after they asked, as before; the writes
+/// are now this far apart, so each serves more askers and the stick reads
+/// in between.
+const REST_MS: u64 = 150;
+
 extern "C" fn writer() -> ! {
     WRITER.store(true, Ordering::Release);
     loop {
@@ -510,6 +548,11 @@ extern "C" fn writer() -> ! {
         }
         crate::thread::disarm();
         write_what_is_owed();
+        // Not woken by an asking: that is what the rest is from.
+        let until = crate::time::cycles() + crate::time::ms(REST_MS);
+        crate::thread::arm(crate::thread::Wait::Until(until));
+        crate::thread::sleep();
+        crate::thread::disarm();
     }
 }
 

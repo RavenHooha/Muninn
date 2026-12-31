@@ -194,6 +194,12 @@ fn dma(
     Some((v, f.start_address().as_u64()))
 }
 
+/// A closure of somebody's who has the controller for a while. Only there
+/// while they have it, and so never seen from another thread: which is
+/// what lets a controller that holds one be handed between threads.
+struct Meanwhile(*mut dyn FnMut(&mut Xhci));
+unsafe impl Send for Meanwhile {}
+
 pub struct Xhci {
     /// How long to wait for a command completion, in milliseconds.
     patience: u64,
@@ -230,6 +236,13 @@ pub struct Xhci {
     /// outstanding per endpoint, because nothing here queues a second
     /// read before consuming the first, so eight slots covers the bus.
     stash: [Option<Trb>; 8],
+    /// Something to do every millisecond while a transfer is waited for:
+    /// set by whoever has the stack for a long one, and taken away by them
+    /// before they let go (`stick::raw`). A stick and a mouse on one
+    /// controller share its event ring, and the mouse's report sat put
+    /// aside until the stick's block was done - a second, on a slow stick,
+    /// with the pointer standing still (2026-12-31).
+    meanwhile: Option<Meanwhile>,
 }
 
 impl Xhci {
@@ -390,6 +403,7 @@ impl Xhci {
             next_page: 0,
             port_changed: false,
             stash: [None; 8],
+            meanwhile: None,
         };
 
         // Ask the firmware for the controller before touching it.
@@ -848,13 +862,35 @@ impl Xhci {
         None
     }
 
+    /// What is done every millisecond while a transfer is waited for, or
+    /// nothing. Whoever sets it takes it away again before the closure it
+    /// points at is gone.
+    ///
+    /// # Safety
+    /// The closure must outlive every wait until `meanwhile(None)`.
+    pub unsafe fn meanwhile(&mut self, what: Option<&mut dyn FnMut(&mut Xhci)>) {
+        self.meanwhile = what.map(|w| Meanwhile(unsafe {
+            core::mem::transmute::<*mut dyn FnMut(&mut Xhci), *mut dyn FnMut(&mut Xhci)>(w as *mut _)
+        }));
+    }
+
     /// Wait for one endpoint's completion, up to a deadline.
     fn await_transfer(&mut self, slot: u8, dci: u8, millis: u64)
         -> Option<Trb> {
         let deadline = time::cycles() + time::ms(millis);
+        let mut served = time::cycles();
         while time::cycles() < deadline {
             if let Some(e) = self.transfer_for(slot, dci) {
                 return Some(e);
+            }
+            if time::cycles().wrapping_sub(served) > time::ms(1) {
+                served = time::cycles();
+                // Taken out while it runs: it reads other endpoints through
+                // this controller, and must not be begun again from there.
+                if let Some(what) = self.meanwhile.take() {
+                    unsafe { (*what.0)(self) };
+                    self.meanwhile = Some(what);
+                }
             }
             crate::lock::wait_a_little();
         }

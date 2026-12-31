@@ -96,35 +96,73 @@ impl Fans {
     }
 }
 
-/// When the processor's boost gives way, and comes back: to the card, which
-/// shares its cooler, and to the processor's own limit.
-///
-/// It used to be the card alone, the processor left to hold itself at 95
-/// degrees as it is built to. On 2026-12-31 the laptop stopped four times
-/// in four boots, each time with one core a byte from where it should have
-/// been or with a register that nothing had written, each time after the
-/// processor had been at 93 to 95 degrees, and sooner each time as the
-/// machine warmed: 549, 334, 151 and 125 seconds. That is no proof that the
-/// heat did it. It is reason enough not to sit at the limit with the clock
-/// and the voltage at their highest, and what happens next says more.
+/// When the processor's boost gives way to the card, which shares its
+/// cooler, and comes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Boost {
     hot: u32,
     cool: u32,
 }
 
-/// The processor at its limit, and well under it.
+/// The processor at its limit.
 pub const PROCESSOR_HOT: u32 = 92;
-pub const PROCESSOR_COOL: u32 = 80;
+/// The clocks it is held to, one after the other, while it stays there;
+/// after the last, no boost at all.
+pub const STEPS: [u32; 4] = [4500, 4200, 3900, 3600];
+
+/// How far the processor's own heat has brought its clock down.
+///
+/// The processor was left to hold itself at 95 degrees, as it is built to.
+/// On 2026-12-31 the laptop stopped four times in four boots, each time with
+/// one core a byte from where it should have been or with a register that
+/// nothing had written, each time after the processor had been at 93 to 95
+/// degrees, and sooner each time as the machine warmed: 549, 334, 151 and
+/// 125 seconds. With boost taken away at the limit it ran the whole list
+/// for the first time. That is no proof that the heat did it; it is reason
+/// enough not to sit at the limit with the clock and the voltage at their
+/// highest.
+///
+/// Off and on was the first rule, and went back and forth every forty
+/// seconds - ten at 95 degrees, half a minute at two thirds of the speed.
+/// So it goes down a step at a time and comes up a step at a time, and
+/// stays at the fastest clock the cooler can carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    hot: u32,
+    cool: u32,
+    step: usize,
+}
+
+impl Clock {
+    /// 0 for no limit, then each of `STEPS`, then one more for no boost.
+    pub fn step(&self) -> usize {
+        self.step
+    }
+
+    /// The step from now on, if that changes: down after six seconds at the
+    /// limit, up after ten well under it. A processor that cannot be read
+    /// is a reason for neither.
+    pub fn look(&mut self, l: Look) -> Option<usize> {
+        self.hot = if l.processor >= PROCESSOR_HOT { self.hot + 1 } else { 0 };
+        self.cool = if l.processor != 0 && l.processor < 85 { self.cool + 1 } else { 0 };
+        let step = if self.hot >= 3 && self.step <= STEPS.len() {
+            self.step + 1
+        } else if self.cool >= 5 && self.step > 0 {
+            self.step - 1
+        } else {
+            return None;
+        };
+        *self = Clock { step, ..Clock::default() };
+        Some(step)
+    }
+}
 
 impl Boost {
     /// Whether it should be on from now on, if that changes. The card
     /// slows itself at 87 degrees and sits at 86 and 87 while it does.
     pub fn look(&mut self, l: Look, on: bool) -> Option<bool> {
-        let hot = l.card.is_some_and(|c| c >= 85) || l.processor >= PROCESSOR_HOT;
-        let cool = l.card.is_none_or(|c| c < 76) && l.processor < PROCESSOR_COOL;
-        self.hot = if hot { self.hot + 1 } else { 0 };
-        self.cool = if cool { self.cool + 1 } else { 0 };
+        self.hot = if l.card.is_some_and(|c| c >= 85) { self.hot + 1 } else { 0 };
+        self.cool = if l.card.is_none_or(|c| c < 76) { self.cool + 1 } else { 0 };
         let want = if on { self.hot < 5 } else { self.cool >= 5 };
         (want != on).then(|| {
             *self = Boost::default();
@@ -158,9 +196,14 @@ mod looking {
             return None;
         }
         let (saw, fans, hot) = (SAW.load(Ordering::Relaxed), FANS.load(Ordering::Relaxed), HOT_AT.load(Ordering::Relaxed));
+        let clock = match (boost::there(), boost::is_off(), boost::capped()) {
+            (false, ..) => alloc::string::String::from("not there"),
+            (_, true, _) => alloc::string::String::from("off"),
+            (_, _, Some(mhz)) => alloc::format!("on, held to {} MHz", mhz),
+            _ => alloc::string::String::from("on"),
+        };
         Some(alloc::format!("processor {} C at {} W, card {} C, fans {} and {} turns, boost {}; the processor was last at {} C or more {}",
-            saw & 0xFFFF, (saw >> 32) / 10, saw >> 16 & 0xFFFF, fans & 0xFFFF_FFFF, fans >> 32,
-            if boost::there() { if boost::is_off() { "off" } else { "on" } } else { "not there" }, PROCESSOR_HOT,
+            saw & 0xFFFF, (saw >> 32) / 10, saw >> 16 & 0xFFFF, fans & 0xFFFF_FFFF, fans >> 32, clock, PROCESSOR_HOT,
             if hot == 0 { alloc::string::String::from("never") } else { alloc::format!("{} s before the last look", (looks - hot) * EVERY_MS / 1000) }))
     }
 
@@ -178,6 +221,9 @@ mod looking {
     extern "C" fn cooling() -> ! {
         let mut fans = fan::Keeping::default();
         let mut boosting = Boost::default();
+        let mut clock = Clock::default();
+        // What the card's rule says, which the processor's cannot overrule.
+        let mut for_the_card = true;
         loop {
             let until = crate::time::cycles() + crate::time::ms(EVERY_MS);
             crate::thread::arm(crate::thread::Wait::Until(until));
@@ -211,12 +257,34 @@ mod looking {
                 None => {}
             }
             if boost::there() && boost::by_itself() {
-                if let Some(on) = boosting.look(l, !boost::is_off()) {
-                    let (agreed, cores) = boost::set(on);
-                    say(if agreed != cores { "boost was not set on every core" }
-                        else if on { "boost on" }
-                        else if l.processor >= PROCESSOR_HOT { "boost off, the processor is at its limit" }
-                        else { "boost off, the card needs the cooler" });
+                let card = boosting.look(l, for_the_card);
+                let stepped = clock.look(l);
+                if let Some(on) = card {
+                    for_the_card = on;
+                }
+                if card.is_some() || stepped.is_some() {
+                    // A clock in between is only there on a processor that
+                    // can be held to one; elsewhere any step is none at all.
+                    let step = clock.step();
+                    let held = (1..=STEPS.len()).contains(&step).then(|| STEPS[step - 1]).filter(|_| boost::can_cap());
+                    let on = for_the_card && (step == 0 || held.is_some());
+                    let mut good = true;
+                    if on == boost::is_off() {
+                        let (agreed, cores) = boost::set(on);
+                        good &= agreed == cores;
+                    }
+                    if boost::can_cap() && boost::capped() != held.filter(|_| on) {
+                        let (agreed, cores) = boost::cap(held.filter(|_| on));
+                        good &= agreed == cores;
+                    }
+                    match (good, on, held) {
+                        (false, ..) => say("the clock was not set on every core"),
+                        (_, false, _) if !for_the_card => say("boost off, the card needs the cooler"),
+                        (_, false, _) => say("boost off, the processor is at its limit"),
+                        (_, _, Some(mhz)) => crate::log_println!("  cooling: the processor is held to {} MHz - {} C at {} W, card {} C, fans {} and {} turns",
+                            mhz, l.processor, l.power.unwrap_or(0) / 10, l.card.unwrap_or(0), turns[0], turns[1]),
+                        _ => say("boost on, with no limit"),
+                    }
                 }
             }
         }
