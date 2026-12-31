@@ -624,6 +624,12 @@ fn with_disk<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) ->
 /// in memory (`stick.rs`), and on the stick within a second, or when
 /// somebody asks for it: `sync`, or a program's `FlushFileBuffers`.
 fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let _changing = crate::thread::hold(&CHANGING);
+    changed(disk, f)
+}
+
+/// `durable` for whoever has `CHANGING` already.
+fn changed<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
     // Before and after: a reader that made its runs while this was
     // under way must not keep them.
     FAT_GEN.fetch_add(1, Ordering::AcqRel);
@@ -636,6 +642,17 @@ fn durable<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
         done
     })
 }
+
+/// Held by whoever is in the middle of changing a file, for as long as the
+/// change takes, and by a stick's writer for the moment in which it takes
+/// what says where files are, so that it has all of a change or none of it
+/// (`between`).
+///
+/// Whoever changes a file has the volumes alone as well, and the writer
+/// used to wait for those: which is to wait for everybody who only looks,
+/// one of whom may be reading a directory from the stick, while nobody new
+/// may look. It takes its moment several times a second.
+static CHANGING: Mutex<()> = Mutex::new(());
 
 fn sync_disk(disk: Disk) -> Option<bool> {
     match disk {
@@ -697,7 +714,7 @@ fn runs_of(m: &Mount, name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u6
 
 /// Nobody is in the middle of changing a file for as long as this is held.
 pub fn between() -> impl Sized {
-    MOUNTS.alone()
+    crate::thread::hold(&CHANGING)
 }
 
 /// A stick's volume, once whatever the last boot left half done on it is
@@ -966,6 +983,7 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
 /// lock the thing that killed it may be holding.
 pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
     let mounts = MOUNTS.try_alone()?;
+    let _changing = CHANGING.try_lock()?;
     if crate::usb::STACK.try_lock().is_none() {
         return None;
     }
@@ -974,7 +992,7 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
             if (m.disk != Disk::Internal) != removable {
                 continue;
             }
-            if durable(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+            if changed(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
                 return Some(m.label.clone());
             }
         }
@@ -1395,7 +1413,7 @@ fn write_ex_now(h: u64, at: Where, data: &[u8]) -> Result<usize, Error> {
         obj.at.store(offset + data.len() as u64, Ordering::Release);
     }
     if flags & WRITE_THROUGH != 0 {
-        flush_volume(obj.file.volume)?;
+        flush_file(&obj.file)?;
     }
     Ok(data.len())
 }
@@ -1430,7 +1448,37 @@ pub fn flush(h: u64) -> Result<(), Error> {
     if obj.access & (WRITE | APPEND) == 0 {
         return Err(Error::Denied);
     }
-    flush_volume(obj.file.volume)
+    flush_file(&obj.file)
+}
+
+/// The file's own bytes, its length and where it is, on the medium. On a
+/// stick that is the file's own pages and what says where files are, and
+/// not what other files are owed (`stick::sync_file`).
+fn flush_file(file: &File) -> Result<(), Error> {
+    if file.volume == WINDOWS_VOLUME {
+        return Ok(());
+    }
+    // Not with the volumes held, as in `flush_volume`.
+    let (disk, fs) = MOUNTS.look().get(file.volume).map(|m| (m.disk, m.fs.clone())).ok_or(Error::Device)?;
+    let Disk::Stick(stick) = disk else { return flush_volume(file.volume) };
+    // Where its bytes are now. A directory has none here: everything.
+    let runs: Option<Vec<(u64, u64)>> = match &current(file).ok_or(Error::NotFound)?.backing {
+        Backing::Fat { runs, .. } => {
+            let per = fs.sectors_per_cluster as u64;
+            Some(runs.iter().map(|&(first, count)| (fs.cluster_lba(first), count as u64 * per)).collect())
+        }
+        _ => None,
+    };
+    let done = match &runs {
+        Some(runs) => crate::stick::sync_file(stick, runs),
+        None => crate::stick::sync(stick),
+    };
+    if done {
+        Ok(())
+    } else {
+        crate::serial_println!("  vfs: the device refused a cache flush - the write may not survive a power cut");
+        Err(Error::Device)
+    }
 }
 
 fn flush_volume(volume: usize) -> Result<(), Error> {
@@ -1524,7 +1572,10 @@ fn in_place(file: &File, inner: &mut FileInner, grows: u64,
     let old_first = body.first;
     let mounts = MOUNTS.alone();
     let m = mounts.get(file.volume).ok_or(Error::Device)?;
-    let done = with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false);
+    let done = {
+        let _changing = crate::thread::hold(&CHANGING);
+        with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false)
+    };
     // Refused for want of room, as far as the free count can say: what
     // the change needed is more than the volume had.
     let full = !done && grows > 0 && m.fs.free_clusters().is_some_and(|free| {
@@ -1946,6 +1997,10 @@ fn rename_ex_now(from: &str, to: &str, replace: bool) -> Result<String, Error> {
     let mounts = MOUNTS.alone();
     let m = mounts.get(source.volume).ok_or(Error::Device)?;
     let done = durable(m.disk, |b| {
+        // Its bytes before its new name (`fat::Blocks::ahead`).
+        for &(first, count) in &source.body.runs {
+            b.ahead(m.fs.cluster_lba(first), count as u64 * m.fs.sectors_per_cluster as u64);
+        }
         if doomed == Some(source.volume) && !m.fs.remove(b, &target) {
             return None;
         }
@@ -1988,7 +2043,7 @@ pub fn truncate(path: &str) -> Option<String> {
             refresh(&file, &mut inner)?;
             change_length(&file, &mut inner, 0).ok()?;
             drop(inner);
-            flush_volume(file.volume).ok();
+            flush_file(&file).ok();
             let mounts = MOUNTS.look();
             return mounts.get(file.volume).map(|m| m.label.clone());
         }
@@ -2032,7 +2087,7 @@ fn append_now(path: &str, data: &[u8]) -> Option<String> {
             let end = inner.size;
             write_file_at(&file, &mut inner, end, data).ok()?;
             drop(inner);
-            flush_volume(volume).ok();
+            flush_file(&file).ok();
             let mounts = MOUNTS.look();
             mounts.get(volume).map(|m| m.label.clone())
         }

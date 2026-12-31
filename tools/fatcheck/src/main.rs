@@ -747,26 +747,47 @@ mod tests {
         fn write_data(&mut self, lba: u64, from: &[u8]) -> bool {
             self.pages.write(&mut self.disk, lba, from, false)
         }
+        fn ahead(&mut self, lba: u64, count: u64) {
+            self.pages.want(lba, count)
+        }
+        fn let_go(&mut self, lba: u64, count: u64) {
+            self.pages.let_go(lba, count, true)
+        }
+        fn held_back(&mut self) -> Vec<(u64, u64)> {
+            self.pages.held_back()
+        }
         fn block_size(&self) -> u32 {
             512
         }
     }
     impl Cached {
-        fn row(&mut self, all: bool) {
+        fn row(&mut self, which: crate::pages::Which) {
             let mut from = 0;
-            while let Some(b) = self.pages.take(from, 1 << 16, all) {
+            while let Some(b) = self.pages.take(from, 1 << 16, which) {
                 from = b.sector + (b.data.len() / 512) as u64;
                 let taken = crate::pages::Dev::write(&mut self.disk, b.sector, &b.data);
                 self.pages.done(&b, taken);
             }
         }
         fn sync(&mut self, place: Option<&crate::journal::Place>) {
-            let Some(place) = place else { return self.row(true) };
+            let Some(place) = place else { return self.row(crate::pages::Which::All) };
+            self.said(place, crate::pages::Which::Files);
+        }
+        /// As `stick.rs` does it: what says where files are, taken between
+        /// two changes; `which` of what is in files; and then the first
+        /// written down and put in its places. How many sectors had gone
+        /// to the disk when the writing down began, and when whoever asked
+        /// would be told that it is safe. (It may count from a few sectors
+        /// before that: the last of them can be what the file had already.)
+        fn said(&mut self, place: &crate::journal::Place, which: crate::pages::Which) -> (usize, usize) {
             let map = self.pages.take_map().unwrap();
-            self.row(false);
-            let done = crate::journal::commit(&mut self.disk, place, 7, &map);
-            assert_eq!(done, Ok(()));
+            self.row(which);
+            let began = self.disk.log.len();
+            assert_eq!(crate::journal::write_down(&mut self.disk, place, 7, &map), Ok(()));
+            let safe = self.disk.log.len();
+            assert_eq!(crate::journal::finish(&mut self.disk, place, 7, &map), Ok(()));
             self.pages.done_map(&map, true);
+            (began, safe)
         }
     }
 
@@ -896,6 +917,190 @@ mod tests {
         }
     }
 
+    /// What a power cut leaves when programs ask for single files, as
+    /// ARCHITECTURE.md promises it ("What a power cut leaves").
+    ///
+    /// The same day of small changes, with files written to where they lie
+    /// as well, and the writer doing what `stick.rs` has it do: now for
+    /// somebody who asked for one file (that file's pages and what says
+    /// where files are), now for somebody else's that nothing here was
+    /// marked for, now everything. Then the power goes after every sector.
+    /// Each time what says where files are is whole and is one of the
+    /// moments at which it was written down; a file that somebody asked
+    /// for, or that was given a name by `rename` or over another's, or
+    /// that was there when everything was written, has every byte it had
+    /// then - from the moment the asker would have been told until
+    /// somebody changes the file again; and a file that was replaced or
+    /// removed is still the old one, whole, until that is written down.
+    fn asked(seed: u64) -> (usize, usize, usize) {
+        use crate::journal::*;
+        use crate::pages::Which;
+        use std::collections::{BTreeMap, BTreeSet};
+        struct Promise {
+            path: String,
+            data: Vec<u8>,
+            from: usize,
+            until: usize,
+            /// Replaced or removed: over when that is written down.
+            ending: bool,
+        }
+        let bytes = format(12, 1, "ASK");
+        let mut image = Image { bytes, writes: 0, commands: 0 };
+        let fs = Fat::mount(&mut image).unwrap();
+        fs.create(&mut image, NAME, &vec![b'\n'; SIZE]).unwrap();
+        let e = fs.walk(&mut image, NAME).unwrap();
+        let per = (fs.cluster_bytes() / 512) as u64;
+        let place = Place(fs.extents(&mut image, e.cluster, SIZE as u64).iter().map(|&(c, n)| (fs.cluster_lba(c), n as u64 * per)).collect());
+        let mut c = Cached { pages: crate::pages::Pages::new(4096), disk: Mortal { bytes: image.bytes, log: Vec::new() } };
+        assert!(claim(&mut c.disk, &place, 7));
+        let start = c.disk.bytes.clone();
+        c.disk.log.clear();
+        let mut dice = 0x2545_F491_4F6C_DD1Du64.wrapping_mul(seed);
+        let mut roll = move |n: usize| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice % n as u64) as usize
+        };
+        // What each file has, as the programs see it; which of them have
+        // bytes that nothing has seen to; and what is promised.
+        let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut loose: BTreeSet<String> = BTreeSet::new();
+        let mut promises: Vec<Promise> = Vec::new();
+        let mut open: BTreeMap<String, usize> = BTreeMap::new();
+        let mut moments = vec![(0usize, 0usize, BTreeMap::new())];
+        let (mut asks, mut others, mut alls) = (0, 0, 0);
+        // The file's own sectors, as `vfs::flush_file` gives them.
+        let runs = |c: &mut Cached, path: &str| -> Vec<(u64, u64)> {
+            let e = fs.walk(c, path).unwrap();
+            fs.extents(c, e.cluster, e.size as u64).iter().map(|&(first, n)| (fs.cluster_lba(first), n as u64 * per)).collect()
+        };
+        for n in 0..320 {
+            let a = format!("a folder {}", roll(3));
+            let one = format!("{a}/a file with a long name {}.txt", roll(5));
+            let leaf = format!("another {}.txt", roll(3));
+            let two = format!("{a}/{leaf}");
+            let data: Vec<u8> = (0..1 + roll(14_000)).map(|i| (i ^ n) as u8).collect();
+            let now = c.disk.log.len();
+            // The file is changed where it lies: what was promised of it
+            // is over now. Or it goes whole: over when that is written down.
+            let mut ends = |path: &str, promises: &mut Vec<Promise>, whole: bool| {
+                if let Some(i) = open.remove(path) {
+                    if whole { promises[i].ending = true } else { promises[i].until = now }
+                }
+            };
+            match roll(10) {
+                0..=2 => {
+                    fs.mkdir(&mut c, &a);
+                    let there = model.contains_key(&one);
+                    if fs.create(&mut c, &one, &data).is_some() {
+                        ends(&one, &mut promises, true);
+                        // Over one that was there, it is marked (`ahead`).
+                        if there { loose.remove(&one); } else { loose.insert(one.clone()); }
+                        model.insert(one, data);
+                    }
+                }
+                3 => if model.contains_key(&one) && one != two {
+                    // As `vfs::rename_ex` does it.
+                    for (first, count) in runs(&mut c, &one) {
+                        c.ahead(first, count);
+                    }
+                    if model.remove(&two).is_some() {
+                        assert!(fs.remove(&mut c, &two));
+                        ends(&two, &mut promises, true);
+                        loose.remove(&two);
+                    }
+                    assert!(fs.rename(&mut c, &one, &leaf));
+                    ends(&one, &mut promises, true);
+                    loose.remove(&one);
+                    let moved = model.remove(&one).unwrap();
+                    model.insert(two, moved);
+                }
+                4 => if model.remove(&one).is_some() {
+                    assert!(fs.remove(&mut c, &one));
+                    ends(&one, &mut promises, true);
+                    loose.remove(&one);
+                }
+                5 | 6 => if let Some(has) = model.get_mut(&one) {
+                    assert!(fs.append(&mut c, &one, &data));
+                    has.extend_from_slice(&data);
+                    ends(&one, &mut promises, false);
+                    loose.insert(one);
+                }
+                _ => {}
+            }
+            // The writer's turn, one time in three.
+            let which = match roll(9) {
+                0 => {
+                    // Somebody asks for a file of theirs.
+                    let Some(path) = model.keys().nth(roll(model.len().max(1))).cloned() else { continue };
+                    for (first, count) in runs(&mut c, &path) {
+                        c.pages.want(first, count);
+                    }
+                    loose.remove(&path);
+                    asks += 1;
+                    Which::Wanted
+                }
+                // Somebody asked for a file that is none of these.
+                1 => { others += 1; Which::Wanted }
+                2 => { alls += 1; loose.clear(); Which::Files }
+                _ => continue,
+            };
+            let (began, safe) = c.said(&place, which);
+            for p in promises.iter_mut().filter(|p| p.ending && p.until == usize::MAX) {
+                p.until = began;
+            }
+            for (path, data) in model.iter().filter(|(path, _)| !loose.contains(*path)) {
+                if open.contains_key(path) {
+                    continue;
+                }
+                open.insert(path.clone(), promises.len());
+                promises.push(Promise { path: path.clone(), data: data.clone(), from: safe, until: usize::MAX, ending: false });
+            }
+            let mut now = Image { bytes: c.disk.bytes.clone(), writes: 0, commands: 0 };
+            moments.push((began, safe, whole(&Fat::mount(&mut now).unwrap(), &mut now).unwrap()));
+        }
+        let mut disk = Mortal { bytes: start, log: Vec::new() };
+        let log = std::mem::take(&mut c.disk.log);
+        let mut held = 0;
+        for (n, (sector, data)) in log.iter().enumerate() {
+            disk.bytes[*sector as usize * 512..][..512].copy_from_slice(data);
+            // The sectors of the file itself are many and all alike.
+            let own = place.0.iter().any(|&(a, b)| (a..a + b).contains(sector));
+            if own && n % 97 != 0 && log.get(n + 1).is_some_and(|l| place.0.iter().any(|&(a, b)| (a..a + b).contains(&l.0))) {
+                continue;
+            }
+            let gone = n + 1;
+            let mut after = Mortal { bytes: disk.bytes.clone(), log: Vec::new() };
+            let found = recover(&mut after, &place);
+            assert!(matches!(found, Found::Nothing | Found::Finished(_)), "{found:?} at {n}");
+            let mut now = Image { bytes: after.bytes, writes: 0, commands: 0 };
+            let there = whole(&Fat::mount(&mut now).expect("no volume"), &mut now)
+                .unwrap_or_else(|e| panic!("after {gone} of {} sectors: {e}", log.len()));
+            // The last moment that was written down by then, by name and
+            // length, or the one that was being written down.
+            let last = moments.iter().rposition(|m| m.1 <= gone).unwrap();
+            let same = |m: &BTreeMap<String, Vec<u8>>| m.len() == there.len() && m.iter().zip(&there).all(|(a, b)| a.0 == b.0 && a.1.len() == b.1.len());
+            assert!(same(&moments[last].2) || moments.get(last + 1).is_some_and(|m| m.0 < gone && same(&m.2)),
+                "after {gone} of {} sectors: {:?}, and {:?} was written down", log.len(), there.iter().map(|(k, v)| (k, v.len())).collect::<Vec<_>>(), moments[last].2.iter().map(|(k, v)| (k, v.len())).collect::<Vec<_>>());
+            for p in promises.iter().filter(|p| p.from <= gone && gone < p.until) {
+                held += 1;
+                assert!(there.get(&format!("/{}", p.path)) == Some(&p.data),
+                    "after {gone} of {} sectors {} is not what it was promised to be from {} to {}", log.len(), p.path, p.from, p.until);
+            }
+        }
+        assert!(held > 1000, "few promises to keep: {held}");
+        (asks, others, alls)
+    }
+
+    #[test]
+    fn a_file_asked_for_is_all_there_whenever_the_power_goes() {
+        for seed in 1..=4 {
+            let (asks, others, alls) = asked(seed);
+            assert!(asks > 10 && others > 10 && alls > 10, "{asks} {others} {alls}");
+        }
+    }
+
     #[test]
     fn and_without_the_journal_it_may_not() {
         let (bad, said) = cut(false, 1);
@@ -947,7 +1152,7 @@ mod tests {
         let mut disk = Slow { bytes: vec![0u8; 512 * 8 * 64], reads: 0, writes: 0, refuses: false };
         let mut cache = Pages::new(4);
         assert!(cache.write(&mut disk, 3, &[7u8; 512], false));
-        let flying = cache.take(0, 1 << 16, true).unwrap();
+        let flying = cache.take(0, 1 << 16, Which::All).unwrap();
         let mut got = [0u8; 4096];
         let Look::Missing(m) = cache.look(0, &mut got, false) else { panic!("the page is not whole") };
         let mut all = vec![0u8; m.bytes()];
@@ -963,6 +1168,41 @@ mod tests {
         assert!(cache.read(&mut disk, 0, &mut again));
         assert!(again == got, "and so has the next");
         assert!(cache.size().0 <= 8 * PAGE, "and it is let go of after");
+    }
+
+    /// Somebody needs the memory: what the disk has too is given back, as
+    /// much as was asked for, what it does not have stays, and every byte
+    /// read after that is what it should be.
+    #[test]
+    fn what_the_disk_has_too_is_given_back() {
+        use crate::pages::*;
+        let mut truth: Vec<u8> = (0..512 * 8 * 300).map(|i| (i / 512 * 7) as u8).collect();
+        let mut disk = Slow { bytes: truth.clone(), reads: 0, writes: 0, refuses: false };
+        let mut cache = Pages::new(1000);
+        for page in 0..200u64 {
+            assert!(cache.read(&mut disk, page * 8, &mut [0u8; 4096]));
+        }
+        for page in 0..10usize {
+            assert!(cache.write(&mut disk, page as u64 * 16, &[9u8; 512], false));
+            truth[page * 16 * 512..][..512].fill(9);
+        }
+        assert_eq!(cache.size(), (200 * PAGE, 10 * PAGE));
+        assert_eq!(cache.give_back(100, 50), 100);
+        assert_eq!((cache.size(), cache.most()), ((100 * PAGE, 10 * PAGE), 90));
+        assert_eq!(cache.give_back(1000, 50), 90);
+        assert_eq!((cache.size(), cache.most()), ((10 * PAGE, 10 * PAGE), 50));
+        let before = disk.reads;
+        for page in 0..300usize {
+            let mut got = [0u8; 4096];
+            assert!(cache.read(&mut disk, page as u64 * 8, &mut got));
+            assert!(got[..] == truth[page * 4096..][..4096], "page {page}");
+        }
+        assert!(disk.reads - before >= 290, "read from the disk again");
+        while let Some(b) = cache.take(0, 1 << 16, Which::All) {
+            assert!(crate::pages::Dev::write(&mut disk, b.sector, &b.data));
+            cache.done(&b, true);
+        }
+        assert!(disk.bytes == truth);
     }
 
     #[test]
@@ -1011,20 +1251,23 @@ mod tests {
                     // held, and meanwhile what was flying lands and others
                     // read and push pages out.
                     let mut got = vec![0u8; len];
-                    let mut seen = match cache.look(sector as u64, &mut got, roll(2) == 0) {
+                    let over = match cache.look(sector as u64, &mut got, roll(2) == 0) {
                         Look::Here => None,
-                        Look::Past(seen) => Some(seen),
+                        Look::Past(over) => Some(over.unwrap()),
                         Look::Missing(m) => {
                             let mut all = vec![0u8; m.bytes()];
                             let whole = crate::pages::Dev::read(&mut disk, m.sector(), &mut all);
                             meanwhile(&mut cache, &mut disk, &mut flying, &mut roll);
-                            (!cache.bring(m, whole.then_some(&all[..]), sector as u64, &mut got)).then(|| cache.landed())
+                            (!cache.bring(m, whole.then_some(&all[..]), sector as u64, &mut got)).then(|| cache.over(sector as u64, len).unwrap())
                         }
                     };
-                    while let Some(was) = seen {
+                    // What was owed when it looked lands before the disk
+                    // is read, while it is, and after.
+                    if let Some(over) = over {
+                        meanwhile(&mut cache, &mut disk, &mut flying, &mut roll);
                         assert!(plain(&mut disk, sector as u64, &mut got), "read {n}");
                         meanwhile(&mut cache, &mut disk, &mut flying, &mut roll);
-                        seen = (!cache.lay_over(sector as u64, &mut got, was)).then(|| cache.landed());
+                        over.lay(&mut got);
                     }
                     assert!(got == truth[at..at + len], "read in steps {n} of {len} at {sector}");
                 }
@@ -1039,7 +1282,7 @@ mod tests {
                 }
                 _ => {
                     if flying.len() < 3 {
-                        flying.extend(cache.take(roll(SECTORS) as u64, 1 << 16, roll(2) == 0));
+                        flying.extend(cache.take(roll(SECTORS) as u64, 1 << 16, if roll(2) == 0 { Which::All } else { Which::Files }));
                     }
                     if !flying.is_empty() && roll(2) == 0 {
                         let b = flying.swap_remove(roll(flying.len()));
@@ -1056,7 +1299,7 @@ mod tests {
             cache.done(&b, taken);
         }
         let before = disk.writes;
-        while let Some(b) = cache.take(0, 1 << 16, true) {
+        while let Some(b) = cache.take(0, 1 << 16, Which::All) {
             assert!(crate::pages::Dev::write(&mut disk, b.sector, &b.data));
             cache.done(&b, true);
         }

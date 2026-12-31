@@ -46,8 +46,19 @@ UEFI = "--uefi" in sys.argv
 STICK = os.environ.get("MUNINN_STICK", f"{ROOT}/target/muninn-stick.img")
 # MUNINN_SLOW=1: the stick is as slow as a real one. The file behind it
 # answers in microseconds, and what queues for a stick never queued here.
-SLOW = ",".join(["", "throttling.iops-read=800", "throttling.bps-read=60000000",
-                 "throttling.iops-write=120", "throttling.bps-write=12000000"]) if os.environ.get("MUNINN_SLOW") else ""
+#
+# MUNINN_SLOW=2: as slow as the one the laptop starts from was when it was
+# timed from Windows with nothing held back (2026-12-31): 39 MB/s and
+# 2.6 ms for four kilobytes read, 2.3 ms for four kilobytes written, and
+# a megabyte a second of anything longer, because it stands still for half
+# a second every few hundred kilobytes. Here that megabyte is spread
+# evenly, so whoever waits behind one write waits less than on the stick.
+SLOW = {"": "", "0": "",
+        "2": ",".join(["", "throttling.iops-read=380", "throttling.bps-read=39000000",
+                       "throttling.iops-write=430", "throttling.bps-write=1000000"]),
+        }.get(os.environ.get("MUNINN_SLOW", ""),
+              ",".join(["", "throttling.iops-read=800", "throttling.bps-read=60000000",
+                        "throttling.iops-write=120", "throttling.bps-write=12000000"]))
 WAV = os.environ.get("MUNINN_WAV", "")
 FORWARD = "".join(f",hostfwd=tcp:127.0.0.1:{a}-:{b}" for a, b in
                   (pair.split(":") for pair in os.environ.get("MUNINN_FWD", "").split(",") if pair))

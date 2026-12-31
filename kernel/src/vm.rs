@@ -153,9 +153,24 @@ fn free_pages() -> u64 {
 
 fn charge(p: &Process, pages: u64) -> bool {
     // What the kernel's heap grew by and does not use is everybody's, and so
-    // are the libraries that are kept for nobody.
+    // is what is kept of a stick that the stick has too, and so are the
+    // libraries that are kept for nobody.
     promise(p, pages) || crate::heap::trim(pages) > 0 && promise(p, pages)
+        || given_back(pages) && promise(p, pages)
         || crate::imgcache::tidy(0) > 0 && promise(p, pages)
+}
+
+/// Whether what is kept of the sticks gave anything back towards `pages`
+/// more. Not asked for more than the machine has: whoever wants that goes
+/// without whatever is given up, and it would be given up for nothing.
+fn given_back(pages: u64) -> bool {
+    pages <= crate::memory::frame_stats().1 / PAGE && crate::stick::give_back(short_of(pages)) > 0
+}
+
+/// How many frames more would have to be free for `pages` to be taken,
+/// and a little over.
+fn short_of(pages: u64) -> u64 {
+    (UNBACKED.load(Ordering::Relaxed) + pages + SLACK_PAGES).saturating_sub(free_pages()) + 256
 }
 
 fn promise(p: &Process, pages: u64) -> bool {
@@ -192,7 +207,19 @@ fn sub(counter: &AtomicU64, pages: u64) {
 /// frames are then taken at once by the caller; two callers racing can
 /// both pass by at most what the slack covers.
 pub fn take(pages: u64) -> bool {
+    // What is kept of a stick that the stick has too is everybody's.
+    fits(pages) || given_back(pages) && fits(pages)
+}
+
+/// `take`, by somebody who can do without and for whom nobody is to give
+/// anything up: what is kept of a stick.
+pub fn fits(pages: u64) -> bool {
     UNBACKED.load(Ordering::Relaxed) + pages + SLACK_PAGES <= free_pages()
+}
+
+/// How many frames are free that nobody has been promised.
+pub fn spare() -> u64 {
+    free_pages().saturating_sub(UNBACKED.load(Ordering::Relaxed) + SLACK_PAGES)
 }
 
 fn uncharge(p: &Process, pages: u64) {

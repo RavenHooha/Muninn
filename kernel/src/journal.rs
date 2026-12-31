@@ -174,12 +174,20 @@ fn ok(b: bool) -> Result<(), Failed> {
 }
 
 /// All of `pages`, or none of them, whenever the power goes. At most `MOST`,
-/// by their numbers.
+/// by their numbers. Both halves at once: the kernel tells whoever waits
+/// between the two (`stick.rs`).
+#[allow(dead_code)]
 pub fn commit(dev: &mut impl Dev, place: &Place, id: u64, pages: &[Owed]) -> Result<(), Failed> {
     if pages.is_empty() {
         return Ok(());
     }
     write_down(dev, place, id, pages)?;
+    finish(dev, place, id, pages)
+}
+
+/// The second half of it: each page to its place, and then the file says
+/// that there is nothing left to do.
+pub fn finish(dev: &mut impl Dev, place: &Place, id: u64, pages: &[Owed]) -> Result<(), Failed> {
     ok(put(dev, pages.iter().map(|p| (p.page, p.sectors, &p.data[..]))) && dev.flush())?;
     // Done with. If this does not get there, the next boot finds every page
     // as it should be and leaves them.

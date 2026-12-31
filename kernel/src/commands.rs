@@ -1005,12 +1005,20 @@ fn sync_cmd(_: &[&str], _: &mut Ctx) {
     let owed = crate::stick::state().iter().map(|s| s.1).sum::<usize>();
     crate::vfs::sync();
     crate::serial_println!("  {} KiB written in {} ms", owed / 1024, crate::time::ms_since(began));
+    let keeps = crate::stick::keeps();
     for (i, (kept, _, hits, misses, writes, bytes)) in crate::stick::state().iter().enumerate() {
         crate::serial_println!("  stick {}: {} KiB of it in memory; {} read(s) out of memory, {} from the stick; {} KiB written in {} go(es)",
             i, kept / 1024, hits, misses, bytes / 1024, writes);
+        if let Some((most, dropped)) = keeps.get(i) {
+            crate::serial_println!("  stick {}: may keep {} MiB that it has too; {} KiB were owed to files that went before they were written",
+                i, most >> 20, dropped * 4);
+        }
     }
     let [wrote, wrote_ms, wrote_longest, waited, waited_ms, waited_longest] = crate::stick::timings();
     crate::serial_println!("  sticks: everything owed was written {} time(s), {} ms each and {} at the longest; {} asked for it and waited {} ms each, {} at the longest",
+        wrote, wrote_ms.checked_div(wrote).unwrap_or(0), wrote_longest, waited, waited_ms.checked_div(waited).unwrap_or(0), waited_longest);
+    let [wrote, wrote_ms, wrote_longest, waited, waited_ms, waited_longest] = crate::stick::file_timings();
+    crate::serial_println!("  sticks: what somebody's file was owed was written {} time(s), {} ms each and {} at the longest; {} asked for it and waited {} ms each, {} at the longest",
         wrote, wrote_ms.checked_div(wrote).unwrap_or(0), wrote_longest, waited, waited_ms.checked_div(waited).unwrap_or(0), waited_longest);
     let [emptied, emptied_ms, emptied_longest] = crate::stick::emptyings();
     crate::serial_println!("  sticks: told to put their own cache on the medium {} time(s), {} ms each and {} at the longest",

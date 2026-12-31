@@ -628,9 +628,14 @@ pub fn huge_frame() -> Option<u64> {
 unsafe impl FrameAllocator<Size4KiB> for GlobalFrames {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
         let _held = crate::thread::NoPreempt::new();
-        let mut held = FRAMES.lock();
-        let f = held.as_mut()?;
-        <FrameAlloc as FrameAllocator<Size4KiB>>::allocate_frame(f)
+        let one = || {
+            let mut held = FRAMES.lock();
+            let f = held.as_mut()?;
+            <FrameAlloc as FrameAllocator<Size4KiB>>::allocate_frame(f)
+        };
+        // The last there is are what is kept of a stick that the stick has
+        // too (`stick::give_back`), before anybody goes without.
+        one().or_else(|| if crate::stick::give_back(1024) > 0 { one() } else { None })
     }
 }
 
