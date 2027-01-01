@@ -755,6 +755,7 @@ muninn_net_reply -
 muninn_start -
 muninn_thread -
 muninn_window -
+muninn_writable -
 terminate -
 timeBeginPeriod k
 timeEndPeriod k
