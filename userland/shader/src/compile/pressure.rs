@@ -43,7 +43,7 @@ fn alive(ir: &[Ir]) -> (Vec<i32>, BTreeMap<V, (usize, usize)>, BTreeMap<usize, V
 /// many blocks.
 pub fn pressure(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options, listing: bool) -> Result<String, String> {
     let mut out = String::new();
-    let c = compile_seen(words, bind, spec, opts, &mut |ir| {
+    let c = compile_seen(words, bind, spec, opts, &mut |ir, a| {
         let (counts, life, holes) = alive(ir);
         let Some((peak, most)) = counts.iter().enumerate().max_by_key(|(k, n)| (**n, usize::MAX - k)).map(|(k, n)| (k, *n)) else {
             return;
@@ -89,6 +89,20 @@ pub fn pressure(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Op
             let _ = writeln!(out, "  v{v}: held {f}..{l}, read {} times in {} blocks (first {:?}, last {:?}): {}",
                              r.len(), blocks.len(), r.first(), r.last(), &made[..made.len().min(150)]);
         }
+        // What the allocator itself needed: how many values span the
+        // position where it took its highest register, and how many of
+        // them were asleep there, in holes of their lives.
+        let at = a.highest_at;
+        let spanning: Vec<V> = life.iter().filter(|(v, (f, l))| *f <= at && at <= *l && !preds.contains(v))
+            .map(|(v, _)| *v).collect();
+        let sleeping = spanning.iter().filter(|v| {
+            holes.iter().any(|(from, list)| *from <= at && list.iter().any(|(x, wake)| x == *v && *wake > at))
+        }).count();
+        let _ = writeln!(out, "the allocator took its highest, R{}, at {at}: {} values span that, {sleeping} of them asleep",
+                         a.highest, spanning.len());
+        if let Some(why) = &a.without_holes {
+            let _ = writeln!(out, "the holes were not used: {why}");
+        }
         if listing {
             for (k, i) in ir.iter().enumerate() {
                 let _ = writeln!(out, "{k:5} [{:3}] {i:?}", counts[k]);
@@ -97,4 +111,13 @@ pub fn pressure(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Op
     })?;
     let _ = writeln!(out, "{} registers, {} instructions", c.registers, c.code.len() / 4);
     Ok(out)
+}
+
+/// Whether the registers a compile gave out are right by the lives it
+/// worked from (compile/check.rs): an error names the register and the
+/// values.
+pub fn allocation_checked(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options) -> Result<(), String> {
+    let mut found = Ok(());
+    compile_seen(words, bind, spec, opts, &mut |ir, a| found = check::check_allocation(ir, a))?;
+    found
 }

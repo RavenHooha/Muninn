@@ -30,6 +30,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod check;
 mod image;
 mod memory;
 mod pressure;
@@ -37,7 +38,7 @@ mod sample;
 mod shared_check;
 use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
-pub use pressure::pressure;
+pub use pressure::{allocation_checked, pressure};
 pub use shared_check::{
     read_shared_record, shared_limit, SharedRecord, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
     SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
@@ -5210,23 +5211,35 @@ struct Alloc {
     /// twelve-thousand-instruction shader was seven seconds of a
     /// pipeline's start (2026-12-27).
     expiry: BinaryHeap<Reverse<(usize, V)>>,
-    /// Registers lent out while their value is in a hole: the position
-    /// the value is needed again, and the value. A lent register is free
-    /// (`used` false) to whatever is done with it by then. On the heap,
-    /// with `borrower`: as arrays they made the compiling function's
-    /// frame bigger than a page, and the stack probe that calls for is
-    /// not in the driver's DLL (__chkstk, unresolved at link).
-    lent: Vec<Option<(usize, V)>>,
-    /// The lent registers by when their values wake, soonest first.
-    waking: BinaryHeap<Reverse<(usize, u8)>>,
-    /// The value holding a lent register now, if any.
-    borrower: Vec<Option<V>>,
+    /// The values asleep in each register: in a hole of their lives,
+    /// the register theirs again when they wake. A register whose
+    /// values are all asleep is free (`used` false) to a temporary, and
+    /// to a value that is alive nowhere any of them is (`take`) - which
+    /// may sleep there in its turn. On the heap: as arrays these made
+    /// the compiling function's frame bigger than a page, and the stack
+    /// probe that calls for is not in the driver's DLL (__chkstk,
+    /// unresolved at link).
+    asleep: Vec<Vec<V>>,
+    /// The sleeping values by when they wake, soonest first.
+    waking: BinaryHeap<Reverse<(usize, V)>>,
     /// Each hole's beginning: the values going dead there, and where
-    /// each is needed again (`last_uses`). Empty: nothing is lent.
+    /// each is needed again (`holes_of`). Empty: nothing sleeps.
     holes: BTreeMap<usize, Vec<(V, usize)>>,
-    /// The last position what is being given registers now is needed
-    /// at: a lent register must be back before its value wakes.
-    need_until: usize,
+    /// Each value's runs (`lives`): where it is alive.
+    runs: BTreeMap<V, Vec<(usize, usize)>>,
+    /// Where what is being given registers now is alive, in order: a
+    /// register with a sleeper that is alive anywhere in these is not
+    /// free to it.
+    need: Vec<(usize, usize)>,
+    /// Every register taken, with the position it was taken at: what
+    /// compile/check.rs holds against the lives.
+    taken: Vec<(usize, u8)>,
+    /// The position being allocated, and the one at which the highest
+    /// register was first taken.
+    now: usize,
+    highest_at: usize,
+    /// Why the holes were not used, when they were not (`allocate`).
+    without_holes: Option<String>,
 }
 
 fn uses(ir: &Ir) -> Vec<V> {
@@ -5372,8 +5385,33 @@ fn defs(ir: &Ir) -> Vec<V> {
 /// one begins, with where the value is needed again. A value read in an
 /// else-branch only is dead through the then-branch before it; one
 /// a loop's exit reads is dead through the loop's other paths. The
-/// allocator lends the register out for them (`Alloc::lend`).
+/// value sleeps through them, and its register is free meanwhile to
+/// whatever is alive only where it is not (`Alloc::lend`, `take`).
 fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usize, Vec<(V, usize)>>) {
+    let (last, first, runs) = lives(ir);
+    (last, first, holes_of(&runs))
+}
+
+/// The holes between each value's runs, by where one begins, with where
+/// the value is needed again.
+fn holes_of(runs: &BTreeMap<V, Vec<(usize, usize)>>) -> BTreeMap<usize, Vec<(V, usize)>> {
+    let mut holes: BTreeMap<usize, Vec<(V, usize)>> = BTreeMap::new();
+    for (v, rs) in runs.iter() {
+        for w in rs.windows(2) {
+            if w[1].0 > w[0].1 + 1 {
+                holes.entry(w[0].1 + 1).or_default().push((*v, w[1].0));
+            }
+        }
+    }
+    holes
+}
+
+/// What `last_uses` works from: where each value is last needed, where
+/// its life begins, and its runs - the stretches (first and last
+/// position) where it holds something, in order; between two that do
+/// not touch is a hole.
+#[allow(clippy::type_complexity)]
+fn lives(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<(usize, usize)>>) {
     // Blocks: [start, end) positions, split at labels.
     let mut starts = vec![0usize];
     for (k, i) in ir.iter().enumerate() {
@@ -5495,14 +5533,8 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usi
             runs.entry(v).or_default().push((starts[b], e));
         }
     }
-    let mut holes: BTreeMap<usize, Vec<(V, usize)>> = BTreeMap::new();
-    for (v, rs) in runs.iter_mut() {
+    for rs in runs.values_mut() {
         rs.sort_unstable();
-        for w in rs.windows(2) {
-            if w[1].0 > w[0].1 + 1 {
-                holes.entry(w[0].1 + 1).or_default().push((*v, w[1].0));
-            }
-        }
     }
     let mut last: BTreeMap<V, usize> = BTreeMap::new();
     for (k, i) in ir.iter().enumerate() {
@@ -5532,7 +5564,7 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usi
             *e = (*e).min(starts[b]);
         }
     }
-    (last, first, holes)
+    (last, first, runs)
 }
 
 /// Operations whose results nothing reads, removed - repeatedly, since
@@ -6191,51 +6223,86 @@ impl Alloc {
         let align = n.next_power_of_two();
         'base: for base in (0..=(255 - n)).step_by(align) {
             for r in base..base + n {
-                if self.used[r] || self.lent[r].is_some_and(|(wake, _)| wake <= self.need_until) {
+                if self.used[r] || self.asleep[r].iter().any(|w| self.clashes(*w)) {
                     continue 'base;
                 }
             }
             for r in base..base + n {
                 self.used[r] = true;
+                self.taken.push((self.now, r as u8));
             }
-            self.highest = self.highest.max((base + n - 1) as u8);
+            if (base + n - 1) as u8 > self.highest {
+                self.highest = (base + n - 1) as u8;
+                self.highest_at = self.now;
+            }
             return Ok(base as u8);
         }
         Err("out of registers".into())
     }
 
-    /// At `at`: registers whose values wake here taken back - nothing
-    /// may still hold one - and those whose values go dead here lent
-    /// out. A value holding a borrowed register lends nothing: its
-    /// register is due back to the value it came from.
+    /// Whether sleeping value `w` is alive anywhere what is being given
+    /// registers now is (`need`): both lists in order.
+    fn clashes(&self, w: V) -> bool {
+        let Some(theirs) = self.runs.get(&w) else { return false };
+        let (mut a, mut b) = (0, 0);
+        while a < theirs.len() && b < self.need.len() {
+            if theirs[a].1 < self.need[b].0 {
+                a += 1;
+            } else if self.need[b].1 < theirs[a].0 {
+                b += 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `need` for values `vs` taking registers at `at`: their runs, or
+    /// for one with none (nothing reads it) the position itself.
+    fn needing(&mut self, at: usize, vs: &[V]) {
+        self.need.clear();
+        self.need.push((at, at));
+        for v in vs {
+            if let Some(r) = self.runs.get(v) {
+                self.need.extend(r.iter().copied().filter(|x| x.1 >= at));
+            }
+        }
+        self.need.sort_unstable();
+    }
+
+    /// At `at`: the values whose holes begin here go to sleep, their
+    /// registers free until they wake to whatever is alive only while
+    /// they are not; and the values that wake here have their registers
+    /// again - nothing may still hold one. In that order: what slept
+    /// through a hole that ends here and what lived only in it can be
+    /// the same register's.
     fn lend(&mut self, at: usize) -> Result<(), String> {
-        while let Some(&Reverse((wake, r))) = self.waking.peek() {
+        if let Some(going) = self.holes.get(&at) {
+            for &(v, wake) in going {
+                let Some(&r) = self.reg.get(&v) else { continue };
+                let r = r as usize;
+                if self.freed.contains(&v) || !self.used[r] || self.asleep[r].contains(&v) {
+                    continue;
+                }
+                self.used[r] = false;
+                self.asleep[r].push(v);
+                self.waking.push(Reverse((wake, v)));
+            }
+        }
+        while let Some(&Reverse((wake, v))) = self.waking.peek() {
             if wake > at {
                 break;
             }
             self.waking.pop();
-            let r = r as usize;
-            // Still lent, by the value that lent it for this hole.
-            let Some((w, owner)) = self.lent[r] else { continue };
-            if w != wake {
-                continue;
-            }
-            if let Some(b) = self.borrower[r] {
-                return Err(alloc::format!("R{r} lent by value {owner} is still held by {b} at {at}"));
-            }
-            self.lent[r] = None;
-            self.used[r] = true;
-        }
-        let Some(going) = self.holes.get(&at) else { return Ok(()) };
-        for &(v, wake) in going {
             let Some(&r) = self.reg.get(&v) else { continue };
             let r = r as usize;
-            if self.freed.contains(&v) || !self.used[r] || self.lent[r].is_some() || self.borrower[r].is_some() {
-                continue;
+            // Still asleep there: not given back meanwhile.
+            let Some(k) = self.asleep[r].iter().position(|x| *x == v) else { continue };
+            self.asleep[r].swap_remove(k);
+            if self.used[r] {
+                return Err(alloc::format!("R{r} of sleeping value {v} is held when it wakes at {at}"));
             }
-            self.used[r] = false;
-            self.lent[r] = Some((wake, v));
-            self.waking.push(Reverse((wake, r as u8)));
+            self.used[r] = true;
         }
         Ok(())
     }
@@ -6255,13 +6322,12 @@ impl Alloc {
         }
         if let Some(&r) = self.reg.get(&v) {
             let r = r as usize;
-            if self.borrower[r] == Some(v) {
-                self.borrower[r] = None;
+            // Asleep, the register is not its own to give up now:
+            // whatever holds it meanwhile keeps it.
+            match self.asleep[r].iter().position(|x| *x == v) {
+                Some(k) => { self.asleep[r].swap_remove(k); }
+                None => self.used[r] = false,
             }
-            if self.lent[r].is_some_and(|(_, owner)| owner == v) {
-                self.lent[r] = None;
-            }
-            self.used[r] = false;
         }
         if let Some(p) = self.preg.get(&v) {
             self.pused[*p as usize] = false;
@@ -6282,9 +6348,6 @@ impl Alloc {
 
     /// A value's register, noted for `sweep`.
     fn assign(&mut self, v: V, r: u8) {
-        if self.lent[r as usize].is_some() {
-            self.borrower[r as usize] = Some(v);
-        }
         self.reg.insert(v, r);
         self.expiry.push(Reverse((self.last_use.get(&v).copied().unwrap_or(0), v)));
     }
@@ -6320,6 +6383,7 @@ impl Alloc {
                     let tmp = (0..255u8).find(|q| !self.used[*q as usize] && !keep.contains(q))
                         .ok_or("out of registers")?;
                     self.used[tmp as usize] = true;
+                    self.taken.push((self.now, tmp));
                     temps.push(tmp);
                     self.highest = self.highest.max(tmp);
                     self.out.push(Op::Mov { dst: tmp, src: Src::R(t) });
@@ -6365,6 +6429,7 @@ impl Alloc {
 
     fn run(&mut self, ir: &[Ir]) -> Result<(), String> {
         for (at, i) in ir.iter().enumerate() {
+            self.now = at;
             self.sweep(at);
             self.lend(at)?;
             if let Some(vs) = self.early.get(&at).cloned() {
@@ -6375,16 +6440,16 @@ impl Alloc {
                         continue;
                     }
                     if !self.reg.contains_key(&v) {
-                        self.need_until = self.last_use.get(&v).copied().unwrap_or(at).max(at);
+                        self.needing(at, &[v]);
                         let r = self.take(1)?;
                         self.assign(v, r);
                     }
                 }
             }
-            // What this instruction defines keeps its registers to its
-            // last use; anything else taken here is given back by the
+            // What this instruction defines keeps its registers wherever
+            // it is alive; anything else taken here is given back by the
             // instruction's end.
-            self.need_until = defs(i).iter().map(|d| self.last_use.get(d).copied().unwrap_or(at)).fold(at, usize::max);
+            self.needing(at, &defs(i));
             let read = uses(i);
             match i {
                 Ir::Label(l) => self.out.push(Op::Label(*l)),
@@ -6466,9 +6531,9 @@ impl Alloc {
                     // before, so a block that ended by handing eleven
                     // loaded words to the next held twenty-two
                     // registers for them (HDRP's lighting, 2026-12-31).
-                    // Not a register the source only borrowed - that
-                    // one is due back - and not one another move of
-                    // this copy is to write.
+                    // Not a register in which something sleeps that is
+                    // alive where the destination is, and each source
+                    // handed on once.
                     let mut regs = Vec::new();
                     let mut handed: Vec<V> = Vec::new();
                     for (d, s) in moves {
@@ -6482,7 +6547,7 @@ impl Alloc {
                             continue;
                         }
                         let Some(&r) = self.reg.get(x) else { continue };
-                        if self.lent[r as usize].is_some() || self.borrower[r as usize].is_some() {
+                        if self.asleep[r as usize].iter().any(|w| self.clashes(*w)) {
                             continue;
                         }
                         handed.push(*x);
@@ -6778,15 +6843,20 @@ impl Alloc {
                     for k in 0..n {
                         let r = base + k as u8;
                         self.used[r as usize] = true;
+                        if !matches!(vals[k], Val::V(x) if self.reg.get(&x) == Some(&r)) {
+                            self.taken.push((at, r));
+                        }
                         self.highest = self.highest.max(r);
                         self.mov(r, vals[k]);
                     }
                     self.out.push(Op::ASt { data: base, addr: *addr, comps: n as u8, vtx: vreg });
-                    // The slots that held no live value are free again.
+                    // The slots that held no live value are free again: a
+                    // value asleep in one does not hold it.
                     for k in 0..n {
                         let r = base + k as u8;
                         let live = self.reg.iter().any(|(v, reg)| {
                             *reg == r && self.last_use.get(v).copied().unwrap_or(0) > at
+                                && !self.freed.contains(v) && !self.asleep[r as usize].contains(v)
                         });
                         if !live {
                             self.used[r as usize] = false;
@@ -7427,7 +7497,8 @@ fn mark_reuse(instrs: &mut [Instr]) {
 
 /// Registers for the IR's values, and the instructions with them.
 fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Alloc, String> {
-    let (last_use, first, holes) = last_uses(ir);
+    let (last_use, first, runs) = lives(ir);
+    let holes = holes_of(&runs);
     let mut early: BTreeMap<usize, Vec<V>> = BTreeMap::new();
     for i in ir {
         if let Ir::Copy { moves } = i {
@@ -7450,15 +7521,17 @@ fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Alloc, String> {
         reg: BTreeMap::new(), used, last_use: last_use.clone(), out: Vec::new(), highest: 0,
         freed: BTreeSet::new(), early: early.clone(), preg: BTreeMap::new(), pused: [false; 7],
         expiry: BinaryHeap::new(), constant_loads,
-        lent: vec![None; 255], waking: BinaryHeap::new(), borrower: vec![None; 255], holes, need_until: 0,
+        asleep: vec![Vec::new(); 255], waking: BinaryHeap::new(), holes, runs: runs.clone(), need: Vec::new(),
+        taken: Vec::new(), now: 0, highest_at: 0, without_holes: None,
     };
-    // With the holes' registers lent out, then - should a lent register
-    // be found held when its value wakes, which the deadline in `take`
-    // is there to prevent - without.
+    // With the holes' registers free to others, then - should a register
+    // be found held when a value asleep in it wakes, which the check in
+    // `take` is there to prevent - without.
     let mut a = alloc(holes);
-    if a.run(ir).is_err() {
+    if let Err(why) = a.run(ir) {
         a = alloc(BTreeMap::new());
         a.run(ir)?;
+        a.without_holes = Some(why);
     }
     Ok(a)
 }
@@ -7518,12 +7591,14 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
 /// `compile_specialized`, with what `opts` asks for as well.
 pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options)
                        -> Result<Compiled, String> {
-    compile_seen(words, bind, spec, opts, &mut |_| {})
+    compile_seen(words, bind, spec, opts, &mut |_, _| {})
 }
 
-/// `compile_options`, showing `seen` the operations the allocator is
-/// about to be given (compile/pressure.rs looks at what they hold).
-fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options, seen: &mut dyn FnMut(&[Ir]))
+/// `compile_options`, showing `seen` the operations the allocator was
+/// given and what it made of them (compile/pressure.rs looks at what
+/// they hold, compile/check.rs at whether the registers are right).
+fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options,
+                seen: &mut dyn FnMut(&[Ir], &Alloc))
                 -> Result<Compiled, String> {
     let m = spirv::parse_specialized(words, spec)?;
     let stage = match m.model {
@@ -7647,8 +7722,8 @@ fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Op
         0
     };
 
-    seen(&l.ir);
     let a = allocate(&l.ir, constant_loads)?;
+    seen(&l.ir, &a);
     let mut instrs = schedule(&a.out)?;
     mark_reuse(&mut instrs);
     // Each site's instruction: each IR shared access became one LDS,
@@ -8237,5 +8312,46 @@ mod holes {
         // And everything live at once has a register of its own.
         assert_ne!(a.reg[&1], a.reg[&2]);
         assert_ne!(a.reg[&4], a.reg[&2]);
+        assert_eq!(check::check_allocation(&ir, &a), Ok(()));
+    }
+
+    /// Two variables written and read by turns: v1 alive at 0-1 and
+    /// 4-5, v2 at 2-3 and 6-7. Neither's life lies inside a hole of the
+    /// other's, and they are never alive together.
+    fn by_turns() -> Vec<Ir> {
+        let one = 0x3f80_0000;
+        vec![
+            Ir::Copy { moves: vec![(1, Val::Imm(one))] },
+            Ir::FAdd { dst: 10, a: Val::V(1), b: Val::Imm(one), sat: false },
+            Ir::Copy { moves: vec![(2, Val::Imm(one))] },
+            Ir::FAdd { dst: 11, a: Val::V(2), b: Val::V(10), sat: false },
+            Ir::Copy { moves: vec![(1, Val::V(11))] },
+            Ir::FAdd { dst: 12, a: Val::V(1), b: Val::Imm(one), sat: false },
+            Ir::Copy { moves: vec![(2, Val::V(12))] },
+            Ir::FAdd { dst: 13, a: Val::V(2), b: Val::Imm(one), sat: false },
+            Ir::Out { vals: vec![(0, Val::V(13))] },
+        ]
+    }
+
+    #[test]
+    fn values_alive_by_turns_share_a_register() {
+        let ir = by_turns();
+        let a = allocate(&ir, false).unwrap();
+        assert!(a.without_holes.is_none(), "{:?}", a.without_holes);
+        assert_eq!(a.reg[&1], a.reg[&2], "{:?}", a.reg);
+        assert_eq!(check::check_allocation(&ir, &a), Ok(()));
+    }
+
+    /// The check itself: the same allocation with a value moved into a
+    /// register another is alive in is refused, and says which.
+    #[test]
+    fn two_values_alive_in_one_register_are_found() {
+        let ir = by_turns();
+        let mut a = allocate(&ir, false).unwrap();
+        // v10 is alive from 1 to 3, v2 from 2.
+        let r = a.reg[&2];
+        a.reg.insert(10, r);
+        let found = check::check_allocation(&ir, &a);
+        assert!(found.as_ref().is_err_and(|e| e.contains(&alloc::format!("R{r} "))), "{found:?}");
     }
 }

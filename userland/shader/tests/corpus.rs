@@ -124,11 +124,17 @@ fn run(dir: &Path) -> Vec<(String, Result<usize, String>)> {
             Some(l) => compile_specialized(&w, &bind_for(l, is_compute(&w)), &l.spec),
             None => compile_specialized(&w, &any_binding, &[]),
         });
+        // And the registers it was given, against the lives they were
+        // given for (compile/check.rs).
+        let registers = match &layout {
+            Some(l) => shader::allocation_checked(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default()),
+            None => shader::allocation_checked(&w, &any_binding, &[], Default::default()),
+        };
         out.push((name, match r {
             Ok(Ok(c)) => match highest_written(&c.code) {
                 Some(r) if c.registers < r as u32 + 3 => Err(format!(
                     "writes R{r} under a register count of {} - the card would stop it, register out of range", c.registers)),
-                _ => Ok(c.code.len() / 4),
+                _ => registers.map(|()| c.code.len() / 4),
             },
             Ok(Err(e)) => Err(e),
             Err(_) => Err("PANIC".into()),
