@@ -162,8 +162,10 @@ pub fn run() {
         // The picker is for the asker's window, and stays above it: the
         // asker's window is brought to the front, as its program might
         // or a press on its frame would, and what is on top where the
-        // two overlap must still be the picker. Then the picker has the
-        // keyboard back, as a press on it would give it.
+        // two overlap must still be the picker. And the picker must have
+        // the keyboard back without anybody pressing on it: the asking
+        // window is disabled, and the library that asked tells the
+        // picker to come forward when it finds that window in front.
         if n == 0 {
             let middle = crate::window::place(asker_window).map(|(x, y, w, h)| (x + w as i32 / 2, y + h as i32 / 2));
             let covers = |at: (i32, i32)| crate::window::place(window)
@@ -171,10 +173,23 @@ pub fn run() {
             if let Some(at) = middle.filter(|at| covers(*at)) {
                 crate::window::bring_front(asker_window, asker);
                 let on_top = crate::window::at(at.0 as usize, at.1 as usize);
-                crate::window::bring_front(window, picker);
                 if on_top != Some((window, picker)) {
                     crate::serial_println!("  with the asking window brought to the front, {:?} was on top of it and not the picker", on_top);
                     why = Some("the picker went under the window it was for when that was brought to the front");
+                    break;
+                }
+                // The asker's own thread first takes the front it was
+                // given, and only then hands it on: both have to have
+                // happened and be done with before a key is sent.
+                let began = time::cycles();
+                let mut back = 0;
+                while back < 200 && time::ms_since(began) < 5000 {
+                    back = if up() { back + 1 } else { 0 };
+                    thread::yield_now();
+                }
+                if !up() {
+                    crate::serial_println!("  the asking window kept the front, and the keys with it");
+                    why = Some("the picker did not come forward when the window it was for was brought to the front");
                     break;
                 }
             }

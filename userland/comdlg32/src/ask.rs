@@ -96,6 +96,7 @@ unsafe extern "system" {
     fn GetSystemDirectoryW(into: *mut u16, room: u32) -> u32;
     fn GetFullPathNameW(name: *const u16, room: u32, into: *mut u16, file_part: *mut *mut u16) -> u32;
     fn GetStdHandle(which: u32) -> Handle;
+    fn OutputDebugStringA(text: *const u8);
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -111,6 +112,7 @@ unsafe extern "system" {
     fn EnableWindow(window: Handle, enable: i32) -> i32;
     fn GetAncestor(window: Handle, how: u32) -> Handle;
     fn SetForegroundWindow(window: Handle) -> i32;
+    fn GetForegroundWindow() -> Handle;
     fn muninn_glass(window: Handle) -> u64;
 }
 
@@ -365,6 +367,18 @@ fn start() -> Option<Picker> {
     }
 }
 
+/// A line on the log: what was asked of the picker and what came of it,
+/// which is the first thing anybody wants to know of a program whose
+/// "save as" did nothing.
+fn note(text: alloc::string::String) {
+    let line = alloc::format!("comdlg32: {text}\0");
+    unsafe { OutputDebugStringA(line.as_ptr()) };
+}
+
+fn lossy(text: &[u16]) -> alloc::string::String {
+    alloc::string::String::from_utf16_lossy(text)
+}
+
 /// The desktop's number for a window of this program that is on it.
 fn desktop_number(owner: Handle) -> Option<u64> {
     const GA_ROOT: u32 = 2;
@@ -390,6 +404,7 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
     const PM_REMOVE: u32 = 1;
     const WM_QUIT: u32 = 0x0012;
     const INFINITE: u32 = u32::MAX;
+    const WAIT_TIMEOUT: u32 = 0x102;
     let Some(picker) = start() else { return Ended::Failed };
 
     let mut request = Vec::new();
@@ -439,6 +454,25 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
         line(&mut request, "for", &number(n));
     }
     line(&mut request, "show", &[]);
+    note(alloc::format!(
+        "the picker is asked for {}: title \"{}\", folder \"{}\", name \"{}\", {} kind(s) of file, extension \"{}\"{}{}{}{}, for {}",
+        match ask.want {
+            Want::Open => "a file",
+            Want::OpenMany => "files",
+            Want::Save => "a name to save under",
+            Want::Folder => "a folder",
+        },
+        lossy(&ask.title), lossy(&ask.folder), lossy(&ask.name), ask.kinds.len(), lossy(&ask.extension),
+        if ask.must_file { ", which must be there" } else { "" },
+        if ask.must_folder { ", in a folder that is" } else { "" },
+        if ask.ask_replace { ", asking before one is replaced" } else { "" },
+        if ask.ask_create { ", asking before one is made" } else { "" },
+        match desktop_number(ask.owner) {
+            Some(n) => alloc::format!("window {n}"),
+            None if ask.owner.is_null() => alloc::string::String::from("no window"),
+            None => alloc::string::String::from("a window that is not this program's"),
+        },
+    ));
 
     // The window it is for takes nothing while it is up, as the owner of
     // a modal dialog does not; it is given back what it had afterwards.
@@ -460,6 +494,10 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
     };
     let mut chosen: Vec<Vec<u16>> = Vec::new();
     let mut agreed = false;
+    // Whether the picker is up, and whether the window it is for was the
+    // one in front when last looked at.
+    let mut shown = false;
+    let mut owner_in_front = true;
     let mut closing = ended.is_some();
     let mut close_said = false;
     let mut over = thread.is_null();
@@ -476,7 +514,10 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
                 None => (&one[..], &one[one.len()..]),
             };
             let said = match word {
-                b"shown" => hear(Heard::Shown),
+                b"shown" => {
+                    shown = true;
+                    hear(Heard::Shown)
+                }
                 b"folder" => hear(Heard::Folder(&windows_spelling(&wide(rest)))),
                 b"type" => hear(Heard::Kind(core::str::from_utf8(rest).ok().and_then(|t| t.parse().ok()).unwrap_or(1))),
                 b"marked" if rest.is_empty() => hear(Heard::Marked(&[])),
@@ -527,7 +568,20 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
                 break;
             }
         }
-        let woke = unsafe { MsgWaitForMultipleObjects(1, &shared.bell, 0, INFINITE, QS_ALLINPUT) };
+        // The window the picker is for, brought to the front - by its
+        // program, or by a press on its frame: it is disabled and can do
+        // nothing there, and on Windows it is the dialog that comes
+        // forward. The picker is told, and comes forward.
+        if !owner.is_null() {
+            let in_front = unsafe { GetForegroundWindow() } == owner;
+            if in_front && !owner_in_front && shown && !close_said {
+                write(picker.to, b"front\n");
+            }
+            owner_in_front = in_front;
+        }
+        // Looked at again a few times a second: gaining the front is
+        // something the thread does, not a message in its queue.
+        let woke = unsafe { MsgWaitForMultipleObjects(1, &shared.bell, 0, if owner.is_null() { INFINITE } else { 50 }, QS_ALLINPUT) };
         if woke == 1 {
             let mut msg: Msg = unsafe { core::mem::zeroed() };
             while unsafe { PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
@@ -543,9 +597,9 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
                     DispatchMessageW(&msg);
                 }
             }
-        } else if woke != 0 {
-            // Neither the bell nor a message: the wait itself failed,
-            // and there is nothing to wait with.
+        } else if woke != 0 && woke != WAIT_TIMEOUT {
+            // Neither the bell nor a message nor the time: the wait
+            // itself failed, and there is nothing to wait with.
             break;
         }
     }
@@ -568,8 +622,18 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
         }
     }
     match ended {
-        Some(failed) => failed,
-        None if agreed && !chosen.is_empty() => Ended::Chosen(chosen),
-        None => Ended::Nothing,
+        Some(failed) => {
+            note(alloc::string::String::from("the picker could not be asked"));
+            failed
+        }
+        None if agreed && !chosen.is_empty() => {
+            let all: Vec<alloc::string::String> = chosen.iter().map(|c| lossy(c)).collect();
+            note(alloc::format!("the picker gave {}", all.join(", ")));
+            Ended::Chosen(chosen)
+        }
+        None => {
+            note(alloc::string::String::from("the picker gave nothing"));
+            Ended::Nothing
+        }
     }
 }

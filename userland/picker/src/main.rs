@@ -138,7 +138,7 @@ unsafe extern "system" {
     pub fn GetKeyState(key: i32) -> i16;
     pub fn SetCapture(window: Handle) -> Handle;
     pub fn ReleaseCapture() -> i32;
-    fn SetForegroundWindow(window: Handle) -> i32;
+    pub fn SetForegroundWindow(window: Handle) -> i32;
     fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
     fn muninn_glass(window: Handle) -> u64;
     fn muninn_owned_by(window: Handle, glass: u64) -> i32;

@@ -816,6 +816,11 @@ impl State {
                 wire::say("none", &[]);
                 return Some(NOTHING);
             }
+            // The window this is for was brought to the front, where it
+            // can do nothing while this is up: this comes forward.
+            b"front" => unsafe {
+                crate::SetForegroundWindow(self.window);
+            },
             _ => {}
         }
         None
