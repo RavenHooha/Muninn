@@ -5271,6 +5271,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     gdi_measures_and_draws(frames);
     a_dialog(frames);
     a_window();
+    the_glass();
     the_desk();
 
     match exec::pending() {
@@ -8585,6 +8586,248 @@ fn a_window() {
     }
     check::record("a program draws a window", false,
                   "the window was drawn but what reached the screen is not what was in it");
+}
+
+/// Windows that are seen through, and a window that owns another: every
+/// pixel GLASST.EXE's windows leave on the screen, held to what blending
+/// them as Windows does makes it.
+///
+/// The program first shows and destroys ten windows, one after another -
+/// two more than it may have at once, so the eight it then makes are
+/// made only if a destroyed window's number is given to the next. It
+/// puts a background of known pixels up and lays over it a
+/// window whose frame is extended over all of it, a layered window given
+/// its picture, one with a weight over all of it and one with a colour
+/// that is not drawn; and a window with one it owns and a third that is
+/// nobody's (its source has the places and the colours, which are written
+/// down here again on purpose). The screen is read back three times - as
+/// it comes up, after `1` and after `2`, which change how each is blended
+/// and bring first the owned window and then its owner to the front - and
+/// the window a press would go to is asked where a layered window drew
+/// nothing, where one is weighed at nothing, and where a window of glass
+/// drew nothing: what is under the first two, the third itself, as
+/// Windows answered `WindowFromPoint` of the same windows.
+fn the_glass() {
+    const PROGRAM: &str = "GLASST.EXE";
+    const BLENDED: &str = "a window is blended by its own alpha, by a weight, and without its key";
+    const THROUGH: &str = "a press goes through what a layered window did not draw";
+    const OWNED: &str = "a window stays above the window that owns it";
+    const ANSWERS: &str = "dwmapi and the layered calls answer as Windows does";
+    // x, y, width, height on the screen.
+    type Place = (usize, usize, usize, usize);
+    const BACK: Place = (320, 40, 400, 280);
+    const GLASS: Place = (340, 60, 96, 64);
+    const PICTURE: Place = (460, 60, 96, 64);
+    const WEIGHED: Place = (580, 60, 96, 64);
+    const KEYED: Place = (340, 150, 96, 64);
+    const OWNER: Place = (340, 240, 160, 70);
+    const OWNED_AT: Place = (420, 250, 120, 40);
+    const OTHER: Place = (330, 280, 60, 40);
+    const HALF: u32 = 128;
+
+    serial_println!("");
+    serial_println!("  ---- glass ----");
+    if crate::vfs::read(PROGRAM).is_none() {
+        for name in [BLENDED, THROUGH, OWNED, ANSWERS] {
+            check::absent(name, "GLASST.EXE is not on this disk");
+        }
+        return;
+    }
+    let (screen_w, screen_h) = screen::dimensions();
+    if commands::desktop_routes_input() || screen_w < BACK.0 + BACK.2 || screen_h < BACK.1 + BACK.3 {
+        for name in [BLENDED, THROUGH, OWNED, ANSWERS] {
+            check::absent(name, "the pictures are read off the bare console, and a screen they fit on");
+        }
+        return;
+    }
+    let Some(slot) = (unsafe { user::spawn_process(PROGRAM, PROGRAM) }) else {
+        check::record(ANSWERS, false, "it would not start");
+        return;
+    };
+
+    // Four bytes each taken down to `by` parts of 255, as the kernel
+    // takes a window's pixels down; and one pixel laid over another by
+    // its own alpha, its colours multiplied by it already.
+    fn dimmed(p: [u8; 4], by: u32) -> [u8; 4] {
+        p.map(|v| {
+            let t = v as u32 * by + 128;
+            ((t + (t >> 8)) >> 8) as u8
+        })
+    }
+    fn over(p: [u8; 4], under: [u8; 3]) -> [u8; 3] {
+        let keep = 255 - p[3] as u32;
+        core::array::from_fn(|i| {
+            let t = under[i] as u32 * keep + 128;
+            (p[i] as u32 + ((t + (t >> 8)) >> 8)).min(255) as u8
+        })
+    }
+    fn inside(p: Place, x: usize, y: usize) -> Option<(usize, usize)> {
+        (x >= p.0 && x < p.0 + p.2 && y >= p.1 && y < p.1 + p.3).then(|| (x - p.0, y - p.1))
+    }
+    // The three columns of a picture that carries its own alpha.
+    fn see(x: usize, w: usize) -> [u8; 4] {
+        match x * 3 / w {
+            0 => [0, 0, 0, 0],
+            1 => [0x20, 0x40, 0x60, 0x80],
+            _ => [0x10, 0x90, 0xF0, 0xFF],
+        }
+    }
+    // What a pixel of the screen should be, in picture 1, 2 or 3.
+    let expected = |x: usize, y: usize, picture: u8| -> [u8; 3] {
+        let (bx, by) = (x - BACK.0, y - BACK.1);
+        let back = [(bx * 255 / BACK.2) as u8, (by * 255 / BACK.3) as u8, 0x40];
+        if let Some((lx, _)) = inside(GLASS, x, y) {
+            let p = see(lx, GLASS.2);
+            // Solid again in the third: its pixels as they are.
+            return if picture == 3 { [p[0], p[1], p[2]] } else { over(p, back) };
+        }
+        if let Some((lx, _)) = inside(PICTURE, x, y) {
+            let p = see(lx, PICTURE.2);
+            return over(if picture == 1 { p } else { dimmed(p, HALF) }, back);
+        }
+        if inside(WEIGHED, x, y).is_some() {
+            // Weighed at nothing in the third: not seen at all.
+            return if picture == 3 { back } else { over(dimmed([0xC0, 0x20, 0x60, 0xFF], HALF), back) };
+        }
+        if let Some((lx, _)) = inside(KEYED, x, y) {
+            if lx * 2 < KEYED.2 {
+                return back;
+            }
+            let p = [0x30, 0xA0, 0x50, 0xFF];
+            return over(if picture == 1 { p } else { dimmed(p, HALF) }, back);
+        }
+        // The owned window over its owner in all three; the third
+        // window over the owner until the owned one is brought to the
+        // front and its owner comes up under it.
+        if inside(OWNED_AT, x, y).is_some() {
+            return [0x20, 0xC0, 0x20];
+        }
+        if picture == 1 && inside(OTHER, x, y).is_some() {
+            return [0xC0, 0x40, 0x40];
+        }
+        if inside(OWNER, x, y).is_some() {
+            return [0x20, 0x20, 0xC0];
+        }
+        if inside(OTHER, x, y).is_some() {
+            return [0xC0, 0x40, 0x40];
+        }
+        back
+    };
+
+    // The screen where the background is, against a picture: how many
+    // pixels differ inside `part`, and the first of them.
+    let mut shot = alloc::vec![0u8; BACK.2 * BACK.3 * 4];
+    let mut compare = |picture: u8, part: &[Place]| -> Option<(usize, Option<(usize, usize, [u8; 3], [u8; 3])>)> {
+        if !screen::read(BACK.0, BACK.1, BACK.2, BACK.3, &mut shot) {
+            return None;
+        }
+        let (mut wrong, mut first) = (0, None);
+        for y in BACK.1..BACK.1 + BACK.3 {
+            for x in BACK.0..BACK.0 + BACK.2 {
+                if !part.iter().any(|p| inside(*p, x, y).is_some()) {
+                    continue;
+                }
+                let at = ((y - BACK.1) * BACK.2 + (x - BACK.0)) * 4;
+                let (got, want) = ([shot[at], shot[at + 1], shot[at + 2]], expected(x, y, picture));
+                if got != want {
+                    wrong += 1;
+                    first = first.or(Some((x, y, want, got)));
+                }
+            }
+        }
+        Some((wrong, first))
+    };
+    // Waits for a picture to be on the screen, whole; then says, part by
+    // part, what of it is not.
+    let blended_parts = [GLASS, PICTURE, WEIGHED, KEYED];
+    let owned_parts = [OWNER, OWNED_AT, OTHER];
+    let mut wait_for = |picture: u8| -> Option<(usize, usize)> {
+        let began = time::cycles();
+        let mut last = None;
+        while time::ms_since(began) < 15_000 && !thread::finished(slot) {
+            last = compare(picture, &[BACK]);
+            if matches!(last, Some((0, _)) | None) {
+                break;
+            }
+            thread::yield_now();
+        }
+        last?;
+        let blended = compare(picture, &blended_parts)?;
+        let owned = compare(picture, &owned_parts)?;
+        for (what, (wrong, first)) in [("blended", blended), ("owned", owned)] {
+            if let Some((x, y, want, got)) = first {
+                serial_println!("  picture {}, the {} windows: {} pixel(s) differ, first at ({}, {}): wanted {:02x?} got {:02x?}",
+                                picture, what, wrong, x, y, want, got);
+            }
+        }
+        if let Some((wrong, Some((x, y, want, got)))) = last.filter(|l| l.0 != 0 && blended.0 + owned.0 == 0) {
+            serial_println!("  picture {}, the background: {} pixel(s) differ, first at ({}, {}): wanted {:02x?} got {:02x?}",
+                            picture, wrong, x, y, want, got);
+        }
+        Some((blended.0 + last.map_or(0, |l| l.0).saturating_sub(blended.0 + owned.0), owned.0))
+    };
+
+    let first = wait_for(1);
+    // Where a press would go: on the background where nothing is over
+    // it; where the layered picture drew nothing, and where the keyed
+    // window is its key, the background still; where either drew, and
+    // where the glass drew nothing, the window itself.
+    let at = |p: Place, dx: usize| window::at(p.0 + dx, p.1 + p.3 / 2).map(|w| w.0);
+    let back = window::at(BACK.0 + 5, BACK.1 + 5).map(|w| w.0);
+    let through = [at(PICTURE, 8), at(KEYED, 8)];
+    let taken = [at(PICTURE, 80), at(KEYED, 80), at(GLASS, 8), at(WEIGHED, 8)];
+    let pressed = back.is_some() && through.iter().all(|w| *w == back)
+        && taken.iter().all(|w| w.is_some() && *w != back);
+    if !pressed {
+        serial_println!("  a press on the background goes to {:?}; where a layered window drew nothing, to {:?}; \
+                         where one drew, and on glass and a weighed window, to {:?}", back, through, taken);
+    }
+    crate::input::inject("1");
+    let second = wait_for(2);
+    crate::input::inject("2");
+    let third = wait_for(3);
+    // Weighed at nothing, the window lets the press through; it took it
+    // at half.
+    let faint = at(WEIGHED, 8);
+    let pressed = pressed && faint == back;
+    if faint != back {
+        serial_println!("  a press on a window weighed at nothing goes to {:?}, and on the background to {:?}", faint, back);
+    }
+    crate::input::inject("q");
+    let waited = time::cycles();
+    while !thread::finished(slot) && time::ms_since(waited) < 10_000 {
+        thread::yield_now();
+    }
+
+    let (Some(first), Some(second), Some(third)) = (first, second, third) else {
+        for name in [BLENDED, THROUGH, OWNED] {
+            check::absent(name, "this screen cannot be read back - no shadow, or under three bytes a pixel");
+        }
+        return;
+    };
+    check::record(BLENDED, first.0 + second.0 + third.0 == 0,
+        "glass and a layered picture by their pixels' alpha, the picture again at half weight, a weight over all \
+         of a window, a key alone and with a weight, and glass made solid again: every pixel as Windows blends it");
+    check::record(THROUGH, pressed,
+        "to the window under it where a layered picture is clear, where a keyed window is its key and where \
+         one is weighed at nothing; to the window itself where it drew, at half weight, and everywhere on glass");
+    check::record(OWNED, first.1 + second.1 + third.1 == 0,
+        "shown before its owner it is above it; brought to the front its owner comes up under it, over a window \
+         that was above; and the owner brought to the front stays under it");
+    if !thread::finished(slot) {
+        check::record(ANSWERS, false, "the program did not end when q was pressed");
+        return;
+    }
+    match thread::status(slot) {
+        7 => check::record(ANSWERS, true,
+            "DwmIsCompositionEnabled, DwmExtendFrameIntoClientArea, Set- and GetLayeredWindowAttributes, \
+             UpdateLayeredWindow, and GetWindow's owner and order"),
+        40 => check::record(ANSWERS, false, "an answer was not Windows' - the lines above say which"),
+        other => {
+            serial_println!("  it ended with {}", other);
+            check::record(ANSWERS, false, "the program ended for its own reason");
+        }
+    }
 }
 
 /// Three quarters of a megabyte, read off the disk and pushed through a
