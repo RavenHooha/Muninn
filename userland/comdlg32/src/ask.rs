@@ -97,6 +97,9 @@ unsafe extern "system" {
     fn GetFullPathNameW(name: *const u16, room: u32, into: *mut u16, file_part: *mut *mut u16) -> u32;
     fn GetStdHandle(which: u32) -> Handle;
     fn OutputDebugStringA(text: *const u8);
+    fn GetTickCount() -> u32;
+    /// The desk, asked how things are this instant (kernel/src/desk.rs).
+    fn muninn_input(what: u64, a: u64, b: u64, c: u64) -> u64;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -112,8 +115,7 @@ unsafe extern "system" {
     fn EnableWindow(window: Handle, enable: i32) -> i32;
     fn GetAncestor(window: Handle, how: u32) -> Handle;
     fn SetForegroundWindow(window: Handle) -> i32;
-    fn GetForegroundWindow() -> Handle;
-    fn muninn_glass(window: Handle) -> u64;
+    fn muninn_glass_of(window: Handle) -> u64;
 }
 
 const SEPARATOR: u16 = b'\\' as u16;
@@ -379,18 +381,50 @@ fn lossy(text: &[u16]) -> alloc::string::String {
     alloc::string::String::from_utf16_lossy(text)
 }
 
-/// The desktop's number for a window of this program that is on it.
+/// Whether the window in front of the machine, this instant, is this
+/// program's window of that number. Asked of the desk itself: what
+/// `GetForegroundWindow` says is what the window's own thread last heard,
+/// and the thread that waits here may be that thread.
+fn in_front(number: u64) -> bool {
+    /// The keyboard and the pointer as they are, as the desk writes
+    /// them (kernel/src/desk.rs, `Now`; the same in user32).
+    #[repr(C)]
+    struct Now {
+        down: [u64; 8],
+        toggles: u32,
+        buttons: u32,
+        x: i32,
+        y: i32,
+        /// The window in front plus one if it is this program's.
+        front: u32,
+        clipped: u32,
+        clip: [i32; 4],
+        mouse: u32,
+    }
+    let mut now: Now = unsafe { core::mem::zeroed() };
+    unsafe { muninn_input(1, &raw mut now as u64, 0, 0) };
+    now.front as u64 == number + 1
+}
+
+/// The desktop's number for the window a dialog is for: a window of this
+/// program's that is on the screen, or the window a program that started
+/// this one calls by that handle (`muninn_glass_of` in user32 says why).
 fn desktop_number(owner: Handle) -> Option<u64> {
     const GA_ROOT: u32 = 2;
     unsafe {
-        if owner.is_null() || IsWindow(owner) == 0 {
+        if owner.is_null() {
             return None;
         }
-        let top = GetAncestor(owner, GA_ROOT);
-        if top.is_null() || IsWindowVisible(top) == 0 {
-            return None;
-        }
-        Some(muninn_glass(top)).filter(|&n| n != u64::MAX)
+        let top = if IsWindow(owner) != 0 {
+            let top = GetAncestor(owner, GA_ROOT);
+            if top.is_null() || IsWindowVisible(top) == 0 {
+                return None;
+            }
+            top
+        } else {
+            owner
+        };
+        Some(muninn_glass_of(top)).filter(|&n| n != u64::MAX)
     }
 }
 
@@ -468,9 +502,10 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
         if ask.ask_replace { ", asking before one is replaced" } else { "" },
         if ask.ask_create { ", asking before one is made" } else { "" },
         match desktop_number(ask.owner) {
-            Some(n) => alloc::format!("window {n}"),
+            Some(n) if unsafe { IsWindow(ask.owner) } != 0 => alloc::format!("window {n}"),
+            Some(n) => alloc::format!("window {n}, of the program that started this one"),
             None if ask.owner.is_null() => alloc::string::String::from("no window"),
-            None => alloc::string::String::from("a window that is not this program's"),
+            None => alloc::string::String::from("a window nobody knows"),
         },
     ));
 
@@ -494,10 +529,14 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
     };
     let mut chosen: Vec<Vec<u16>> = Vec::new();
     let mut agreed = false;
-    // Whether the picker is up, and whether the window it is for was the
-    // one in front when last looked at.
+    // Whether the picker is up; the desktop's number of the window it is
+    // for, if that is this program's; and when the picker was last told
+    // to come forward.
     let mut shown = false;
-    let mut owner_in_front = true;
+    // (Only a window of this program's: another's is not this thread's
+    // to look after, and its program sees to it itself.)
+    let owner_number = if owner.is_null() { None } else { desktop_number(owner) };
+    let mut told_front = unsafe { GetTickCount() }.wrapping_sub(1000);
     let mut closing = ended.is_some();
     let mut close_said = false;
     let mut over = thread.is_null();
@@ -572,16 +611,23 @@ pub fn run(ask: &Ask, close: &AtomicBool, hear: &mut dyn FnMut(Heard) -> Say) ->
         // program, or by a press on its frame: it is disabled and can do
         // nothing there, and on Windows it is the dialog that comes
         // forward. The picker is told, and comes forward.
-        if !owner.is_null() {
-            let in_front = unsafe { GetForegroundWindow() } == owner;
-            if in_front && !owner_in_front && shown && !close_said {
-                write(picker.to, b"front\n");
-            }
-            owner_in_front = in_front;
+        if let Some(number) = owner_number
+            && shown
+            && !close_said
+            && in_front(number)
+            && unsafe { GetTickCount() }.wrapping_sub(told_front) >= 200
+        {
+            // Said again if it is still so a fifth of a second on: the
+            // window's own thread may take the front a moment after it
+            // was given, and after the picker has taken it back.
+            told_front = unsafe { GetTickCount() };
+            write(picker.to, b"front\n");
         }
-        // Looked at again a few times a second: gaining the front is
-        // something the thread does, not a message in its queue.
-        let woke = unsafe { MsgWaitForMultipleObjects(1, &shared.bell, 0, if owner.is_null() { INFINITE } else { 50 }, QS_ALLINPUT) };
+        // Looked at again a few times a second: which window is in
+        // front is not a message in anybody's queue.
+        let woke = unsafe {
+            MsgWaitForMultipleObjects(1, &shared.bell, 0, if owner_number.is_none() { INFINITE } else { 50 }, QS_ALLINPUT)
+        };
         if woke == 1 {
             let mut msg: Msg = unsafe { core::mem::zeroed() };
             while unsafe { PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {

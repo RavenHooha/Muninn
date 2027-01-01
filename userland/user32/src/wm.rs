@@ -899,6 +899,9 @@ pub(crate) fn glass_made(h: Handle) -> Option<usize> {
     // one may own others it had a number for already.
     crate::draw::composition(h, true);
     tell_owners();
+    // And what this program calls it, for a program this one starts and
+    // hands the handle to (`muninn_glass_of`).
+    unsafe { crate::muninn_window(crate::KNOWN_AS, g as u64, h as usize as u64, 0) };
     Some(g)
 }
 
@@ -954,6 +957,27 @@ pub extern "win64" fn muninn_owned_by(window: Handle, glass: u64) -> i32 {
         fail(crate::ERROR_INVALID_WINDOW_HANDLE);
     }
     known as i32
+}
+
+/// The kernel's number for the window a handle means, which may be a
+/// window of this program or of the program that started it - or
+/// started that one, and so on up: `u64::MAX` for none. Nothing is made.
+///
+/// Not a Windows function. A window's handle means something in its own
+/// program only, and a program started to do something on another's
+/// behalf is handed that one's handle all the same: Chromium asks for
+/// its file dialogs from a helper process, with the browser's window as
+/// the one they are for. The library that is asked names the window to
+/// the picker by the kernel's number, and this is how it finds it.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_glass_of(window: Handle) -> u64 {
+    if let Some(g) = glass(window) {
+        return g as u64;
+    }
+    match unsafe { crate::muninn_window(crate::STARTED_BY, window as usize as u64, 0, 0) } {
+        crate::REFUSED => u64::MAX,
+        g => g,
+    }
 }
 
 /// For the Vulkan driver, which draws on a window: the kernel's number for a

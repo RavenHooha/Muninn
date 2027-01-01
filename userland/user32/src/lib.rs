@@ -197,6 +197,10 @@ pub(crate) const MOVE: u64 = 9;
 pub(crate) const COMPOSE: u64 = 10;
 /// Which window owns a window, `b` its number or all ones for none.
 pub(crate) const OWNER: u64 = 11;
+/// What this program calls a window: `b` its handle.
+pub(crate) const KNOWN_AS: u64 = 12;
+/// The window that a program which started this one calls `a`.
+pub(crate) const STARTED_BY: u64 = 13;
 pub(crate) const WM_SIZE: u32 = 0x0005;
 
 /// The display as the kernel describes it: the panel's mode (width and
