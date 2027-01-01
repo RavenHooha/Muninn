@@ -1312,6 +1312,10 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub fn module_file(module: Handle) -> Result<(Scratch<u16>, usize), u32> {
     let base = if module.is_null() {
         crate::IMAGE_BASE.load(Ordering::Relaxed) as u64
+    } else if module == crate::wanted_by_putty::KERNELBASE_HANDLE {
+        // kernelbase is the shim under another of its names: the same
+        // file.
+        crate::wanted_by_putty::SHIM_HANDLE as u64
     } else {
         module as u64
     };

@@ -300,8 +300,8 @@ pub unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: Handle, _fl
                 Ok(path) => {
                     // The kernel's spelling ends in a NUL, which is what
                     // the shim's own name test measures to.
-                    if means_the_shim(path.bytes().as_ptr()) {
-                        return SHIM_HANDLE;
+                    if let Some(shim) = means_the_shim(path.bytes().as_ptr()) {
+                        return shim;
                     }
                     load_path(path.bytes())
                 }
@@ -1085,8 +1085,19 @@ pub extern "win64" fn Beep(_frequency: u32, duration: u32) -> i32 {
 /// directory, as link.ld and mkshim.py lay it out.
 const SHIM_TABLE: usize = 0x8_0000_400000;
 
-/// What stands for kernel32 when a program asks for it by name.
+/// What stands for kernel32 when a program asks for it by name, and for
+/// ntdll.
 pub(super) const SHIM_HANDLE: Handle = SHIM_TABLE as Handle;
+
+/// And for kernelbase: headers of its own, further into the shim's
+/// front, with only the names Windows' kernelbase exports (mkshim.py's
+/// KERNELBASE).
+pub(super) const KERNELBASE_HANDLE: Handle = (SHIM_TABLE + 0x10000) as Handle;
+
+/// Whether a handle is one of the shim's.
+pub(super) fn is_the_shim(module: Handle) -> bool {
+    module == SHIM_HANDLE || module == KERNELBASE_HANDLE
+}
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
@@ -1101,9 +1112,10 @@ unsafe fn narrow_len(s: *const u8) -> usize {
     }
 }
 
-/// Whether a name means this shim: kernel32 and the names Windows
-/// forwards into it.
-unsafe fn means_the_shim(name: *const u8) -> bool {
+/// Whether a name means this shim - kernel32 and the names Windows
+/// forwards into it - and if so which of the shim's handles it is the
+/// name of.
+unsafe fn means_the_shim(name: *const u8) -> Option<Handle> {
     unsafe {
         let n = narrow_len(name);
         let mut lower = [0u8; 32];
@@ -1123,14 +1135,24 @@ unsafe fn means_the_shim(name: *const u8) -> bool {
         // same table the loader binds imports by (kernel/src/apiset.rs),
         // so LoadLibrary and GetModuleHandle of a set name agree with
         // where its imports went: the registry set is advapi32.dll, the
-        // COM set combase.dll, the thread-pool set this.
+        // COM set combase.dll, the thread-pool set this. The kernel says
+        // which of Windows' libraries hosts it, too.
         if bare.starts_with(b"api-") || bare.starts_with(b"ext-") {
             let mut library = [0u8; 64];
             let answer = call_four(SYS_LIBRARY, 8, name.add(bare_start) as u64, (n - bare_start) as u64,
                                    library.as_mut_ptr() as u64);
-            return answer & 0xFF == 1;
+            if answer & 0xFF != 1 {
+                return None;
+            }
+            return Some(if library.starts_with(b"kernelbase") { KERNELBASE_HANDLE } else { SHIM_HANDLE });
         }
-        bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll") || bare.starts_with(b"kernelbase")
+        if bare.starts_with(b"kernelbase") {
+            Some(KERNELBASE_HANDLE)
+        } else if bare.starts_with(b"kernel32") || bare.starts_with(b"ntdll") {
+            Some(SHIM_HANDLE)
+        } else {
+            None
+        }
     }
 }
 
@@ -1139,8 +1161,8 @@ pub(super) unsafe fn module_handle(name: *const u8) -> Handle {
         if name.is_null() {
             return IMAGE_BASE.load(Ordering::Relaxed) as Handle;
         }
-        if means_the_shim(name) {
-            return SHIM_HANDLE;
+        if let Some(shim) = means_the_shim(name) {
+            return shim;
         }
         let base = call(SYS_LIBRARY, 1, name as u64, narrow_len(name) as u64);
         if base == 0 {
@@ -1180,8 +1202,8 @@ pub(super) unsafe fn load_library(name: *const u8) -> Handle {
             set_error(EINVAL);
             return core::ptr::null_mut();
         }
-        if means_the_shim(name) {
-            return SHIM_HANDLE;
+        if let Some(shim) = means_the_shim(name) {
+            return shim;
         }
         // A name with a directory in it is a path, and the kernel takes
         // paths in its own spelling - no drive letter, UTF-8 - which is
@@ -1222,10 +1244,20 @@ unsafe fn load_named(name: *const u8, len: usize) -> Handle {
     }
 }
 
-/// A name in the shim's own export directory, which is sorted.
-unsafe fn shim_export(name: *const u8) -> *mut c_void {
+/// A name in one of the shim's export directories, which are sorted: the
+/// function's address, if the library the handle stands for exports that
+/// name on Windows.
+///
+/// kernelbase's directory holds only kernelbase's names. The one at the
+/// shim's base holds every name, because the kernel binds imports by it;
+/// beside it is a byte for each name saying which of Windows' libraries
+/// export it (tools/shimhomes.py), and a name that neither kernel32 nor
+/// ntdll exports is not found there. A program asks in order to learn
+/// whether a function exists: VLC asks kernel32 for `WaitOnAddress`,
+/// which is kernelbase's alone, and was told yes.
+unsafe fn shim_export(module: Handle, name: *const u8) -> *mut c_void {
     unsafe {
-        let base = SHIM_TABLE as *const u8;
+        let base = if module == KERNELBASE_HANDLE { KERNELBASE_HANDLE } else { SHIM_HANDLE } as *const u8;
         let name = core::slice::from_raw_parts(name, narrow_len(name));
         let headers = u32_at(base, 0x3C) as usize;
         // The first data directory, 112 into the optional header.
@@ -1243,6 +1275,16 @@ unsafe fn shim_export(name: *const u8) -> *mut c_void {
                 core::cmp::Ordering::Less => low = middle + 1,
                 core::cmp::Ordering::Greater => high = middle,
                 core::cmp::Ordering::Equal => {
+                    // The byte for this name: bit 0 kernel32's, bit 2
+                    // ntdll's. Where they are is in the DOS header's
+                    // reserved words (mkshim.py's HOMES_AT).
+                    const KERNEL32_OR_NTDLL: u8 = 1 | 4;
+                    if module != KERNELBASE_HANDLE {
+                        let homes = u32_at(base, 0x28) as usize;
+                        if base.add(homes + middle).read() & KERNEL32_OR_NTDLL == 0 {
+                            return core::ptr::null_mut();
+                        }
+                    }
                     let index = (base.add(ordinals + middle * 2) as *const u16).read_unaligned() as usize;
                     return base.wrapping_add(u32_at(base, functions + index * 4) as usize) as *mut c_void;
                 }
@@ -1271,7 +1313,7 @@ pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_voi
         if (name as usize) <= 0xFFFF {
             let ordinal = name as u64;
             let found = if module.is_null()
-                || module == SHIM_HANDLE
+                || is_the_shim(module)
                 || module as usize == IMAGE_BASE.load(Ordering::Relaxed)
             {
                 core::ptr::null_mut()
@@ -1296,8 +1338,8 @@ pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_voi
             }
             return found;
         }
-        let found = if module.is_null() || module == SHIM_HANDLE {
-            shim_export(name)
+        let found = if module.is_null() || is_the_shim(module) {
+            shim_export(module, name)
         } else if module as usize == IMAGE_BASE.load(Ordering::Relaxed) {
             core::ptr::null_mut()
         } else {
