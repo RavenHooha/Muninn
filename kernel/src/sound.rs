@@ -602,6 +602,21 @@ static CARD: Mutex<Option<Card>> = Mutex::new(None);
 /// That there is no sound chip: looked once, and it will not grow one.
 static NONE: AtomicBool = AtomicBool::new(false);
 
+/// A chip whose codec did not answer is another matter: it is there, and
+/// may answer later. Linux found that of AMD's controller, whose codec
+/// fails "at the early boot" on some machines for a reason nobody has
+/// given, and asks again every second for a minute. Here whoever next
+/// wants sound asks again, no sooner than `AGAIN_MS` after the last time
+/// and `MOST_AGAIN` times at the most: each asking is a second and a half
+/// of resets and of waiting, with the card held.
+///
+/// When it may next be asked, in milliseconds since the start, and how
+/// often it has been asked in vain.
+static AGAIN_AT: AtomicU64 = AtomicU64::new(0);
+static IN_VAIN: AtomicU32 = AtomicU32::new(0);
+const AGAIN_MS: u64 = 10_000;
+const MOST_AGAIN: u32 = 6;
+
 /// What there is to say about the device. A program reads this as it is.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -631,6 +646,10 @@ pub fn ready() -> Option<About> {
     if let Some(c) = card.as_ref() {
         return Some(c.about);
     }
+    let now = crate::time::ms_since(0);
+    if now < AGAIN_AT.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut mapper = unsafe { crate::memory::page_table(crate::memory::phys_offset()) };
     let devices = crate::pci::scan();
     let (own, _) = audio::controllers(&devices);
@@ -640,18 +659,36 @@ pub fn ready() -> Option<About> {
     }
     let mut frames = crate::memory::GlobalFrames;
     let mut found = None;
+    let mut silent = false;
     for d in &own {
-        let Some(c) = hda::open(d, &mut mapper, &mut frames) else { continue };
+        // One that would not so much as start its rings counts too.
+        let Some(c) = hda::open(d, &mut mapper, &mut frames) else {
+            silent = true;
+            continue;
+        };
+        silent |= !c.answers;
         if let Some(r) = audio::rig(c) {
             found = Some((r, d.at));
             break;
         }
     }
+    let in_vain = IN_VAIN.load(Ordering::Relaxed);
     let Some((mut rig, at)) = found else {
         crate::log_println!("  sound: a controller, and no way out of it that is connected");
-        NONE.store(true, Ordering::Relaxed);
+        if silent && in_vain < MOST_AGAIN {
+            IN_VAIN.store(in_vain + 1, Ordering::Relaxed);
+            AGAIN_AT.store(now + AGAIN_MS, Ordering::Relaxed);
+            crate::log_println!("  sound: its codec did not answer, {} s after the start; it is asked again when something \
+                next wants sound, {} times more at the most", now / 1000, MOST_AGAIN - in_vain);
+        } else {
+            NONE.store(true, Ordering::Relaxed);
+        }
         return None;
     };
+    if in_vain > 0 {
+        crate::log_println!("  sound: the codec answers, {} s after the start, having been asked {} time(s) in vain",
+            now / 1000, in_vain);
+    }
     let fmt = hda::format(RATE, BITS, CHANNELS)?;
     let index = rig.controller.first_output();
     let tag = 1;

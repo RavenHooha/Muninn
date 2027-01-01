@@ -636,7 +636,7 @@ impl Namespace {
 
         if op == OP_EXT {
             let ext = r.byte()?;
-            return self.extended(table, ext, r.at, limit, scope);
+            return self.extended(table, ext, r.at, limit, scope, None);
         }
 
         match op {
@@ -703,6 +703,7 @@ impl Namespace {
         at: usize,
         limit: usize,
         scope: usize,
+        bank: Option<u64>,
     ) -> Option<usize> {
         let bytes = &self.tables[table];
         let mut r = Reader::new(bytes, at);
@@ -771,12 +772,21 @@ impl Namespace {
                 }
                 let mut value = 0u64;
                 if ext == EXT_BANK_FIELD {
+                    // The selector is an expression. A constant is taken
+                    // now; anything else - an argument of the method the
+                    // field is declared in, as this laptop's firmware
+                    // reaches its system management registers - is worked
+                    // out by the executor, which has the method's frame,
+                    // and handed in as `bank`.
                     match Self::data(bytes, r.at) {
                         Some((v, next)) => {
                             value = v.as_int();
                             r.at = next;
                         }
                         None => r.at = self.skip(table, r.at, scope)?,
+                    }
+                    if let Some(worked_out) = bank {
+                        value = worked_out;
                     }
                 }
                 let flags = r.byte()?;
@@ -2257,7 +2267,7 @@ impl Namespace {
         }
         let mut at = from;
         while at < to {
-            let (flow, next) = self.statement(at, frame, m, depth)?;
+            let (flow, next) = self.statement(at, to, frame, m, depth)?;
             if next <= at {
                 return Err(Trouble::OffTheEnd(at));
             }
@@ -2276,6 +2286,7 @@ impl Namespace {
     fn statement(
         &mut self,
         at: usize,
+        to: usize,
         frame: &mut Frame,
         m: &mut dyn Machine,
         depth: usize,
@@ -2308,16 +2319,22 @@ impl Namespace {
                     m.say(&alloc::format!(
                         "           if {:#x} -> {}", n, if taken { "taken" } else { "skipped" }));
                 }
+                // An Else is this If's only inside the block this If is
+                // in. When the If is the last thing in the body of another
+                // If, the byte after it is that one's Else: it was run as
+                // this one's, and so a firmware's "otherwise" ran whenever
+                // the last test inside its "if" came out false.
+                let has_else = stop < to && self.byte_at(table, stop).ok() == Some(OP_ELSE);
                 if taken {
                     let flow = self.body(body_at, stop, frame, m, depth + 1)?;
                     // Step over the Else, if there is one.
-                    if self.byte_at(table, stop).ok() == Some(OP_ELSE) {
+                    if has_else {
                         let (elen, _) = self.pkg_at(table, stop + 1)?;
                         next = stop + 1 + elen;
                     }
                     return Ok((flow, next));
                 }
-                if self.byte_at(table, stop).ok() == Some(OP_ELSE) {
+                if has_else {
                     let (elen, ebody) = self.pkg_at(table, stop + 1)?;
                     let eend = stop + 1 + elen;
                     let flow = self.body(ebody, eend, frame, m, depth + 1)?;
@@ -2946,7 +2963,21 @@ impl Namespace {
                     .skip(table, at, frame.scope)
                     .ok_or(Trouble::OffTheEnd(at))?;
                 let scope = frame.scope;
-                self.extended(table, (op & 0xFF) as u8, after_op, end, scope);
+                // A bank field's selector, worked out here where the
+                // method's arguments and locals are. The loader can only
+                // take a constant, and took any other as zero: every
+                // field behind such a bank then selected bank zero,
+                // whichever was asked for.
+                let bank = if op == 0x5B87 {
+                    let (_, names) = self.pkg_at(table, after_op)?;
+                    let (_, second) = self.name_at(table, names)?;
+                    let (_, selector) = self.name_at(table, second)?;
+                    let (v, _) = self.eval(selector, frame, m, depth + 1)?;
+                    Some(self.as_int(&v))
+                } else {
+                    None
+                };
+                self.extended(table, (op & 0xFF) as u8, after_op, end, scope, bank);
                 Ok((Value::Uninit, end))
             }
 

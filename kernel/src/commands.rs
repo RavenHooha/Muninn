@@ -65,7 +65,7 @@ pub const TABLE: &[Command] = &[
     Command { name: "hpet", help: "the high precision timer - found in bytecode, checked against the tsc", run: hpet_cmd },
     Command { name: "vbios", help: "vbios [save] - the graphics card's own ROM, through the method the platform provides", run: vbios_cmd },
     Command { name: "amd", help: "amd [sweep [step] | read <offset> | mem <address> | discover] - the integrated graphics, read-only", run: amd_cmd },
-    Command { name: "audio", help: "audio [mixer | volume [0-100] | play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi] - the codec's graph, and a tone out of it", run: audio_cmd },
+    Command { name: "audio", help: "audio [mixer | volume [0-100] | play [hz] [ms] [pin] | sweep | gpio <pin> [bits] | hdmi | why] - the codec's graph, and a tone out of it; why: all that is tried and said when no codec answers", run: audio_cmd },
     Command { name: "tlbcost", help: "what an address-space switch costs in cycles", run: tlbcost_cmd },
     Command { name: "ps", help: "every program running and every thread on every core, and the time it has held one", run: ps_cmd },
     Command { name: "hang", help: "hang <id | name> - where every thread of a running program is: its wait, its system call, its call stack", run: hang_cmd },
@@ -3333,6 +3333,30 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
     } else {
         own.clone()
     };
+
+    // `audio why`: what a start on which no codec answers tries and says,
+    // on this one. The link is reset and the controller's power taken and
+    // given back, by the firmware too, so it is also whether a codec that
+    // works comes through all of that - and, on the laptop, what every
+    // line of a bad start reads on a good one.
+    if words.first().copied() == Some("why") {
+        for d in &own {
+            let mut frames = crate::memory::GlobalFrames;
+            let Some(mut c) = crate::hda::open(d, &mut mapper, &mut frames) else {
+                crate::println!("  {:02x}:{:02x}.{}  would not reset.", d.at.bus, d.at.device, d.at.function);
+                continue;
+            };
+            let before = c.answers;
+            let up = crate::hda::why(&mut c, d);
+            crate::println!("  {:02x}:{:02x}.{}  a codec {} before, and {} after all of it{}",
+                d.at.bus, d.at.device, d.at.function,
+                if before { "answered" } else { "did not answer" },
+                if c.answers { "answers" } else { "does not" },
+                if up { "" } else { "; the controller would not start again" });
+            c.close(&mut mapper);
+        }
+        return;
+    }
     if reach.is_empty() {
         crate::println!("  the only sound device here is part of a display. `audio hdmi` to open it anyway.");
         return;

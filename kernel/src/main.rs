@@ -151,6 +151,7 @@ mod stick;
 mod fence;
 mod watch;
 mod sound;
+mod soundpower;
 pub mod socket;
 pub mod smp;
 pub mod syscall;

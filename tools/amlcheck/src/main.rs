@@ -48,8 +48,15 @@ mod cardpower;
 #[allow(dead_code)]
 mod cstates;
 
+#[path = "../../../kernel/src/soundpower.rs"]
+#[allow(dead_code)]
+mod soundpower;
+
 #[cfg(test)]
 mod fantest;
+
+#[cfg(test)]
+mod soundtest;
 
 /// A machine that does nothing and remembers everything.
 ///
