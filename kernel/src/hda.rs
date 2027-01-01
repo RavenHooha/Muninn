@@ -187,6 +187,29 @@ pub struct Controller {
     pub present: u16,
     /// Whether this code reset the controller, or found it running.
     pub fresh: bool,
+    /// Whether a codec said who it was when the controller was opened.
+    pub answers: bool,
+    /// What its rings' registers held before any of them was written here.
+    found: Found,
+}
+
+/// The command and answer rings' registers as whoever ran before this left
+/// them, with the function's command word on the bus.
+///
+/// Read before the first write to any of them, and said only when no codec
+/// answers. By then they hold this code's own values, and what was there -
+/// a ring left running on memory that is nobody's any more, a pointer in the
+/// middle of being reset - is what one would most like to see.
+#[derive(Clone, Copy, Default)]
+struct Found {
+    bus: u32,
+    control: u32,
+    /// Where the ring is, its write and read pointers, then its control,
+    /// status and size bytes.
+    corb: (u64, u16, u16, u8, u8, u8),
+    /// The same for the answers, with the interrupt count where the read
+    /// pointer would be: this ring's read pointer is software's.
+    rirb: (u64, u16, u16, u8, u8, u8),
 }
 
 impl Controller {
@@ -274,7 +297,15 @@ impl Controller {
     /// link is held down longer each time and the codec given longer to
     /// come up, six times at the most, and what the controller's rings say
     /// of a command that went unanswered is written down.
-    fn start_over(&mut self) -> bool {
+    ///
+    /// Six times only while it may be the codec that is slow. In five starts
+    /// of twelve the command was still in the ring after each reset, never
+    /// read by the controller: such a command has not been on the link, the
+    /// codec has had nothing to be slow about, and after the second reset
+    /// that finds it so the link is left alone.
+    ///
+    /// `asked` is for `why`, which does this to a controller that works.
+    fn start_over(&mut self, asked: bool) -> bool {
         let mut good = false;
         for attempt in 0..6u32 {
             let ms = 1u64 << attempt;
@@ -307,14 +338,25 @@ impl Controller {
             good = self.rings();
             crate::time::spin_ms(ms * 4 - 4);
             let anybody = good && self.anybody();
-            crate::serial_println!("  hda: no codec answered on a controller found running; reset {} (the link down {} ms, {} ms before asking), codecs {:#06x}: {}",
-                attempt + 1, ms, ms * 5 - 4, self.present, if anybody { "one does now" } else { "still none" });
+            crate::serial_println!("  hda: {}; reset {} (the link down {} ms, {} ms before asking), codecs {:#06x}: {}",
+                if asked { "asked for" } else { "no codec answered on a controller found running" },
+                attempt + 1, ms, ms * 5 - 4, self.present,
+                match (anybody, asked) {
+                    (true, false) => "one does now",
+                    (true, true) => "one answers",
+                    (false, _) => "still none",
+                });
+            self.answers = anybody;
             if anybody {
                 break;
             }
             let (corb_wp, corb_rp, rirb_wp, rirb_sts, corb_ctl, rirb_ctl) = pointers(self);
             crate::serial_println!("  hda:   its rings: commands written to {} and read to {}, answers written to {}; running {:#04x} and {:#04x}, status {:#04x}",
                 corb_wp, corb_rp, rirb_wp, corb_ctl, rirb_ctl, rirb_sts);
+            if corb_rp != corb_wp && attempt >= 1 {
+                crate::serial_println!("  hda:   the command was never read out of the ring, so it is not the link that is wanting: no more resets of it");
+                break;
+            }
         }
         good
     }
@@ -337,9 +379,15 @@ impl Controller {
     /// entries is what everything real offers. Each `CORB` entry is
     /// four bytes and each `RIRB` entry is eight.
     fn rings(&mut self) -> bool {
-        // Stop both engines before touching their addresses.
+        // Stop both engines before touching their addresses, and see them
+        // stopped. The specification says of each run bit that the engine
+        // may not stop at once, that the bit reads 0 when it truly has,
+        // and that software must read that 0; and of each base address
+        // that it must not be written while the engine runs. A controller
+        // found running has rings that somebody else started.
         self.w8(CORBCTL, 0);
         self.w8(RIRBCTL, 0);
+        self.wait(|c| (c.r8(CORBCTL) | c.r8(RIRBCTL)) & RUN == 0);
 
         let corb_phys = self.corb.phys;
         let rirb_phys = self.rirb.phys;
@@ -573,6 +621,12 @@ impl Engine {
     fn w8(&self, o: u64, v: u8) {
         unsafe { core::ptr::write_volatile(self.at(o) as *mut u8, v) }
     }
+    fn r16(&self, o: u64) -> u16 {
+        unsafe { core::ptr::read_volatile(self.at(o) as *const u16) }
+    }
+    fn r32(&self, o: u64) -> u32 {
+        unsafe { core::ptr::read_volatile(self.at(o) as *const u32) }
+    }
     fn w16(&self, o: u64, v: u16) {
         unsafe { core::ptr::write_volatile(self.at(o) as *mut u16, v) }
     }
@@ -725,6 +779,9 @@ where
         return None;
     }
 
+    // The command word as it was left, for `Found`: the next two lines
+    // change it.
+    let on_the_bus = d.at.read(0x04);
     d.wake();
     // Bus master, because the rings are in main memory and the
     // controller fetches them itself. Without it the commands sit
@@ -742,37 +799,411 @@ where
     let mut c = Controller {
         regs, corb, rirb,
         corb_wp: 0, rirb_rp: 0, entries: 256, present: 0, fresh: false,
+        answers: false, found: Found::default(),
     };
+    c.found = c.as_found(on_the_bus);
     if !c.reset() {
         return None;
     }
-    if !c.rings() {
+    // Rings that will not start are no reason to give up on a controller
+    // found running. On the laptop's bad starts the second opening of it,
+    // with the first one's command still unread in the ring, said nothing
+    // at all, and giving up here is the only way it could have - and that
+    // is the controller `revive` is for.
+    let up = c.rings();
+    if !up && c.fresh {
         return None;
     }
-    if !c.fresh && !c.anybody() && !c.start_over() {
+    c.answers = up && c.anybody();
+    if !c.answers && !revive(&mut c, d, false, up) {
         return None;
-    }
-    // Resetting the link did not bring anybody: in four boots of twelve
-    // on the laptop the controller never so much as read the command out
-    // of its ring, whatever the link was made to wait. What it says of
-    // itself is written down, and then the function's power is taken
-    // away and given back, which starts everything in it from nothing -
-    // the one thing left that does not go through the part that is stuck.
-    if !c.anybody() {
-        say_why(&c, d, "before its power is taken");
-        if power_cycle(d) {
-            let up = c.reset() && c.rings();
-            let anybody = up && (c.anybody() || (c.start_over() && c.anybody()));
-            crate::serial_println!("  hda: the controller's power taken away and given back: {}",
-                if anybody { "a codec answers now" } else { "still none" });
-            if !anybody {
-                say_why(&c, d, "after it");
-            }
-        } else {
-            crate::serial_println!("  hda: the controller has no power state to take away");
-        }
     }
     Some(c)
+}
+
+/// What `open` does and says when no codec answers, done to a controller
+/// whose codec does.
+///
+/// For two things. The fault this is for cannot be had in the emulator,
+/// where a codec answers or is not there at all (`MUNINN_CODEC=none`), so
+/// this and that are the only ways any of it runs before the start on
+/// which it matters. And on the laptop, on a good start, it is the other
+/// half of every line a bad start prints: what the same registers hold
+/// when nothing is wrong.
+///
+/// It resets the link and takes the controller's power away and gives it
+/// back, so nothing may be playing; whoever holds the controller opens it
+/// again afterwards.
+pub fn why(c: &mut Controller, d: &crate::pci::Device) -> bool {
+    revive(c, d, true, true)
+}
+
+/// Everything that is tried when no codec answers, the cheapest first, and
+/// everything that is said about it.
+///
+/// ## What is known (2026-12-31)
+///
+/// On the laptop, in five starts of twelve, each a restart from Windows:
+/// the controller is found out of reset, its link's clock runs, the codec
+/// announces itself after every reset of the link, both rings say they
+/// run - and the first command is never read out of its ring. No error
+/// bit in any register of the controller's; on the bus, bit 13 of its
+/// status, which may be old. Six resets of the link changed nothing, and
+/// nor did D3 and D0 through the function's own power register, which
+/// has No_Soft_Reset set and so resets nothing. Opened a second time with
+/// the first time's command still in the ring, the rings would not start
+/// at all, which nothing said.
+///
+/// A controller that announces a codec has a working link; one that never
+/// reads its ring, and then cannot be made to let go of it, has an engine
+/// waiting for memory that does not come. Nothing in the function reaches
+/// that. What does is outside
+/// it: on AMD the controller sits in the power domain of the audio
+/// coprocessor beside it, which the firmware gates when both are in D3 -
+/// as an operating system leaves them when it shuts down - and takes off
+/// again through `_PS0` (`soundpower.rs`). Linux has this
+/// controller's codec fail to answer "at the early boot" on "a few recent
+/// AMD systems" too, cause unknown, and asks again every second for a
+/// minute (its commit c0f1886de7e1); and on another laptop with these two
+/// functions it is left unresponsive when their two power methods run at
+/// once. That is the best account there is, and it is not proved.
+///
+/// ## So, in order
+///
+/// 1. What was found is said, before anything changes it.
+/// 2. The codec is asked by hand, through the immediate command registers
+///    and no ring. An answer there means the link and the codec are well
+///    and only the fetching of memory is not; none means the fault is on
+///    the link after all.
+/// 3. The link is reset, as before, for a codec that is only slow.
+/// 4. The bus's own error bits are wiped and one more command sent: a
+///    fetch that was refused on the way to memory sets them again.
+/// 5. The power is taken away and given back, by the function's own
+///    register and by the firmware's methods for the domain around it.
+/// 6. The coprocessor's clock is asked for directly, which the methods
+///    may not have done (`soundpower.rs`).
+/// 7. The function is reset by the bus, if the bus can.
+/// 8. If none of it helped, the same things are said again as they are at
+///    the end.
+///
+/// False only if at the end of it the controller would not come out of
+/// reset or start its rings, as `open` has always said it. `up` is whether
+/// the rings started before this was called. `asked` does all of it
+/// whether or not a codec answers, for `why`.
+fn revive(c: &mut Controller, d: &crate::pci::Device, asked: bool, mut up: bool) -> bool {
+    let was_running = !c.fresh;
+    say_found(c, d);
+    up = c.say_link("as it was found", up);
+
+    // A codec that is only slow to come up, behind a controller somebody
+    // else started. One this code reset a moment ago has had that. It
+    // comes before the rest because a ring stopped with a command still
+    // in it may not start again until the link has been reset, and the
+    // rest wants a ring.
+    if (asked || !c.answers) && was_running {
+        up = c.start_over(asked);
+    }
+    say_bus(c, d, up);
+    say_translator(d);
+    if up && !c.answers {
+        look_in_caches(c, d);
+    }
+
+    // Resetting the link did not bring anybody: the controller never so
+    // much as read the command out of its ring, whatever the link was made
+    // to wait. What it says of itself is written down, and then its power
+    // is taken away and given back, which is the one thing left that does
+    // not go through the part that is stuck.
+    if asked || !c.answers {
+        say_why(c, d, "before its power is taken");
+        if power_cycle(c, d) {
+            up = c.reset() && c.rings();
+            c.answers = up && c.anybody();
+            if up && !c.answers {
+                up = c.start_over(asked);
+            }
+            crate::serial_println!("  hda: the controller's power taken away and given back: {}",
+                match (c.answers, asked) {
+                    (true, false) => "a codec answers now",
+                    (true, true) => "a codec answers",
+                    (false, _) => "still none",
+                });
+        }
+    }
+
+    // The firmware's methods choose between the coprocessor's clock and
+    // its power gate by how they find it, and after a restart they find
+    // it so that they choose the gate. If it is the clock that is
+    // wanting, it is asked for the way the firmware's other branch asks.
+    if !c.answers {
+        lay_down(c);
+        if let Some((before, after)) = crate::soundpower::clock_by_hand(d) {
+            up = c.reset() && c.rings();
+            c.answers = up && c.anybody();
+            crate::serial_println!("  hda: the coprocessor's clock asked for by hand (its register {:#06x} before and {:#06x} after): {}",
+                before, after, if c.answers { "a codec answers now" } else { "still none" });
+        } else {
+            up = c.reset() && c.rings();
+        }
+    }
+
+    // Last, the bus's own reset for one function, which starts the whole
+    // of it from nothing and not only what is behind the link. Last, and
+    // not for `why` on a controller that works: AMD's sound controller in
+    // its desktop processors (1022:1487) is on the list Linux keeps of
+    // functions that say they have this reset and can hang in it, and
+    // nothing says whether this one is another.
+    if !c.answers {
+        if function_reset(c, d) {
+            up = c.reset() && c.rings();
+            c.answers = up && c.anybody();
+            crate::serial_println!("  hda: the function reset by the bus: {}",
+                if c.answers { "a codec answers now" } else { "still none" });
+        } else {
+            crate::serial_println!("  hda:   the bus has no reset for this function alone");
+        }
+    }
+    if asked || !c.answers {
+        say_why(c, d, "after it");
+        up = c.say_link("at the end", up);
+    }
+    up
+}
+
+/// The immediate command registers: a command written to the first is
+/// sent when the busy bit of the third is set, and its answer is latched
+/// in the second. No ring and no memory of ours is in it, which is why
+/// firmware uses it, and why it can tell a link that is dead from a
+/// controller that will not fetch.
+const ICW: u64 = 0x60;
+const IRR: u64 = 0x64;
+const ICS: u64 = 0x68;
+/// `ICS` bit 0: a command is on its way. Bit 1: an answer is latched,
+/// written with a one to clear.
+const ICB: u16 = 1 << 0;
+const IRV: u16 = 1 << 1;
+
+impl Controller {
+    fn as_found(&self, bus: u32) -> Found {
+        let wide = |low: u64, high: u64| self.r32(low) as u64 | (self.r32(high) as u64) << 32;
+        Found {
+            bus,
+            control: self.r32(GCTL),
+            corb: (wide(CORBLBASE, CORBUBASE), self.r16(CORBWP), self.r16(CORBRP),
+                self.r8(CORBCTL), self.r8(CORBSTS), self.r8(CORBSIZE)),
+            rirb: (wide(RIRBLBASE, RIRBUBASE), self.r16(RIRBWP), self.r16(RIRBCNT),
+                self.r8(RIRBCTL), self.r8(RIRBSTS), self.r8(RIRBSIZE)),
+        }
+    }
+
+    /// One command sent by hand: its answer, the status register as it
+    /// was left, and whether the rings stopped when told to. They are
+    /// stopped for it and left stopped: the two ways share the link.
+    ///
+    /// An engine that does not stop is one in the middle of something it
+    /// cannot finish, which for the command ring can only be a fetch.
+    fn by_hand(&mut self, verb: u32) -> (Option<u32>, u16, bool) {
+        self.w8(CORBCTL, 0);
+        self.w8(RIRBCTL, 0);
+        let stopped = self.wait(|c| (c.r8(CORBCTL) | c.r8(RIRBCTL)) & RUN == 0);
+        // Nothing on its way, and no old answer latched.
+        self.wait(|c| c.r16(ICS) & ICB == 0);
+        self.w16(ICS, IRV);
+        self.w32(ICW, verb);
+        self.w16(ICS, ICB);
+        // An answer comes in the frame after the command's, which is 42
+        // microseconds; this waits a tenth of a second.
+        let answered = self.wait(|c| c.r16(ICS) & IRV != 0);
+        let status = self.r16(ICS);
+        let answer = answered.then(|| self.r32(IRR));
+        // The answer acknowledged, or the command given up.
+        self.w16(ICS, if answered { IRV } else { 0 });
+        (answer, status, stopped)
+    }
+
+    /// Three things the rings' pointers cannot say, each in a line: whether
+    /// the codec answers a command sent by hand; whether the controller
+    /// takes a command for a codec that is not there out of its ring,
+    /// which says whether its read pointer waits for an answer; and
+    /// whether the codec goes on announcing itself once it has been heard.
+    ///
+    /// `up` is whether the rings were running, and what comes back is
+    /// whether they are now: they are stopped for the first and started
+    /// again for the second.
+    fn say_link(&mut self, when: &str, up: bool) -> bool {
+        let codec = self.codecs()[0];
+        let ask = GET_PARAMETER << 8 | VENDOR_ID as u32;
+        let before = (self.r8(CORBCTL), self.r8(RIRBCTL));
+        let (answer, status, stopped) = self.by_hand((codec as u32) << 28 | ask);
+        crate::serial_println!("  hda: {}, codec {} asked by hand, through no ring: {}; the rings, told to stop for it, {}",
+            when, codec,
+            match answer {
+                Some(a) => alloc::format!("it answers {:#010x}", a),
+                None => alloc::format!("no answer (status {:#06x})", status),
+            },
+            if stopped { alloc::string::String::from("stopped") } else {
+                alloc::format!("did not in a tenth of a second ({:#04x} and {:#04x}, from {:#04x} and {:#04x})",
+                    self.r8(CORBCTL), self.r8(RIRBCTL), before.0, before.1)
+            });
+        let started = self.rings();
+        if !started {
+            crate::serial_println!("  hda:   the rings would not start{}: the command ring's read pointer {:#06x}, its control {:#04x}, the answer ring's {:#04x}",
+                if up { " again" } else { "" }, self.r16(CORBRP), self.r8(CORBCTL), self.r8(RIRBCTL));
+        } else if let Some(nobody) = (0..15u8).rev().find(|i| self.present & (1 << i) == 0) {
+            let answer = self.send(nobody, 0, ask);
+            let (corb_wp, corb_rp, ..) = pointers(self);
+            crate::serial_println!("  hda:   a command for codec {}, which is not there: {}, {}", nobody,
+                if corb_rp == corb_wp { "read out of the ring" } else { "left in the ring" },
+                match answer {
+                    Some(a) => alloc::format!("answered {:#010x}", a),
+                    None => alloc::string::String::from("not answered"),
+                });
+        }
+        let seen = self.r16(STATESTS);
+        self.w16(STATESTS, seen);
+        crate::time::spin_ms(2);
+        crate::serial_println!("  hda:   codecs announced {:#06x}; wiped, and 2 ms later {:#06x}",
+            seen, self.r16(STATESTS));
+        started
+    }
+}
+
+/// What was found: the rings' registers and the command word before this
+/// wrote to them, and every stream that is set up - which only somebody
+/// else can have done, at the time `open` says this.
+fn say_found(c: &Controller, d: &crate::pci::Device) {
+    let f = &c.found;
+    crate::serial_println!("  hda: {:02x}:{:02x}.{} as it was left: on the bus {:#010x}, control {:#010x}; \
+        commands at {:#x}, written to {:#06x} and read to {:#06x}, running {:#04x}, status {:#04x}, size {:#04x}; \
+        answers at {:#x}, written to {:#06x}, one told in {}, running {:#04x}, status {:#04x}, size {:#04x}",
+        d.at.bus, d.at.device, d.at.function, f.bus, f.control,
+        f.corb.0, f.corb.1, f.corb.2, f.corb.3, f.corb.4, f.corb.5,
+        f.rirb.0, f.rirb.1, f.rirb.2, f.rirb.3, f.rirb.4, f.rirb.5);
+    let (o, i, b) = c.streams();
+    let mut any = false;
+    for s in 0..o + i + b {
+        let e = c.engine(s);
+        let control = e.r32(SD_CTL);
+        let (length, list) = (e.r32(SD_CBL), e.r32(SD_BDPL) as u64 | (e.r32(SD_BDPU) as u64) << 32);
+        if control & 0x00FF_FFFF != 0 || length != 0 || list != 0 {
+            any = true;
+            crate::serial_println!("  hda:   stream {}: control {:#08x}, status {:#04x}, at {} of {}, its list at {:#x}, format {:#06x}",
+                s, control & 0x00FF_FFFF, control >> 24, e.position(), length, list, e.r16(SD_FMT));
+        }
+    }
+    if !any {
+        crate::serial_println!("  hda:   no stream is set up");
+    }
+}
+
+/// What the bus holds against the function, wiped, and what it holds after
+/// one more command.
+///
+/// The status half of the command word has a bit for a request of the
+/// function's own that was refused (13, "received master abort") and one
+/// for a request that was broken off (12). On the laptop bit 13 was set
+/// when the controller read nothing - 0x2010 - and whether that is a fetch
+/// of the ring refused on its way to memory or something left from before
+/// is what wiping it and looking again says. PCI Express keeps its own
+/// four, in the device status, and beside them a bit that is not an error
+/// and cannot be wiped: 0x0020, "transactions pending", which is the
+/// function saying it has asked for something and is still waiting.
+fn say_bus(c: &mut Controller, d: &crate::pci::Device, up: bool) {
+    let before = d.at.read(0x04);
+    // The command half as it is; the error bits are cleared by ones.
+    d.at.write(0x04, (before & 0xFFFF) | 0xF900_0000);
+    let express = d.capability(0x10);
+    let express_before = express.map(|off| {
+        let word = d.at.read(off + 8);
+        // The low half is the device's control and goes back as it was.
+        d.at.write(off + 8, word);
+        word >> 16
+    });
+    // With rings that will not start there is no command to send, and a
+    // tenth of a second is what one would have been waited for.
+    if up {
+        c.answers = c.anybody();
+    } else {
+        crate::time::spin_ms(100);
+    }
+    let said = |v: Option<u32>| v.map_or(alloc::string::String::from("none"), |v| alloc::format!("{:#06x}", v));
+    crate::serial_println!("  hda:   held against it on the bus: status {:#06x}, PCI Express status {}; \
+        wiped, and after {} {:#06x} and {}",
+        before >> 16, said(express_before),
+        match (up, c.answers) {
+            (false, _) => "a tenth of a second",
+            (true, true) => "one more command (answered)",
+            (true, false) => "one more command (not answered)",
+        },
+        d.at.read(0x04) >> 16, said(express.map(|off| d.at.read(off + 8) >> 16)));
+}
+
+/// Whether anything stands between the function and memory.
+///
+/// AMD's translator of devices' addresses is function 2 of the first
+/// device. Switched on, it refuses every fetch by a device it has been
+/// given no table for, and a firmware that switched it on and left it so
+/// for some devices would look exactly like this fault. Its control
+/// register's first bit says whether it is on, and its table has four
+/// words for each function.
+fn say_translator(d: &crate::pci::Device) {
+    let at = crate::pci::Address { bus: 0, device: 0, function: 2 };
+    // AMD's, and of the class "IOMMU".
+    if at.read(0x00) & 0xFFFF != 0x1022 || at.read(0x08) >> 16 != 0x0806 {
+        return;
+    }
+    let Some(off) = at.capability(0x0F) else { return };
+    let (low, high) = (at.read(off + 4), at.read(off + 8));
+    let base = (low & 0xFFFF_C000) as u64 | (high as u64) << 32;
+    // Everything under four gigabytes is mapped, memory or not.
+    let reach = |at: u64| at != 0 && at < 0xFFFF_0000;
+    if low & 1 == 0 || !reach(base) {
+        crate::serial_println!("  hda:   the translator of devices' addresses has no registers to read ({:#010x} {:#010x})", low, high);
+        return;
+    }
+    let read = |at: u64| unsafe {
+        core::ptr::read_volatile((crate::memory::phys_offset() + at).as_ptr::<u64>())
+    };
+    let (table, control) = (read(base), read(base + 0x18));
+    if control & 1 == 0 {
+        crate::serial_println!("  hda:   the translator of devices' addresses is off (control {:#x}): nothing stands between it and memory", control);
+        return;
+    }
+    let id = (d.at.bus as u64) << 8 | (d.at.device as u64) << 3 | d.at.function as u64;
+    let entry = (table & 0x000F_FFFF_FFFF_F000) + id * 32;
+    if reach(entry) {
+        crate::serial_println!("  hda:   the translator of devices' addresses is ON (control {:#x}), and holds {:#018x} {:#018x} for this function",
+            control, read(entry), read(entry + 8));
+    } else {
+        crate::serial_println!("  hda:   the translator of devices' addresses is ON (control {:#x}), with its table at {:#x}", control, table);
+    }
+}
+
+/// Asks the controller to look in the processor's caches for what it
+/// fetches, and asks the codec again if it took the setting.
+///
+/// AMD's older controllers have this in the byte at 0x42, and Linux sets
+/// it for this one too, every time. A fetch that went past the caches
+/// would bring back what memory held before the command was written -
+/// which is not a fetch that never happens, so this is not expected to be
+/// it, and is put back if it is not.
+fn look_in_caches(c: &mut Controller, d: &crate::pci::Device) {
+    if !matches!(d.vendor, 0x1022 | 0x1002) {
+        return;
+    }
+    let was = d.at.read(0x40);
+    d.at.write(0x40, (was & !0x0007_0000) | 0x0002_0000);
+    let now = d.at.read(0x40);
+    if now == was {
+        crate::serial_println!("  hda:   it keeps no setting for looking in the processor's caches (0x40 stays {:#010x})", was);
+        return;
+    }
+    c.answers = c.anybody();
+    crate::serial_println!("  hda:   told to look in the processor's caches (0x40 {:#010x}, was {:#010x}): {}",
+        now, was, if c.answers { "a codec answers now" } else { "still none" });
+    if !c.answers {
+        d.at.write(0x40, was);
+    }
 }
 
 /// The controller's global status, its interrupts' control and status, its
@@ -783,15 +1214,16 @@ const WALCLK: u64 = 0x30;
 const CORBSTS: u64 = 0x4D;
 
 /// What a controller that sends nothing says of itself. The wall clock is
-/// the link's own: one that stands still is a link with no clock, and a
-/// command ring that reports a memory error is a controller that could not
-/// reach the ring. Either is an answer the rings' pointers do not give.
+/// the link's own, one count for each bit of its 24 MHz clock: one that
+/// stands still is a link with no clock, and a command ring that reports a
+/// memory error is a controller that could not reach the ring. Either is
+/// an answer the rings' pointers do not give.
 fn say_why(c: &Controller, d: &crate::pci::Device, when: &str) {
     let first = c.r32(WALCLK);
     crate::time::spin_ms(2);
     let second = c.r32(WALCLK);
     crate::serial_println!("  hda: {}: control {:#010x}, status {:#06x}, codecs seen {:#06x}; interrupts {:#010x} and {:#010x}; \
-        the wall clock went {} in 2 ms (a running link counts 96 in that); the command ring's status {:#04x}",
+        the wall clock went {} in 2 ms (a running link counts 48000 in that); the command ring's status {:#04x}",
         when, c.r32(GCTL), c.r16(GSTS), c.r16(STATESTS), c.r32(INTCTL), c.r32(INTSTS),
         second.wrapping_sub(first), c.r8(CORBSTS));
     let power = d.capability(0x01).map(|off| d.at.read(off + 4));
@@ -801,31 +1233,123 @@ fn say_why(c: &Controller, d: &crate::pci::Device, when: &str) {
         d.at.read(0x40), d.at.read(0x44), d.at.read(0x48), d.at.read(0x4C));
 }
 
-/// Takes the function's power away and gives it back (D3hot and D0 again),
-/// with everything a function may lose on the way written back: where its
-/// registers are, its interrupt line, its command word. False if it has no
-/// power management to do it with.
-fn power_cycle(d: &crate::pci::Device) -> bool {
-    let Some(off) = d.capability(0x01) else { return false };
-    const KEPT: [u8; 5] = [0x10, 0x14, 0x0C, 0x3C, 0x04];
+/// What of its configuration a function may lose to a reset or to its
+/// power going: where its registers are, its interrupt line, its command
+/// word.
+const KEPT: [u8; 5] = [0x10, 0x14, 0x0C, 0x3C, 0x04];
+
+/// What those hold, with the status half of the command word left out:
+/// that half is cleared by writing ones to it.
+fn keep(d: &crate::pci::Device) -> [u32; 5] {
     let mut kept = [0u32; 5];
     for (k, at) in KEPT.iter().enumerate() {
         kept[k] = d.at.read(*at);
     }
-    // The status half of the command word is cleared by writing ones to
-    // it: only the command half goes back.
     kept[4] &= 0xFFFF;
-    // Bit 15 of the power word is cleared by writing a one too, and is
-    // left as it is.
-    let power = d.at.read(off + 4) & !(1 << 15);
-    d.at.write(off + 4, power | 0b11);
-    crate::time::spin_ms(20);
-    d.at.write(off + 4, power & !0b11);
-    // Ten milliseconds before anything else means anything; twenty.
-    crate::time::spin_ms(20);
+    kept
+}
+
+fn put_back(d: &crate::pci::Device, kept: &[u32; 5]) {
     for (k, at) in KEPT.iter().enumerate() {
         d.at.write(*at, kept[k]);
     }
+}
+
+/// Nothing under way and the link in reset: how an operating system
+/// leaves a controller it is about to reset or switch off.
+fn lay_down(c: &mut Controller) {
+    c.w8(CORBCTL, 0);
+    c.w8(RIRBCTL, 0);
+    let (o, i, b) = c.streams();
+    for s in 0..o + i + b {
+        c.engine(s).run(false);
+    }
+    c.w32(GCTL, c.r32(GCTL) & !1);
+    c.wait(|c| c.r32(GCTL) & 1 == 0);
+}
+
+/// Resets the function the way PCI Express has for it: a bit in the
+/// device's control that resets that function and no other, for a
+/// function that says it has one. False if it has not.
+///
+/// The link's reset is the controller resetting what is behind it, and
+/// the power register resets nothing here; this is the bus resetting the
+/// controller, its engines and whatever they were in the middle of.
+fn function_reset(c: &mut Controller, d: &crate::pci::Device) -> bool {
+    let Some(off) = d.capability(0x10) else { return false };
+    // Bit 28 of the device's capabilities: it can be reset alone.
+    if d.at.read(off + 4) & (1 << 28) == 0 {
+        return false;
+    }
+    lay_down(c);
+    let kept = keep(d);
+    // The low half is the control; the high half is status, untouched by
+    // zeroes. Bit 15 starts the reset.
+    let control = d.at.read(off + 8) & 0x7FFF;
+    d.at.write(off + 8, control | 1 << 15);
+    // A hundred milliseconds before the function may be spoken to.
+    crate::time::spin_ms(100);
+    d.at.write(off + 8, control);
+    put_back(d, &kept);
+    true
+}
+
+/// Takes the controller's power away and gives it back, with everything a
+/// function may lose on the way written back. False if there is no way to.
+///
+/// Two ways, one inside the other, as an operating system does it: D3hot
+/// in the function's own power register, then the firmware's `_PS3`; the
+/// firmware's `_PS0`, then D0. The first alone was tried on the laptop on
+/// 2026-12-31 and changed nothing, since the function says of itself that
+/// it is not reset by it (No_Soft_Reset). The second is what reaches the
+/// domain the function sits in (`soundpower.rs`).
+///
+/// The link is put in reset first. That is how an operating system leaves
+/// a controller it is about to switch off, and the firmware's methods
+/// have only ever been run on one left so.
+fn power_cycle(c: &mut Controller, d: &crate::pci::Device) -> bool {
+    let own = d.capability(0x01);
+    let mut firmware = crate::soundpower::Firmware::of(d);
+    if own.is_none() && firmware.is_err() {
+        crate::serial_println!("  hda: the controller has no power state to take away, and {}",
+            firmware.err().unwrap_or("nothing else"));
+        return false;
+    }
+    crate::serial_println!("  hda:   before: {}", crate::soundpower::domain_said());
+
+    lay_down(c);
+    let kept = keep(d);
+    // Bit 15 of the power word is cleared by writing a one too, and is
+    // left as it is.
+    let power = own.map(|off| (off, d.at.read(off + 4) & !(1 << 15)));
+    if let Some((off, power)) = power {
+        d.at.write(off + 4, power | 0b11);
+        crate::time::spin_ms(20);
+    }
+    let by_firmware = match firmware.as_mut() {
+        Ok(f) => {
+            let off = f.off();
+            crate::time::spin_ms(20);
+            let gated = crate::soundpower::domain_said();
+            let on = f.on();
+            crate::serial_println!("  hda:   while off: {}", gated);
+            match off.and(on) {
+                Ok(()) => alloc::format!("by the firmware's _PS3 and _PS0, {}",
+                    if f.shared() { "its own and the coprocessor's" } else { "its own: the firmware has none for a coprocessor" }),
+                Err(why) => alloc::format!("not by the firmware: {}", why),
+            }
+        }
+        Err(why) => alloc::format!("not by the firmware: {}", why),
+    };
+    if let Some((off, power)) = power {
+        d.at.write(off + 4, power & !0b11);
+        // Ten milliseconds before anything else means anything; twenty.
+        crate::time::spin_ms(20);
+    }
+    put_back(d, &kept);
+    crate::serial_println!("  hda:   its power taken {}, and {}",
+        if power.is_some() { "by its own power register" } else { "by no register of its own" }, by_firmware);
+    crate::serial_println!("  hda:   after: {}", crate::soundpower::domain_said());
     true
 }
 
