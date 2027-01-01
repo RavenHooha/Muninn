@@ -2517,6 +2517,28 @@ impl Fat {
         dev.write(lba, &s)
     }
 
+    /// Says when the file at `place` was made, last looked at and last
+    /// written, as Windows counts time; a zero, or a time a record cannot
+    /// hold, leaves that one as it is. What `SetFileTime` asks for.
+    pub fn set_times(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place,
+                     created: u64, accessed: u64, written: u64) -> bool {
+        let Some((lba, at, mut s)) = self.record(dev, place) else { return false };
+        let r = &mut s[at..at + 32];
+        if let Some((date, time, hundredths)) = stamp(created) {
+            r[13] = hundredths;
+            r[14..16].copy_from_slice(&time.to_le_bytes());
+            r[16..18].copy_from_slice(&date.to_le_bytes());
+        }
+        if let Some((date, _, _)) = stamp(accessed) {
+            r[18..20].copy_from_slice(&date.to_le_bytes());
+        }
+        if let Some((date, time, _)) = stamp(written) {
+            r[22..24].copy_from_slice(&time.to_le_bytes());
+            r[24..26].copy_from_slice(&date.to_le_bytes());
+        }
+        dev.write(lba, &s)
+    }
+
     /// Claims `n` free clusters and chains them to one another, the last
     /// marked as the end. The table is read a sector at a time while
     /// looking, and each sector of it that changes is written once per

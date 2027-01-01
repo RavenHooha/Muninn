@@ -1004,15 +1004,33 @@ pub extern "win64" fn SetFileInformationByHandle(
     }
 }
 
+/// Says when a file was made, last looked at and last written. A time
+/// not given, and one given as all ones - "leave it, and do not change it
+/// for what this handle does" - are left as they are. It said it could
+/// not, and a program that unpacks an archive or keeps a download's date
+/// was told so for every file.
 #[unsafe(no_mangle)]
-pub extern "win64" fn SetFileTime(
-    _file: Handle,
-    _created: *const u64,
-    _accessed: *const u64,
-    _written: *const u64,
+pub unsafe extern "win64" fn SetFileTime(
+    file: Handle,
+    created: *const u64,
+    accessed: *const u64,
+    written: *const u64,
 ) -> i32 {
-    set_error(ERROR_NOT_SUPPORTED);
-    0
+    let of = |p: *const u64| match p.is_null() {
+        true => 0,
+        false => match unsafe { p.read_unaligned() } {
+            u64::MAX => 0,
+            t => t,
+        },
+    };
+    let times = [of(created), of(accessed), of(written)];
+    match refusal(unsafe { call(SYS_FCTL, file as u64, 3, times.as_ptr() as u64) }) {
+        None => 1,
+        Some(code) => {
+            set_error(if code == 0 { ERROR_INVALID_HANDLE } else { code });
+            0
+        }
+    }
 }
 
 // ---- process, thread, module -----------------------------------------

@@ -1591,6 +1591,14 @@ mod tests {
             assert_eq!(e.created, then, "{name}: made when it was made");
             assert_eq!(e.modified, later - later % 20_000_000, "{name}: written when it was written");
         }
+        // And told otherwise: made in 2001, written an hour after, the
+        // day it was looked at left as it is.
+        let told = (981_173_106 + 11_644_473_600) * 10_000_000u64;
+        let (mut place, before) = fs.locate(&mut dev, "REPLACED.TXT").unwrap();
+        assert!(fs.set_times(&mut dev, &mut place, told, 0, told + 36_000_000_000));
+        let e = fs.walk(&mut dev, "REPLACED.TXT").unwrap();
+        assert_eq!((e.created, e.modified, e.accessed), (told, told + 36_000_000_000, before.accessed));
+        assert_eq!((e.size, e.cluster), (before.size, before.cluster), "and nothing else of it changed");
         fat::set_now(0);
     }
 

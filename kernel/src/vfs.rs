@@ -686,9 +686,7 @@ fn changed<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
     // Before and after: a reader that made its runs while this was
     // under way must not keep them.
     FAT_GEN.fetch_add(1, Ordering::AcqRel);
-    // What time it is, for the records this writes: the driver has no
-    // clock. Nothing, on a machine whose clock could not be read.
-    crate::fat::set_now(crate::clock::now().map_or(0, |s| (s + 11_644_473_600) * 10_000_000));
+    say_when();
     with_disk(disk, |b| {
         let done = f(b);
         FAT_GEN.fetch_add(1, Ordering::AcqRel);
@@ -697,6 +695,13 @@ fn changed<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
         }
         done
     })
+}
+
+/// What time it is, for the records a change writes: the FAT driver has
+/// no clock. Nothing, on a machine whose clock could not be read. Said by
+/// whoever is about to change a volume.
+fn say_when() {
+    crate::fat::set_now(crate::clock::now().map_or(0, |s| (s + 11_644_473_600) * 10_000_000));
 }
 
 /// Held by whoever is in the middle of changing a file, for as long as the
@@ -1697,6 +1702,34 @@ pub fn set_delete_on_close(h: u64, on: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Says when the file or directory a handle has open was made, last
+/// looked at and last written (`SetFileTime`): each as Windows counts
+/// time, and a zero leaves that one as it is.
+pub fn set_times(h: u64, created: u64, accessed: u64, written: u64) -> Result<(), Error> {
+    let done = set_times_now(h, created, accessed, written);
+    crate::stick::catch_up();
+    done
+}
+
+fn set_times_now(h: u64, created: u64, accessed: u64, written: u64) -> Result<(), Error> {
+    let obj = object(owner(), h).ok_or(Error::BadHandle)?;
+    if obj.file.volume == WINDOWS_VOLUME {
+        return Err(Error::WriteProtect);
+    }
+    // Nobody else changes the file meanwhile.
+    let _inner = obj.file.inner.alone();
+    let mut place = obj.file.place.lock().ok_or(Error::Denied)?;
+    let mounts = MOUNTS.alone();
+    let m = mounts.get(obj.file.volume).ok_or(Error::Device)?;
+    let done = {
+        let _changing = crate::thread::hold(&CHANGING);
+        with_disk(m.disk, |b| m.fs.set_times(b, &mut place, created, accessed, written)).unwrap_or(false)
+    };
+    drop(mounts);
+    *obj.file.place.lock() = Some(place);
+    if done { Ok(()) } else { Err(Error::Device) }
+}
+
 /// Writes `data` at `offset` into a FAT file, `inner` already current.
 fn write_file_at(file: &File, inner: &mut FileInner, offset: u64, data: &[u8]) -> Result<(), Error> {
     if data.is_empty() {
@@ -1756,6 +1789,7 @@ fn in_place(file: &File, inner: &mut FileInner, grows: u64,
     let m = mounts.get(file.volume).ok_or(Error::Device)?;
     let done = {
         let _changing = crate::thread::hold(&CHANGING);
+        say_when();
         with_disk(m.disk, |b| change(&m.fs, b, &mut place, &mut body)).unwrap_or(false)
     };
     // Refused for want of room, as far as the free count can say: what

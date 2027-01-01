@@ -415,7 +415,8 @@ pub const SYS_FLUSH: u64 = 84;
 /// when it closes (arg 1) or unmarks it (arg 0); 1 opens the same file
 /// again privately for a mapping and returns that handle; 2 returns the
 /// handle's access bits, its flags shifted left 8, and bit 16 if its
-/// volume cannot be written.
+/// volume cannot be written; 3 says when the file was made, last looked at
+/// and last written, from three times at `arg`, a zero leaving one alone.
 pub const SYS_FCTL: u64 = 85;
 /// `functions(table, count, base, end, most)` - a function table for code
 /// the program made, so a walk of its stack can cross it. `end` 0: a full
@@ -927,6 +928,17 @@ fn serve(r: &mut Regs) {
                 }
                 None => file_error(crate::vfs::Error::BadHandle),
             },
+            // When it was made, last looked at and last written: three
+            // times as Windows counts them, a zero for each left alone.
+            3 => {
+                let mut times = [0u8; 24];
+                if !crate::user::readable(r.rdx, 24) || !crate::vm::copy_from_user(&mut times, r.rdx) {
+                    REFUSED
+                } else {
+                    let at = |n: usize| u64::from_le_bytes(times[n * 8..n * 8 + 8].try_into().unwrap_or([0; 8]));
+                    crate::vfs::set_times(r.rdi, at(0), at(1), at(2)).map_or_else(file_error, |_| 0)
+                }
+            }
             _ => file_error(crate::vfs::Error::Invalid),
         },
         // One program starts another (start.rs).

@@ -6667,6 +6667,16 @@ fn file_writes() {
         Some(now) => {
             let _ = vfs::write("WHEN.TXT", b"now\n");
             let times = vfs::stat_times("WHEN.TXT");
+            // And says what it is told to: made on 2001-02-03 at 04:05:06,
+            // written an hour after, as a program that unpacks an archive
+            // or keeps a download's date tells it.
+            let told = (981_173_106 + 11_644_473_600) * 10_000_000u64;
+            let set = vfs::open("WHEN.TXT").is_some_and(|h| {
+                let done = vfs::set_times(h, told, 0, told + 36_000_000_000).is_ok();
+                vfs::close(h);
+                done
+            }) && vfs::stat_times("WHEN.TXT").is_some_and(|(made, written, _)| made == told && written == told + 36_000_000_000);
+            check::record("a file says when it is told it was made and written", set, "2001-02-03 04:05:06, and an hour after");
             let _ = vfs::remove("WHEN.TXT");
             let unix = |filetime: u64| (filetime / 10_000_000).saturating_sub(11_644_473_600);
             let good = times.is_some_and(|(made, written, _)| {
