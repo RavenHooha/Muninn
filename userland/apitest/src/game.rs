@@ -581,10 +581,15 @@ fn api_sets() {
         let version = LoadLibraryA(b"version.dll\0".as_ptr());
         check(!version.is_null() && LoadLibraryA(b"api-ms-win-core-version-l1-1-0.dll\0".as_ptr()) == version,
               b"the version set is version.dll");
+        // Which of Windows' libraries a set's name is the name of: the
+        // thread pool's is kernelbase and the I/O set's kernel32, and the
+        // two are not one library.
         let kernel32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        check(GetModuleHandleA(b"api-ms-win-core-threadpool-l1-2-0.dll\0".as_ptr()) == kernel32
+        let kernelbase = GetModuleHandleA(b"kernelbase.dll\0".as_ptr());
+        check(!kernelbase.is_null() && kernelbase != kernel32
+                  && GetModuleHandleA(b"api-ms-win-core-threadpool-l1-2-0.dll\0".as_ptr()) == kernelbase
                   && GetModuleHandleA(b"api-ms-win-core-io-l1-1-0.dll\0".as_ptr()) == kernel32,
-              b"the thread-pool and I/O sets are kernel32's");
+              b"the thread-pool set is kernelbase's and the I/O set kernel32's");
         let mut present = 9u8;
         let registry = counted(w!("api-ms-win-core-registry-l1-1-0"));
         check(ApiSetQueryApiSetPresence(registry.as_ptr() as *const u8, &mut present) == 0 && present == 1,
