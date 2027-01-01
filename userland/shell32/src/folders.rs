@@ -32,11 +32,14 @@
 //! A path is only handed back if the folder is there, unless the caller
 //! says not to check (KF_FLAG_DONT_VERIFY, CSIDL_FLAG_DONT_VERIFY) or
 //! asks for it to be made (KF_FLAG_CREATE, CSIDL_FLAG_CREATE), in which
-//! case it is made, parents and all. The three `AppData` folders are the
-//! exception: Windows makes them with the profile, before any program
-//! runs, so a program never sees one missing - and here they are made
-//! the first time any program asks, which is the same promise kept
-//! later. A folder that is still not there afterwards is refused:
+//! case it is made, parents and all. The folders of the profile itself
+//! are the exception - the three `AppData` folders, and Documents,
+//! Desktop, Downloads, Music, Pictures, Videos and Saved Games: Windows
+//! makes them with the profile, before any program runs, so a program
+//! never sees one missing - and here they are made the first time any
+//! program asks, which is the same promise kept later. Only the
+//! `AppData` ones were, and a browser that asked where downloads go was
+//! told a folder that was not there: what it fetched was kept nowhere. A folder that is still not there afterwards is refused:
 //! HRESULT_FROM_WIN32 of why it could not be made, or of
 //! ERROR_FILE_NOT_FOUND when nothing tried. A folder ID not in the table
 //! is E_INVALIDARG, which is what Windows says for a known folder "not
@@ -124,21 +127,21 @@ const FOLDERS: [Folder; 16] = [
     Folder { id: guid(0x3EB685DB, 0x65F9, 0x4CF6, 0xA03A, 0xE3EF65729F3D), csidl: [0x1A, -1],
              base: Base::Profile, under: "AppData\\Roaming", with_profile: true },
     Folder { id: guid(0xFDD39AD0, 0x238F, 0x46AF, 0xADB4, 0x6C85480369C7), csidl: [0x05, -1],
-             base: Base::Profile, under: "Documents", with_profile: false },
+             base: Base::Profile, under: "Documents", with_profile: true },
     // CSIDL_DESKTOP is the shell's virtual desktop; as a path it is the
     // same directory as CSIDL_DESKTOPDIRECTORY.
     Folder { id: guid(0xB4BFCC3A, 0xDB2C, 0x424C, 0xB029, 0x7FE99A87C641), csidl: [0x00, 0x10],
-             base: Base::Profile, under: "Desktop", with_profile: false },
+             base: Base::Profile, under: "Desktop", with_profile: true },
     Folder { id: guid(0x374DE290, 0x123F, 0x4565, 0x9164, 0x39C4925E467B), csidl: [-1, -1],
-             base: Base::Profile, under: "Downloads", with_profile: false },
+             base: Base::Profile, under: "Downloads", with_profile: true },
     Folder { id: guid(0x4BD8D571, 0x6D19, 0x48D3, 0xBE97, 0x422220080E43), csidl: [0x0D, -1],
-             base: Base::Profile, under: "Music", with_profile: false },
+             base: Base::Profile, under: "Music", with_profile: true },
     Folder { id: guid(0x33E28130, 0x4E1E, 0x4676, 0x835A, 0x98395C3BC3BB), csidl: [0x27, -1],
-             base: Base::Profile, under: "Pictures", with_profile: false },
+             base: Base::Profile, under: "Pictures", with_profile: true },
     Folder { id: guid(0x18989B1D, 0x99B5, 0x455B, 0x841C, 0xAB7C74E4DDFC), csidl: [0x0E, -1],
-             base: Base::Profile, under: "Videos", with_profile: false },
+             base: Base::Profile, under: "Videos", with_profile: true },
     Folder { id: guid(0x4C5C32FF, 0xBB9D, 0x43B0, 0xB5B4, 0x2D72E54EAAA4), csidl: [-1, -1],
-             base: Base::Profile, under: "Saved Games", with_profile: false },
+             base: Base::Profile, under: "Saved Games", with_profile: true },
     Folder { id: guid(0x62AB5D82, 0xFDC1, 0x4DC3, 0xA9DD, 0x070D1D495D97), csidl: [0x23, -1],
              base: Base::System, under: "ProgramData", with_profile: false },
     Folder { id: guid(0x905E63B6, 0xC1BF, 0x494E, 0xB29C, 0x65B732D3D21A), csidl: [0x26, -1],

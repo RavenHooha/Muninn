@@ -70,7 +70,8 @@ pub struct Shown {
     /// The surface's row the pane's bottom edge shows.
     pub bottom: i32,
     /// Whether the content hides what is under it: a program's window
-    /// does, a terminal's is blended.
+    /// does, unless it asked to be seen through - a menu with a shadow
+    /// round it, a layered window; a terminal's is blended.
     pub opaque: bool,
     /// Whether it is the one in front, which wears the brighter frame.
     /// It is not always the last: a window shown without being brought
@@ -83,7 +84,8 @@ pub struct Shown {
 /// the pixels of the surfaces themselves.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Look {
-    /// The panes, the lowest first; the last has the focus.
+    /// The panes, the lowest first. The one in front is marked: it is
+    /// the last unless a window it owns is over it.
     pub panes: Vec<Shown>,
     pub pointer: Rect,
 }

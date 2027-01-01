@@ -4596,3 +4596,30 @@ The kind: *a cause that fits, taken for the cause*. What differs between
 the case that works and the one that does not is listed whole before any
 of it is believed, and a mend that cannot be tried where the fault is
 seen is said to be a mend of what it mends, not of the fault.
+
+## 2026-12-31: eight windows, counted over a program's whole life
+
+The desktop was given room for eight programs' windows at once, and the
+build machine was made to check every address that follows from the
+eight. A window's number in the kernel, though, was the window's for as
+long as its program ran: destroying a window hid it and gave its surface
+back, and kept the number. user32 refuses a number past the eighth. So a
+program had eight windows in its life, not eight at a time - and to
+Chrome a tooltip is a window, and so is every menu and every list under
+the address bar. Its ninth was refused, it took the refusal for Windows
+running out of GDI handles, and ended itself. Two boots' logs end the
+same way - `window asked` twice with no window made, then Chrome's own
+fatal line - and the first was read as the popups' fault, because the
+popups were what was being looked at.
+
+The same day's other find is of a kind with it. `DLLTEST.EXE` held
+`DwmExtendFrameIntoClientArea` on no window to E_HANDLE, under a heading
+that says every answer is Windows'. Windows says E_INVALIDARG; E_HANDLE
+was what the two calls beside it answer, and was written down without
+being asked.
+
+The kind: *a count of what there is at once, kept as a count of what
+there has ever been*; and *an answer like its neighbours', taken for
+asked*. A limit is tested by reaching it twice - making, destroying and
+making again - and an answer in a check that claims Windows' name is one
+Windows gave, with the date it was asked.

@@ -136,6 +136,10 @@ pub const DELETE_ON_CLOSE: u32 = 1;
 pub const OVERLAPPED: u32 = 2;
 /// Every write reaches the medium before it returns.
 pub const WRITE_THROUGH: u32 = 4;
+/// A directory's own handle is what is asked for (Windows'
+/// FILE_FLAG_BACKUP_SEMANTICS): without it a directory is not opened to
+/// write, with it it may be, where it can be changed.
+pub const AS_DIRECTORY: u32 = 8;
 
 /// Windows' dispositions, by their values.
 pub const CREATE_NEW: u32 = 1;
@@ -1202,8 +1206,21 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
         if writes || empties || access & DELETE != 0 {
             crate::imgcache::changed(name);
         }
-        if found.entry.directory && (writes || empties) {
+        // A directory is opened to write to by whoever means to put
+        // something in it - the same two bits are FILE_ADD_FILE and
+        // FILE_ADD_SUBDIRECTORY there - and that is how a program finds
+        // out whether it may: a browser asks it of the folder downloads
+        // go to, was refused, and kept nothing it fetched. It may, when
+        // it asked for the directory's own handle (`AS_DIRECTORY`) and
+        // the directory can be changed; what it gets holds no bytes, so
+        // nothing written to the handle itself goes anywhere. Asked as a
+        // file is asked, a directory is refused as Windows refuses it;
+        // and emptying one is nothing that can be asked either way.
+        if found.entry.directory && (empties || (writes && flags & AS_DIRECTORY == 0)) {
             return Err(Error::Denied);
+        }
+        if found.entry.directory && writes && protected(name) {
+            return Err(Error::WriteProtect);
         }
         let obj = {
             let mut open = OPEN.lock();

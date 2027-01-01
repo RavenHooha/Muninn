@@ -22,9 +22,11 @@
 //!   on the screen, which is the whole reason a program draws into its
 //!   own buffer rather than onto the glass.
 //!
-//! Pixels are four bytes - blue, green, red, ignored - because that is
-//! what a Windows bitmap holds. The screen's own order may differ and
-//! the conversion is the kernel's.
+//! Pixels are four bytes - blue, green, red, and a fourth - because that
+//! is what a Windows bitmap holds. The screen's own order may differ and
+//! the conversion is the kernel's. The fourth byte is ignored and the
+//! window laid down whole, unless its program asked for it to be seen
+//! through (`Compose`): then it is how solid the pixel is.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -275,9 +277,199 @@ pub fn at(x: usize, y: usize) -> Option<(usize, u64)> {
     let windows = WINDOWS.lock();
     order.iter().rev().find_map(|&h| {
         let w = windows.get(h)?.as_ref()?;
-        (h < 255 && w.visible && x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height)
+        (h < 255 && w.visible && x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height
+            && !clear_at(w, x - w.x, y - w.y))
             .then_some((h, w.owner))
     })
+}
+
+/// One pixel of a window's own buffer, as its program left it.
+fn pixel(frames: &[PhysFrame<Size4KiB>], width: usize, x: usize, y: usize) -> Option<u32> {
+    let at = (y * width + x) * 4;
+    let f = frames.get(at / 0x1000)?;
+    let from = crate::memory::phys_offset() + f.start_address().as_u64();
+    // Four bytes at a multiple of four: never across two frames.
+    Some(unsafe { (from.as_ptr::<u8>().add(at % 0x1000) as *const u32).read_unaligned() })
+}
+
+/// Whether a place in a window is one where it drew nothing and lets a
+/// press through to what is under it: a layered window's pixel that is
+/// wholly see-through or of the colour that is its key, and every place
+/// in one whose weight over all of it is nothing. Windows does the same
+/// for a layered window and for no other - a window whose frame was
+/// extended over it takes the press wherever it is, and a layered one
+/// that is faint but not clear takes it too. A window the card draws is
+/// not looked into: its picture is not in these frames.
+fn clear_at(w: &Window, x: usize, y: usize) -> bool {
+    if !w.compose.through || x >= w.width || y >= w.height {
+        return false;
+    }
+    if w.compose.constant == 0 {
+        return true;
+    }
+    if w.gpu_drawn {
+        return false;
+    }
+    let Some(p) = pixel(&w.frames, w.width, x, y) else { return false };
+    w.compose.key == Some(p & 0xFF_FFFF) || (w.compose.pixels && p >> 24 == 0)
+}
+
+/// The same, asked by the desktop of the window on a surface, at a place
+/// in its picture.
+pub fn clear_on_surface(k: usize, x: i32, y: i32) -> bool {
+    if x < 0 || y < 0 {
+        return false;
+    }
+    let windows = WINDOWS.lock();
+    windows.iter().flatten().find(|w| w.surface == Some(k))
+        .is_some_and(|w| clear_at(w, x as usize, y as usize))
+}
+
+/// Each window's owner, by the window's number: what the order of the
+/// bare console's windows is kept by.
+fn owners() -> Vec<Option<usize>> {
+    WINDOWS.lock().iter().map(|w| w.as_ref().and_then(|w| w.owned_by)).collect()
+}
+
+/// For each surface, the surface of the window that owns the one on it:
+/// the nearest up the line of owners that has a surface, since an owner
+/// that is not on the screen still stands between a window and the owner
+/// above it. What the desktop keeps its panes' order by (stack.rs).
+pub fn owners_by_surface() -> [Option<usize>; SURFACES] {
+    let windows = WINDOWS.lock();
+    let mut out = [None; SURFACES];
+    for w in windows.iter().flatten() {
+        let Some(k) = w.surface.filter(|k| *k < SURFACES) else { continue };
+        let mut up = w.owned_by;
+        for _ in 0..32 {
+            let Some(o) = up.and_then(|h| windows.get(h)?.as_ref()) else { break };
+            if let Some(ko) = o.surface {
+                if ko != k {
+                    out[k] = Some(ko);
+                }
+                break;
+            }
+            up = o.owned_by;
+        }
+    }
+    out
+}
+
+/// Says which window owns another: both the caller's, or none. The owned
+/// one is above its owner from here on.
+pub fn set_owner(handle: usize, owner: u64, by: Option<usize>) -> bool {
+    let visible = {
+        let mut windows = WINDOWS.lock();
+        if let Some(b) = by {
+            if b == handle || !windows.get(b).is_some_and(|w| w.as_ref().is_some_and(|w| w.owner == owner)) {
+                return false;
+            }
+        }
+        let Some(Some(w)) = windows.get_mut(handle) else { return false };
+        if w.owner != owner {
+            return false;
+        }
+        if w.owned_by == by {
+            return true;
+        }
+        w.owned_by = by;
+        w.visible
+    };
+    let Some(by) = by.filter(|_| visible) else { return true };
+    if crate::commands::desktop_routes_input() {
+        crate::commands::win_panes_settle(&owners_by_surface());
+    } else {
+        let owners = owners();
+        let moved = {
+            let mut order = ORDER.lock();
+            let was = order.clone();
+            crate::stack::settle(&mut order, by, |h| owners.get(h).copied().flatten());
+            *order != was
+        };
+        if moved {
+            redraw_all();
+            crate::screen::flush();
+        }
+    }
+    true
+}
+
+/// How a window is to be put over what is under it, asked by its
+/// program. `why` is what the program did to ask, for the log: 1 its
+/// frame extended over all of it, 2 a layered window given its picture,
+/// 4 a layered window given its attributes, 8 a swapchain that asked for
+/// its alpha to count.
+pub fn set_compose(handle: usize, owner: u64, c: Compose, why: u8) -> bool {
+    let (was, visible, surface, gpu_drawn) = {
+        let mut windows = WINDOWS.lock();
+        let Some(Some(w)) = windows.get_mut(handle) else { return false };
+        if w.owner != owner {
+            return false;
+        }
+        (core::mem::replace(&mut w.compose, c), w.visible, w.surface, w.gpu_drawn)
+    };
+    if was == c {
+        return true;
+    }
+    let (blend, _, refused) = on_the_desktop(&c, gpu_drawn);
+    crate::log_println!("  window {} (process {}) is {}{}", handle, owner, said(&c), match why {
+        _ if c.solid() => "",
+        1 => ": its frame was extended over all of it",
+        2 => ": a layered window, given its picture",
+        4 => ": a layered window, given its attributes",
+        8 => ": its swapchain asked for its alpha to count",
+        _ => ": more than one thing it asked says so",
+    });
+    if let Some(what) = refused {
+        say_refused(handle, owner, what);
+    }
+    if !visible {
+        return true;
+    }
+    match surface {
+        Some(k) => {
+            crate::commands::win_pane_blend(k, blend, c.through);
+            paint(handle);
+        }
+        None if !crate::commands::desktop_routes_input() => {
+            // What is on the screen of it was laid down the old way:
+            // every window is put there again.
+            redraw_all();
+            crate::screen::flush();
+        }
+        None => {}
+    }
+    true
+}
+
+/// How a window is composed, in words.
+fn said(c: &Compose) -> alloc::string::String {
+    use alloc::format;
+    if c.solid() {
+        return alloc::string::String::from("drawn solid");
+    }
+    let mut s = if c.pixels {
+        alloc::string::String::from("blended by its own pixels' alpha")
+    } else {
+        alloc::string::String::from("see-through")
+    };
+    if let Some(k) = c.key {
+        s.push_str(&format!(", nothing drawn where it is the colour {:06x}", k));
+    }
+    if c.constant != 255 {
+        s.push_str(&format!(", all of it by {} of 255", c.constant));
+    }
+    if c.through {
+        s.push_str(", a press going through where nothing is drawn");
+    }
+    s
+}
+
+/// The one line for something asked of a window's blending that is not
+/// done. The same words every time, to be looked for.
+fn say_refused(handle: usize, owner: u64, what: &str) {
+    crate::log_println!("  window {} (process {}): a blend refused - the card draws this window, so {}",
+        handle, owner, what);
 }
 
 /// Whether a window is a process's own.
@@ -320,18 +512,20 @@ pub fn bring_front(handle: usize, owner: u64) -> bool {
     };
     if crate::commands::desktop_routes_input() {
         if let Some(k) = surface {
-            crate::commands::win_pane_raise(k);
+            crate::commands::win_pane_raise(k, &owners_by_surface());
         }
     } else {
+        // With it come its owner and what it owns, each owner under
+        // what it owns (stack.rs).
+        let owners = owners();
         let raised = {
             let mut order = ORDER.lock();
-            let top = order.last() == Some(&handle);
-            order.retain(|&h| h != handle);
-            order.push(handle);
-            !top
+            let was = order.clone();
+            crate::stack::raise(&mut order, handle, |h| owners.get(h).copied().flatten());
+            *order != was
         };
         if raised {
-            paint(handle);
+            redraw_all();
             crate::screen::flush();
         }
     }
@@ -371,12 +565,22 @@ pub fn move_to(handle: usize, owner: u64, x: i32, y: i32) -> bool {
 /// A window is on the bare console's screen, on top of the others, or is
 /// off it. One that leaves while it was in front hands the front to the
 /// one now on top, if there is one.
-fn ordered(handle: usize, shown: bool) {
+fn ordered(handle: usize, shown: bool, quiet: bool) {
     {
+        let owners = owners();
+        let owner = |h: usize| owners.get(h).copied().flatten();
         let mut order = ORDER.lock();
         let there = order.contains(&handle);
         if shown && !there {
             order.push(handle);
+            // Shown as the window in front, its owner and all that one
+            // owns come with it; shown quietly, only what it owns itself
+            // is kept above it.
+            if quiet {
+                crate::stack::settle(&mut order, handle, owner);
+            } else {
+                crate::stack::raise(&mut order, handle, owner);
+            }
         } else if !shown && there {
             order.retain(|&h| h != handle);
         }
@@ -400,6 +604,125 @@ pub fn adopt_surface(i: usize, fb: &'static mut [u8], stride_px: usize) {
         IMAGE_AT.lock()[i][0] = fb.as_mut_ptr() as usize;
         SURFACE.lock()[i] = Some((fb.as_mut_ptr() as usize, fb.len(),
                                   stride_px));
+    }
+}
+
+/// How a window is put over what is under it.
+///
+/// A window was always laid down whole. Chrome's menus, tooltips and the
+/// list under its address bar are windows with rounded corners and a
+/// soft shadow round them: they draw nothing where the corner is cut
+/// away, and drawn whole that nothing was a black box round each of
+/// them. Windows blends such a window - one whose frame was extended
+/// over all of it (`DwmExtendFrameIntoClientArea`), or a layered one -
+/// by what its own pixels say, and this is what a program asked of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Compose {
+    /// Each pixel's fourth byte says how solid it is, and its colours
+    /// are already multiplied by that, as Windows has them.
+    pub pixels: bool,
+    /// How solid all of it is, of 255.
+    pub constant: u8,
+    /// A colour that is not drawn at all: blue, green and red in the low
+    /// three bytes, as a pixel has them.
+    pub key: Option<u32>,
+    /// A press where nothing of it is drawn goes to what is under it. So
+    /// it is for a layered window; one whose frame was extended takes
+    /// the press wherever it is. Asked of Windows 11 with
+    /// `WindowFromPoint` over windows nobody sees (2026-12-31).
+    pub through: bool,
+}
+
+impl Compose {
+    pub const SOLID: Compose = Compose { pixels: false, constant: 255, key: None, through: false };
+
+    /// Whether it hides everything under it.
+    pub fn solid(&self) -> bool {
+        !self.pixels && self.constant == 255 && self.key.is_none()
+    }
+}
+
+/// How the desktop blends a window's pane: what is left of `Compose`
+/// once the pixels are in the surface the card samples.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Blend {
+    /// Laid down whole.
+    Solid,
+    /// By each pixel's own alpha, its colours multiplied by it already.
+    Pixels,
+    /// By one weight for all of it, of 255.
+    Constant(u8),
+}
+
+/// What is done to a window's pixels on the way to where they are
+/// blended. Nothing, for a window that is solid, and for one the blend
+/// unit can do all of: the copy is then the copy it always was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cook {
+    AsIs,
+    /// Made into pixels that carry their own alpha: nothing where the
+    /// colour is the key, the pixel's own alpha (`own`) or solid
+    /// elsewhere, and all four bytes then taken down to `part` of 255.
+    Made { key: Option<u32>, own: bool, part: u8 },
+}
+
+impl Cook {
+    fn row(&self, row: &mut [u8]) {
+        let Cook::Made { key, own, part } = *self else { return };
+        for px in row.chunks_exact_mut(4) {
+            let p = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            let q = if key == Some(p & 0xFF_FFFF) {
+                0
+            } else {
+                let q = if own { p } else { p | 0xFF00_0000 };
+                if part == 255 { q } else { dimmed(q, part as u32) }
+            };
+            px.copy_from_slice(&q.to_le_bytes());
+        }
+    }
+}
+
+/// Four bytes, each taken down to `by` parts of 255, rounded.
+fn dimmed(v: u32, by: u32) -> u32 {
+    const TWO: u32 = 0x00FF_00FF;
+    let half = |v: u32| {
+        let t = (v & TWO) * by + 0x0080_0080;
+        (t + (t >> 8 & TWO)) >> 8 & TWO
+    };
+    half(v) | half(v >> 8) << 8
+}
+
+/// How a window's pixels reach the desktop's surface and how its pane
+/// is blended there; and, for a window the card draws, what was asked
+/// that cannot be done - the card's picture is sampled as it is, and a
+/// colour key or a weight on top of the pixels' own alpha needs every
+/// pixel changed on the way.
+fn on_the_desktop(c: &Compose, gpu_drawn: bool) -> (Blend, Cook, Option<&'static str>) {
+    if gpu_drawn {
+        let refused = if c.key.is_some() {
+            Some("its colour key is not applied")
+        } else if c.pixels && c.constant != 255 {
+            Some("the weight over all of it is not applied")
+        } else {
+            None
+        };
+        let blend = if c.pixels {
+            Blend::Pixels
+        } else if c.constant != 255 {
+            Blend::Constant(c.constant)
+        } else {
+            Blend::Solid
+        };
+        return (blend, Cook::AsIs, refused);
+    }
+    if c.solid() {
+        (Blend::Solid, Cook::AsIs, None)
+    } else if c.key.is_some() || (c.pixels && c.constant != 255) {
+        (Blend::Pixels, Cook::Made { key: c.key, own: c.pixels, part: c.constant }, None)
+    } else if c.pixels {
+        (Blend::Pixels, Cook::AsIs, None)
+    } else {
+        (Blend::Constant(c.constant), Cook::AsIs, None)
     }
 }
 
@@ -443,6 +766,15 @@ pub struct Window {
     /// That it has no surface has been said in the log. Said once, not
     /// each time a tooltip that cannot be seen is shown again.
     refused: bool,
+    /// How it is put over what is under it.
+    compose: Compose,
+    /// The window of the same program that owns it, which it is kept
+    /// above (stack.rs).
+    owned_by: Option<usize>,
+    /// Its program destroyed it. It is off the screen for good and keeps
+    /// its number and its buffer only until the program makes another
+    /// window, which takes both over (`create`).
+    given_up: bool,
 }
 
 /// Turns handed to the windows waiting for a surface.
@@ -455,9 +787,22 @@ static WINDOWS: crate::lock::Mutex<Vec<Option<Window>>> = crate::lock::Mutex::ne
 /// The frames are allocated here and mapped by the caller, which is the
 /// division that matters: this module knows what a window is and
 /// `user::map_window` knows how to put pages in a process.
+///
+/// A window the program destroyed is made into the new one, number and
+/// all. A window's number was its for as long as its program ran, and a
+/// program has eight: Chrome's ninth window - a tooltip is a window, and
+/// so is every menu - was refused, and Chrome ended itself over the
+/// refusal a minute or so into every run.
 pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Option<usize> {
     if width == 0 || height == 0 || width * height > MAX_PIXELS {
         return None;
+    }
+    let gone = WINDOWS.lock().iter()
+        .position(|w| w.as_ref().is_some_and(|w| w.owner == owner && w.given_up && w.mapped_at != 0));
+    if let Some(handle) = gone {
+        if take_over(handle, x, y, width, height) {
+            return Some(handle);
+        }
     }
     let bytes = width * height * 4;
     let pages = bytes.div_ceil(0x1000);
@@ -505,6 +850,9 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         bare: false,
         waiting: 0,
         refused: false,
+        compose: Compose::SOLID,
+        owned_by: None,
+        given_up: false,
     });
     Some(slot)
 }
@@ -534,6 +882,37 @@ pub fn note_mapping(handle: usize, at: u64) {
 /// its terminal - where the answer to a typed command appears - drew
 /// past the end of the window and was never seen.
 pub fn resize(handle: usize, width: usize, height: usize) -> bool {
+    reshape(handle, width, height, false)
+}
+
+/// A window its program destroyed becomes a new window of that program:
+/// the same number, new frames of the new size where the old ones were
+/// if they fit there, and nothing else of the old window kept. The old
+/// frames are not taken from the program until now, long after it
+/// stopped drawing on a window it destroyed - taken at the moment it was
+/// destroyed, a thread still drawing its last frame would have faulted.
+fn take_over(handle: usize, x: usize, y: usize, width: usize, height: usize) -> bool {
+    if !reshape(handle, width, height, true) {
+        return false;
+    }
+    let mut windows = WINDOWS.lock();
+    let Some(Some(w)) = windows.get_mut(handle) else { return false };
+    w.x = x;
+    w.y = y;
+    w.visible = false;
+    w.gpu_drawn = false;
+    w.quiet = false;
+    w.bare = false;
+    w.waiting = 0;
+    w.refused = false;
+    w.compose = Compose::SOLID;
+    w.owned_by = None;
+    w.given_up = false;
+    true
+}
+
+/// `resize`; with `anew`, new and empty frames even at the size it has.
+fn reshape(handle: usize, width: usize, height: usize, anew: bool) -> bool {
     if width == 0 || height == 0 || width * height > MAX_PIXELS {
         return false;
     }
@@ -544,7 +923,7 @@ pub fn resize(handle: usize, width: usize, height: usize) -> bool {
         if w.owner != me || w.mapped_at == 0 {
             return false;
         }
-        if w.width == width && w.height == height {
+        if w.width == width && w.height == height && !anew {
             return true;
         }
         (w.mapped_at, w.frames.len() as u64, w.reserved, w.surface)
@@ -663,6 +1042,8 @@ struct Seat {
     height: usize,
     quiet: bool,
     bare: bool,
+    compose: Compose,
+    gpu_drawn: bool,
     /// How many surfaces are in use with this one, and how many there
     /// are.
     used: usize,
@@ -718,7 +1099,8 @@ fn seat(handle: usize, shown_as: Option<(bool, bool)>) -> Seated {
         }
     };
     Seated::On(Seat { handle, owner: w.owner, k, x: w.x, y: w.y, width: w.width, height: w.height,
-                      quiet: w.quiet, bare: w.bare, used: taken.len() + new as usize, carved }, new)
+                      quiet: w.quiet, bare: w.bare, compose: w.compose, gpu_drawn: w.gpu_drawn,
+                      used: taken.len() + new as usize, carved }, new)
 }
 
 /// A window's surface made ready and its pane opened.
@@ -731,14 +1113,16 @@ fn put_on(s: &Seat) {
     clear_images(s.k, true);
     forget_asks(s.k);
     paint(s.handle);
-    crate::commands::win_pane_open(s.k, s.x, s.y, s.width, s.height, s.quiet, s.bare);
+    let (blend, _, _) = on_the_desktop(&s.compose, s.gpu_drawn);
+    crate::commands::win_pane_open(s.k, s.x, s.y, s.width, s.height, s.quiet, s.bare,
+                                   blend, s.compose.through, &owners_by_surface());
 }
 
 /// Which surface a window took, in the log: the first question about a
 /// window that cannot be seen is whether it was given anywhere to be.
 fn say_seated(s: &Seat, how: &str) {
-    crate::log_println!("  window {} (process {}) is on surface {}{}: {}x{} at ({}, {}); {} of {} surfaces in use",
-        s.handle, s.owner, s.k, how, s.width, s.height, s.x, s.y, s.used, s.carved);
+    crate::log_println!("  window {} (process {}) is on surface {}{}: {}x{} at ({}, {}), {}; {} of {} surfaces in use",
+        s.handle, s.owner, s.k, how, s.width, s.height, s.x, s.y, said(&s.compose), s.used, s.carved);
 }
 
 /// A surface came free: the windows shown while there was none take it,
@@ -851,7 +1235,7 @@ pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
             _ => None,
         }
     };
-    ordered(handle, visible);
+    ordered(handle, visible, quiet);
     if let Some((x, y, width, height)) = restore {
         crate::screen::compose_rect(x, y, width, height);
         redraw_all();
@@ -866,17 +1250,32 @@ pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
 /// while another process's tables are active - and the owner's virtual
 /// address means nothing then. The frames are the same either way.
 pub fn present(handle: usize) -> bool {
-    let drawn = paint(handle);
-    // And the windows on top of it, which it has just drawn over.
-    let above: Vec<usize> = {
-        let order = ORDER.lock();
-        match order.iter().position(|&h| h == handle) {
-            Some(i) => order[i + 1..].to_vec(),
-            None => Vec::new(),
+    // On the bare console: the window, and the windows on top of it,
+    // which it has just drawn over - inside its own rectangle, so that a
+    // see-through one of them is not blended twice where this one is
+    // not. A see-through window is blended with what is under it, which
+    // is put there again first: the console's layer and every window
+    // below, where this one is.
+    let (below, above, place): (Option<Vec<usize>>, Vec<usize>, Option<Place>) = {
+        let order = ORDER.lock().clone();
+        let windows = WINDOWS.lock();
+        match (order.iter().position(|&h| h == handle), windows.get(handle).and_then(|w| w.as_ref())) {
+            (Some(i), Some(w)) if w.visible && w.surface.is_none() => {
+                let below = (!w.compose.solid()).then(|| order[..i].to_vec());
+                (below, order[i + 1..].to_vec(), Some((w.x, w.y, w.width, w.height)))
+            }
+            _ => (None, Vec::new(), None),
         }
     };
+    if let (Some(below), Some((x, y, w, h))) = (below, place) {
+        crate::screen::compose_rect(x, y, w, h);
+        for h in below {
+            paint_in(h, place);
+        }
+    }
+    let drawn = paint(handle);
     for h in above {
-        paint(h);
+        paint_in(h, place);
     }
     // Only the rows the window occupies - `blit_bgra` marks them - rather
     // than the whole screen, which on this laptop is 43 ms a time.
@@ -912,14 +1311,22 @@ pub fn redraw_all() -> bool {
         return false;
     }
     // From the bottom up, so that the one on top is drawn last.
-    let order: Vec<usize> = {
+    let (order, blended): (Vec<usize>, Vec<Place>) = {
         let order = ORDER.lock().clone();
         let windows = WINDOWS.lock();
-        order.into_iter()
-            .filter(|&h| windows.get(h).is_some_and(|w| w.as_ref()
-                .is_some_and(|w| w.visible && w.surface.is_none())))
-            .collect()
+        let shown = |h: &usize| windows.get(*h).and_then(|w| w.as_ref())
+            .filter(|w| w.visible && w.surface.is_none());
+        let blended = order.iter().filter_map(|h| shown(h))
+            .filter(|w| !w.compose.solid()).map(|w| (w.x, w.y, w.width, w.height)).collect();
+        (order.iter().copied().filter(|h| shown(h).is_some()).collect(), blended)
     };
+    // A see-through window is blended with what is under it, and blended
+    // again over its own last picture it would be twice as solid: the
+    // console's layer is put back where each of them is, and the windows
+    // below are about to be drawn over that.
+    for (x, y, w, h) in blended {
+        crate::screen::compose_rect(x, y, w, h);
+    }
     for handle in order {
         paint(handle);
     }
@@ -930,13 +1337,22 @@ pub fn redraw_all() -> bool {
 /// it. Shared by `present` and `redraw_all`, which differ only in
 /// whether they flush afterwards.
 fn paint(handle: usize) -> bool {
-    let (x, y, width, height, frames, visible, surface, gpu_drawn) = {
+    paint_in(handle, None)
+}
+
+/// A rectangle of the screen: x, y, width, height.
+type Place = (usize, usize, usize, usize);
+
+/// `paint`, and on the bare console only what of the window is inside
+/// `within`: for a window drawn again because one under it was.
+fn paint_in(handle: usize, within: Option<Place>) -> bool {
+    let (x, y, width, height, frames, visible, surface, gpu_drawn, compose) = {
         let windows = WINDOWS.lock();
         let Some(Some(w)) = windows.get(handle) else {
             return false;
         };
         (w.x, w.y, w.width, w.height, w.frames.clone(), w.visible,
-         w.surface, w.gpu_drawn)
+         w.surface, w.gpu_drawn, w.compose)
     };
     if !visible {
         return false;
@@ -958,6 +1374,10 @@ fn paint(handle: usize) -> bool {
         let stride = width * 4;
         let dst_stride = stride_px * 4;
         let Some(mut row) = crate::heap::zeroed(stride) else { return false };
+        // What the blend unit cannot do by itself is done to the pixels
+        // here, on their way: nothing at all for a window that is solid,
+        // or blended by its pixels as they are, or by one weight.
+        let (_, cook, _) = on_the_desktop(&compose, false);
         for line in 0..height {
             let mut filled = 0usize;
             while filled < stride {
@@ -981,6 +1401,7 @@ fn paint(handle: usize) -> bool {
             if to + stride > len {
                 break;
             }
+            cook.row(&mut row[..stride]);
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     row.as_ptr(),
@@ -999,12 +1420,32 @@ fn paint(handle: usize) -> bool {
     // no benefit.
     let stride = width * 4;
     let Some(mut row) = crate::heap::zeroed(stride) else { return false };
+    // The rows and columns of it that are wanted: all, or those inside
+    // the rectangle given.
+    let (rows, cols) = match within {
+        None => (0..height, 0..width),
+        Some((cx, cy, cw, ch)) => (
+            cy.saturating_sub(y).min(height)..(cy + ch).saturating_sub(y).min(height),
+            cx.saturating_sub(x).min(width)..(cx + cw).saturating_sub(x).min(width),
+        ),
+    };
+    if rows.is_empty() || cols.is_empty() {
+        return true;
+    }
+    // A solid window is copied as it always was. One that is not is
+    // made into pixels that carry their own alpha and laid over what
+    // the screen holds there.
+    let cook = if compose.solid() {
+        Cook::AsIs
+    } else {
+        Cook::Made { key: compose.key, own: compose.pixels, part: compose.constant }
+    };
     // One lock and no send for the whole window. It was a lock and a
     // flush per row, which meant a window of a thousand lines made a
     // thousand separate trips across the video bus; the caller sends
     // once now, after every window that needs drawing has been drawn.
     crate::screen::overlay(|s| {
-        for line in 0..height {
+        for line in rows {
             let mut filled = 0usize;
             while filled < stride {
                 let at = line * stride + filled;
@@ -1022,30 +1463,52 @@ fn paint(handle: usize) -> bool {
                 }
                 filled += take;
             }
-            s.blit_bgra(x, y + line, width, 1, &row);
+            let part = &mut row[cols.start * 4..cols.end * 4];
+            if cook == Cook::AsIs {
+                s.blit_bgra(x + cols.start, y + line, cols.len(), 1, part);
+            } else {
+                cook.row(part);
+                s.blend_bgra(x + cols.start, y + line, cols.len(), 1, part);
+            }
         }
     });
     true
 }
 
-/// Takes a window off the screen for good: hidden, its pane closed and
-/// its surface slot given back, so that the next window to show can
-/// have it - a dialog that has ended is never shown again, and one that
-/// kept its surface would in the end leave none for the next. The
-/// buffer stays mapped until the process goes, because the program may
-/// still hold a pointer into it.
-pub fn release(handle: usize) {
+/// Takes a window off the screen for good, for the program that
+/// destroyed it: hidden, its pane closed and its surface slot given
+/// back, so that the next window to show can have it - a dialog that has
+/// ended is never shown again, and one that kept its surface would in
+/// the end leave none for the next. The buffer stays mapped, because a
+/// thread of the program may still be drawing into it; the number and
+/// the buffer are the program's next window's (`create`), or go when the
+/// process does.
+pub fn release(handle: usize, owner: u64) {
+    if !owned(handle, owner) {
+        return;
+    }
     show(handle, false, false, false);
     let freed = {
         let mut windows = WINDOWS.lock();
+        // Nothing is owned by a window that is no more.
+        for o in windows.iter_mut().flatten() {
+            if o.owned_by == Some(handle) {
+                o.owned_by = None;
+            }
+        }
         match windows.get_mut(handle) {
             Some(Some(w)) => {
                 w.gpu_drawn = false;
+                w.given_up = true;
+                w.owned_by = None;
                 w.surface.take()
             }
             _ => None,
         }
     };
+    // What the desk had queued for it is for no window now, and would be
+    // told of the next window to have its number.
+    crate::desk::forget(owner, handle);
     if let Some(k) = freed {
         crate::gpu::forget_surface(k);
         seat_waiting();
@@ -1074,7 +1537,14 @@ fn destroy_one(handle: usize) {
         }
     };
     let Some(w) = taken else { return };
-    ordered(handle, false);
+    ordered(handle, false, false);
+    // Nothing is owned by a window that is no more: its number will be
+    // another window's.
+    for o in WINDOWS.lock().iter_mut().flatten() {
+        if o.owned_by == Some(handle) {
+            o.owned_by = None;
+        }
+    }
 
     // A pane window folds its pane; the surface slot frees with the
     // window and the console was never involved.
@@ -1149,8 +1619,22 @@ pub fn surface_for(handle: usize, owner: u64)
 /// The card draws this window from now on (or not): presents stop (or
 /// start) copying its buffer.
 pub fn set_gpu_drawn(handle: usize, drawn: bool) {
-    if let Some(Some(w)) = WINDOWS.lock().get_mut(handle) {
-        w.gpu_drawn = drawn;
+    let on = {
+        let mut windows = WINDOWS.lock();
+        let Some(Some(w)) = windows.get_mut(handle) else { return };
+        if core::mem::replace(&mut w.gpu_drawn, drawn) == drawn {
+            return;
+        }
+        w.surface.map(|k| (k, w.compose, w.owner))
+    };
+    // What the card draws is sampled as it is: its pane is blended by
+    // what the blend unit can do of what the window asked.
+    if let Some((k, c, owner)) = on.filter(|o| !o.1.solid()) {
+        let (blend, _, refused) = on_the_desktop(&c, drawn);
+        crate::commands::win_pane_blend(k, blend, c.through);
+        if let Some(what) = refused {
+            say_refused(handle, owner, what);
+        }
     }
 }
 

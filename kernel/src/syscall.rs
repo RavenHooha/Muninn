@@ -2673,6 +2673,11 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             else {
                 return REFUSED;
             };
+            // A number the program gave up with a window it destroyed:
+            // the new window's buffer is already where the program has it.
+            if crate::window::describe(handle).is_some_and(|d| d.0 != 0) {
+                return handle as u64;
+            }
             // Mapped straight away rather than on request: a window
             // whose buffer a program has not been given is a window it
             // cannot draw in, and the two acts have no reason to be
@@ -2739,9 +2744,11 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         3 => {
             if crate::window::present(a as usize) { 0 } else { REFUSED }
         }
-        // Gone for good: hidden, and its surface given back.
+        // Gone for good: hidden, and its surface given back. Its number
+        // is the program's next window's.
         5 => {
-            crate::window::release(a as usize);
+            let Some(process) = crate::process::current() else { return REFUSED };
+            crate::window::release(a as usize, process.id);
             0
         }
         // The display: the panel's width and height as the firmware set
@@ -2790,6 +2797,29 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             } else {
                 REFUSED
             }
+        }
+        // How a window is put over what is under it (`window::Compose`).
+        // In `b`: bit 0, its pixels' own alpha counts; bit 1, a colour is
+        // its key, in bits 32 to 55 as a pixel has it; bit 2, a press goes
+        // through where nothing of it is drawn; bits 8 to 15, how solid
+        // all of it is, of 255; bits 56 up, what the program did to ask,
+        // for the log.
+        10 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            let c = crate::window::Compose {
+                pixels: b & 1 != 0,
+                constant: (b >> 8) as u8,
+                key: (b & 2 != 0).then_some((b >> 32) as u32 & 0xFF_FFFF),
+                through: b & 4 != 0,
+            };
+            if crate::window::set_compose(a as usize, process.id, c, (b >> 56) as u8) { 0 } else { REFUSED }
+        }
+        // Which of the process's windows owns this one, and is kept
+        // under it: its number in `b`, or all ones for none.
+        11 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            let by = (b != u64::MAX).then_some(b as usize);
+            if crate::window::set_owner(a as usize, process.id, by) { 0 } else { REFUSED }
         }
         _ => REFUSED,
     }

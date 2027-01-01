@@ -109,6 +109,11 @@ PROGRAMS = [
     # And one that puts a window on the screen with a pattern in it a
     # check can read back - the first program here to draw anything.
     ("windowtest", "x86_64-pc-windows-msvc", "windowtest.exe", "WINDOWT.EXE"),
+    # And one that puts up windows that are seen through - a frame
+    # extended over all of one, layered ones with a picture, a weight and
+    # a key - and a window that owns another, for the check that reads
+    # every pixel of them back.
+    ("glasstest", "x86_64-pc-windows-msvc", "glasstest.exe", "GLASST.EXE"),
     # And one that writes down every message the keyboard, the pointer
     # and the front bring a window, for the check that plays them.
     ("inputtest", "x86_64-pc-windows-msvc", "inputtest.exe", "INPUTT.EXE"),

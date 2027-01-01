@@ -481,6 +481,10 @@ const K_DELETE: u32 = 8;
 const K_DELETE_ON_CLOSE: u32 = 1;
 pub(crate) const K_OVERLAPPED: u32 = 2;
 const K_WRITE_THROUGH: u32 = 4;
+/// The kernel's word for FILE_FLAG_BACKUP_SEMANTICS: a directory's own
+/// handle is asked for.
+const K_AS_DIRECTORY: u32 = 8;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 /// The Win32 error behind a refused file call: the kernel answers the
 /// calls from 80 up, and `SYS_SEEK`, `SYS_REMOVE` and `SYS_RENAME`, with
@@ -773,6 +777,9 @@ fn open(path: &KernelPath, access: u32, share: u32, disposition: u32, flags: u32
     }
     if flags & FILE_FLAG_WRITE_THROUGH != 0 {
         k_flags |= K_WRITE_THROUGH;
+    }
+    if flags & FILE_FLAG_BACKUP_SEMANTICS != 0 {
+        k_flags |= K_AS_DIRECTORY;
     }
     let args = [k_access, share & 7, disposition, k_flags];
     let answer = unsafe { call(SYS_FOPEN, path.at(), path.n(), args.as_ptr() as u64) };

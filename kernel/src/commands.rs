@@ -195,14 +195,17 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
                     would leave the console nowhere to be seen.");
                 return;
             }
-            held.pop();
+            if let Some(i) = front_index(&held) {
+                held.remove(i);
+            }
             drop(held);
             panes_bump();
             fit_panes();
-            crate::println!("  the top pane is closed.");
+            crate::println!("  the pane in front is closed.");
         }
         _ => {
             let held = PANES.lock();
+            let front = front_index(&held);
             for (i, p) in held.iter().enumerate() {
                 let kind = match p.session as usize {
                     0 => alloc::string::String::from("the console"),
@@ -212,7 +215,7 @@ fn pane_cmd(words: &[&str], _: &mut Ctx) {
                 };
                 crate::println!("  pane {}: {}, {}x{} at ({}, {}){}",
                     i, kind, p.w, p.h, p.x, p.y,
-                    if i + 1 == held.len() { " - focused" } else { "" });
+                    if front == Some(i) { " - focused" } else { "" });
             }
         }
     }
@@ -251,7 +254,7 @@ fn open_session_pane() -> Result<(usize, bool), &'static str> {
     // its ground - side by side when it is wide, stacked
     // when it is tall - which is how a desktop of terminals
     // tiles itself.
-    let Some(last) = held.len().checked_sub(1) else {
+    let Some(last) = front_index(&held) else {
         return Err("there is no pane to split.");
     };
     let top = held[last];
@@ -264,15 +267,11 @@ fn open_session_pane() -> Result<(usize, bool), &'static str> {
     let p = if wide {
         let lw = top.w / 2 - 20;
         held[last].w = lw;
-        Pane { x: top.x + lw + 40, y: top.y,
-               w: top.w - lw - 40, h: top.h,
-               session: sid as u8, quiet: false, bare: false }
+        Pane::new(top.x + lw + 40, top.y, top.w - lw - 40, top.h, sid as u8)
     } else {
         let th = top.h / 2 - 24;
         held[last].h = th;
-        Pane { x: top.x, y: top.y + th + 48,
-               w: top.w, h: top.h - th - 48,
-               session: sid as u8, quiet: false, bare: false }
+        Pane::new(top.x, top.y + th + 48, top.w, top.h - th - 48, sid as u8)
     };
     held.push(p);
     drop(held);
@@ -12980,8 +12979,10 @@ static DESKTOP_CORNER: core::sync::atomic::AtomicU32 =
 
 /// One window on the desktop, in pixels. Every pane shows the same
 /// console - they are views, not sessions; the shell underneath is
-/// still one shell. The last pane in the list is on top and focused,
-/// and wears the brighter frame.
+/// still one shell. The last pane in the list is on top. The one in
+/// front - focused, wearing the brighter frame - is the one brought to
+/// the front last (`fronted`), which is the one on top unless a window
+/// it owns is over it.
 #[derive(Clone, Copy)]
 struct Pane {
     x: i32,
@@ -12999,9 +13000,33 @@ struct Pane {
     /// Drawn with nothing round it: no title, no edges, no close box,
     /// no grip. A program's window that asked for no frame.
     bare: bool,
+    /// When it was last brought to the front, by a count that only goes
+    /// up: the pane with the highest is the one in front. The order of
+    /// the list used to say so - the last pane was in front - until a
+    /// window had to stay above the window that owns it: a browser's
+    /// window is in front with its bubble over it.
+    fronted: u64,
+    /// How a program's window is put over what is under it: whole, by
+    /// its own pixels' alpha, or by one weight.
+    blend: crate::window::Blend,
+    /// A press where its window drew nothing goes to what is under it.
+    through: bool,
+}
+
+/// The count `Pane::fronted` is taken from.
+static FRONTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn fronted_now() -> u64 {
+    FRONTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 impl Pane {
+    /// A pane that has just been brought to the front, drawn whole.
+    fn new(x: i32, y: i32, w: i32, h: i32, session: u8) -> Pane {
+        Pane { x, y, w, h, session, quiet: false, bare: false, fronted: fronted_now(),
+               blend: crate::window::Blend::Solid, through: false }
+    }
+
     /// How far the frame reaches above the picture.
     fn title(&self) -> i32 {
         if self.bare { 0 } else { PANE_TITLE }
@@ -13024,10 +13049,45 @@ impl Pane {
     }
 }
 
-/// The pane whose window is in front: the one highest in the stack that
-/// was not shown quietly.
+/// The pane whose window is in front: of those not shown quietly, the
+/// one brought to the front last.
 fn front_pane(held: &[Pane]) -> Option<&Pane> {
-    held.iter().rev().find(|p| !p.quiet)
+    front_index(held).map(|i| &held[i])
+}
+
+fn front_index(held: &[Pane]) -> Option<usize> {
+    (0..held.len()).filter(|&i| !held[i].quiet).max_by_key(|&i| held[i].fronted)
+}
+
+/// The pane a window's surface is in, by what `owners` says of the
+/// window that owns it: the index of its owner's pane.
+fn pane_owner(held: &[Pane], owners: &[Option<usize>; crate::window::SURFACES], i: usize) -> Option<usize> {
+    let k = (held.get(i)?.session as usize).checked_sub(10)?;
+    let by = (*owners.get(k)?)?;
+    held.iter().position(|p| p.session as usize == 10 + by)
+}
+
+/// Brings pane `i` to the front: it is the one in front from now, and it
+/// goes above every other pane with the window that owns it and all that
+/// one owns, each owner under what it owns (stack.rs). Where it is
+/// afterwards.
+fn raise_pane(held: &mut Vec<Pane>, i: usize, owners: &[Option<usize>; crate::window::SURFACES]) -> usize {
+    held[i].quiet = false;
+    held[i].fronted = fronted_now();
+    let mut order: Vec<usize> = (0..held.len()).collect();
+    crate::stack::raise(&mut order, i, |n| pane_owner(held, owners, n));
+    let at = order.iter().position(|&n| n == i).unwrap_or(i);
+    *held = order.iter().map(|&n| held[n]).collect();
+    at
+}
+
+/// Puts what pane `i`'s window owns above it and moves nothing else: for
+/// a pane opened without being brought to the front, and for a window
+/// that has just been told which window owns it.
+fn settle_pane(held: &mut Vec<Pane>, i: usize, owners: &[Option<usize>; crate::window::SURFACES]) {
+    let mut order: Vec<usize> = (0..held.len()).collect();
+    crate::stack::settle(&mut order, i, |n| pane_owner(held, owners, n));
+    *held = order.iter().map(|&n| held[n]).collect();
 }
 
 /// How many panes fit: the console, each session, and a window on
@@ -13058,7 +13118,10 @@ use crate::deskplan::texture::desc;
 /// know. Slight, because a terminal that is hard to read is a worse
 /// terminal. A program's window is drawn solid: its pixels are the
 /// program's picture, and a game with the desktop showing through it
-/// is a wrong picture, not a style.
+/// is a wrong picture, not a style - unless the program asked for its
+/// window to be seen through, as a menu with rounded corners does, and
+/// then by the window's own pixels or the one weight it gave
+/// (`window::Blend`).
 const CHROME_ALPHA: f32 = 0.92;
 const CONTENT_ALPHA: f32 = 0.88;
 const PANE_MIN_W: i32 = 320;
@@ -13202,15 +13265,8 @@ fn the_resident_desktop(rig: &mut Rig) {
     {
         let mut held = PANES.lock();
         if held.is_empty() {
-            held.push(Pane {
-                x: rig.sc_w as i32 * 8 / 100,
-                y: rig.sc_h as i32 * 85 / 1000,
-                w: rig.sc_w as i32 * 84 / 100,
-                h: rig.sc_h as i32 * 83 / 100,
-                session: 0,
-                quiet: false,
-                bare: false,
-            });
+            held.push(Pane::new(rig.sc_w as i32 * 8 / 100, rig.sc_h as i32 * 85 / 1000,
+                                rig.sc_w as i32 * 84 / 100, rig.sc_h as i32 * 83 / 100, 0));
         }
     }
     panes_bump();
@@ -13272,6 +13328,9 @@ fn the_resident_desktop(rig: &mut Rig) {
         Resize,
     }
     let mut drag: Option<Drag> = None;
+    // Which pane is being dragged, by what it shows: it is not always
+    // the last in the list, which a window it owns may be.
+    let mut dragging = 0u8;
     let mut was_left = false;
 
     let mut last_sgen = u64::MAX;
@@ -13388,7 +13447,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         // away from the hand is into history, three rows a notch,
         // which is what every other terminal does.
         if wheel != 0 {
-            let focus = PANES.lock().last()
+            let focus = front_pane(&PANES.lock())
                 .map_or(0, |p| p.session as usize);
             let step = wheel * 3;
             match focus {
@@ -13405,22 +13464,27 @@ fn the_resident_desktop(rig: &mut Rig) {
         let mut dragged = false;
         if left && !was_left {
             let (cx, cy) = (rig.cx, rig.cy);
+            // Which windows own which, and which pane the press is on,
+            // both found before the panes are held: they ask the windows.
+            let owners = crate::window::owners_by_surface();
+            let pressed = pane_at(cx, cy);
             let mut held = PANES.lock();
             // A press inside a window's own picture, when its pane is not
-            // the one on top, is the program's to answer: it is told of
+            // the one in front, is the program's to answer: it is told of
             // the press and brings its window to the front if it takes
             // it, as a Windows program is asked (WM_MOUSEACTIVATE). The
             // frame round it - the title, the edges, the grip - is the
             // desktop's, and a press there raises the pane as before.
-            let top = held.len().wrapping_sub(1);
-            if let Some(i) = (0..held.len()).rev().find(|&i| held[i].holds(cx, cy))
-                .filter(|&i| (i == top && !held[i].quiet) || !in_picture(&held[i], cx, cy))
+            let front = front_pane(&held).map(|p| p.session);
+            if let Some(i) = pressed.and_then(|s| held.iter().rposition(|p| p.session == s && p.holds(cx, cy)))
+                .filter(|&i| front == Some(held[i].session) || !in_picture(&held[i], cx, cy))
             {
-                // Raised by moving to the end of the list, which is
-                // the top of the stack and the focused frame.
-                let p = held.remove(i);
-                held.push(p);
-                let top = *held.last().unwrap();
+                // A press on the frame brings the pane to the front,
+                // with the window that owns it and what it owns. One in
+                // the picture of the pane already in front moves nothing.
+                let i = if in_picture(&held[i], cx, cy) { i } else { raise_pane(&mut held, i, &owners) };
+                let top = held[i];
+                dragging = top.session;
                 let (bx0, by0, bx1, by1) = close_box(&top);
                 if !top.bare && cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1 {
                     // The close box. A program's window is asked, as
@@ -13435,7 +13499,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                         // the program is ended - it says so in the log.
                         let _ = crate::window::ask_close(session - 10);
                     } else if held.len() > 1 {
-                        held.pop();
+                        held.remove(i);
                         drop(held);
                         panes_bump();
                         fit_panes();
@@ -13458,7 +13522,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         } else if left {
             if (dx != 0 || dy != 0) && drag.is_some() {
                 let mut held = PANES.lock();
-                if let Some(p) = held.last_mut() {
+                if let Some(p) = held.iter_mut().rfind(|p| p.session == dragging) {
                     match drag {
                         Some(Drag::Move) => {
                             // Clamped so a pane can always be caught
@@ -13489,7 +13553,7 @@ fn the_resident_desktop(rig: &mut Rig) {
                 fit_panes();
                 // A program's window is asked to take the pane's new
                 // size; it follows by resizing itself.
-                if let Some(top) = PANES.lock().last().copied() {
+                if let Some(top) = PANES.lock().iter().rfind(|p| p.session == dragging).copied() {
                     if top.session >= 10 {
                         crate::window::ask_resize(top.session as usize - 10,
                                                   top.w.max(1) as usize,
@@ -13559,7 +13623,7 @@ fn the_resident_desktop(rig: &mut Rig) {
         let con_gen = crate::screen::GENERATION.load(Ordering::Acquire);
         // Whether some terminal could not say where its view ends.
         let mut unsure = false;
-        let in_front = panes[..shown].iter().rposition(|p| !p.quiet);
+        let in_front = front_index(&panes[..shown]);
         let look = crate::redraw::Look {
             panes: panes.iter().take(shown).enumerate().map(|(i, p)| {
                 use crate::redraw::Rect;
@@ -13582,7 +13646,9 @@ fn the_resident_desktop(rig: &mut Rig) {
                                   x1: p.x + p.w + p.edge(), y1: p.y + p.h + p.edge() },
                     session: p.session,
                     bottom,
-                    opaque: p.session >= 10,
+                    // A program's window hides what is under it unless
+                    // it asked to be blended; a terminal never does.
+                    opaque: p.session >= 10 && p.blend == crate::window::Blend::Solid,
                     front: in_front == Some(i),
                 }
             }).collect(),
@@ -13816,7 +13882,16 @@ fn the_resident_desktop(rig: &mut Rig) {
                     Blend::Alpha, 12,
                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             }
-            let content = if p.session >= 10 { Blend::Off } else { Blend::Constant(CONTENT_ALPHA) };
+            // A terminal's text by a constant; a program's window
+            // whole, unless it asked otherwise - then by its own pixels'
+            // alpha, their colours multiplied by it already, or by the
+            // one weight it gave.
+            let content = match (p.session >= 10, p.blend) {
+                (false, _) => Blend::Constant(CONTENT_ALPHA),
+                (true, crate::window::Blend::Solid) => Blend::Off,
+                (true, crate::window::Blend::Pixels) => Blend::Premultiplied,
+                (true, crate::window::Blend::Constant(a)) => Blend::Constant(a as f32 / 255.0),
+            };
             push.extend_from_slice(&rig.textured_stream(
                 at + shared_page::PANE_CONTENT, content_desc,
                 content, 6,
@@ -14052,9 +14127,30 @@ fn in_picture(p: &Pane, x: i32, y: i32) -> bool {
 /// pane on top there, if it is a window's and the place is in its picture
 /// and not on the frame the desktop draws round it.
 pub fn pane_window_at(x: i32, y: i32) -> Option<usize> {
-    let held = PANES.lock();
-    let p = held.iter().rev().find(|p| p.holds(x, y))?;
-    in_picture(p, x, y).then(|| p.session as usize - 10)
+    let s = pane_at(x, y)? as usize;
+    let p = PANES.lock().iter().rfind(|p| p.session as usize == s && p.holds(x, y)).copied()?;
+    in_picture(&p, x, y).then(|| s - 10)
+}
+
+/// The pane a place on the screen is on, by what it shows: the one on
+/// top there, passing over a layered window where it drew nothing - a
+/// press there is for what is under it, as on Windows. The panes are
+/// copied out first: whether a window drew something at a place is the
+/// windows' to say, and they are not asked with the panes held.
+fn pane_at(x: i32, y: i32) -> Option<u8> {
+    let (panes, n) = {
+        let held = PANES.lock();
+        let mut panes = [None; PANES_MOST];
+        let n = held.len().min(PANES_MOST);
+        for (to, p) in panes.iter_mut().zip(held.iter().rev()) {
+            *to = Some(*p);
+        }
+        (panes, n)
+    };
+    panes[..n].iter().flatten().find(|p| {
+        p.holds(x, y) && !(p.through && in_picture(p, x, y)
+            && crate::window::clear_on_surface(p.session as usize - 10, x - p.x, y - p.y))
+    }).map(|p| p.session)
 }
 
 /// Where a window surface's pane has its picture on the screen.
@@ -14062,20 +14158,64 @@ pub fn pane_place(k: usize) -> Option<(i32, i32)> {
     PANES.lock().iter().find(|p| p.session as usize == 10 + k).map(|p| (p.x, p.y))
 }
 
-/// A program brought its window to the front: its pane goes on top.
-pub fn win_pane_raise(k: usize) {
+/// A program brought its window to the front: its pane is the one in
+/// front, and goes on top with the window that owns it and what it owns.
+/// `owners` is `window::owners_by_surface`.
+pub fn win_pane_raise(k: usize, owners: &[Option<usize>; crate::window::SURFACES]) {
     let mut held = PANES.lock();
     let Some(i) = held.iter().position(|p| p.session as usize == 10 + k) else { return };
-    // Asked for by its program, so it is quiet no longer.
-    let was_quiet = core::mem::replace(&mut held[i].quiet, false);
-    if i + 1 != held.len() {
-        let p = held.remove(i);
-        held.push(p);
-    } else if !was_quiet {
+    // Asked for by its program, so it is quiet no longer. Nothing to do
+    // for the pane already in front with nothing out of its place.
+    let was: Vec<u8> = held.iter().map(|p| p.session).collect();
+    let in_front = front_index(&held) == Some(i);
+    raise_pane(&mut held, i, owners);
+    if in_front && held.iter().map(|p| p.session).eq(was.iter().copied()) {
         return;
     }
     drop(held);
     panes_bump();
+}
+
+/// A window's program asked for it to be blended another way, or the
+/// card began to draw it: its pane is blended so from the next frame.
+pub fn win_pane_blend(k: usize, blend: crate::window::Blend, through: bool) {
+    let mut held = PANES.lock();
+    let Some(p) = held.iter_mut().find(|p| p.session as usize == 10 + k) else { return };
+    if p.blend == blend && p.through == through {
+        return;
+    }
+    p.blend = blend;
+    p.through = through;
+    drop(held);
+    say_blend(k, blend);
+    panes_bump();
+}
+
+/// How a window's pane is blended, in the log: after a boot on the
+/// laptop, whether each window that asked to be seen through was.
+fn say_blend(k: usize, blend: crate::window::Blend) {
+    match blend {
+        crate::window::Blend::Solid => crate::log_println!("  desktop: the window on surface {} is drawn whole", k),
+        crate::window::Blend::Pixels => crate::log_println!("  desktop: the window on surface {} is blended by             its own pixels' alpha", k),
+        crate::window::Blend::Constant(a) => crate::log_println!("  desktop: the window on surface {} is blended             by {} of 255 over all of it", k, a),
+    }
+}
+
+/// A window was told which window owns it: every pane goes above the
+/// pane of the window that owns its own.
+pub fn win_panes_settle(owners: &[Option<usize>; crate::window::SURFACES]) {
+    let mut held = PANES.lock();
+    let was: Vec<u8> = held.iter().map(|p| p.session).collect();
+    for s in was.iter() {
+        if let Some(i) = held.iter().position(|p| p.session == *s) {
+            settle_pane(&mut held, i, owners);
+        }
+    }
+    let moved = !held.iter().map(|p| p.session).eq(was.iter().copied());
+    drop(held);
+    if moved {
+        panes_bump();
+    }
 }
 
 /// A program moved its window: its pane goes there, kept where its title
@@ -14105,9 +14245,15 @@ pub fn win_pane_move(k: usize, x: i32, y: i32) {
 /// pixels start.
 ///
 /// `quiet` is a window shown without being made the one in front, and
-/// `bare` one with no frame round it.
+/// `bare` one with no frame round it; `blend` and `through` are how it
+/// is put over what is under it, and `owners` which windows own which
+/// (`window::owners_by_surface`): the pane goes on top, under what its
+/// window owns, and brought to the front takes the window that owns it
+/// up with it.
+#[allow(clippy::too_many_arguments)]
 pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
-                     h: usize, quiet: bool, bare: bool) {
+                     h: usize, quiet: bool, bare: bool, blend: crate::window::Blend, through: bool,
+                     owners: &[Option<usize>; crate::window::SURFACES]) {
     use core::sync::atomic::Ordering;
     if !DESKTOP_RUN.load(Ordering::Acquire) {
         return;
@@ -14134,8 +14280,20 @@ pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
         session: (10 + k) as u8,
         quiet,
         bare,
+        fronted: 0,
+        blend,
+        through,
     });
+    let i = held.len() - 1;
+    if quiet {
+        settle_pane(&mut held, i, owners);
+    } else {
+        raise_pane(&mut held, i, owners);
+    }
     drop(held);
+    if blend != crate::window::Blend::Solid {
+        say_blend(k, blend);
+    }
     panes_bump();
 }
 
