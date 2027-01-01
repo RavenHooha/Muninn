@@ -206,6 +206,14 @@ fn dump_files(name: &str, layout: &str, spirv: &[u8], code: &[u8]) -> bool {
 /// The constant buffers a QMD binds.
 pub const COMPUTE_SLOTS: usize = 8;
 
+/// Whether shaders are compiled with relief - what a shader holds at
+/// its peak made again where it is read, for fewer registers and more
+/// instructions (shader's compile/relieve.rs). The switch for a whole
+/// boot: false, every shader holds its values as before that pass, and
+/// a game's frame profile can be read against one made with it on. (One
+/// pipeline alone asks with NO_RELIEF_SPEC_ID.)
+const RELIEF: bool = true;
+
 /// The same, with what a compute shader's QMD needs. A uniform buffer
 /// is a constant buffer of its own while the stage has one to give it
 /// - slots 5 to 15 of a graphics stage, 5 to 7 of a grid (the QMD binds
@@ -276,7 +284,7 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     let plain = shader::Options {
         bar_bit80: spec.iter().any(|&(id, v)| id == shader::BAR_BIT80_SPEC_ID && v != 0),
         shared_plain: spec.iter().any(|&(id, v)| id == shader::SHARED_PLAIN_SPEC_ID && v != 0),
-        hold: spec.iter().any(|&(id, v)| id == shader::NO_RELIEF_SPEC_ID && v != 0),
+        hold: !RELIEF || spec.iter().any(|&(id, v)| id == shader::NO_RELIEF_SPEC_ID && v != 0),
         registers: spec.iter().find(|s| s.0 == shader::REGISTERS_SPEC_ID).map_or(0, |s| s.1.min(255) as u8),
         samples: sampling.samples as u8,
         force_sample_shading: sampling.forced,
