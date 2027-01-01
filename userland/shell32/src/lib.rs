@@ -21,6 +21,7 @@ extern crate alloc;
 use core::ffi::c_void;
 
 mod arguments;
+mod arrays;
 #[path = "../../common/bare.rs"]
 mod bare;
 #[path = "../../common/com.rs"]
