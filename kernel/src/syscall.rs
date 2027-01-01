@@ -2803,6 +2803,13 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             };
             if crate::window::set_compose(a as usize, process.id, c, (b >> 56) as u8) { 0 } else { REFUSED }
         }
+        // Which of the process's windows owns this one, and is kept
+        // under it: its number in `b`, or all ones for none.
+        11 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            let by = (b != u64::MAX).then_some(b as usize);
+            if crate::window::set_owner(a as usize, process.id, by) { 0 } else { REFUSED }
+        }
         _ => REFUSED,
     }
 }

@@ -325,6 +325,75 @@ pub fn clear_on_surface(k: usize, x: i32, y: i32) -> bool {
         .is_some_and(|w| clear_at(w, x as usize, y as usize))
 }
 
+/// Each window's owner, by the window's number: what the order of the
+/// bare console's windows is kept by.
+fn owners() -> Vec<Option<usize>> {
+    WINDOWS.lock().iter().map(|w| w.as_ref().and_then(|w| w.owned_by)).collect()
+}
+
+/// For each surface, the surface of the window that owns the one on it:
+/// the nearest up the line of owners that has a surface, since an owner
+/// that is not on the screen still stands between a window and the owner
+/// above it. What the desktop keeps its panes' order by (stack.rs).
+pub fn owners_by_surface() -> [Option<usize>; SURFACES] {
+    let windows = WINDOWS.lock();
+    let mut out = [None; SURFACES];
+    for w in windows.iter().flatten() {
+        let Some(k) = w.surface.filter(|k| *k < SURFACES) else { continue };
+        let mut up = w.owned_by;
+        for _ in 0..32 {
+            let Some(o) = up.and_then(|h| windows.get(h)?.as_ref()) else { break };
+            if let Some(ko) = o.surface {
+                if ko != k {
+                    out[k] = Some(ko);
+                }
+                break;
+            }
+            up = o.owned_by;
+        }
+    }
+    out
+}
+
+/// Says which window owns another: both the caller's, or none. The owned
+/// one is above its owner from here on.
+pub fn set_owner(handle: usize, owner: u64, by: Option<usize>) -> bool {
+    let visible = {
+        let mut windows = WINDOWS.lock();
+        if let Some(b) = by {
+            if b == handle || !windows.get(b).is_some_and(|w| w.as_ref().is_some_and(|w| w.owner == owner)) {
+                return false;
+            }
+        }
+        let Some(Some(w)) = windows.get_mut(handle) else { return false };
+        if w.owner != owner {
+            return false;
+        }
+        if w.owned_by == by {
+            return true;
+        }
+        w.owned_by = by;
+        w.visible
+    };
+    let Some(by) = by.filter(|_| visible) else { return true };
+    if crate::commands::desktop_routes_input() {
+        crate::commands::win_panes_settle(&owners_by_surface());
+    } else {
+        let owners = owners();
+        let moved = {
+            let mut order = ORDER.lock();
+            let was = order.clone();
+            crate::stack::settle(&mut order, by, |h| owners.get(h).copied().flatten());
+            *order != was
+        };
+        if moved {
+            redraw_all();
+            crate::screen::flush();
+        }
+    }
+    true
+}
+
 /// How a window is to be put over what is under it, asked by its
 /// program. `why` is what the program did to ask, for the log: 1 its
 /// frame extended over all of it, 2 a layered window given its picture,
@@ -443,19 +512,19 @@ pub fn bring_front(handle: usize, owner: u64) -> bool {
     };
     if crate::commands::desktop_routes_input() {
         if let Some(k) = surface {
-            crate::commands::win_pane_raise(k);
+            crate::commands::win_pane_raise(k, &owners_by_surface());
         }
     } else {
+        // With it come its owner and what it owns, each owner under
+        // what it owns (stack.rs).
+        let owners = owners();
         let raised = {
             let mut order = ORDER.lock();
-            let top = order.last() == Some(&handle);
-            order.retain(|&h| h != handle);
-            order.push(handle);
-            !top
+            let was = order.clone();
+            crate::stack::raise(&mut order, handle, |h| owners.get(h).copied().flatten());
+            *order != was
         };
         if raised {
-            // Every window again, and not this one alone: a see-through
-            // one is blended with what is now under it.
             redraw_all();
             crate::screen::flush();
         }
@@ -496,12 +565,22 @@ pub fn move_to(handle: usize, owner: u64, x: i32, y: i32) -> bool {
 /// A window is on the bare console's screen, on top of the others, or is
 /// off it. One that leaves while it was in front hands the front to the
 /// one now on top, if there is one.
-fn ordered(handle: usize, shown: bool) {
+fn ordered(handle: usize, shown: bool, quiet: bool) {
     {
+        let owners = owners();
+        let owner = |h: usize| owners.get(h).copied().flatten();
         let mut order = ORDER.lock();
         let there = order.contains(&handle);
         if shown && !there {
             order.push(handle);
+            // Shown as the window in front, its owner and all that one
+            // owns come with it; shown quietly, only what it owns itself
+            // is kept above it.
+            if quiet {
+                crate::stack::settle(&mut order, handle, owner);
+            } else {
+                crate::stack::raise(&mut order, handle, owner);
+            }
         } else if !shown && there {
             order.retain(|&h| h != handle);
         }
@@ -689,6 +768,9 @@ pub struct Window {
     refused: bool,
     /// How it is put over what is under it.
     compose: Compose,
+    /// The window of the same program that owns it, which it is kept
+    /// above (stack.rs).
+    owned_by: Option<usize>,
 }
 
 /// Turns handed to the windows waiting for a surface.
@@ -752,6 +834,7 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         waiting: 0,
         refused: false,
         compose: Compose::SOLID,
+        owned_by: None,
     });
     Some(slot)
 }
@@ -983,7 +1066,7 @@ fn put_on(s: &Seat) {
     paint(s.handle);
     let (blend, _, _) = on_the_desktop(&s.compose, s.gpu_drawn);
     crate::commands::win_pane_open(s.k, s.x, s.y, s.width, s.height, s.quiet, s.bare,
-                                   blend, s.compose.through);
+                                   blend, s.compose.through, &owners_by_surface());
 }
 
 /// Which surface a window took, in the log: the first question about a
@@ -1103,7 +1186,7 @@ pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
             _ => None,
         }
     };
-    ordered(handle, visible);
+    ordered(handle, visible, quiet);
     if let Some((x, y, width, height)) = restore {
         crate::screen::compose_rect(x, y, width, height);
         redraw_all();
@@ -1389,7 +1472,14 @@ fn destroy_one(handle: usize) {
         }
     };
     let Some(w) = taken else { return };
-    ordered(handle, false);
+    ordered(handle, false, false);
+    // Nothing is owned by a window that is no more: its number will be
+    // another window's.
+    for o in WINDOWS.lock().iter_mut().flatten() {
+        if o.owned_by == Some(handle) {
+            o.owned_by = None;
+        }
+    }
 
     // A pane window folds its pane; the surface slot frees with the
     // window and the console was never involved.

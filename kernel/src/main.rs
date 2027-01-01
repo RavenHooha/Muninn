@@ -114,6 +114,7 @@ pub mod nvmmu;
 pub mod gpu;
 pub mod smfault;
 mod redraw;
+mod stack;
 mod deskplan;
 pub mod nvme;
 pub mod own;

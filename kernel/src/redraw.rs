@@ -84,7 +84,8 @@ pub struct Shown {
 /// the pixels of the surfaces themselves.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Look {
-    /// The panes, the lowest first; the last has the focus.
+    /// The panes, the lowest first. The one in front is marked: it is
+    /// the last unless a window it owns is over it.
     pub panes: Vec<Shown>,
     pub pointer: Rect,
 }

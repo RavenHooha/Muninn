@@ -58,6 +58,11 @@ mod pictures;
 mod points;
 mod queue;
 mod resource;
+// The order of windows that own others: the kernel's own file, so that
+// what this library answers of the order is what the screen shows.
+#[path = "../../../kernel/src/stack.rs"]
+#[allow(dead_code)]
+mod stack;
 mod station;
 mod wanted_by_chromium;
 mod wm;
@@ -190,6 +195,8 @@ pub(crate) const PLACE: u64 = 8;
 pub(crate) const MOVE: u64 = 9;
 /// How a window is put over what is under it: `b` as draw.rs packs it.
 pub(crate) const COMPOSE: u64 = 10;
+/// Which window owns a window, `b` its number or all ones for none.
+pub(crate) const OWNER: u64 = 11;
 pub(crate) const WM_SIZE: u32 = 0x0005;
 
 /// The display as the kernel describes it: the panel's mode (width and

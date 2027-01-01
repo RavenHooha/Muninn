@@ -9,6 +9,9 @@
 //! then mapped page by page with the kernel's own builder of the card's
 //! page tables (`kernel/src/nvmmu.rs`) and walked back.
 //!
+//! And the order of windows that own windows (`kernel/src/stack.rs`),
+//! held to the orders Windows 11 answered when it was asked.
+//!
 //!     cargo test -p drawcheck
 
 extern crate alloc;
@@ -24,6 +27,10 @@ pub mod deskplan;
 #[path = "../../../kernel/src/nvmmu.rs"]
 #[allow(dead_code)]
 pub mod nvmmu;
+
+#[path = "../../../kernel/src/stack.rs"]
+#[allow(dead_code)]
+pub mod stack;
 
 #[cfg(test)]
 mod tests {
@@ -366,6 +373,180 @@ mod tests {
             compose(&mut want, &look, &stamps, &SCREEN, true);
             assert!(held == want, "turn {turn}");
         }
+    }
+}
+
+/// The order of windows that own windows, against what Windows 11 did
+/// with the same windows - made on a desktop of their own that nobody
+/// sees, and put in order with `SetWindowPos`, `SetActiveWindow`,
+/// `BringWindowToTop` and `ShowWindow` (2026-12-31). Orders here have the
+/// lowest window first; Windows reports the one on top first.
+#[cfg(test)]
+mod order {
+    use super::stack::{owners_below, raise, settle};
+
+    /// A owns O and P, O owns Q; X is nobody's.
+    fn owner(w: char) -> Option<char> {
+        match w {
+            'O' | 'P' => Some('A'),
+            'Q' => Some('O'),
+            _ => None,
+        }
+    }
+
+    fn top_down(order: &[char]) -> String {
+        order.iter().rev().collect()
+    }
+
+    fn raised(low_first: &str, id: char) -> String {
+        let mut order: Vec<char> = low_first.chars().collect();
+        raise(&mut order, id, owner);
+        top_down(&order)
+    }
+
+    #[test]
+    fn an_owner_raised_has_what_it_owns_over_it() {
+        // X on top, then SetWindowPos(A, HWND_TOP): O > A > X.
+        assert_eq!(raised("AOX", 'A'), "OAX");
+        // The same by SetActiveWindow(A) and by BringWindowToTop(A).
+        assert_eq!(raised("OAX", 'A'), "OAX");
+        // Q owned by O, P by A, X on top, then A raised: P > Q > O > A > X.
+        assert_eq!(raised("AOQPX", 'A'), "PQOAX");
+    }
+
+    #[test]
+    fn an_owned_window_raised_brings_its_owner_up_under_it() {
+        // X on top, then SetWindowPos(O, HWND_TOP), and SetActiveWindow(O):
+        // O > A > X both times.
+        assert_eq!(raised("AOX", 'O'), "OAX");
+        assert_eq!(raised("AXO", 'O'), "OAX");
+        // And it goes above what else its owner owns, under what it owns.
+        assert_eq!(raised("AOQPX", 'O'), "QOPAX");
+    }
+
+    #[test]
+    fn a_window_shown_after_what_it_owns_is_under_it() {
+        // ShowWindow(O) and then ShowWindow(A): O > A > X. Chromium shows
+        // a bubble before the browser window that owns it.
+        let mut order = vec!['X', 'O'];
+        order.push('A');
+        raise(&mut order, 'A', owner);
+        assert_eq!(top_down(&order), "OAX");
+        // Shown without being made the window in front, it goes on top
+        // and only what it owns is moved: over it.
+        let mut order = vec!['O', 'X'];
+        order.push('A');
+        settle(&mut order, 'A', owner);
+        assert_eq!(top_down(&order), "OAX");
+        // And one that owns nothing moves nothing.
+        let mut order = vec!['A', 'O', 'X'];
+        settle(&mut order, 'X', owner);
+        assert_eq!(top_down(&order), "XOA");
+    }
+
+    #[test]
+    fn an_owner_that_is_not_shown_still_stands_between() {
+        // Q's owner O is hidden: Q is A's to keep above all the same.
+        assert_eq!(raised("QXA", 'A'), "QAX");
+        assert_eq!(raised("AXQ", 'Q'), "QAX");
+    }
+
+    #[test]
+    fn a_ring_of_owners_ends() {
+        let ring = |w: char| match w {
+            'A' => Some('B'),
+            'B' => Some('A'),
+            _ => None,
+        };
+        let mut order = vec!['A', 'B', 'X'];
+        raise(&mut order, 'A', ring);
+        assert_eq!(order.len(), 3);
+        settle(&mut order, 'B', ring);
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!['A', 'B', 'X']);
+    }
+
+    /// Windows shown, raised and hidden at random, each with an owner or
+    /// none: every window is always above the owner it has on the screen,
+    /// a raised window is above everything but what it owns, and windows
+    /// that are none of its family keep their order.
+    #[test]
+    fn every_window_is_above_its_owner_whatever_is_done() {
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+        }
+        let (mut raises, mut shows) = (0, 0);
+        for seed in 1..400u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            // Twelve windows; each may be owned by one made before it.
+            let owners: Vec<Option<usize>> = (0..12usize)
+                .map(|w| (w > 0 && r.below(2) == 0).then(|| r.below(w))).collect();
+            let owner = |w: usize| owners[w];
+            let family_of = |order: &[usize], w: usize| -> usize {
+                let mut at = w;
+                let mut root = w;
+                while let Some(up) = owners[at] {
+                    at = up;
+                    if order.contains(&at) {
+                        root = at;
+                    }
+                }
+                root
+            };
+            let owns = |a: usize, w: usize| -> bool {
+                let mut at = w;
+                while let Some(up) = owners[at] {
+                    if up == a {
+                        return true;
+                    }
+                    at = up;
+                }
+                false
+            };
+            let mut order: Vec<usize> = Vec::new();
+            for _ in 0..200 {
+                let w = r.below(12);
+                let there = order.contains(&w);
+                match r.below(4) {
+                    0 if there => order.retain(|o| *o != w),
+                    1 if !there => {
+                        order.push(w);
+                        settle(&mut order, w, owner);
+                        shows += 1;
+                    }
+                    _ => {
+                        if !there {
+                            order.push(w);
+                        }
+                        let before = order.clone();
+                        raise(&mut order, w, owner);
+                        raises += 1;
+                        let root = family_of(&order, w);
+                        let mine = |o: &usize| family_of(&order, *o) == root;
+                        let others: Vec<usize> = order.iter().copied().filter(|o| !mine(o)).collect();
+                        assert_eq!(others, before.iter().copied().filter(|o| !mine(o)).collect::<Vec<_>>(),
+                                   "seed {seed}: windows of other families moved");
+                        assert!(order[..others.len()] == others[..], "seed {seed}: the family is not on top: {order:?}");
+                        let at = order.iter().position(|o| *o == w).unwrap();
+                        assert!(order[at + 1..].iter().all(|o| owns(w, *o)),
+                                "seed {seed}: {w} raised is under a window it does not own: {order:?}");
+                    }
+                }
+                let mut seen = order.clone();
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.len(), order.len(), "seed {seed}: a window is there twice");
+                assert!(owners_below(&order, owner), "seed {seed}: a window is under its owner: {order:?} with {owners:?}");
+            }
+        }
+        assert!(raises > 10_000 && shows > 2_000, "{raises} raised, {shows} shown quietly");
     }
 }
 
