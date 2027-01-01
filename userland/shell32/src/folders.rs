@@ -55,6 +55,8 @@ unsafe extern "system" {
     fn GetWindowsDirectoryA(into: *mut u8, room: u32) -> u32;
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn CreateDirectoryW(name: *const u16, security: *mut c_void) -> i32;
+    fn WideCharToMultiByte(page: u32, flags: u32, from: *const u16, n: i32, into: *mut u8, room: i32,
+                           default: *const u8, used: *mut i32) -> i32;
 }
 
 #[link(name = "ole32", kind = "raw-dylib")]
@@ -395,6 +397,31 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
         return verdict;
     }
     unsafe { core::ptr::copy_nonoverlapping(path.units.as_ptr(), into, path.n + 1) };
+    S_OK
+}
+
+/// `SHGetFolderPathW` with the path in the system's code page: the same
+/// numbers, the same answers, and a buffer of MAX_PATH bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn SHGetFolderPathA(
+    window: *mut c_void, csidl: i32, token: *mut c_void, kind: u32, into: *mut u8,
+) -> i32 {
+    if into.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { into.write(0) };
+    let mut wide = [0u16; MAX_PATH];
+    let verdict = unsafe { SHGetFolderPathW(window, csidl, token, kind, wide.as_mut_ptr()) };
+    if verdict != S_OK {
+        return verdict;
+    }
+    let made = unsafe {
+        WideCharToMultiByte(0, 0, wide.as_ptr(), -1, into, MAX_PATH as i32, core::ptr::null(), core::ptr::null_mut())
+    };
+    if made == 0 {
+        unsafe { into.write(0) };
+        return E_FAIL;
+    }
     S_OK
 }
 
