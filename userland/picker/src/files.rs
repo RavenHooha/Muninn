@@ -302,20 +302,17 @@ pub fn home() -> Vec<u16> {
 
 /// The places: the person's own folder, the folders in it that every
 /// person has (userland/shell32/src/folders.rs has where they are, and
-/// these are the same names under the same folder), and each volume
-/// that is not the person's own folder already.
+/// these are the same names under the same folder), and the volume
+/// itself where the person's folder is not its root already. There is
+/// one volume: every disk's files are under the one root.
 pub fn places() -> Vec<Place> {
     let home = home();
     let mut all = alloc::vec![Place { label: w("Home"), path: home.clone() }];
     for name in ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"] {
         all.push(Place { label: w(name), path: join(&home, &w(name)) });
     }
-    let drives = unsafe { GetLogicalDrives() };
-    for letter in (0..26u16).filter(|l| drives & (1 << l) != 0) {
-        // One drive, whose root is the root: the only one there is.
-        if letter == 2 && home.len() > 1 {
-            all.push(Place { label: w("Everything"), path: alloc::vec![SEPARATOR] });
-        }
+    if home.len() > 1 {
+        all.push(Place { label: w("Everything"), path: alloc::vec![SEPARATOR] });
     }
     all
 }

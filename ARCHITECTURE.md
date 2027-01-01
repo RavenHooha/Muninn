@@ -1469,13 +1469,16 @@ window is owned by that one (`muninn_owned_by` - the owner is another
 program's, and has no handle in the picker's), and the kernel keeps an
 owned window above its owner whoever's either is (`kernel/src/stack.rs`).
 
-One asker cannot say which window it is for: a program that asks on
-behalf of another program's window. Chromium does - its dialogs are
-asked for by a helper process, with the browser's window as the owner -
-and a window's handle means something in its own process only (see
-"Where it is thin"). Its picker comes up in the middle of the screen, in
-front, and is not held above the browser's window; the browser disables
-that window itself for as long as the dialog is up.
+An asker may be a program started to ask on another's behalf. Chromium's
+dialogs are asked for by a helper process, with the browser's window as
+the one they are for, and a window's handle means something in its own
+program only (see "Where it is thin"). So `user32` tells the kernel what
+each program calls its windows, and the adapter finds the window that a
+program up the line of who started it calls by the handle it was given
+(`muninn_glass_of`; `window::started_by`) - the nearest first, and
+nowhere else. The picker is then over the browser's window and held
+above it like any other; the browser disables that window itself for as
+long as the dialog is up.
 
 `PICKT.EXE` asks every one of those ways while the kernel's check plays
 the person (`kernel/src/pickcheck.rs`), and brings the asking window to
@@ -1653,10 +1656,11 @@ its headline is how a gap survives.
   desk is the machine's - one pointer, one front, one order of windows
   across every program - but `EnumWindows`, `FindWindow`,
   `GetForegroundWindow` and `WindowFromPoint` answer with this process's
-  windows, and a message cannot be posted to another's. So a program
-  handed another program's window cannot name it to anybody: a file
-  dialog Chromium's helper process asks for on the browser's behalf is
-  not tied to the browser's window.
+  windows, and a message cannot be posted to another's. The one thing
+  a program can do with another's handle is say which window on the
+  desktop the program that started it means by it (`muninn_glass_of`),
+  which is how a file dialog asked for by a browser's helper process is
+  tied to the browser's window.
 - **Input not done:** no horizontal wheel (no device here reports one);
   RIDEV_INPUTSINK is taken and gives no input in the background; the
   low-level hooks see their own program's input, not the machine's; a
