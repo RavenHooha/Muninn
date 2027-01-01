@@ -3,6 +3,7 @@
 //! there.
 
 use crate::aml::{Machine, Namespace};
+use crate::soundpower::{self, Inner, Pair, CLOCK, CLOCK_ASK, GATE, GATE_STATUS, STALL};
 use std::collections::BTreeMap;
 
 /// Where the stand-in puts configuration space, which the firmware reads
@@ -19,21 +20,13 @@ const VALUE: u64 = ECAM + 0xBC;
 const UNIT_WHICH: u64 = 0xE000_00C4;
 const UNIT_VALUE: u64 = 0xE000_00C8;
 
-/// The coprocessor's registers the firmware names in what it prints:
-/// ACP_DSP_FUSION_RUNSTALL, mmACP_P1_FUTURE_REG_ACLK_1 and the one written
-/// with it, and the power gate's control and status.
-pub const STALL: u32 = 0x0124_0644;
-pub const CLOCK: u32 = 0x0124_1A48;
-pub const CLOCK_ASK: u32 = 0x0124_1A24;
-pub const GATE: u32 = 0x0124_1024;
-pub const GATE_STATUS: u32 = 0x0124_1028;
 /// The other gate, in the management unit's own registers, for a machine
 /// the firmware says has no coprocessor to ask.
-pub const UNIT_GATE: u32 = 0x0900_E784;
+const UNIT_GATE: u32 = 0x0900_E784;
 /// The management unit's letterbox: the message, its answer, its argument.
-pub const MESSAGE: u32 = 0x03B1_0528;
-pub const ANSWER: u32 = 0x03B1_0578;
-pub const ARGUMENT: u32 = 0x03B1_0998;
+const MESSAGE: u32 = 0x03B1_0528;
+const ANSWER: u32 = 0x03B1_0578;
+const ARGUMENT: u32 = 0x03B1_0998;
 
 /// A processor whose inner registers are a table, with a coprocessor that
 /// does as it is told at once.
@@ -94,14 +87,21 @@ impl Processor {
     }
 }
 
+impl Inner for Processor {
+    fn read(&mut self, which: u32) -> u32 {
+        self.read.push(which);
+        self.inner(which)
+    }
+    fn write(&mut self, which: u32, value: u32) {
+        self.write_inner(which, value);
+    }
+}
+
 impl Machine for Processor {
     fn read_memory(&mut self, at: u64, w: u8) -> u64 {
         match at {
             WHICH => self.which as u64,
-            VALUE => {
-                self.read.push(self.which);
-                self.inner(self.which) as u64
-            }
+            VALUE => Inner::read(self, self.which) as u64,
             UNIT_WHICH => self.unit_which as u64,
             UNIT_VALUE => self.inner(self.unit_which) as u64,
             _ => (0..w as u64).map(|i| (*self.bytes.get(&(at + i)).unwrap_or(&0) as u64) << (8 * i)).sum(),
@@ -175,8 +175,6 @@ fn an_otherwise_belongs_to_its_own_if() {
     // The clock is still given up: that is asked of the management unit.
     assert_eq!(p.messages, [(0x66, 0)]);
 }
-
-use crate::soundpower::{self, Pair};
 
 /// The bridge the controller is behind, and where it is behind it.
 const BRIDGE: Option<(u8, u8)> = Some((8, 1));
@@ -290,4 +288,50 @@ fn a_gate_that_does_not_answer_is_not_waited_for_for_ever() {
     soundpower::on(&mut space, &mut p, &pair).unwrap();
     assert_eq!(p.messages, [(0x66, 0), (0x66, 200)]);
     assert!(p.reads_of(CLOCK) >= 100 && p.reads_of(CLOCK) < 110, "{}", p.reads_of(CLOCK));
+}
+
+/// The clock asked for by hand is what the firmware's own method writes
+/// when it takes the clock's gate off, and no more.
+#[test]
+fn the_clock_by_hand_is_the_firmwares_own_asking() {
+    let (mut space, mut p) = laptop(6);
+    let pair = pair(&space);
+    soundpower::off(&mut space, &mut p, &pair).unwrap();
+    p.written.clear();
+    soundpower::on(&mut space, &mut p, &pair).unwrap();
+    let firmware = gate_writes(&p);
+
+    let (_, mut by_hand) = laptop(6);
+    by_hand.set_inner(CLOCK, 0x0202);
+    assert_eq!(soundpower::clock_on(&mut by_hand), (0x0202, soundpower::CLOCK_ON));
+    assert_eq!(by_hand.written, firmware);
+}
+
+/// What a restart may leave: the clock given up, and the signal processor
+/// stalled again. The firmware's methods then work the power gate and the
+/// clock stays as it was, which is what asking by hand is for.
+#[test]
+fn a_clock_given_up_before_a_restart_is_not_asked_for_by_the_firmware() {
+    let (mut space, mut p) = laptop(6);
+    let pair = pair(&space);
+    soundpower::off(&mut space, &mut p, &pair).unwrap();
+    assert_eq!(p.inner(CLOCK), 0x0202);
+    // The restart: the tables' books start again, and it is stalled.
+    let (mut space, _) = laptop(6);
+    p.set_inner(STALL, 1);
+    soundpower::off(&mut space, &mut p, &pair).unwrap();
+    soundpower::on(&mut space, &mut p, &pair).unwrap();
+    assert_eq!(p.inner(GATE_STATUS), 0);
+    assert_eq!(p.inner(CLOCK), 0x0202);
+    assert_eq!(soundpower::clock_on(&mut p), (0x0202, soundpower::CLOCK_ON));
+}
+
+/// A clock that never comes is asked for once and read a hundred times.
+#[test]
+fn a_clock_that_does_not_come_is_not_waited_for_for_ever() {
+    let (_, mut p) = laptop(6);
+    p.stuck = Some((CLOCK, 0x0202));
+    assert_eq!(soundpower::clock_on(&mut p), (0x0202, 0x0202));
+    assert_eq!(p.written, [(CLOCK, 1), (CLOCK_ASK, 2)]);
+    assert_eq!(p.reads_of(CLOCK), 102);
 }

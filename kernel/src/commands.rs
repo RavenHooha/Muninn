@@ -3347,7 +3347,9 @@ fn audio_cmd(words: &[&str], _ctx: &mut Ctx) {
                 continue;
             };
             let before = c.answers;
-            let up = crate::hda::why(&mut c, d);
+            // With no codec answering, opening it has just done and said
+            // all of it.
+            let up = !before || crate::hda::why(&mut c, d);
             crate::println!("  {:02x}:{:02x}.{}  a codec {} before, and {} after all of it{}",
                 d.at.bus, d.at.device, d.at.function,
                 if before { "answered" } else { "did not answer" },

@@ -721,6 +721,15 @@ RIRB rings in DMA memory, carries verbs to the codecs and answers
 back, and owns the stream descriptors - a DMA engine, a buffer
 descriptor list, a format word and a stream tag.
 
+When no codec answers it says what it found and tries what it can, in
+one pass, so that one start says which fault it was (`revive`). On the
+laptop that is about one start in three after a restart from Windows,
+with a controller that never reads its ring; the best account is that
+its power domain, shared with AMD's audio coprocessor and switched by
+the firmware's `_PS0` and `_PS3`, was left gated. `soundpower.rs` runs
+those methods, `audio why` does all of it to a controller that works,
+and whether it is the cure is for the laptop to say.
+
 `audio.rs` is the sound. A codec is not a device but a small graph of
 widgets - converters, mixers, selectors, and pins that are the actual
 holes in the side of the laptop - and the shape of that graph differs
@@ -829,7 +838,10 @@ answer rather than an attempt that failed:
   is `PNP0800`, the legacy beeper.
 - **An ACPI method.** `\_SB_.PCI0.GP17.AZAL` contains an `_ADR` and
   nothing else. The firmware describes where the controller is and
-  says nothing about what is behind it.
+  says nothing about what is behind it. (Not the whole of it: that is
+  the DSDT. One of AMD's own tables gives it a `_PS0` and a `_PS3`,
+  which are about the power it shares with the audio coprocessor and
+  say nothing of an amplifier either - `kernel/src/soundpower.rs`.)
 - **What the vendor's driver leaves behind.** Windows, then a restart
   without cutting power, then this kernel - which no longer resets a
   controller it finds running, and found this one running. All 128 of

@@ -59,11 +59,65 @@
 //! The power resource the tables list for each (`PWRS`) only keeps a
 //! flag, and is not switched.
 //!
+//! ## What the methods may not undo
+//!
+//! Which gate the firmware uses is decided each time by whether the
+//! coprocessor's signal processor is stalled at that moment: not stalled,
+//! the clock; stalled, the power gate. A restart stalls it. So a clock
+//! given up under Windows with the signal processor running is not asked
+//! for again by a `_PS0` run after a restart, which finds it stalled and
+//! switches on a power gate that was never off - if the clock's register
+//! keeps what it was told through a restart, which nothing says. For that
+//! case `clock_on` asks for the clock the way the firmware's other branch
+//! does, and `hda.rs` uses it when the methods have not helped.
+//!
 //! That the methods do this with the laptop's own tables, and write
 //! nothing else, is checked on the build machine by `tools/amlcheck`.
 
 use crate::aml::{Kind, Machine, Namespace};
 use alloc::string::String;
+
+/// The coprocessor's registers the firmware gates it with, as it names
+/// them in what it would print, in the processor's inner address space:
+/// whether its signal processor is stalled (`ACP_DSP_FUSION_RUNSTALL`),
+/// its clock (`mmACP_P1_FUTURE_REG_ACLK_1`) and the register written
+/// with it, and its power gate's control and status (`PGFSM`).
+pub const STALL: u32 = 0x0124_0644;
+pub const CLOCK: u32 = 0x0124_1A48;
+pub const CLOCK_ASK: u32 = 0x0124_1A24;
+pub const GATE: u32 = 0x0124_1024;
+pub const GATE_STATUS: u32 = 0x0124_1028;
+/// What the clock's register reads once a clock asked for with 1 is
+/// there. Asked to stop with 2 it reads 0x0202.
+pub const CLOCK_ON: u32 = 0x0101;
+
+/// The processor's inner registers, by address.
+pub trait Inner {
+    fn read(&mut self, which: u32) -> u32;
+    fn write(&mut self, which: u32, value: u32);
+    /// A wait of so many microseconds, where there is time to wait in.
+    fn stall(&mut self, _us: u64) {}
+}
+
+/// Asks for the coprocessor's clock as the firmware's own method does
+/// when the signal processor is not stalled: 1 to the clock's register, 2
+/// to the one beside it, and the clock's register read until it says the
+/// clock is there, a hundred times at the most with 99 microseconds
+/// between. What it read before, and at the end.
+pub fn clock_on(inner: &mut dyn Inner) -> (u32, u32) {
+    let before = inner.read(CLOCK);
+    inner.write(CLOCK, 1);
+    inner.write(CLOCK_ASK, 2);
+    let mut now = inner.read(CLOCK);
+    for _ in 0..100 {
+        if now == CLOCK_ON {
+            break;
+        }
+        inner.stall(99);
+        now = inner.read(CLOCK);
+    }
+    (before, now)
+}
 
 /// The coprocessor's function, where the controller's is 6.
 pub const COPROCESSOR: u8 = 5;
@@ -210,33 +264,60 @@ impl Firmware {
     }
 }
 
-/// The coprocessor's registers the firmware reads and writes to gate it,
-/// as it names them, in the processor's inner address space: whether its
-/// signal processor is stalled, its clock and what was last asked of the
-/// clock, and its power gate's control and status.
+/// The inner registers of an AMD processor, through the pair of registers
+/// at 0x60 and 0x64 of the first device on the bus: which one, and its
+/// value. It is one of two such pairs; the firmware's own code keeps to
+/// the other, at 0xB8, and is not disturbed by this.
 #[cfg(target_os = "none")]
-const INNER: [u32; 5] = [0x0124_0644, 0x0124_1A48, 0x0124_1A24, 0x0124_1024, 0x0124_1028];
+struct Root(crate::pci::Address);
 
-/// What those registers hold now, read and not written. None on a machine
-/// whose first device is not AMD's.
-///
-/// Through the pair of registers at 0x60 and 0x64 of the first device on
-/// the bus, which is one of two such pairs; the firmware's own code keeps
-/// to the other, at 0xB8, and is not disturbed by this.
+#[cfg(target_os = "none")]
+impl Root {
+    /// None on a machine whose first device is not AMD's.
+    fn new() -> Option<Root> {
+        let root = crate::pci::Address { bus: 0, device: 0, function: 0 };
+        (root.read(0x00) & 0xFFFF == 0x1022).then_some(Root(root))
+    }
+}
+
+#[cfg(target_os = "none")]
+impl Inner for Root {
+    fn read(&mut self, which: u32) -> u32 {
+        self.0.write(0x60, which);
+        self.0.read(0x64)
+    }
+    fn write(&mut self, which: u32, value: u32) {
+        self.0.write(0x60, which);
+        self.0.write(0x64, value);
+    }
+    fn stall(&mut self, us: u64) {
+        let until = crate::time::cycles() + crate::time::hz() / 1_000_000 * us.max(1);
+        while crate::time::cycles() < until {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// What the gate's registers hold now, read and not written: stalled, the
+/// clock, what was asked of it, the power gate and its status. None on a
+/// machine whose first device is not AMD's.
 #[cfg(target_os = "none")]
 pub fn domain() -> Option<[u32; 5]> {
-    let root = crate::pci::Address { bus: 0, device: 0, function: 0 };
-    if root.read(0x00) & 0xFFFF != 0x1022 {
+    let mut root = Root::new()?;
+    Some([STALL, CLOCK, CLOCK_ASK, GATE, GATE_STATUS].map(|which| root.read(which)))
+}
+
+/// `clock_on` for the controller `d`, on the one coprocessor whose
+/// registers these are known to be: AMD's 1022:15e2 of revision 0x60,
+/// beside it. What the clock's register read before and after; None for
+/// anything else, with nothing written.
+#[cfg(target_os = "none")]
+pub fn clock_by_hand(d: &crate::pci::Device) -> Option<(u32, u32)> {
+    let beside = crate::pci::Address { bus: d.at.bus, device: d.at.device, function: COPROCESSOR };
+    if d.vendor != 0x1022 || beside.read(0x00) != 0x15E2_1022 || beside.read(0x08) & 0xFF != 0x60 {
         return None;
     }
-    let was = root.read(0x60);
-    let mut held = [0u32; 5];
-    for (h, which) in held.iter_mut().zip(INNER) {
-        root.write(0x60, which);
-        *h = root.read(0x64);
-    }
-    root.write(0x60, was);
-    Some(held)
+    Some(clock_on(&mut Root::new()?))
 }
 
 /// The same, as a line.

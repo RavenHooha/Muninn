@@ -806,9 +806,10 @@ where
         return None;
     }
     // Rings that will not start are no reason to give up on a controller
-    // found running: on the laptop's bad starts they would not, the second
-    // time it was opened, with the first time's command still unread in
-    // them - and that is the controller `revive` is for.
+    // found running. On the laptop's bad starts the second opening of it,
+    // with the first one's command still unread in the ring, said nothing
+    // at all, and giving up here is the only way it could have - and that
+    // is the controller `revive` is for.
     let up = c.rings();
     if !up && c.fresh {
         return None;
@@ -824,10 +825,11 @@ where
 /// whose codec does.
 ///
 /// For two things. The fault this is for cannot be had in the emulator,
-/// whose codec always answers, so this is the only way any of it runs
-/// before the start on which it matters. And on the laptop, on a good
-/// start, it is the other half of every line a bad start prints: what the
-/// same registers hold when nothing is wrong.
+/// where a codec answers or is not there at all (`MUNINN_CODEC=none`), so
+/// this and that are the only ways any of it runs before the start on
+/// which it matters. And on the laptop, on a good start, it is the other
+/// half of every line a bad start prints: what the same registers hold
+/// when nothing is wrong.
 ///
 /// It resets the link and takes the controller's power away and gives it
 /// back, so nothing may be playing; whoever holds the controller opens it
@@ -845,13 +847,17 @@ pub fn why(c: &mut Controller, d: &crate::pci::Device) -> bool {
 /// the controller is found out of reset, its link's clock runs, the codec
 /// announces itself after every reset of the link, both rings say they
 /// run - and the first command is never read out of its ring. No error
-/// bit anywhere. Six resets of the link changed nothing, and nor did D3
-/// and D0 through the function's own power register, which has
-/// No_Soft_Reset set and so resets nothing.
+/// bit in any register of the controller's; on the bus, bit 13 of its
+/// status, which may be old. Six resets of the link changed nothing, and
+/// nor did D3 and D0 through the function's own power register, which
+/// has No_Soft_Reset set and so resets nothing. Opened a second time with
+/// the first time's command still in the ring, the rings would not start
+/// at all, which nothing said.
 ///
 /// A controller that announces a codec has a working link; one that never
-/// reads its ring has an engine that is not running, or cannot reach
-/// memory. Nothing in the function reaches either. What does is outside
+/// reads its ring, and then cannot be made to let go of it, has an engine
+/// waiting for memory that does not come. Nothing in the function reaches
+/// that. What does is outside
 /// it: on AMD the controller sits in the power domain of the audio
 /// coprocessor beside it, which the firmware gates when both are in D3 -
 /// as Windows has them when nothing plays and when it shuts down - and
@@ -869,12 +875,15 @@ pub fn why(c: &mut Controller, d: &crate::pci::Device) -> bool {
 ///    and no ring. An answer there means the link and the codec are well
 ///    and only the fetching of memory is not; none means the fault is on
 ///    the link after all.
-/// 3. The bus's own error bits are wiped and one more command sent: a
+/// 3. The link is reset, as before, for a codec that is only slow.
+/// 4. The bus's own error bits are wiped and one more command sent: a
 ///    fetch that was refused on the way to memory sets them again.
-/// 4. The link is reset, as before, for a codec that is only slow.
 /// 5. The power is taken away and given back, by the function's own
 ///    register and by the firmware's methods for the domain around it.
-/// 6. If none of it helped, the same things are said again as they are at
+/// 6. The coprocessor's clock is asked for directly, which the methods
+///    may not have done (`soundpower.rs`).
+/// 7. The function is reset by the bus, if the bus can.
+/// 8. If none of it helped, the same things are said again as they are at
 ///    the end.
 ///
 /// False only if at the end of it the controller would not come out of
@@ -885,16 +894,19 @@ fn revive(c: &mut Controller, d: &crate::pci::Device, asked: bool, mut up: bool)
     let was_running = !c.fresh;
     say_found(c, d);
     up = c.say_link("as it was found", up);
+
+    // A codec that is only slow to come up, behind a controller somebody
+    // else started. One this code reset a moment ago has had that. It
+    // comes before the rest because a ring stopped with a command still
+    // in it may not start again until the link has been reset, and the
+    // rest wants a ring.
+    if (asked || !c.answers) && was_running {
+        up = c.start_over(asked);
+    }
     say_bus(c, d, up);
     say_translator(d);
     if up && !c.answers {
         look_in_caches(c, d);
-    }
-
-    // A codec that is only slow to come up, behind a controller somebody
-    // else started. One this code reset a moment ago has had that.
-    if (asked || !c.answers) && was_running {
-        up = c.start_over(asked);
     }
 
     // Resetting the link did not bring anybody: the controller never so
@@ -916,6 +928,39 @@ fn revive(c: &mut Controller, d: &crate::pci::Device, asked: bool, mut up: bool)
                     (true, true) => "a codec answers",
                     (false, _) => "still none",
                 });
+        }
+    }
+
+    // The firmware's methods choose between the coprocessor's clock and
+    // its power gate by how they find it, and after a restart they find
+    // it so that they choose the gate. If it is the clock that is
+    // wanting, it is asked for the way the firmware's other branch asks.
+    if !c.answers {
+        lay_down(c);
+        if let Some((before, after)) = crate::soundpower::clock_by_hand(d) {
+            up = c.reset() && c.rings();
+            c.answers = up && c.anybody();
+            crate::serial_println!("  hda: the coprocessor's clock asked for by hand (its register {:#06x} before and {:#06x} after): {}",
+                before, after, if c.answers { "a codec answers now" } else { "still none" });
+        } else {
+            up = c.reset() && c.rings();
+        }
+    }
+
+    // Last, the bus's own reset for one function, which starts the whole
+    // of it from nothing and not only what is behind the link. Last, and
+    // not for `why` on a controller that works: AMD's sound controller in
+    // its desktop processors (1022:1487) is on the list Linux keeps of
+    // functions that say they have this reset and can hang in it, and
+    // nothing says whether this one is another.
+    if !c.answers {
+        if function_reset(c, d) {
+            up = c.reset() && c.rings();
+            c.answers = up && c.anybody();
+            crate::serial_println!("  hda: the function reset by the bus: {}",
+                if c.answers { "a codec answers now" } else { "still none" });
+        } else {
+            crate::serial_println!("  hda:   the bus has no reset for this function alone");
         }
     }
     if asked || !c.answers {
@@ -1060,7 +1105,9 @@ fn say_found(c: &Controller, d: &crate::pci::Device) {
 /// when the controller read nothing - 0x2010 - and whether that is a fetch
 /// of the ring refused on its way to memory or something left from before
 /// is what wiping it and looking again says. PCI Express keeps its own
-/// four, in the device status.
+/// four, in the device status, and beside them a bit that is not an error
+/// and cannot be wiped: 0x0020, "transactions pending", which is the
+/// function saying it has asked for something and is still waiting.
 fn say_bus(c: &mut Controller, d: &crate::pci::Device, up: bool) {
     let before = d.at.read(0x04);
     // The command half as it is; the error bits are cleared by ones.
@@ -1186,9 +1233,69 @@ fn say_why(c: &Controller, d: &crate::pci::Device, when: &str) {
         d.at.read(0x40), d.at.read(0x44), d.at.read(0x48), d.at.read(0x4C));
 }
 
+/// What of its configuration a function may lose to a reset or to its
+/// power going: where its registers are, its interrupt line, its command
+/// word.
+const KEPT: [u8; 5] = [0x10, 0x14, 0x0C, 0x3C, 0x04];
+
+/// What those hold, with the status half of the command word left out:
+/// that half is cleared by writing ones to it.
+fn keep(d: &crate::pci::Device) -> [u32; 5] {
+    let mut kept = [0u32; 5];
+    for (k, at) in KEPT.iter().enumerate() {
+        kept[k] = d.at.read(*at);
+    }
+    kept[4] &= 0xFFFF;
+    kept
+}
+
+fn put_back(d: &crate::pci::Device, kept: &[u32; 5]) {
+    for (k, at) in KEPT.iter().enumerate() {
+        d.at.write(*at, kept[k]);
+    }
+}
+
+/// Nothing under way and the link in reset: how an operating system
+/// leaves a controller it is about to reset or switch off.
+fn lay_down(c: &mut Controller) {
+    c.w8(CORBCTL, 0);
+    c.w8(RIRBCTL, 0);
+    let (o, i, b) = c.streams();
+    for s in 0..o + i + b {
+        c.engine(s).run(false);
+    }
+    c.w32(GCTL, c.r32(GCTL) & !1);
+    c.wait(|c| c.r32(GCTL) & 1 == 0);
+}
+
+/// Resets the function the way PCI Express has for it: a bit in the
+/// device's control that resets that function and no other, for a
+/// function that says it has one. False if it has not.
+///
+/// The link's reset is the controller resetting what is behind it, and
+/// the power register resets nothing here; this is the bus resetting the
+/// controller, its engines and whatever they were in the middle of.
+fn function_reset(c: &mut Controller, d: &crate::pci::Device) -> bool {
+    let Some(off) = d.capability(0x10) else { return false };
+    // Bit 28 of the device's capabilities: it can be reset alone.
+    if d.at.read(off + 4) & (1 << 28) == 0 {
+        return false;
+    }
+    lay_down(c);
+    let kept = keep(d);
+    // The low half is the control; the high half is status, untouched by
+    // zeroes. Bit 15 starts the reset.
+    let control = d.at.read(off + 8) & 0x7FFF;
+    d.at.write(off + 8, control | 1 << 15);
+    // A hundred milliseconds before the function may be spoken to.
+    crate::time::spin_ms(100);
+    d.at.write(off + 8, control);
+    put_back(d, &kept);
+    true
+}
+
 /// Takes the controller's power away and gives it back, with everything a
-/// function may lose on the way written back: where its registers are,
-/// its interrupt line, its command word. False if there is no way to.
+/// function may lose on the way written back. False if there is no way to.
 ///
 /// Two ways, one inside the other, as an operating system does it: D3hot
 /// in the function's own power register, then the firmware's `_PS3`; the
@@ -1210,23 +1317,8 @@ fn power_cycle(c: &mut Controller, d: &crate::pci::Device) -> bool {
     }
     crate::serial_println!("  hda:   before: {}", crate::soundpower::domain_said());
 
-    c.w8(CORBCTL, 0);
-    c.w8(RIRBCTL, 0);
-    let (o, i, b) = c.streams();
-    for s in 0..o + i + b {
-        c.engine(s).run(false);
-    }
-    c.w32(GCTL, c.r32(GCTL) & !1);
-    c.wait(|c| c.r32(GCTL) & 1 == 0);
-
-    const KEPT: [u8; 5] = [0x10, 0x14, 0x0C, 0x3C, 0x04];
-    let mut kept = [0u32; 5];
-    for (k, at) in KEPT.iter().enumerate() {
-        kept[k] = d.at.read(*at);
-    }
-    // The status half of the command word is cleared by writing ones to
-    // it: only the command half goes back.
-    kept[4] &= 0xFFFF;
+    lay_down(c);
+    let kept = keep(d);
     // Bit 15 of the power word is cleared by writing a one too, and is
     // left as it is.
     let power = own.map(|off| (off, d.at.read(off + 4) & !(1 << 15)));
@@ -1254,9 +1346,7 @@ fn power_cycle(c: &mut Controller, d: &crate::pci::Device) -> bool {
         // Ten milliseconds before anything else means anything; twenty.
         crate::time::spin_ms(20);
     }
-    for (k, at) in KEPT.iter().enumerate() {
-        d.at.write(*at, kept[k]);
-    }
+    put_back(d, &kept);
     crate::serial_println!("  hda:   its power taken {}, and {}",
         if power.is_some() { "by its own power register" } else { "by no register of its own" }, by_firmware);
     crate::serial_println!("  hda:   after: {}", crate::soundpower::domain_said());

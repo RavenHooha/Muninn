@@ -115,7 +115,10 @@ args = [
     # What it plays goes nowhere - or, with MUNINN_WAV=<file>, into that
     # file, which tools/wavcheck.py looks at. Never out loud: this runs on
     # a PC somebody is using.
-    "-device", "hda-duplex,audiodev=snd0",
+    # MUNINN_CODEC=none leaves it out: a controller with nobody behind it,
+    # which is as near as the emulator comes to the laptop's codec that
+    # does not answer, and has everything said that is said then.
+    *([] if os.environ.get("MUNINN_CODEC") == "none" else ["-device", "hda-duplex,audiodev=snd0"]),
     "-audiodev", (f"wav,id=snd0,path={WAV},out.frequency=48000" if WAV else "none,id=snd0"),
     # MUNINN_FWD=9333:9223: a port of this machine, on its loopback address
     # only, carried to that port of the guest - how a test here reaches a
