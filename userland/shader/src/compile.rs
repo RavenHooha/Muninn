@@ -6369,6 +6369,11 @@ impl Alloc {
             self.lend(at)?;
             if let Some(vs) = self.early.get(&at).cloned() {
                 for v in vs {
+                    // One this very copy defines is given its register
+                    // by the copy, which may have one to hand it.
+                    if matches!(i, Ir::Copy { moves } if moves.iter().any(|m| m.0 == v)) {
+                        continue;
+                    }
                     if !self.reg.contains_key(&v) {
                         self.need_until = self.last_use.get(&v).copied().unwrap_or(at).max(at);
                         let r = self.take(1)?;
@@ -6454,7 +6459,37 @@ impl Alloc {
                     // A destination gets its register at its first
                     // definition and keeps it; a destination already
                     // dead takes no move.
+                    //
+                    // One whose life begins here, copied from a value
+                    // that ends here, takes that value's register and
+                    // there is no move: both were held through the copy
+                    // before, so a block that ended by handing eleven
+                    // loaded words to the next held twenty-two
+                    // registers for them (HDRP's lighting, 2026-12-31).
+                    // Not a register the source only borrowed - that
+                    // one is due back - and not one another move of
+                    // this copy is to write.
                     let mut regs = Vec::new();
+                    let mut handed: Vec<V> = Vec::new();
+                    for (d, s) in moves {
+                        if self.freed.contains(d) || self.reg.contains_key(d) {
+                            continue;
+                        }
+                        let Val::V(x) = s else { continue };
+                        if self.last_use.get(x).copied().unwrap_or(0) > at || handed.contains(x)
+                            || self.freed.contains(x) || !self.last_use.contains_key(d)
+                        {
+                            continue;
+                        }
+                        let Some(&r) = self.reg.get(x) else { continue };
+                        if self.lent[r as usize].is_some() || self.borrower[r as usize].is_some() {
+                            continue;
+                        }
+                        handed.push(*x);
+                        self.free(*x);
+                        self.used[r as usize] = true;
+                        self.assign(*d, r);
+                    }
                     for (d, s) in moves {
                         if self.freed.contains(d) {
                             continue;
