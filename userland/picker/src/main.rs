@@ -141,6 +141,7 @@ unsafe extern "system" {
     fn SetForegroundWindow(window: Handle) -> i32;
     fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
     fn muninn_glass(window: Handle) -> u64;
+    fn muninn_owned_by(window: Handle, glass: u64) -> i32;
 }
 
 const WM_DESTROY: u32 = 0x0002;
@@ -285,6 +286,7 @@ unsafe fn show() {
         let (w, h) = (look::WIDTH.min(screen_w - 24).max(320), look::HEIGHT.min(screen_h - 64).max(240));
         // Over the window it is for, where that is known; else in the
         // middle of the screen. Never off it.
+        let for_window = request.for_window;
         let mut over = [0i32; 4];
         let (mut x, mut y) = ((screen_w - w) / 2, (screen_h - h) / 2);
         if let Some(n) = request.for_window
@@ -304,6 +306,11 @@ unsafe fn show() {
         MoveWindow(WINDOW, x, y, w, h, 0);
         ShowWindow(WINDOW, SW_SHOW);
         SetForegroundWindow(WINDOW);
+        // The window it is for owns it, as far as the desktop goes: this
+        // one stays above that one, whichever is brought to the front.
+        if let Some(n) = for_window {
+            muninn_owned_by(WINDOW, n);
+        }
         wire::say("shown", &text::number(muninn_glass(WINDOW)));
         (*state).begin();
     }

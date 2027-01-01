@@ -664,6 +664,9 @@ pub(crate) struct Window {
     pub w: i32,
     pub h: i32,
     pub glass: Option<usize>,
+    /// The kernel's number for the window that owns this one, when that
+    /// is another program's window and so has no handle here.
+    owned_by_glass: Option<usize>,
     /// On the glass: what the kernel was last told.
     pub shown: bool,
     /// Has been told its size and place at least once.
@@ -901,17 +904,19 @@ pub(crate) fn glass_made(h: Handle) -> Option<usize> {
 
 /// Tells the kernel which window owns each of this program's top-level
 /// windows that it has a number for: the nearest up the line of owners
-/// that it has a number for too. The kernel keeps a window above the one
-/// that owns it, as Windows does (kernel/src/stack.rs); it is told again
-/// whenever a window gets its number or an owner changes, and nothing
-/// happens when what it is told is what it knew.
+/// that it has a number for too - or another program's window, for a
+/// window that was said to be for one (`muninn_owned_by`). The kernel
+/// keeps a window above the one that owns it, as Windows does
+/// (kernel/src/stack.rs); it is told again whenever a window gets its
+/// number or an owner changes, and nothing happens when what it is told
+/// is what it knew.
 pub(crate) fn tell_owners() {
     let pairs: Vec<(usize, Option<usize>)> = with(|s| {
-        let tops: Vec<(usize, u32)> = s.all().filter(|w| w.style & WS_CHILD == 0 && !w.message_only)
-            .filter_map(|w| w.glass.map(|g| (g, w.parent))).collect();
-        tops.into_iter().map(|(g, mut up)| {
-            let mut by = None;
-            for _ in 0..16 {
+        let tops: Vec<(usize, u32, Option<usize>)> = s.all().filter(|w| w.style & WS_CHILD == 0 && !w.message_only)
+            .filter_map(|w| w.glass.map(|g| (g, w.parent, w.owned_by_glass))).collect();
+        tops.into_iter().map(|(g, mut up, theirs)| {
+            let mut by = theirs.filter(|t| *t != g);
+            for _ in 0..if by.is_some() { 0 } else { 16 } {
                 let Some(o) = s.window(as_handle(up)) else { break };
                 if let Some(og) = o.glass.filter(|og| *og != g && o.style & WS_CHILD == 0) {
                     by = Some(og);
@@ -925,6 +930,30 @@ pub(crate) fn tell_owners() {
     for (g, by) in pairs {
         unsafe { crate::muninn_window(crate::OWNER, g as u64, by.map_or(u64::MAX, |b| b as u64), 0) };
     }
+}
+
+/// Says that a top-level window of this program is for a window of
+/// another program's, named by the kernel's number for it, since a handle
+/// of another program's means nothing here. The kernel then keeps this
+/// one above that one, as it keeps any window above the one that owns
+/// it. Not a Windows function: there the owner is given to
+/// `CreateWindowEx` by its handle, whoever's it is. The file picker says
+/// it of the window it was asked for; `u64::MAX` takes it back.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_owned_by(window: Handle, glass: u64) -> i32 {
+    let known = with(|s| match s.window(window) {
+        Some(w) if w.style & WS_CHILD == 0 && !w.message_only => {
+            w.owned_by_glass = (glass != u64::MAX).then_some(glass as usize);
+            true
+        }
+        _ => false,
+    });
+    if known {
+        tell_owners();
+    } else {
+        fail(crate::ERROR_INVALID_WINDOW_HANDLE);
+    }
+    known as i32
 }
 
 /// For the Vulkan driver, which draws on a window: the kernel's number for a
@@ -1044,7 +1073,7 @@ pub(crate) unsafe fn create(mut m: Making) -> Handle {
                 style, ex, id: m.menu, instance, user: 0,
                 extra: alloc::vec![0u8; c.extra_window as usize].into(),
                 parent: m.parent as usize as u32, children: Vec::new(), message_only: only,
-                x: m.x, y: m.y, w: m.w, h: m.h, glass: None, shown: false, sized: false, dirty: false,
+                x: m.x, y: m.y, w: m.w, h: m.h, glass: None, owned_by_glass: None, shown: false, sized: false, dirty: false,
                 text: Vec::new(), props: Vec::new(), ending: false, dialog: false, seen, scroll: Default::default(),
             };
             let wide = c.wide;
@@ -1260,7 +1289,7 @@ pub(crate) fn dialog_window(w: i32, h: i32) -> Option<usize> {
             handle: 0, thread: this_thread(), class: &raw const **c as usize, proc_: c.proc_, wide: c.wide,
             style: WS_POPUP | WS_CAPTION | WS_CLIPSIBLINGS | WS_VISIBLE, ex: 0x100, id: 0, instance: 0, user: 0,
             extra: alloc::vec![0u8; 30].into(), parent: 0, children: Vec::new(), message_only: false,
-            x: 64, y: 64, w, h, glass: None, shown: true, sized: true, dirty: false,
+            x: 64, y: 64, w, h, glass: None, owned_by_glass: None, shown: true, sized: true, dirty: false,
             text: Vec::new(), props: Vec::new(), ending: false, dialog: true, seen: true, scroll: Default::default(),
         };
         s.add(v)

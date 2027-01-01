@@ -355,13 +355,17 @@ pub fn owners_by_surface() -> [Option<usize>; SURFACES] {
     out
 }
 
-/// Says which window owns another: both the caller's, or none. The owned
-/// one is above its owner from here on.
+/// Says which window owns another, or that none does. The owned one is
+/// the caller's; the one that owns it is any window there is, as on
+/// Windows, where a program's dialog may be owned by another program's
+/// window - and as the file picker's is, which is a program of its own
+/// whoever it is asking for. The owned one is above its owner from here
+/// on.
 pub fn set_owner(handle: usize, owner: u64, by: Option<usize>) -> bool {
     let visible = {
         let mut windows = WINDOWS.lock();
         if let Some(b) = by {
-            if b == handle || !windows.get(b).is_some_and(|w| w.as_ref().is_some_and(|w| w.owner == owner)) {
+            if b == handle || !windows.get(b).is_some_and(|w| w.is_some()) {
                 return false;
             }
         }
