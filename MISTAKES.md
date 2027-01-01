@@ -4651,3 +4651,27 @@ The kind: *a check that puts right what it is there to find wrong*. What
 a check does to get to its next step is either something a person or a
 program would do there, or it is the thing under test and the check
 waits for the system to do it.
+
+## 2027-01-01: given up for good, where waiting was all it took
+
+A program that is stopped has its threads leave, and then what it held
+is given back. A thread that had not left in two seconds was taken for
+one stuck in the kernel, and the whole process was kept, "all of it, for
+good", so that its memory would not be freed under it. That was right
+about the memory and wrong about the rest: the thread was six seconds
+in a write to a slow stick and then left, and nothing came back for the
+process. A browser stopped at its time limit on the laptop kept its
+window on the desktop and its lock file open until the machine went off;
+the next two starts of it found their profile in use, so the boot that
+was to say what the browser tells a page of the machine said nothing.
+The shell said "everything it held is released" all the same, because it
+was only told that the thread it watched had finished.
+
+A run of the case in the emulator passed and showed nothing: no thread
+was slow there, so the changed lines never ran. The check that holds it
+now makes a thread slow on purpose (`endings.py late`).
+
+The kind: *a limit on waiting that turns slow into never*. What is
+given up after a time is given up for that caller, not for good: the
+work is handed on and finished when it can be, and what is said of it
+is what happened.

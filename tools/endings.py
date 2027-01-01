@@ -42,7 +42,17 @@ WAYS = {
     # The power goes in the middle of a change to the stick's files, and the
     # boot after that finishes it.
     "journal": ("crash journal", "the file from before is there: true", False),
+    # Not an end either: a program stopped while one of its threads is some
+    # seconds inside a write to a slow stick. What it held - a file, open and
+    # shared with nobody - is let go of when that thread is out, and the
+    # next program opens it. It used to be held until the machine went off.
+    "late": ("limit 3 FILETEST.EXE late;FILETEST.EXE latecheck", "opens again, shared with nobody", False),
 }
+
+# Ways that need the stick to be as slow as a real one, and how slow.
+SLOW = {"late": "2"}
+# And ways that take longer than the rest to come to what is looked for.
+LONG = {"locks": 30, "deaf": 30, "late": 40}
 
 
 def box():
@@ -65,9 +75,11 @@ bad = 0
 for way in sys.argv[1:] or WAYS:
     typed, wanted, why = WAYS[way]
     env = dict(os.environ, MUNINN_QUICK="1", MUNINN_AUTORUN=typed, MUNINN_STICK=STICK)
+    if way in SLOW:
+        env["MUNINN_SLOW"] = SLOW[way]
     subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "mkstick.py"), STICK], env=env, cwd=ROOT,
                    check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "console.py"), f"wait:{30 if way in ('locks', 'deaf') else 9}"], env=env, cwd=ROOT,
+    subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "console.py"), f"wait:{LONG.get(way, 9)}"], env=env, cwd=ROOT,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     found = box()
     if way == "journal" and found and "written down and not done: true" in found[2] and "is there: false" in found[2]:

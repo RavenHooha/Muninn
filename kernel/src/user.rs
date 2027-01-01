@@ -1827,14 +1827,16 @@ pub unsafe fn borrow_space<T>(process: *mut crate::process::Process, f: impl FnO
     answer
 }
 
-/// Hands a finished process's memory back.
+/// Hands a finished process's memory back. True when all of it is back
+/// as this returns; false when a thread of it had not left yet, and what
+/// it holds goes back when that thread has (`late_release`).
 ///
 /// # Safety
 /// It must not be running, and must not be current on any core.
 pub unsafe fn release(
     process: u64,
     frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
-) {
+) -> bool {
     let raw = process as *mut crate::process::Process;
     crate::dllpath::forget(unsafe { (*raw).id });
     // Its other threads, gone before anything they run on is.
@@ -1855,22 +1857,91 @@ pub unsafe fn release(
     let began = crate::time::cycles();
     while p.threads_used.others() != 0 {
         if crate::time::ms_since(began) > LEAVING_MS {
-            // A thread that will not leave is one stuck inside the
-            // kernel, not in the program. Freeing the memory under it
-            // would turn a stuck thread into a corrupted machine, so the
-            // process is kept - all of it, for good - and said so.
+            // A thread that has not left is one inside the kernel, not in
+            // the program. Freeing the memory under it would turn a slow
+            // thread into a corrupted machine, so nothing is freed yet -
+            // but nothing is given up either. The process used to be
+            // kept, all of it, for good: a browser stopped at its time
+            // limit had a thread six seconds in a write to the stick, and
+            // its window stayed on the desktop and its lock file open
+            // for the rest of the boot, so the next two starts of it
+            // found their profile in use and went away. Whoever waits
+            // for its end is told now; what it holds goes back the
+            // moment the last thread has left.
             crate::log_println!(
-                "  process {} ({}): {} thread(s) did not leave within {} ms of its end; \
-                 its memory is kept rather than freed under them",
+                "  process {} ({}): {} thread(s) had not left within {} ms of its end; \
+                 what it holds is released when they have",
                 p.id, p.name(), p.threads_used.others(),
                 LEAVING_MS);
-            crate::process::unregister(raw);
             strand.end(code, 0);
             body.end(code, 0);
-            return;
+            LATE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            crate::thread::spawn_with("late release", late_release, raw as u64);
+            return false;
         }
         crate::thread::yield_now();
     }
+    let (spent, first_ran) = unsafe { give_back(raw, frames) };
+    // The last of it, so that whoever waits for its end finds its files
+    // closed and its memory free.
+    strand.end(code, first_ran);
+    body.end(code, spent);
+    true
+}
+
+/// A process whose threads were slow to leave, finished off: waited for
+/// without limit, and then given back like any other. Whoever waited
+/// for its end was told when the waiting for it was given up.
+extern "C" fn late_release() -> ! {
+    let raw = crate::thread::start_arg() as *mut crate::process::Process;
+    let p = unsafe { &*raw };
+    let (id, name) = (p.id, alloc::string::String::from(p.name()));
+    let began = crate::time::cycles();
+    let mut said = 0;
+    while p.threads_used.others() != 0 {
+        crate::thread::arm(crate::thread::Wait::Until(crate::time::cycles() + crate::time::ms(10)));
+        crate::thread::sleep();
+        crate::thread::disarm();
+        // A thread that never leaves is stuck, and is said to be, every
+        // half minute, with what is still held on its account.
+        let waited = crate::time::ms_since(began) / 30_000;
+        if waited > said {
+            said = waited;
+            crate::log_println!(
+                "  process {} ({}): {} thread(s) still have not left, {} s after its end; \
+                 its files, its windows and its memory are still held",
+                id, name, p.threads_used.others(), crate::time::ms_since(began) / 1000 + LEAVING_MS / 1000);
+        }
+    }
+    unsafe { give_back(raw, &mut crate::memory::GlobalFrames) };
+    LATE.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    crate::log_println!(
+        "  process {} ({}): its last thread left {} ms after its end; everything it held is released",
+        id, name, crate::time::ms_since(began) + LEAVING_MS);
+    crate::thread::finish()
+}
+
+/// How many ended processes still hold what they held, a thread of each
+/// not having left yet.
+static LATE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether some ended process has yet to be given back (`late_release`).
+pub fn late() -> usize {
+    LATE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Everything an ended process holds, given back: its handles, regions,
+/// windows, sounds, sockets, files, pipes and its memory. Its threads
+/// have all left. How long it ran on a core and when it first ran, for
+/// whoever is told of its end.
+///
+/// # Safety
+/// As `release`: no thread of it is running, and it is current nowhere.
+unsafe fn give_back(
+    raw: *mut crate::process::Process,
+    frames: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
+) -> (u64, u64) {
+    let p = unsafe { &*raw };
     let spent = crate::process::spent_in(raw).unwrap_or(0);
     let first_ran = p.first_ran.load(core::sync::atomic::Ordering::Relaxed);
     crate::process::unregister(raw);
@@ -1911,10 +1982,7 @@ pub unsafe fn release(
     let crate::process::Process { space, image_holds, .. } = *process;
     unsafe { space.release(frames) };
     drop(image_holds);
-    // The last of it, so that whoever waits for its end finds its files
-    // closed and its memory free.
-    strand.end(code, first_ran);
-    body.end(code, spent);
+    (spent, first_ran)
 }
 
 /// Lay one out, run it, and give the memory back. What a single

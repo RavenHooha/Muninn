@@ -582,7 +582,14 @@ fn watch(name: &str, thread: crate::thread::Handle, seconds: u64) -> Option<u64>
         crate::thread::sleep();
         crate::thread::disarm();
     }
-    crate::serial_println!("  {} is stopped, and everything it held is released", name);
+    // Said as it is: a thread of it that had not left keeps its files and
+    // windows held until it has, and the log says when that is.
+    if crate::user::late() == 0 {
+        crate::serial_println!("  {} is stopped, and everything it held is released", name);
+    } else {
+        crate::serial_println!("  {} is stopped; a thread of it had not left yet, and what it held \
+                                is released when it has", name);
+    }
     save_soon("a program was stopped");
     Some(crate::thread::status(thread))
 }

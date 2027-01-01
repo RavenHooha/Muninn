@@ -91,6 +91,8 @@ unsafe extern "system" {
                       inherit: i32, flags: u32, environment: *mut c_void, directory: *const u8,
                       startup: *mut u8, info: *mut Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn CreateThread(security: *mut c_void, stack: usize, start: extern "win64" fn(*mut c_void) -> u32,
+                    argument: *mut c_void, flags: u32, id: *mut u32) -> Handle;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn CreateDirectoryW(name: *const u16, security: *mut c_void) -> i32;
     fn RemoveDirectoryW(name: *const u16) -> i32;
@@ -548,6 +550,14 @@ pub extern "win64" fn start() -> ! {
         isolation(&mut c);
         finish(&c);
     }
+    // A program stopped while one of its threads is in the middle of a
+    // long write, and what is found afterwards (`late`, below).
+    if command_line_has(b" latecheck") {
+        late_check();
+    }
+    if command_line_has(b" late") {
+        late();
+    }
     let stick = command_line_has(b"stick");
 
     tidy();
@@ -572,6 +582,74 @@ pub extern "win64" fn start() -> ! {
     tidy();
     c.check("the test directory is gone", !exists(DIR), 1, 0);
     finish(&c)
+}
+
+/// The file `late`'s thread writes, held by it and shared with nobody.
+const LATE: &str = "\\LATE.BIN";
+
+/// A thread that writes six megabytes and asks for them to be on the
+/// medium, which on a slow stick is some seconds inside the kernel.
+extern "win64" fn late_writer(_: *mut c_void) -> u32 {
+    let h = open(LATE, GENERIC_WRITE, 0, CREATE_ALWAYS, 0);
+    if invalid(h) {
+        say(b"filetest: late: the file could not be made\n");
+        return 1;
+    }
+    let piece = [0x5Au8; 65536];
+    for _ in 0..96 {
+        if !write(h, &piece) {
+            say(b"filetest: late: a write was refused\n");
+            return 1;
+        }
+    }
+    say(b"filetest: late: six megabytes written, now asked to be on the medium\n");
+    unsafe { FlushFileBuffers(h) };
+    say(b"filetest: late: they are on the medium\n");
+    loop {
+        unsafe { Sleep(1000) };
+    }
+}
+
+/// Meant to be stopped from outside (`limit`) while its second thread is
+/// inside that flush: the first thread leaves at once, the second not
+/// until the stick has taken the write, and what the program held - the
+/// file, open and shared with nobody - has to be let go of all the same,
+/// when it has. It used to be kept for good.
+fn late() -> ! {
+    let t = unsafe { CreateThread(core::ptr::null_mut(), 0, late_writer, core::ptr::null_mut(), 0, core::ptr::null_mut()) };
+    if t.is_null() {
+        say(b"filetest: late: no thread\n");
+        unsafe { ExitProcess(1) };
+    }
+    say(b"filetest: late: a thread writes and flushes; waiting to be stopped\n");
+    loop {
+        unsafe { Sleep(1000) };
+    }
+}
+
+/// After `late` was stopped: the file opens again, shared with nobody,
+/// which it does not while the stopped program still holds it - and it
+/// holds it until its thread is out of the write. Asked once a second
+/// for half a minute, and how long it took is said.
+fn late_check() -> ! {
+    let mut why = 0;
+    for second in 0..30u64 {
+        let h = open(LATE, GENERIC_WRITE, 0, OPEN_EXISTING, 0);
+        if !invalid(h) {
+            close(h);
+            delete(LATE);
+            say(b"filetest: latecheck: the file the stopped program held opens again, shared with nobody, after ");
+            number(second);
+            say(b" s\n");
+            unsafe { ExitProcess(0) };
+        }
+        why = unsafe { GetLastError() };
+        unsafe { Sleep(1000) };
+    }
+    say(b"filetest: latecheck: WRONG - the file the stopped program held does not open in half a minute: error ");
+    number(why as u64);
+    say(b"\n");
+    unsafe { ExitProcess(1) }
 }
 
 fn finish(c: &Checks) -> ! {
