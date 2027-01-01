@@ -224,6 +224,52 @@ pub extern "win64" fn GetMenuItemCount(menu: Handle) -> i32 {
     }
 }
 
+/// An item's kind and state together, as the old flags: and for an item
+/// that opens a menu, how many items that menu has in the next byte up.
+/// -1 for an item that is not there - which is no error - and for a
+/// handle that is no menu, which is. An item that opens a menu has no
+/// number to be found by.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetMenuState(menu: Handle, item: u32, flags: u32) -> u32 {
+    with(|all| {
+        if there(all, menu as usize).is_none() {
+            fail(ERROR_INVALID_MENU_HANDLE);
+            return u32::MAX;
+        }
+        let by_place = flags & MF_BYPOSITION != 0;
+        let Some((at, place)) = find(all, menu as usize, item, by_place) else { return u32::MAX };
+        let Some(it) = all[at].as_ref().and_then(|m| m.items.get(place)) else { return u32::MAX };
+        if it.sub != 0 {
+            if !by_place {
+                return u32::MAX;
+            }
+            let under = there(all, it.sub).and_then(|i| all[i].as_ref()).map_or(0, |m| m.items.len() as u32);
+            return (it.kind | it.state | MF_POPUP) & 0xFF | under << 8;
+        }
+        it.kind | it.state
+    })
+}
+
+/// The number of the item at a place: -1 for one that opens a menu, and
+/// for a place past the end, which is an error as well.
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetMenuItemID(menu: Handle, place: i32) -> u32 {
+    with(|all| {
+        let Some(i) = there(all, menu as usize) else {
+            fail(ERROR_INVALID_MENU_HANDLE);
+            return u32::MAX;
+        };
+        match all[i].as_ref().and_then(|m| usize::try_from(place).ok().and_then(|p| m.items.get(p))) {
+            Some(it) if it.sub != 0 => u32::MAX,
+            Some(it) => it.id,
+            None => {
+                fail(ERROR_INVALID_PARAMETER);
+                u32::MAX
+            }
+        }
+    })
+}
+
 // ---- items, by MENUITEMINFO ---------------------------------------------------
 
 /// The record, if it is one: its size, and not the old way of naming

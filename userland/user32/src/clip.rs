@@ -37,6 +37,8 @@ const ERROR_CLIPBOARD_NOT_OPEN: u32 = 1418;
 const WM_RENDERFORMAT: u32 = 0x0305;
 const WM_RENDERALLFORMATS: u32 = 0x0306;
 const WM_DESTROYCLIPBOARD: u32 = 0x0307;
+const WM_DRAWCLIPBOARD: u32 = 0x0308;
+const WM_CHANGECBCHAIN: u32 = 0x030D;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
 const CF_TEXT: u32 = 1;
@@ -68,6 +70,10 @@ struct Clip {
     sequence: u32,
     changed: bool,
     listeners: Vec<usize>,
+    /// The first window of the clipboard viewer chain, the older way of
+    /// hearing of changes: it is told, and passes the word to the next
+    /// itself.
+    viewer: usize,
     /// The format its owner is being asked for, which it may put there
     /// though another has the clipboard open.
     rendering: Option<u32>,
@@ -76,7 +82,8 @@ struct Clip {
 struct Global(UnsafeCell<usize>, UnsafeCell<Clip>);
 unsafe impl Sync for Global {}
 static GLOBAL: Global = Global(UnsafeCell::new(0), UnsafeCell::new(Clip {
-    open: None, owner: 0, items: Vec::new(), sequence: 1, changed: false, listeners: Vec::new(), rendering: None,
+    open: None, owner: 0, items: Vec::new(), sequence: 1, changed: false, listeners: Vec::new(), viewer: 0,
+    rendering: None,
 }));
 
 /// Never held while a program's code runs.
@@ -136,10 +143,10 @@ pub extern "win64" fn CloseClipboard() -> i32 {
 }
 
 fn close() {
-    let tell = with(|c| {
+    let (tell, viewer) = with(|c| {
         c.open = None;
         if !core::mem::take(&mut c.changed) {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         if c.items.iter().any(|i| matches!(i.0, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT)) {
             for f in [CF_LOCALE, CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT] {
@@ -148,8 +155,11 @@ fn close() {
                 }
             }
         }
-        c.listeners.clone()
+        (c.listeners.clone(), c.viewer)
     });
+    if viewer != 0 {
+        queue::send(viewer as Handle, WM_DRAWCLIPBOARD, 0, 0, true);
+    }
     for w in tell {
         queue::PostMessageW(w as Handle, WM_CLIPBOARDUPDATE, 0, 0);
     }
@@ -403,6 +413,58 @@ pub extern "win64" fn RemoveClipboardFormatListener(window: Handle) -> i32 {
         c.listeners.remove(i);
         Ok(())
     }))
+}
+
+// ---- the viewer chain ------------------------------------------------------
+//
+// Before there were listeners a window that wanted to hear of changes put
+// itself at the head of a chain and was handed the window that had been
+// there, to pass each WM_DRAWCLIPBOARD on to. Only the head is the
+// system's to know; the rest of the chain is in the windows' own keeping.
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn GetClipboardViewer() -> Handle {
+    with(|c| c.viewer) as Handle
+}
+
+/// Puts a window at the head of the chain and hands back the one that
+/// was there. The new one is told at once that there is a clipboard to
+/// draw. With no window, the chain has no head.
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetClipboardViewer(window: Handle) -> Handle {
+    if !window.is_null() && wm::IsWindow(window) == 0 {
+        fail(ERROR_INVALID_WINDOW_HANDLE);
+        return null_mut();
+    }
+    let before = with(|c| core::mem::replace(&mut c.viewer, window as usize));
+    if !window.is_null() {
+        queue::send(window, WM_DRAWCLIPBOARD, 0, 0, true);
+    }
+    before as Handle
+}
+
+/// Takes a window out of the chain, naming the one that follows it. The
+/// head is simply replaced by its follower; for any other, the head is
+/// told (WM_CHANGECBCHAIN) and its answer is this call's.
+#[unsafe(no_mangle)]
+pub extern "win64" fn ChangeClipboardChain(remove: Handle, next: Handle) -> i32 {
+    if wm::IsWindow(remove) == 0 {
+        fail(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    let head = with(|c| {
+        if c.viewer == remove as usize {
+            c.viewer = next as usize;
+            None
+        } else {
+            Some(c.viewer)
+        }
+    });
+    match head {
+        None => 1,
+        Some(0) => 0,
+        Some(head) => (queue::send(head as Handle, WM_CHANGECBCHAIN, remove as usize, next as isize, true) != 0) as i32,
+    }
 }
 
 /// A window is about to be destroyed. If it still owes what it promised, it
