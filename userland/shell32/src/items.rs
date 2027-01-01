@@ -31,7 +31,7 @@ unsafe extern "system" {
 
 type Object = *mut c_void;
 
-const IID_ISHELLITEM: Guid = guid(0x4382_6D1E, 0xE718, 0x42EE, [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]);
+pub(crate) const IID_ISHELLITEM: Guid = guid(0x4382_6D1E, 0xE718, 0x42EE, [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]);
 const IID_ISHELLFOLDER: Guid = ole(0x0002_14E6);
 const IID_IENUMIDLIST: Guid = ole(0x0002_14F2);
 const BHID_SFOBJECT: Guid = guid(0x3981_E224, 0xF559, 0x11D3, [0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5]);
@@ -81,7 +81,7 @@ fn given_away(text: &[u16]) -> *mut u16 {
     at
 }
 
-unsafe fn put<T>(out: *mut T, value: T) {
+pub(crate) unsafe fn put<T>(out: *mut T, value: T) {
     unsafe { out.write_unaligned(value) }
 }
 
@@ -199,7 +199,7 @@ static ITEM: ItemTable = ItemTable {
     compare: item_compare,
 };
 
-fn new_item(place: Place) -> Object {
+pub(crate) fn new_item(place: Place) -> Object {
     Box::into_raw(Box::new(Item { table: &ITEM, count: AtomicU32::new(1), place })) as Object
 }
 
@@ -212,7 +212,7 @@ unsafe extern "system" fn item_query(this: Object, iid: *const Guid, out: *mut O
 }
 
 /// QueryInterface for an object with one table.
-unsafe fn answer(this: Object, iid: *const Guid, out: *mut Object, has: &[Guid]) -> i32 {
+pub(crate) unsafe fn answer(this: Object, iid: *const Guid, out: *mut Object, has: &[Guid]) -> i32 {
     if out.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
@@ -261,7 +261,7 @@ unsafe extern "system" fn item_bind(
 }
 
 /// A new object as the interface asked for, or not at all.
-unsafe fn handed(object: Object, iid: *const Guid, out: *mut Object) -> i32 {
+pub(crate) unsafe fn handed(object: Object, iid: *const Guid, out: *mut Object) -> i32 {
     unsafe {
         let result = com::query(object, iid, out);
         com::release(object);
@@ -362,6 +362,28 @@ pub unsafe extern "win64" fn SHCreateItemFromParsingName(
         }
         match Place::parse(wide(name)) {
             Ok(place) => handed(new_item(place), iid, out),
+            Err(why) => why,
+        }
+    }
+}
+
+/// An item for a path whether or not anything is there yet, for this
+/// system's own libraries: the file a save dialog was given a name for
+/// is an item before it is a file. Not a Windows function - there a
+/// program that wants such an item hands the parser a description of the
+/// file that is to be.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_item(path: *const u16, out: *mut Object) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        put(out, core::ptr::null_mut());
+        match Place::named(wide(path)) {
+            Ok(place) => {
+                put(out, new_item(place));
+                S_OK
+            }
             Err(why) => why,
         }
     }

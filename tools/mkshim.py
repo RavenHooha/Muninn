@@ -111,6 +111,7 @@ WANTED = [
     "muninn_net_event",
     "SwitchToThread",
     "muninn_glyph",
+    "muninn_writable",
     "muninn_dispatch",
     "RtlRestoreContext",
     "RtlUnwindEx",

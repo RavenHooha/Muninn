@@ -143,10 +143,12 @@ struct Desk {
     /// a browser stopped taking keys and clicks on the laptop and nothing
     /// could say whether they had been sent to it (2026-12-31).
     told: Vec<(u64, [u64; 5])>,
-    /// How many times the process last asked found nothing waiting, and
-    /// which process that was: how a check knows a program has come back
-    /// to its message loop with nothing left to do.
-    idle: (u64, u64),
+    /// For each process, how many times it has asked and found nothing
+    /// waiting: how a check knows a program has come back to its message
+    /// loop with nothing left to do. Each its own count, so that two
+    /// programs asking by turns - one with a dialog up, and the program
+    /// the dialog is - do not each hide the other's.
+    idle: Vec<(u64, u64)>,
     /// Characters for the console: the serial line's, and the keyboard's
     /// while no window is in front.
     console: VecDeque<char>,
@@ -168,7 +170,7 @@ static DESK: Mutex<Desk> = Mutex::new(Desk {
     hidden: None,
     queues: Vec::new(),
     told: Vec::new(),
-    idle: (0, 0),
+    idle: Vec::new(),
     console: VecDeque::new(),
 });
 
@@ -613,6 +615,7 @@ pub fn owner_gone(owner: u64) {
         }
     }
     d.queues.retain(|q| q.0 != owner);
+    d.idle.retain(|i| i.0 != owner);
     if d.clip.is_some_and(|c| c.1 == owner) {
         d.clip = None;
     }
@@ -748,7 +751,10 @@ pub fn take(owner: u64) -> Option<Event> {
         }
     }
     if next.is_none() {
-        d.idle = if d.idle.0 == owner { (owner, d.idle.1 + 1) } else { (owner, 1) };
+        match d.idle.iter_mut().find(|i| i.0 == owner) {
+            Some(i) => i.1 += 1,
+            None => d.idle.push((owner, 1)),
+        }
     }
     next
 }
@@ -759,7 +765,7 @@ pub fn settled(owner: u64) -> (bool, u64) {
     let _np = crate::thread::NoPreempt::new();
     let d = DESK.lock();
     let empty = d.queues.iter().find(|q| q.0 == owner).is_none_or(|q| q.1.is_empty());
-    (empty, if d.idle.0 == owner { d.idle.1 } else { 0 })
+    (empty, d.idle.iter().find(|i| i.0 == owner).map_or(0, |i| i.1))
 }
 
 /// A window came onto the bare console's screen or left it: the arrow

@@ -2821,6 +2821,17 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             let by = (b != u64::MAX).then_some(b as usize);
             if crate::window::set_owner(a as usize, process.id, by) { 0 } else { REFUSED }
         }
+        // What a window's own program calls it, in `b`.
+        12 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            if crate::window::set_known_as(a as usize, process.id, b) { 0 } else { REFUSED }
+        }
+        // The window that a program up the line of who started this one
+        // calls `a`: its number, or refused.
+        13 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            crate::window::started_by(&process.body, a).map_or(REFUSED, |h| h as u64)
+        }
         _ => REFUSED,
     }
 }

@@ -355,13 +355,17 @@ pub fn owners_by_surface() -> [Option<usize>; SURFACES] {
     out
 }
 
-/// Says which window owns another: both the caller's, or none. The owned
-/// one is above its owner from here on.
+/// Says which window owns another, or that none does. The owned one is
+/// the caller's; the one that owns it is any window there is, as on
+/// Windows, where a program's dialog may be owned by another program's
+/// window - and as the file picker's is, which is a program of its own
+/// whoever it is asking for. The owned one is above its owner from here
+/// on.
 pub fn set_owner(handle: usize, owner: u64, by: Option<usize>) -> bool {
     let visible = {
         let mut windows = WINDOWS.lock();
         if let Some(b) = by {
-            if b == handle || !windows.get(b).is_some_and(|w| w.as_ref().is_some_and(|w| w.owner == owner)) {
+            if b == handle || !windows.get(b).is_some_and(|w| w.is_some()) {
                 return false;
             }
         }
@@ -392,6 +396,50 @@ pub fn set_owner(handle: usize, owner: u64, by: Option<usize>) -> bool {
         }
     }
     true
+}
+
+/// Says what a window's own program calls it.
+pub fn set_known_as(handle: usize, owner: u64, name: u64) -> bool {
+    let mut windows = WINDOWS.lock();
+    match windows.get_mut(handle) {
+        Some(Some(w)) if w.owner == owner => {
+            w.known_as = name;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The window on the screen that a program which started the asker -
+/// or started that one, and so on up - calls by this name.
+///
+/// A window's name means something in its own program only, so a
+/// program handed one by another cannot say which window it is - and a
+/// program is handed one when it is started to do something on another's
+/// behalf: a browser's helper process asks for the file dialog, with the
+/// browser's window as the one it is for. Whoever hands a name down is
+/// up the line of who started whom, so that is where it is looked for,
+/// the nearest first, and nowhere else.
+pub fn started_by(asker: &crate::life::Body, name: u64) -> Option<usize> {
+    if name == 0 {
+        return None;
+    }
+    let mut up = asker.parent.load(Ordering::Relaxed);
+    // No line of programs starting programs is sixteen long.
+    for _ in 0..16 {
+        if up == 0 {
+            break;
+        }
+        let found = WINDOWS.lock().iter().enumerate().find_map(|(h, w)| {
+            let w = w.as_ref()?;
+            (w.known_as == name && w.visible && !w.given_up && crate::life::pid_of(w.owner) == up).then_some(h)
+        });
+        if found.is_some() {
+            return found;
+        }
+        up = crate::life::body(up)?.parent.load(Ordering::Relaxed);
+    }
+    None
 }
 
 /// How a window is to be put over what is under it, asked by its
@@ -768,9 +816,13 @@ pub struct Window {
     refused: bool,
     /// How it is put over what is under it.
     compose: Compose,
-    /// The window of the same program that owns it, which it is kept
-    /// above (stack.rs).
+    /// The window that owns it, which it is kept above (stack.rs).
     owned_by: Option<usize>,
+    /// What its own program calls it - a Windows program's handle for
+    /// it - or zero for nothing said. Kept so that a program handed the
+    /// name by the one that started it can say which window it means
+    /// (`started_by`).
+    known_as: u64,
     /// Its program destroyed it. It is off the screen for good and keeps
     /// its number and its buffer only until the program makes another
     /// window, which takes both over (`create`).
@@ -852,6 +904,7 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         refused: false,
         compose: Compose::SOLID,
         owned_by: None,
+        known_as: 0,
         given_up: false,
     });
     Some(slot)

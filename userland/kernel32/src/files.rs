@@ -194,6 +194,24 @@ fn read_only(path: &KernelPath) -> bool {
     unsafe { call_four(SYS_FILEINFO, 1, path.at(), path.n(), 0) == 0 }
 }
 
+/// Whether a file of this name could be written, for a program of this
+/// system's own that asks before it promises: 1 if the path is, or would
+/// be, on a volume of Muninn's own; 0 if it is on the laptop's Windows
+/// volume, which is only read; and -1 if neither has it or the folder it
+/// would be in. Not a Windows function: Windows has no such question, and
+/// a program there finds out by trying. The file picker asks it so that a
+/// folder nothing can be saved in says so while the person can still
+/// choose another (kernel/src/vfs.rs, `writable`).
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_writable(name: *const u16) -> i32 {
+    let Ok(path) = from_wide(name, winpath::OPEN) else { return -1 };
+    match unsafe { call_four(SYS_FILEINFO, 1, path.at(), path.n(), 0) } {
+        1 => 1,
+        0 => 0,
+        _ => -1,
+    }
+}
+
 /// What `SYS_FILEINFO` says about a path: attributes, flags (bit 0 a
 /// directory, bit 1 read-only volume), size, and created, written,
 /// accessed and changed times.

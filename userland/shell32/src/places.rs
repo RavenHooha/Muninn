@@ -231,6 +231,39 @@ impl Place {
         }
     }
 
+    /// The place a full path names whether or not it is all there: the
+    /// parts that are, as the disk spells them, and the rest as written.
+    /// What a save dialog hands back is one of these - a file that has
+    /// a name and is not yet a file. The drive must be one there is.
+    pub fn named(text: &[u16]) -> Result<Place, i32> {
+        if let Ok(place) = Place::parse(text) {
+            return Ok(place);
+        }
+        let [letter, COLON, SEPARATOR, rest @ ..] = text else { return Err(E_INVALIDARG) };
+        let mut at = Place::DESKTOP.child(&[*letter, COLON])?;
+        let rest = rest.strip_suffix(&[SEPARATOR]).unwrap_or(rest);
+        let mut parts = rest.split(|&c| c == SEPARATOR).peekable();
+        let mut there = true;
+        while let Some(part) = parts.next() {
+            let wrong = part.is_empty()
+                || part.iter().any(|&c| c < 0x20 || (c < 0x80 && b"\\/:*?\"<>|".contains(&(c as u8))))
+                || part.iter().all(|&c| c == b'.' as u16) && part.len() <= 2;
+            if wrong {
+                return Err(E_INVALIDARG);
+            }
+            match if there { at.child(part).ok() } else { None } {
+                Some(found) => at = found,
+                None => {
+                    there = false;
+                    // What is not there is a folder if something is
+                    // named inside it, and a file if it is the last.
+                    at = at.with(part, if parts.peek().is_some() { DIRECTORY } else { 0 });
+                }
+            }
+        }
+        Ok(at)
+    }
+
     /// Whether it is still there.
     pub fn attributes_now(&self) -> Option<u32> {
         match self.parts.len() {

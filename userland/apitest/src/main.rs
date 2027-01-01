@@ -37,6 +37,7 @@ mod common;
 mod dbghelp;
 mod drawing;
 mod desk;
+mod dialogs;
 mod text;
 mod times;
 mod devices;
@@ -260,6 +261,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("jobs", jobs::run),
     ("times", times::run),
     ("audio", audio::run),
+    ("dialogs", dialogs::run),
 ];
 
 /// Whether to run a group: all of them, or after `only` those named.

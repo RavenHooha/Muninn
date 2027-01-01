@@ -716,13 +716,30 @@ fn shell32(writing: bool) {
         check(SHGetFolderPathW(core::ptr::null_mut(), 0x3E, core::ptr::null_mut(), 0, folder) == E_INVALIDARG,
               b"SHGetFolderPathW of an unknown CSIDL is E_INVALIDARG");
 
+        // A file that is not there, to be deleted, with nobody to be
+        // asked (FOF_NO_UI): the answer Windows 11 gave FILEOPT.EXE,
+        // which has the rest of what the shell does to files.
         static mut OPERATION: [u8; 64] = [0; 64];
+        static MISSING: [u16; 32] = {
+            let text = b"C:\\apitest-not-there.txt";
+            let mut wide = [0u16; 32];
+            let mut i = 0;
+            while i < text.len() {
+                wide[i] = text[i] as u16;
+                i += 1;
+            }
+            wide
+        };
         let operation = &raw mut OPERATION as *mut u8;
+        const FO_DELETE: u32 = 3;
+        const FOF_NO_UI: u16 = 0x614;
+        (operation.add(8) as *mut u32).write_unaligned(FO_DELETE);
+        (operation.add(16) as *mut *const u16).write_unaligned(MISSING.as_ptr());
+        (operation.add(32) as *mut u16).write_unaligned(FOF_NO_UI);
         (operation.add(36) as *mut i32).write_unaligned(1);
-        set_last_error(0);
         let r = SHFileOperationW(operation);
-        check(r == 50 && last_error() == 50 && (operation.add(36) as *const i32).read_unaligned() == 0,
-              b"SHFileOperationW is refused: ERROR_NOT_SUPPORTED, nothing aborted");
+        check_val(r == 2 && (operation.add(36) as *const i32).read_unaligned() == 0,
+              b"SHFileOperationW deleting a file that is not there: ERROR_FILE_NOT_FOUND, nothing aborted", r as u32 as u64);
     }
 }
 
