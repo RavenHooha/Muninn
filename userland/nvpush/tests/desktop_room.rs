@@ -78,7 +78,9 @@ fn textured(blend: Blend, vertices: u32) -> usize {
 
 /// A pane with its frame, in words: the chrome, the corners, the
 /// content, the title and the close box. A terminal's content is the
-/// longer - blended by a constant, where a window's is not blended.
+/// longest there is - blended by a constant, as a window with one weight
+/// over all of it is; a window blended by its own pixels' alpha is
+/// shorter, and one laid down whole shorter still (checked below).
 fn framed_pane() -> usize {
     coloured(Blend::Constant(0.92), 36)
         + textured(Blend::Alpha, 12)
@@ -87,9 +89,10 @@ fn framed_pane() -> usize {
         + coloured(Blend::Off, 6)
 }
 
-/// A window with no frame is its content and nothing else.
+/// A window with no frame is its content and nothing else: laid down
+/// whole, or - a menu with a shadow round it - blended by its own alpha.
 fn bare_pane() -> usize {
-    textured(Blend::Off, 6)
+    textured(Blend::Off, 6).max(textured(Blend::Premultiplied, 6))
 }
 
 /// What follows the panes every frame: the pointer, the heartbeat, and
@@ -159,5 +162,10 @@ fn a_streams_length_does_not_depend_on_its_numbers() {
     // both kinds of draw.
     assert!(textured(Blend::Constant(1.0), 6) > textured(Blend::Alpha, 6));
     assert!(textured(Blend::Alpha, 6) > textured(Blend::Off, 6));
+    // A window seen through by its own pixels is as long as any other
+    // blend by the pixel, and no longer than the terminal's the budget
+    // is made from: a see-through window costs the frame no room.
+    assert_eq!(textured(Blend::Premultiplied, 6), textured(Blend::Alpha, 6));
+    assert!(bare_pane() <= framed_pane());
     assert!(coloured(Blend::Constant(1.0), 6) > coloured(Blend::Off, 6));
 }

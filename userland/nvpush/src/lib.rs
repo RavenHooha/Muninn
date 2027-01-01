@@ -817,6 +817,13 @@ pub mod gpfifo {
             /// Source-over by a constant weight, so an opaque surface
             /// shows what is behind it. The float is the weight.
             Constant(f32),
+            /// Source-over by the drawn pixel's own alpha, for colours
+            /// that were multiplied by it already: the colour is added
+            /// whole and what is behind it kept by what the alpha
+            /// leaves. How Windows blends a window that is see-through
+            /// in places - a menu's rounded corners, a shadow - and the
+            /// form such a window's pixels are in.
+            Premultiplied,
         }
 
         impl Blend {
@@ -842,6 +849,14 @@ pub mod gpfifo {
                             BLEND_ONE]);
                         m(SET_BLEND_ALPHA_DEST_COEFF,
                           &[BLEND_ONE_MINUS_CONSTANT_ALPHA]);
+                    }
+                    Blend::Premultiplied => {
+                        m(SET_BLEND_COLOR_OP,
+                          &[BLEND_ADD, BLEND_ONE,
+                            BLEND_ONE_MINUS_SRC_ALPHA, BLEND_ADD,
+                            BLEND_ONE]);
+                        m(SET_BLEND_ALPHA_DEST_COEFF,
+                          &[BLEND_ONE_MINUS_SRC_ALPHA]);
                     }
                 }
             }
