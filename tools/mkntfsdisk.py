@@ -40,7 +40,7 @@ EXTRA = os.path.join(ROOT, "target", "ntfs", "extra")
 STAMP = os.path.join(ROOT, "target", "ntfs", "VERSION")
 # Raised whenever what goes on the volume changes, so an old volume is
 # made again rather than checked against expectations it predates.
-VERSION = "2: big\\huge.dll"
+VERSION = "3: files Windows keeps compressed"
 # The library the large one is made from, and how large: past 300 MiB,
 # so that loading it whole into a 256 MiB kernel heap could not work.
 SMALL_DLL = os.path.join(ROOT, "userland", "testdll", "target", "x86_64-pc-windows-msvc", "release", "muninn.dll")

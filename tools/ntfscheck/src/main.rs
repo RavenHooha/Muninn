@@ -24,6 +24,9 @@ extern crate alloc;
 #[allow(dead_code)]
 mod ntfs;
 
+#[path = "../../../kernel/src/wof.rs"]
+#[allow(dead_code)]
+mod wof;
 #[path = "../../../kernel/src/gpt.rs"]
 #[allow(dead_code)]
 mod gpt;

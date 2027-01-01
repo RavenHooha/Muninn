@@ -462,8 +462,16 @@ The volume is last in every lookup: a path on Muninn's own volumes is
 theirs, anything else that Windows has is read from Windows. `C:\...`
 paths therefore reach the Windows drive (`winpath` drops the letter, as
 it always has) while every file on the stick stays where it was.
-Compressed, EFS-encrypted, WOF (CompactOS), dedup and online-only
-OneDrive files are refused by name rather than read as zeros; a Fast
+Files Windows keeps compressed by its overlay filter - `compact /exe`,
+CompactOS, and what some installers do to their own files: Google's
+Chrome arrives with 55 of them - are read (`wof.rs`): the file is a hole
+as long as what it holds, the packed bytes are in a second stream of it
+in chunks, each packed by itself with XPRESS or LZX, and a chunk is
+unpacked as it is read. They are shown as Windows shows them, as plain
+files. `tools/ntfscheck` holds the unpacking to what wimlib packed, and
+`sums` holds a list of files on the real drive to what Windows itself
+read out of them. NTFS-compressed, EFS-encrypted, dedup, WIM-backed and
+online-only OneDrive files are refused by name rather than read as zeros; a Fast
 Startup or hibernated Windows is mounted anyway and said so, since
 nothing is written. `tools/ntfscheck` holds the reader to ntfs-3g on a
 WSL-built image, and the emulator boots with that image as the Windows

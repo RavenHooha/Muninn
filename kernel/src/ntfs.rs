@@ -33,9 +33,11 @@
 //! of the volume stays readable.
 //!
 //! What this refuses, with a reason rather than wrong bytes: BitLocker
-//! volumes, NTFS-compressed files, EFS-encrypted files, WOF-compressed
-//! system files (CompactOS), OneDrive files whose data is not on the disk,
-//! deduplicated files, and links that point off this volume.
+//! volumes, NTFS-compressed files, EFS-encrypted files, files that are
+//! backed by a WIM image somewhere else, OneDrive files whose data is not
+//! on the disk, deduplicated files, and links that point off this volume.
+//! Files Windows keeps compressed by its overlay filter are read
+//! (`wof.rs`).
 //!
 //! The file builds both in the kernel and on the host (`tools/ntfscheck`
 //! includes it by path), so it uses only `core` and `alloc` and reports
@@ -147,6 +149,16 @@ pub struct Stream {
 enum Data {
     Resident(Vec<u8>),
     Runs(Vec<Run>),
+    /// A file Windows keeps compressed (`wof.rs`): what it holds is in
+    /// another stream of it, in chunks, and is unpacked as it is read.
+    Wof(alloc::boxed::Box<Wof>),
+}
+
+struct Wof {
+    layout: crate::wof::Layout,
+    /// The packed stream's table of where its chunks are.
+    table: Vec<u8>,
+    packed: Stream,
 }
 
 impl Stream {
@@ -165,11 +177,20 @@ impl Stream {
         match &self.data {
             Data::Resident(_) => 0,
             Data::Runs(r) => r.len(),
+            Data::Wof(w) => w.packed.runs(),
         }
     }
 
     pub fn resident(&self) -> bool {
         matches!(self.data, Data::Resident(_))
+    }
+
+    /// How the file is packed, if Windows keeps it compressed.
+    pub fn packed_as(&self) -> Option<&'static str> {
+        match &self.data {
+            Data::Wof(w) => Some(w.layout.algorithm.name()),
+            _ => None,
+        }
     }
 
     fn empty() -> Stream {
@@ -223,6 +244,7 @@ const REC_DIRECTORY: u16 = 0x0002;
 // Windows file attribute bits we add or test.
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
@@ -885,6 +907,40 @@ fn stream_read(
             into[..have].copy_from_slice(&v[from..from + have]);
             into[have..].fill(0);
         }
+        Data::Wof(w) => {
+            // A chunk at a time: its packed bytes from the other stream,
+            // unpacked straight into place when all of it is wanted and
+            // by way of a chunk's worth of room when only part is.
+            let chunk = w.layout.algorithm.chunk() as u64;
+            let (mut packed, mut whole) = (Vec::new(), Vec::new());
+            let mut done = 0usize;
+            while done < n {
+                let pos = offset + done as u64;
+                let (i, inside) = (pos / chunk, (pos % chunk) as usize);
+                let unpacked = w.layout.unpacked(i);
+                let (from, len) = w.layout.packed(&w.table, w.packed.size, i)
+                    .ok_or_else(|| corrupt(format!("a compressed file's chunk {} has no place in its stream", i)))?;
+                // At most a chunk: 32 KiB.
+                packed.resize(len, 0);
+                if stream_read(dev, volume, cluster, &w.packed, from, &mut packed)? != len {
+                    return Err(short("a compressed file's stream ends inside a chunk"));
+                }
+                let take = (unpacked - inside).min(n - done);
+                let good = if inside == 0 && take == unpacked {
+                    crate::wof::chunk(w.layout.algorithm, &packed, &mut into[done..done + take])
+                } else {
+                    // At most a chunk: 32 KiB.
+                    whole.resize(unpacked, 0);
+                    let good = crate::wof::chunk(w.layout.algorithm, &packed, &mut whole);
+                    into[done..done + take].copy_from_slice(&whole[inside..inside + take]);
+                    good
+                };
+                if !good {
+                    return Err(corrupt(format!("a compressed file's chunk {} ({}) does not unpack", i, w.layout.algorithm.name())));
+                }
+                done += take;
+            }
+        }
         Data::Runs(runs) => {
             // Bytes from the initialized size on were never written: zeros,
             // whatever the clusters under them hold.
@@ -981,6 +1037,32 @@ impl File {
 
     fn reparse(&self) -> Option<&Attribute> {
         self.attrs.iter().find(|a| a.ty == AT_REPARSE_POINT)
+    }
+}
+
+/// The stream a file Windows keeps compressed has its bytes in.
+const WOF_STREAM: [u16; 17] = {
+    let name = b"WofCompressedData";
+    let mut out = [0u16; 17];
+    let mut i = 0;
+    while i < 17 {
+        out[i] = name[i] as u16;
+        i += 1;
+    }
+    out
+};
+
+/// A file Windows keeps compressed is shown by Windows as a plain file:
+/// its filter hides the reparse point it hangs the packing on and the
+/// hole its data is. A program that saw either would treat the file as
+/// something it is not.
+fn as_windows_shows(attributes: &mut u32, tag: &mut u32) {
+    if *tag == IO_REPARSE_TAG_WOF {
+        *attributes &= !(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE);
+        if *attributes == 0 {
+            *attributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        *tag = 0;
     }
 }
 
@@ -1812,6 +1894,7 @@ impl Ntfs {
                 }
             };
         }
+        as_windows_shows(&mut attrs, &mut a.reparse_tag);
         if attrs == 0 {
             attrs = FILE_ATTRIBUTE_NORMAL;
         }
@@ -1836,16 +1919,16 @@ impl Ntfs {
         if f.directory() {
             return Err(Error::IsADirectory);
         }
-        let tag = match f.reparse() {
+        let (tag, said) = match f.reparse() {
             Some(r) => {
                 let r = r.clone();
                 let v = self.slurp(dev, &r, f.rec, MAX_REPARSE_BYTES + 8)?;
-                u32_at(&v, 0).unwrap_or(0)
+                (u32_at(&v, 0).unwrap_or(0), v)
             }
-            None => 0,
+            None => (0, Vec::new()),
         };
         match tag {
-            IO_REPARSE_TAG_WOF => return Err(unsupported("WOF-compressed (CompactOS)")),
+            IO_REPARSE_TAG_WOF => return self.open_wof(dev, &f, &said),
             IO_REPARSE_TAG_DEDUP => return Err(unsupported("dedup")),
             _ => {}
         }
@@ -1869,12 +1952,42 @@ impl Ntfs {
             let local = match &s.data {
                 Data::Resident(_) => true,
                 Data::Runs(r) => s.size == 0 || r.iter().any(|r| r.lcn.is_some()),
+                // Never here: a file is one or the other.
+                Data::Wof(_) => true,
             };
             if !local || dos & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
                 return Err(unsupported("OneDrive online-only"));
             }
         }
         Ok(s)
+    }
+
+    /// A file Windows keeps compressed: its length from the unnamed data,
+    /// which is a hole that long, and what it holds from the stream
+    /// beside it. One backed by a WIM image somewhere else, or packed in
+    /// a way not known here, is refused by name.
+    fn open_wof(&mut self, dev: &mut dyn Sectors, f: &File, said: &[u8]) -> Result<Stream, Error> {
+        let algorithm = crate::wof::reparse(said)
+            .ok_or_else(|| unsupported("WOF-compressed in a way not known here (CompactOS from a WIM image)"))?;
+        let cluster = self.boot.cluster_size as u64;
+        let plain: Vec<&Attribute> = f.attrs.iter().filter(|a| a.ty == AT_DATA && a.name.is_empty()).collect();
+        let size = if plain.is_empty() { 0 } else { assemble(&plain, cluster, f.rec, false)?.size };
+        let parts: Vec<&Attribute> = f.attrs.iter().filter(|a| a.ty == AT_DATA && a.name == WOF_STREAM).collect();
+        if parts.is_empty() {
+            return Err(corrupt(format!("record {}: a WOF-compressed file with no compressed stream", f.rec)));
+        }
+        let packed = assemble(&parts, cluster, f.rec, false)?;
+        let layout = crate::wof::Layout::of(algorithm, size);
+        if layout.table > packed.size {
+            return Err(corrupt(format!("record {}: a WOF-compressed file's stream is shorter than its table", f.rec)));
+        }
+        // Four bytes a chunk: a megabyte for a gigabyte of file.
+        let mut table = Vec::new();
+        table.try_reserve_exact(layout.table as usize).map_err(|_| short("no memory for a compressed file's table"))?;
+        // At most the packed stream's own length, and reserved just above.
+        table.resize(layout.table as usize, 0u8);
+        stream_read(dev, self.volume, cluster, &packed, 0, &mut table)?;
+        Ok(Stream { size, init: size, data: Data::Wof(alloc::boxed::Box::new(Wof { layout, table, packed })) })
     }
 
     /// Positional read: copies up to into.len() bytes starting at `offset`; returns how many
@@ -1980,6 +2093,8 @@ fn attr_from_name(file: u64, k: &FileName) -> Attr {
     if attributes == 0 {
         attributes = FILE_ATTRIBUTE_NORMAL;
     }
+    let mut reparse_tag = if k.flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 { k.reparse } else { 0 };
+    as_windows_shows(&mut attributes, &mut reparse_tag);
     Attr {
         file,
         directory: dir,
@@ -1991,7 +2106,7 @@ fn attr_from_name(file: u64, k: &FileName) -> Attr {
         accessed: k.accessed,
         attributes,
         links: 0,
-        reparse_tag: if k.flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 { k.reparse } else { 0 },
+        reparse_tag,
     }
 }
 

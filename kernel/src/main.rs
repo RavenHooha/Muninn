@@ -74,6 +74,7 @@ mod cstates;
 mod fan;
 mod fat;
 mod gpt;
+mod wof;
 mod settle;
 mod sysman;
 mod idle;

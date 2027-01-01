@@ -78,9 +78,59 @@ pub const TABLE: &[Command] = &[
     Command { name: "close", help: "close - ask the program in the top window pane to close its window; asked again after 2 s untaken, it is ended", run: close_cmd },
     Command { name: "resize", help: "resize <w> <h> - ask the program in the top window to take this size, as dragging its pane's corner does", run: resize_cmd },
     Command { name: "checks", help: "checks - run the whole suite now, as a full boot does, and save the verdict", run: checks_cmd },
+    Command { name: "sums", help: "sums <LIST> - read every file a list names and hold it to the list's sum for it (a line a file: CRC-32, length, path - as SYSTEM.MAN is)", run: sums_cmd },
     Command { name: "settle", help: "settle [over | state | bring] - make Muninn's partition of the internal disk a volume of its own and bring the system to it from the stick; over: even where it holds a volume of another kind, which is gone then; state: where it is and what is on it, and nothing done; bring: up to date from the stick now", run: settle_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// `sums <LIST>`: every file a list names, read whole and held to the
+/// sum the list gives for it. The list is as `SYSTEM.MAN` is
+/// (`sysman.rs`): a line a file, the CRC-32 of its bytes, its length, its
+/// path. For files somebody else can read too - Windows, of the files on
+/// its own drive that it keeps compressed - so that what is read here can
+/// be held against what they read.
+fn sums_cmd(args: &[&str], _: &mut Ctx) {
+    let Some(list) = args.first() else {
+        crate::println!("  sums <LIST>");
+        return;
+    };
+    let Some(all) = crate::vfs::read(list).and_then(|text| crate::sysman::parse(&text)) else {
+        crate::println!("  {} is not there, or is not a whole list", list);
+        return;
+    };
+    let began = crate::time::cycles();
+    // At most a megabyte at a time.
+    let Some(mut buf) = crate::heap::filled(1 << 20, 0u8) else { return };
+    let (mut same, mut bytes) = (0usize, 0u64);
+    let mut wrong: Vec<alloc::string::String> = Vec::new();
+    for c in all.iter() {
+        let got = (|| {
+            let h = crate::vfs::open(&c.path)?;
+            let size = crate::vfs::size(h);
+            let (mut at, mut sum) = (0u64, !0u32);
+            while let Some(n) = crate::vfs::read_at(h, at, &mut buf).filter(|&n| n > 0) {
+                sum = crate::journal::more(sum, &buf[..n]);
+                at += n as u64;
+            }
+            crate::vfs::close(h);
+            Some((size.unwrap_or(0), at, !sum))
+        })();
+        match got {
+            Some((size, read, sum)) if size == c.size && read == c.size && sum == c.sum => {
+                same += 1;
+                bytes += read;
+            }
+            Some((size, read, sum)) => wrong.push(alloc::format!(
+                "{}: {} bytes long and {} read, sum {:08x}; the list has {} bytes, sum {:08x}", c.path, size, read, sum, c.size, c.sum)),
+            None => wrong.push(alloc::format!("{}: could not be opened", c.path)),
+        }
+    }
+    for line in wrong.iter().take(12) {
+        crate::println!("    {}", line);
+    }
+    crate::println!("  sums: {} of {} files are what {} says, {} KiB read in {} ms{}", same, all.len(), list, bytes >> 10,
+        crate::time::ms_since(began), if wrong.is_empty() { "" } else { " - THE REST ARE NOT" });
+}
 
 /// `settle`: the one command that begins writing to the internal disk.
 fn settle_cmd(args: &[&str], _: &mut Ctx) {

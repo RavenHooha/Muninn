@@ -138,6 +138,13 @@ def make_tree():
     }
     for n in range(150):
         files[f"many/file number {n:03}.txt"] = f"file {n}\r\n".encode() * (n + 1)
+    # A list of two of them with their sums, for `sums`; and one that is
+    # wrong about the second.
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import carries
+    listed = [("system\\big.bin", files["big.bin"]), ("system\\small.txt", files["small.txt"])]
+    files["SUMS.TXT"] = carries.of_bytes(listed)
+    files["WRONG.TXT"] = carries.of_bytes([listed[0], ("system\\small.txt", b"something else\r\n")])
     for name, data in files.items():
         at = os.path.join(TREE, name)
         os.makedirs(os.path.dirname(at), exist_ok=True)
@@ -229,7 +236,7 @@ def main():
 
     # ---- settled, kept ----
     log = boot("settle;settle state;mkdir KEPT;write KEPT/NOTE.TXT kept on the partition;write LOOSE.TXT carried;"
-               "cat system/small.txt;script system/AFTER.TXT;sync;poweroff", 40)
+               "cat system/small.txt;script system/AFTER.TXT;sums system/SUMS.TXT;sums system/WRONG.TXT;sync;poweroff", 40)
     want = tree_of(os.path.dirname(TREE))
     want = {k: v for k, v in want.items() if k.startswith("system/")}
     say("Muninn's partition is a volume of its own now" in log and f"{len(want)} files brought" in log
@@ -243,6 +250,9 @@ def main():
     say("LOOSE.TXT - 8 bytes on ESD-USB" in log, "what is to be carried goes to the stick")
     say("system/AFTER.TXT: 2 command(s)" in log and "made FROM-SCRIPT on MUNINN-DISK" in log
         and "FROM-SCRIPT/SAID.TXT - 3 bytes on MUNINN-DISK" in log, "a file of commands is run when `script` names it")
+    say("sums: 2 of 2 files are what system/SUMS.TXT says" in log
+        and "sums: 1 of 2 files are what system/WRONG.TXT says" in log and "THE REST ARE NOT" in log,
+        "files are held to a list of their sums, and one that is not what its list says is found")
     say(outside(ours) == before_out, "settled: every byte outside the partition is as it was")
     say("nvme: refused" not in log, "and nothing was sent that had to be refused")
     got = second_opinion(ours, "settled")

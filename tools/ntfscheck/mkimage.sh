@@ -163,11 +163,69 @@ with open(J("refuse/online-only.docx"), "wb") as f:
     f.truncate(1 << 20)
 reparse("refuse/online-only.docx", 0x9000101A, b"\0" * 32)
 special.append("X\trefuse\\online-only.docx\tOneDrive")
+import hashlib
 cloud = rng.randbytes(50_000)
 put("refuse/hydrated.docx", cloud)
 reparse("refuse/hydrated.docx", 0x9000101A, b"\0" * 32)
-import hashlib
 special.append("F\trefuse\\hydrated.docx\t%d\t%s" % (len(cloud), hashlib.sha256(cloud).hexdigest()))
+# Files Windows keeps compressed by its overlay filter (WOF) in a way
+# that is read: each an empty-looking file as long as what it holds, the
+# packed bytes in a second stream, and a reparse point that says how.
+# Packed by wimlib, whose WIM resources are the same thing by another
+# name, so that what the reader unpacks was packed by somebody else.
+# Without wimlib there are none, and the checks of them are absent.
+import shutil, tempfile
+
+def wim_packed(files, how, chunk):
+    """{name: packed stream} for the files wimlib could make smaller."""
+    d = tempfile.mkdtemp()
+    for n, b in files.items():
+        with open(os.path.join(d, n), "wb") as f:
+            f.write(b)
+    wim = d + ".wim"
+    subprocess.run(["wimlib-imagex", "capture", d, wim, "--compress=" + how, "--chunk-size=%d" % chunk],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    b = open(wim, "rb").read()
+    by_sum = {hashlib.sha1(v).digest(): n for n, v in files.items()}
+    hdr = lambda o: (b[o + 7], int.from_bytes(b[o:o + 7], "little")) + struct.unpack_from("<QQ", b, o + 8)
+    _, size, at, _ = hdr(48)
+    out = {}
+    for o in range(at, at + size, 50):
+        flags, packed, where, _ = hdr(o)
+        # Not the image's own metadata, and only what is stored packed.
+        if flags & 4 and not flags & 2 and b[o + 30:o + 50] in by_sum:
+            out[by_sum[b[o + 30:o + 50]]] = b[where:where + packed]
+    shutil.rmtree(d)
+    os.remove(wim)
+    return out
+
+if shutil.which("wimlib-imagex"):
+    words = [bytes(rng.choice(b"abcdefghijklmnoprstuvw") for _ in range(rng.randrange(2, 9))) for _ in range(400)]
+    kept = {
+        "words.txt": b" ".join(rng.choice(words) for _ in range(16000)),
+        "calls.bin": b"".join(b"\xE8" + struct.pack("<i", rng.randrange(-3000, 90000)) + b"\x90\x90\x48" for _ in range(9000)),
+        "runs.bin": b"".join(bytes([i % 251]) * (1 + i * 37 % 5000) for i in range(150)),
+        "short.txt": b"said once, and said again, and said again, and said again.\r\n" * 30,
+    }
+    for how, chunk, number in (("LZX", 32768, 1), ("XPRESS", 4096, 0), ("XPRESS", 8192, 2), ("XPRESS", 16384, 3)):
+        for n, stream in sorted(wim_packed(kept, how, chunk).items()):
+            # The stream is written as an extended attribute, which is
+            # how ntfs-3g shows a named stream, and those end at 64 KiB.
+            if len(stream) > 60000:
+                continue
+            path = "kept compressed/%s %dk/%s" % (how.lower(), chunk // 1024, n)
+            os.makedirs(os.path.dirname(J(path)), exist_ok=True)
+            with open(J(path), "wb") as f:
+                f.truncate(len(kept[n]))
+            os.setxattr(J(path), "user.WofCompressedData", stream)
+            reparse(path, 0x80000017, struct.pack("<IIII", 1, 2, 1, number))
+            special.append("F\t%s\t%d\t%s" % (path.replace("/", "\\"), len(kept[n]), hashlib.sha256(kept[n]).hexdigest()))
+            # And parts of it, from the middle of one chunk into others.
+            for off, length in ((1, 100), (chunk - 1, 3), (5000, 70000), (len(kept[n]) - 777, 5000)):
+                if 0 <= off < len(kept[n]):
+                    part = kept[n][off:off + length]
+                    special.append("C\t%s\t%d\t%d\t%s" % (path.replace("/", "\\"), off, len(part), hashlib.sha256(part).hexdigest()))
+
 # NTFS compression: files made in a compressed directory.
 os.makedirs(J("compressed"), exist_ok=True)
 subprocess.run(["setfattr", "-h", "-v", "0x00000800", "-n", "system.ntfs_attrib_be",

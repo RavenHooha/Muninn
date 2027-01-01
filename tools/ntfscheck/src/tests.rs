@@ -657,3 +657,160 @@ fn only_a_whole_table_gives_leave_to_write() {
     assert!(gpt::own(4096, BLOCKS, &mut |_, _| true).is_err(), "4 KiB blocks");
     assert!(gpt::own(512, BLOCKS, &mut |_, _| false).is_err(), "a disk that cannot be read");
 }
+
+/// Files packed the way Windows packs one it keeps compressed, by wimlib
+/// - somebody else's code - and unpacked by `wof.rs`: every chunk of every
+/// file, in all four ways of packing, is what went in. The vectors are
+/// made by `tools/ntfscheck/mkwof.py`; without them this says so and
+/// passes nothing.
+#[test]
+fn wof_unpacks_what_wimlib_packed() {
+    use crate::wof::{self, Algorithm, Layout};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/wof/vectors.bin");
+    let Ok(all) = std::fs::read(path) else {
+        eprintln!("no target/wof/vectors.bin - run tools/ntfscheck/mkwof.py (needs wimlib in WSL): not checked");
+        return;
+    };
+    let (mut at, mut files, mut chunks, mut raw) = (0usize, 0, 0u64, 0u64);
+    let mut kinds = std::collections::BTreeMap::new();
+    while at < all.len() {
+        let number = u32::from_le_bytes(all[at..at + 4].try_into().unwrap());
+        let unpacked = u64::from_le_bytes(all[at + 4..at + 12].try_into().unwrap()) as usize;
+        let packed = u64::from_le_bytes(all[at + 12..at + 20].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(all[at + 20..at + 22].try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(&all[at + 22..at + 22 + name_len]).unwrap();
+        let stream = &all[at + 22 + name_len..][..packed];
+        let want = &all[at + 22 + name_len + packed..][..unpacked];
+        at += 22 + name_len + packed + unpacked;
+
+        let algorithm = Algorithm::of(number).unwrap();
+        let l = Layout::of(algorithm, unpacked as u64);
+        let table = &stream[..l.table as usize];
+        let mut got = vec![0u8; unpacked];
+        for i in 0..l.chunks {
+            let (from, len) = l.packed(table, stream.len() as u64, i).unwrap_or_else(|| panic!("{name}: chunk {i} has no place"));
+            let out = &mut got[i as usize * algorithm.chunk()..][..l.unpacked(i)];
+            raw += (len == out.len()) as u64;
+            assert!(wof::chunk(algorithm, &stream[from as usize..][..len], out), "{name}: chunk {i} of {} did not unpack", l.chunks);
+            let start = i as usize * algorithm.chunk();
+            if out[..] != want[start..start + out.len()] {
+                let first = out.iter().zip(&want[start..]).position(|(a, b)| a != b).unwrap();
+                panic!("{name}: chunk {i} differs from byte {first} of {}", out.len());
+            }
+            chunks += 1;
+        }
+        files += 1;
+        *kinds.entry(algorithm.name()).or_insert(0) += 1;
+    }
+    let blocks: Vec<u32> = wof::LZX_BLOCKS.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    eprintln!("wof: {files} files, {chunks} chunks ({raw} stored as they are), {kinds:?}; LZX blocks verbatim {}, aligned {}, as they are {}",
+              blocks[1], blocks[2], blocks[3]);
+    assert!(files >= 40 && kinds.len() == 4, "too few vectors to mean anything");
+    // wimlib stores a chunk that will not shrink as it is and never writes
+    // LZX's own "as it is" block; that one is made by hand below.
+    assert!(raw > 0 && blocks[1] > 0 && blocks[2] > 0, "not every kind of chunk and block was met");
+}
+
+/// LZX's third kind of block - bytes as they are, after the three
+/// remembered offsets - which wimlib never writes and Windows may. Made
+/// here by hand from the format's description: its three bits, a length,
+/// the bits left over to the next sixteen, twelve bytes of offsets, the
+/// bytes, and one more when there is an odd number of them.
+#[test]
+fn wof_lzx_blocks_stored_as_they_are() {
+    use crate::wof::{self, Algorithm};
+    for len in [11usize, 12, 300, 301, 20_000] {
+        let want: Vec<u8> = (0..len).map(|i| (i * 7 + i / 13) as u8).collect();
+        // 011, then 0 and sixteen bits of length: twenty bits, from the
+        // top of two words, each written low byte first.
+        let bits: u32 = 0b011 << 29 | (len as u32) << 12;
+        let mut packed = vec![(bits >> 16) as u8, (bits >> 24) as u8, bits as u8, (bits >> 8) as u8];
+        for _ in 0..3 {
+            packed.extend_from_slice(&1u32.to_le_bytes());
+        }
+        packed.extend_from_slice(&want);
+        if len % 2 == 1 {
+            packed.push(0);
+        }
+        let mut got = vec![0u8; len];
+        assert!(wof::chunk(Algorithm::Lzx, &packed, &mut got), "{len} bytes did not unpack");
+        // No `call` in these bytes is rewritten: none of them is E8
+        // followed by an address in range... so they come back as they are.
+        let mut plain = want.clone();
+        let mut i = 0;
+        while plain.len() > 10 && i < plain.len() - 10 {
+            if plain[i] == 0xE8 {
+                let t = i32::from_le_bytes(plain[i + 1..i + 5].try_into().unwrap());
+                let back = if t >= 0 { (t < 12_000_000).then(|| t - i as i32) } else { (t >= -(i as i32)).then(|| t + 12_000_000) };
+                if let Some(d) = back {
+                    plain[i + 1..i + 5].copy_from_slice(&d.to_le_bytes());
+                }
+                i += 5;
+            } else {
+                i += 1;
+            }
+        }
+        assert_eq!(got, plain, "{len} bytes");
+    }
+}
+
+/// What is not a chunk is refused and nothing is read or written past an
+/// end: every vector's first chunk cut short at each length, and with
+/// each of its first bytes changed, unpacks or does not, and never panics.
+#[test]
+fn wof_hostile_chunks_dont_panic() {
+    use crate::wof::{self, Algorithm, Layout};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/wof/vectors.bin");
+    let mut tried = 0u64;
+    let mut rng = 0x2027_0101u32;
+    let mut next = move || { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; rng };
+    // With nothing to go on: noise, as every kind of chunk.
+    for algorithm in [Algorithm::Xpress4k, Algorithm::Lzx, Algorithm::Xpress8k, Algorithm::Xpress16k] {
+        for len in [0usize, 1, 2, 255, 256, 257, 300, 1000, 5000] {
+            for _ in 0..40 {
+                let noise: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                let mut out = vec![0u8; algorithm.chunk()];
+                let _ = wof::chunk(algorithm, &noise, &mut out);
+                tried += 1;
+            }
+        }
+    }
+    if let Ok(all) = std::fs::read(path) {
+        let mut at = 0usize;
+        while at < all.len() {
+            let number = u32::from_le_bytes(all[at..at + 4].try_into().unwrap());
+            let unpacked = u64::from_le_bytes(all[at + 4..at + 12].try_into().unwrap()) as usize;
+            let packed = u64::from_le_bytes(all[at + 12..at + 20].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(all[at + 20..at + 22].try_into().unwrap()) as usize;
+            let stream = &all[at + 22 + name_len..][..packed];
+            at += 22 + name_len + packed + unpacked;
+            let algorithm = Algorithm::of(number).unwrap();
+            let l = Layout::of(algorithm, unpacked as u64);
+            let Some((from, len)) = l.packed(&stream[..l.table as usize], stream.len() as u64, 0) else { continue };
+            let chunk = &stream[from as usize..][..len];
+            let mut out = vec![0u8; l.unpacked(0)];
+            for cut in (0..chunk.len()).step_by(1 + chunk.len() / 200) {
+                let _ = wof::chunk(algorithm, &chunk[..cut], &mut out);
+                tried += 1;
+            }
+            for _ in 0..200 {
+                let mut changed = chunk.to_vec();
+                let n = next() as usize % changed.len();
+                changed[n] ^= 1 << (next() % 8);
+                let _ = wof::chunk(algorithm, &changed, &mut out);
+                tried += 1;
+            }
+            // And a table that lies about where its chunks are.
+            let mut table = stream[..l.table as usize].to_vec();
+            for b in table.iter_mut().step_by(3) {
+                *b ^= 0xA5;
+            }
+            for i in 0..l.chunks.min(64) {
+                if let Some((from, len)) = l.packed(&table, stream.len() as u64, i) {
+                    assert!(from as usize + len <= stream.len(), "a chunk placed outside its stream");
+                }
+            }
+        }
+    }
+    assert!(tried > 1000);
+}
