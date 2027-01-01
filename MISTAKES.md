@@ -4623,3 +4623,31 @@ there has ever been*; and *an answer like its neighbours', taken for
 asked*. A limit is tested by reaching it twice - making, destroying and
 making again - and an answer in a check that claims Windows' name is one
 Windows gave, with the date it was asked.
+
+## 2026-12-31: a check that did the system's part for it
+
+The file picker is kept above the window it is for, and the check for
+that brought the asking window to the front, looked at which window was
+on top, and then brought the picker to the front again so as to go on
+with its keys. It passed. Run after another program it failed in a way
+that looked like something else entirely - every dialog given the piece
+meant for the one after it. The asking window, brought to the front,
+had kept the keyboard: it is disabled while a dialog is up and can do
+nothing with it, and on Windows it is the dialog that comes forward
+then. Nothing here made it come forward. The check had been doing that
+itself, and so had been hiding the one thing about the front that was
+wrong, and passing or failing by whether the asking program's thread
+took the front before or after the check gave it back.
+
+The same day, what the shell answers for moving and copying files was
+written from memory before Windows was asked: nine things wrong in one
+file, among them the number of an error and whether `PerformOperations`
+fails when a thing in it could not be done. They cost nothing, because
+the program that checks them was run on Windows before a line of it was
+believed - which is the only reason they are a note here and not a
+fault somewhere.
+
+The kind: *a check that puts right what it is there to find wrong*. What
+a check does to get to its next step is either something a person or a
+program would do there, or it is the thing under test and the check
+waits for the system to do it.
