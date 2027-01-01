@@ -649,12 +649,32 @@ impl Channel {
             return false;
         }
         let Some(m) = self.memory.iter().find(|m| va >= m.gpu && va < m.gpu + m.bytes()) else {
-            return false;
+            return self.read_vram(va, out);
         };
         let frame = &m.frames[((va - m.gpu) / 0x1000) as usize];
         let at = crate::memory::phys_offset() + frame.start_address().as_u64() + (va & 0xfff);
         for (i, b) in out.iter_mut().enumerate() {
             *b = unsafe { core::ptr::read_volatile(at.as_ptr::<u8>().add(i)) };
+        }
+        true
+    }
+
+    /// The same of the card's own memory, where the driver keeps its
+    /// shaders: read through the card's window a word at a time, from the
+    /// piece of the program's VRAM the address is in. Whole words at a
+    /// word's boundary, which a faulting PC rounded down to sixteen is.
+    fn read_vram(&self, va: u64, out: &mut [u8]) -> bool {
+        let end = va + out.len() as u64;
+        let Some(e) = self.vram.iter().flat_map(|m| m.extents.iter())
+            .find(|e| va >= e.va && end <= e.va + e.bytes) else { return false };
+        let at = e.phys + (va - e.va);
+        if at % 4 != 0 || out.len() % 4 != 0 {
+            return false;
+        }
+        let Some(card) = crate::commands::desktop_card() else { return false };
+        for (i, word) in out.chunks_exact_mut(4).enumerate() {
+            let Some(w) = crate::gsp::regs::pramin::read(&card, at + i as u64 * 4) else { return false };
+            word.copy_from_slice(&w.to_le_bytes());
         }
         true
     }
@@ -2255,9 +2275,14 @@ pub fn note_code(owner: u64, code: crate::smfault::Code) -> Result<(), Refusal> 
     let mut all = crate::thread::hold(&CHANNELS);
     let ch = all.iter_mut().flatten().find(|c| c.owner == owner).ok_or(Refusal::NoChannel)?;
     let end = code.va.checked_add(code.bytes as u64).ok_or(Refusal::Range)?;
-    if code.bytes == 0 || code.header > code.bytes
-        || !ch.memory.iter().any(|m| code.va >= m.gpu && end <= m.gpu + m.bytes())
-    {
+    // The channel's memory is of two kinds, the machine's and the card's
+    // own, and code may be in either. Only the first was looked in, and
+    // the driver has kept its shaders in the card's since its heap moved
+    // there: every one of them was refused - 726 on one boot of the
+    // laptop - and a faulting shader would have had no name.
+    let within = ch.memory.iter().any(|m| code.va >= m.gpu && end <= m.gpu + m.bytes())
+        || ch.vram.iter().any(|m| code.va >= m.gpu && end <= m.gpu + m.bytes);
+    if code.bytes == 0 || code.header > code.bytes || !within {
         return Err(Refusal::Range);
     }
     if ch.code.len() >= crate::smfault::MAX_CODE {
@@ -2683,6 +2708,10 @@ pub fn memory(owner: u64, bytes: u64) -> Result<(u64, u64), Refusal> {
 /// and the firmware's queue is read every `LISTEN_US` while waiting, so
 /// a channel taken down mid-wait ends the wait within milliseconds
 /// rather than at its timeout, or never under Vulkan's "no timeout".
+/// How long a wait must have been for its running out to be said in the
+/// log and the firmware asked why: longer than any frame takes.
+const ALARMING_MS: u64 = 250;
+
 pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
     let began = crate::time::cycles();
     let mut heard: Option<u64> = None;
@@ -2711,6 +2740,17 @@ pub fn wait(owner: u64, seq: u32, timeout_ms: u64) -> Result<(), Refusal> {
             return Err(Refusal::Timeout);
         }
         if crate::time::us_since(began) > timeout_ms * 1000 {
+            // A short wait that runs out is a program pacing itself - one
+            // that waits a millisecond a frame for its last frame's fence
+            // is told "not yet" seventy times a boot - and is its own
+            // business, like the question above. Only a wait long enough
+            // that the card should have been done is an alarm, and only
+            // that asks the firmware what it knows: the asking is a call
+            // to the firmware, which a program doing this every
+            // millisecond paid for every millisecond.
+            if timeout_ms < ALARMING_MS {
+                return Err(Refusal::NotYet);
+            }
             crate::log_println!("  gpu: slot {} fence {} not reached in {} ms", slot, seq, timeout_ms);
             say_the_fault_record(slot);
             return Err(Refusal::Timeout);
