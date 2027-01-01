@@ -474,6 +474,40 @@ impl Round<'_> {
     }
 }
 
+/// The registers a copy does not need, taken off `delta` (the change in
+/// the values alive, position by position). A value whose life ends in
+/// a copy and the copy's destination are one register, not two, when
+/// the allocator can put them in one (`Alloc::run`, `Alloc::take`): the
+/// destination's life begins there and it takes the source's register
+/// over; or the destination is a phi asleep for the whole of the
+/// source's life, and the source is made in the phi's register.
+/// Counted as two, a block that ends by handing twenty-seven loaded
+/// words to phis looked like the shader's peak, and the rounds went to
+/// work there instead of where the registers run out.
+fn handed_on(ir: &[Ir], runs: &[Vec<(usize, usize)>], times: &[u32], delta: &mut [i32]) {
+    for (k, i) in ir.iter().enumerate() {
+        let Ir::Copy { moves } = i else { continue };
+        let mut handed: Vec<V> = Vec::new();
+        for (d, s) in moves {
+            let Val::V(x) = s else { continue };
+            let (theirs, mine) = (&runs[*d as usize], &runs[*x as usize]);
+            if mine.last().is_none_or(|r| r.1 != k) || d == x || handed.contains(x) || moves.iter().any(|m| m.0 == *x) {
+                continue;
+            }
+            let begins = theirs.first().is_some_and(|r| r.0 == k);
+            // Asleep throughout: no run of the destination's touches
+            // one of the source's before the copy.
+            let asleep = times[*x as usize] == 1
+                && !theirs.iter().any(|t| mine.iter().any(|m| t.0 <= m.1 && m.0 <= t.1 && !(t.0 == k && m.1 == k)));
+            if begins || asleep {
+                handed.push(*x);
+                delta[k] -= 1;
+                delta[k + 1] += 1;
+            }
+        }
+    }
+}
+
 /// A value alive at the peak that could be made again: the operation
 /// that makes it, how many of its values are alive there, and the
 /// blocks to make it again in, each with its first read.
@@ -525,6 +559,7 @@ fn round(ir: &[Ir], fixed: bool) -> (i32, Option<Vec<Ir>>) {
             d[*e + 1] -= 1;
         }
     }
+    handed_on(ir, &runs, &times, &mut delta);
     let (mut n, mut peak, mut most) = (0, 0, 0);
     for (k, d) in delta.iter().enumerate() {
         n += d;
