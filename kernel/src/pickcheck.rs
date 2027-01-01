@@ -40,7 +40,7 @@ const CONTROL: u16 = 0x1D;
 const A: u16 = 0x1E;
 
 /// Each dialog's piece, in the order the program asks.
-const PIECE: [&[Do]; 15] = [
+const PIECE: [&[Do]; 16] = [
     // One file, by the arrows: past the folder, onto the first file.
     &[Do::Tap(DOWN), Do::Tap(DOWN), Do::Tap(ENTER)],
     // Nothing.
@@ -72,8 +72,13 @@ const PIECE: [&[Do]; 15] = [
     &[Do::Tap(ESCAPE)],
     // A choice the program refuses once, made again.
     &[Do::Tap(DOWN), Do::Tap(DOWN), Do::Tap(ENTER), Do::Tap(ENTER)],
-    // The sixteenth dialog the program closes itself: nobody does
-    // anything at it.
+    // A name typed in a folder on the Windows volume, which is only
+    // read: refused, so the picker is still there to be told no. (On a
+    // machine with no such volume the name is taken and the picker gone
+    // by the time of the Escape, which then means nothing to anybody.)
+    &[Do::Type("x"), Do::Tap(ENTER), Do::Tap(ESCAPE)],
+    // The last dialog the program closes itself: nobody does anything
+    // at it.
 ];
 
 /// The scan code of a letter a name here is typed with.
@@ -260,7 +265,8 @@ pub fn run() {
         7 => check::record(NAME, true,
             "GetOpenFileName and GetSaveFileName, wide and ANSI, and the dialog objects: one file, several, a folder, \
              a name typed, a name that is not there refused, a file replaced only after a yes, a buffer too small, \
-             a cancel, the mouse, a listener's refusal, and a dialog the program closes - with the asking window \
+             a cancel, the mouse, a listener's refusal, a folder nothing can be saved in, and a dialog the program \
+             closes - with the asking window \
              disabled while each was up, and under the picker when brought to the front"),
         46 => check::record(NAME, false, "a dialog's answer was not the one expected - the lines above say which"),
         other => {

@@ -6,7 +6,8 @@
 //! the `IFileOpenDialog` and `IFileSaveDialog` objects - one file, several,
 //! a folder, a name to save under, a cancel, a name that is already
 //! there, a buffer too small for the answer, a listener that says no the
-//! first time, and a dialog closed by the program itself. Each answer is
+//! first time, a name in a folder nothing can be written in, and a dialog
+//! closed by the program itself. Each answer is
 //! printed as a line,
 //!
 //! ```text
@@ -115,6 +116,9 @@ unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetCurrentDirectoryW(room: u32, into: *mut u16) -> u32;
+    fn FindFirstFileW(name: *const u16, into: *mut Found) -> Handle;
+    fn FindNextFileW(search: Handle, into: *mut Found) -> i32;
+    fn FindClose(search: Handle) -> i32;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -176,7 +180,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_TIMER: u32 = 0x0113;
 
 /// What each step must print after its name.
-const EXPECTED: [(&str, &str); 16] = [
+const EXPECTED: [(&str, &str); 17] = [
     ("open-pick", "1 <D>\\alpha.txt off=1 ext=7 kind=1 title=alpha.txt flags=0x81808 err=0x0"),
     ("open-cancel", "0 err=0x0"),
     ("open-typed", "1 <D>\\gamma.log off=1 ext=7 kind=1 title=gamma.log flags=0x81808 err=0x0"),
@@ -192,8 +196,54 @@ const EXPECTED: [(&str, &str); 16] = [
     ("com-save", "0x0 <D>\\page.htm kind=1"),
     ("com-cancel", "0x800704c7 result=0x8000ffff"),
     ("com-refuse", "0x0 <D>\\alpha.txt kind=1 folders=1 ok=2 kinds=1"),
+    // In a folder nothing can be written in, where the machine has one
+    // (`read_only`): the name typed is refused and the dialog then
+    // cancelled. Where it has none the name is taken, in the test's own
+    // folder, and that is expected instead (`WRITABLE`).
+    ("save-read-only", "0 err=0x0"),
     ("com-close", "0x800704c7 result=0x8000ffff"),
 ];
+
+/// What `save-read-only` comes to on a machine with no read-only volume.
+const WRITABLE: &str = "1 <D>\\x.txt off=1 ext=3 kind=1 title=x.txt flags=0x8080a err=0x0";
+
+/// WIN32_FIND_DATAW.
+#[repr(C)]
+struct Found {
+    attributes: u32,
+    times: [u32; 6],
+    size: [u32; 2],
+    reserved: [u32; 2],
+    name: [u16; 260],
+    short: [u16; 14],
+}
+
+/// A folder in the root that is on the laptop's Windows volume, which
+/// Muninn only reads: the kernel marks everything there read-only. None
+/// on a machine without one.
+fn read_only() -> Option<Vec<u16>> {
+    unsafe {
+        let mut found: Found = core::mem::zeroed();
+        let search = FindFirstFileW(w("C:\\*").as_ptr(), &mut found);
+        if search as isize == -1 {
+            return None;
+        }
+        let mut answer = None;
+        loop {
+            let n = found.name.iter().position(|&c| c == 0).unwrap_or(260);
+            if found.attributes & 0x11 == 0x11 && answer.is_none() {
+                let mut folder: Vec<u16> = "C:\\".encode_utf16().collect();
+                folder.extend_from_slice(&found.name[..n]);
+                answer = Some(folder);
+            }
+            if FindNextFileW(search, &mut found) == 0 {
+                break;
+            }
+        }
+        FindClose(search);
+        answer
+    }
+}
 
 fn say(text: &str) {
     let mut wrote = 0u32;
@@ -380,13 +430,18 @@ struct Old {
     name: &'static str,
     extension: Option<&'static str>,
     room: usize,
+    /// The folder to begin in; the test's own when none is given.
+    start: Option<Vec<u16>>,
 }
 
 /// One `GetOpenFileNameW` or `GetSaveFileNameW`, and what came back as a
 /// line.
 fn old(ask: Old) -> String {
     let filter = filter();
-    let start = in_dir("");
+    let start = match &ask.start {
+        Some(folder) => folder.iter().copied().chain([0]).collect(),
+        None => in_dir(""),
+    };
     let mut file = alloc::vec![0u16; ask.room.max(4)];
     for (to, from) in file.iter_mut().zip(ask.name.encode_utf16()) {
         *to = from;
@@ -606,7 +661,10 @@ fn new(ask: New) -> String {
 
 fn step(n: usize) -> String {
     let must = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    let open = |flags: u32| old(Old { save: false, flags, name: "", extension: None, room: 260 });
+    let open = |flags: u32| old(Old { save: false, flags, name: "", extension: None, room: 260, start: None });
+    let save = |name: &'static str, room: usize, start: Option<Vec<u16>>| {
+        old(Old { save: true, flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST, name, extension: Some("txt"), room, start })
+    };
     let object = |save, options, name, extension, listener: Option<(bool, bool)>| {
         new(New { save, options, name, extension, listener, counted: listener.is_some_and(|l| !l.1) })
     };
@@ -615,9 +673,9 @@ fn step(n: usize) -> String {
         2 => open(must),
         3 => open(must),
         4 => open(must | OFN_ALLOWMULTISELECT),
-        5 => old(Old { save: true, flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST, name: "new", extension: Some("txt"), room: 260 }),
-        6 => old(Old { save: true, flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST, name: "alpha.txt", extension: Some("txt"), room: 260 }),
-        7 => old(Old { save: true, flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST, name: "", extension: Some("txt"), room: 8 }),
+        5 => save("new", 260, None),
+        6 => save("alpha.txt", 260, None),
+        7 => save("", 8, None),
         8 => old_ansi(),
         9 => open(must),
         10 => object(false, 0, None, None, Some((false, false))),
@@ -626,6 +684,7 @@ fn step(n: usize) -> String {
         13 => object(true, 0, Some("page"), Some("htm"), None),
         14 => object(true, 0, Some("page"), Some("htm"), None),
         15 => object(false, 0, None, None, Some((true, false))),
+        16 => save("", 260, read_only()),
         _ => object(false, 0, None, None, Some((false, true))),
     }
 }
@@ -696,8 +755,9 @@ pub extern "win64" fn start() -> ! {
         for name in ["alpha.txt", "beta.txt", "gamma.log", "sub\\inner.txt"] {
             make_file(name);
         }
-        DeleteFileW(in_dir("new.txt").as_ptr());
-        DeleteFileW(in_dir("page.htm").as_ptr());
+        for name in ["new.txt", "page.htm", "x.txt"] {
+            DeleteFileW(in_dir(name).as_ptr());
+        }
 
         let class_name = w("PickerTestOwner");
         let instance = GetModuleHandleW(core::ptr::null());
@@ -741,6 +801,7 @@ pub extern "win64" fn start() -> ! {
             }
             let (was_disabled, was_enabled) = (SEEN_DISABLED.load(Relaxed), SEEN_ENABLED.load(Relaxed));
             let got = step(n);
+            let expected = if *name == "save-read-only" && read_only().is_none() { &WRITABLE } else { expected };
             let ok = got == *expected;
             say(&format!("pickt {n} {name}: {got}\n"));
             if !ok {
@@ -770,7 +831,7 @@ pub extern "win64" fn start() -> ! {
         }
 
         DestroyWindow(OWNER);
-        for name in ["alpha.txt", "beta.txt", "gamma.log", "sub\\inner.txt", "new.txt", "page.htm"] {
+        for name in ["alpha.txt", "beta.txt", "gamma.log", "sub\\inner.txt", "new.txt", "page.htm", "x.txt"] {
             DeleteFileW(in_dir(name).as_ptr());
         }
         RemoveDirectoryW(in_dir("sub").as_ptr());
