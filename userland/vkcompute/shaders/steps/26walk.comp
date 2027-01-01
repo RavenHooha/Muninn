@@ -1,0 +1,25 @@
+#version 450
+// Step 26: what a register costs. Every thread walks a buffer too big
+// for the card's caches, each load's place worked out from the word the
+// last one read, so a thread spends its time waiting for memory and the
+// SM gets its work done by having other threads to run meanwhile. The
+// program runs this with the thread's register count declared at the
+// code's own and at more and more (the driver's REGISTERS_SPEC_ID):
+// the code is the same, and if the card runs fewer threads at once the
+// more registers each has, the time says so. `mask` is the buffer's
+// words less one, `steps` the loads a thread makes.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) readonly buffer Src { uint s[]; } src;
+layout(push_constant) uniform Push { uint mask; uint steps; } push;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint at = id * 2654435761u + 12345u;
+    uint acc = 0u;
+    for (uint i = 0u; i < push.steps; i++) {
+        uint v = src.s[at & push.mask];
+        acc += v ^ i;
+        at = at * 1664525u + v + 1013904223u;
+    }
+    dst.d[id] = acc;
+}

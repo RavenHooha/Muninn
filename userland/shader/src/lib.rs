@@ -24,8 +24,8 @@ pub mod sph;
 pub mod spirv;
 
 pub use compile::{
-    compile, compile_options, compile_specialized, compile_with, pass_samples, read_shared_record, sample_location,
+    compile, compile_options, compile_specialized, compile_with, pass_samples, pressure, allocation_checked, relief_agrees, Agreed, read_shared_record, sample_location,
     shading_passes, shared_limit, Bindings, Compiled,
     ComputeInfo, Kind, Options, SharedRecord, NUM_WORKGROUPS_AT, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
-    SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS, BAR_BIT80_SPEC_ID, SHARED_PLAIN_SPEC_ID, NO_SHARED_CHECK_SPEC_ID,
+    SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS, BAR_BIT80_SPEC_ID, NO_RELIEF_SPEC_ID, REGISTERS_SPEC_ID, SHARED_PLAIN_SPEC_ID, NO_SHARED_CHECK_SPEC_ID,
 };

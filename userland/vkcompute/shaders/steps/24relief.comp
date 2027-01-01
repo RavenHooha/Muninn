@@ -1,0 +1,62 @@
+#version 450
+// Step 24: values made again where they are read (the compiler's relief,
+// shader/src/compile/relieve.rs). Twice over, in a loop: a record of 80
+// words is loaded whole from a uniform buffer the shader reads by
+// address - the fourth uniform buffer of a compute shader, which has
+// three constant buffer slots for them - at an offset known only at run
+// time, and its words are read later in the same turn: on both sides of
+// a branch, in a loop with a branch in it, after that loop, in a second
+// loop and after that. Held, that is 80 registers through all of it; the
+// compiler makes the loads again in the blocks that read them (not the
+// ones the inner loops read: those it would make every turn). Every
+// thread's answer is worked out by the program too. (Step 25 is this
+// shader compiled to hold them.)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std140) uniform A { uint a; } ua;
+layout(set = 0, binding = 2, std140) uniform B { uint b; } ub;
+layout(set = 0, binding = 3, std140) uniform C { uint c; } uc;
+struct Rec { uvec4 w[20]; };
+layout(set = 0, binding = 4, std140) uniform Recs { Rec r[8]; } recs;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint acc = uc.c;
+    for (uint turn = 0u; turn < 2u; turn++) {
+        uint r = (t * ua.a + ub.b + turn * 3u) & 7u;
+        uvec4 v0 = recs.r[r].w[0], v1 = recs.r[r].w[1], v2 = recs.r[r].w[2], v3 = recs.r[r].w[3];
+        uvec4 v4 = recs.r[r].w[4], v5 = recs.r[r].w[5], v6 = recs.r[r].w[6], v7 = recs.r[r].w[7];
+        uvec4 v8 = recs.r[r].w[8], v9 = recs.r[r].w[9], v10 = recs.r[r].w[10], v11 = recs.r[r].w[11];
+        uvec4 v12 = recs.r[r].w[12], v13 = recs.r[r].w[13], v14 = recs.r[r].w[14], v15 = recs.r[r].w[15];
+        uvec4 v16 = recs.r[r].w[16], v17 = recs.r[r].w[17], v18 = recs.r[r].w[18], v19 = recs.r[r].w[19];
+        if ((t & 1u) != 0u) {
+            acc += v0.x * 3u + v1.y;
+        } else {
+            acc ^= v2.z + v3.w;
+        }
+        for (uint k = 0u; k < (t & 3u) + 1u; k++) {
+            acc = acc * 31u + v4.x;
+            if ((acc & 1u) != 0u) {
+                acc += v5.y;
+            } else {
+                acc += v6.z;
+            }
+            acc ^= v7.w;
+        }
+        acc += v8.x + v9.y * 7u + v10.z + v11.w;
+        for (uint k = 0u; k < ((t >> 2) & 3u) + 1u; k++) {
+            if ((acc & 2u) != 0u) {
+                acc = acc * 5u + v12.x;
+            } else {
+                acc ^= v13.y;
+            }
+            acc += v14.z ^ v15.w;
+        }
+        acc += v16.x + v17.y + v18.z + v19.w;
+        acc += (v0.y ^ v0.z ^ v0.w) + (v1.x ^ v1.z ^ v1.w) + (v2.x ^ v2.y ^ v2.w) + (v3.x ^ v3.y ^ v3.z);
+        acc += (v4.y ^ v4.z ^ v4.w) + (v5.x ^ v5.z ^ v5.w) + (v6.x ^ v6.y ^ v6.w) + (v7.x ^ v7.y ^ v7.z);
+        acc += (v8.y ^ v8.z ^ v8.w) + (v9.x ^ v9.z ^ v9.w) + (v10.x ^ v10.y ^ v10.w) + (v11.x ^ v11.y ^ v11.z);
+        acc += (v12.y ^ v12.z ^ v12.w) + (v13.x ^ v13.z ^ v13.w) + (v14.x ^ v14.y ^ v14.w) + (v15.x ^ v15.y ^ v15.z);
+        acc += (v16.y ^ v16.z ^ v16.w) + (v17.x ^ v17.z ^ v17.w) + (v18.x ^ v18.y ^ v18.w) + (v19.x ^ v19.y ^ v19.z);
+    }
+    dst.d[t] = acc;
+}

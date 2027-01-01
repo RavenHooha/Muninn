@@ -25,17 +25,24 @@ use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use core::cmp::Reverse;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod check;
 mod image;
 mod memory;
+mod pressure;
+mod relieve;
+mod run;
 mod sample;
 mod shared_check;
 use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
+pub use pressure::{allocation_checked, pressure};
+pub use run::{relief_agrees, Agreed};
 pub use shared_check::{
     read_shared_record, shared_limit, SharedRecord, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
     SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
@@ -118,6 +125,21 @@ pub struct Options {
     /// is one): which samples each run covers follows from it
     /// (`pass_samples`).
     pub passes: u8,
+    /// Nothing made again where it is read (compile/relieve.rs): the
+    /// values a shader holds at its peak stay held, as before that
+    /// pass. For telling its work apart from the rest on the card - the
+    /// same shader both ways - and what a test asks for to see what the
+    /// pass did (`NO_RELIEF_SPEC_ID`).
+    pub hold: bool,
+    /// The registers to declare for a thread, when that is more than
+    /// the code needs (zero: what it needs) - an experiment, not a
+    /// default. The card gives every thread the registers its program
+    /// declares, out of one file an SM's threads share, and so runs
+    /// fewer threads at once the more are declared: the same code
+    /// declared at 32, 64, 128 and 250 shows on the card what a
+    /// register costs, which nothing on the build machine can.
+    /// VKCOMPUTE's sweep asks for this (`REGISTERS_SPEC_ID`).
+    pub registers: u8,
 }
 
 /// Vulkan's standard sample locations for one sample and for four, in
@@ -184,6 +206,10 @@ pub const NO_SHARED_CHECK_SPEC_ID: u32 = 0x4d55_0c0f;
 /// A specialization constant ID no shader declares, by which a program
 /// asks the driver for `Options::bar_bit80` on one pipeline.
 pub const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
+/// The specialization constant that asks for `Options::hold`.
+pub const NO_RELIEF_SPEC_ID: u32 = 0x4d55_0a9a;
+/// The specialization constant whose value is `Options::registers`.
+pub const REGISTERS_SPEC_ID: u32 = 0x4d55_0ec0;
 
 /// The colour targets a pixel shader can write (SPHV3_T2's OMAP_TARGET
 /// has eight; NVK_MAX_RTS).
@@ -344,8 +370,10 @@ enum Ir {
     /// Memory (compile/memory.rs): global loads, stores and atomics at
     /// an address pair, bounded by a predicate value; shared memory at an
     /// address value (or none) plus an offset; a system register;
-    /// barriers; an address plus a 32-bit offset.
-    Ldg { dst: Vec<V>, addr: [V; 2], offset: i32, pred: Option<(V, bool)> },
+    /// barriers; an address plus a 32-bit offset. A load `fixed` reads
+    /// memory no shader can store to - a uniform buffer's, read by
+    /// address - so what it reads is the same wherever it is read from.
+    Ldg { dst: Vec<V>, addr: [V; 2], offset: i32, pred: Option<(V, bool)>, fixed: bool },
     Stg { addr: [V; 2], offset: i32, vals: Vec<Val>, pred: Option<(V, bool)> },
     AtomG { dst: V, addr: [V; 2], offset: i32, data: Val, cmp: Option<Val>, op: Atom, ty: AtomTy, pred: Option<(V, bool)> },
     Lds { dst: Vec<V>, addr: Option<V>, offset: i32 },
@@ -606,10 +634,12 @@ enum Place {
 
 /// Which memory a `Place::Mem` is in: a storage buffer, by where its
 /// descriptor is (and the element of an array of them, and where a
-/// dynamic offset is), or the workgroup's shared memory.
+/// dynamic offset is), or the workgroup's shared memory. `uniform`: a
+/// uniform buffer read the same way (`Kind::UniformMemory`), which
+/// shaders only read.
 #[derive(Clone, Copy, Debug)]
 enum Space {
-    Buffer { cb: u8, desc: u16, index: Option<Val>, dynamic: Option<(u8, u16)> },
+    Buffer { cb: u8, desc: u16, index: Option<Val>, dynamic: Option<(u8, u16)>, uniform: bool },
     Shared,
 }
 
@@ -5208,23 +5238,45 @@ struct Alloc {
     /// twelve-thousand-instruction shader was seven seconds of a
     /// pipeline's start (2026-12-27).
     expiry: BinaryHeap<Reverse<(usize, V)>>,
-    /// Registers lent out while their value is in a hole: the position
-    /// the value is needed again, and the value. A lent register is free
-    /// (`used` false) to whatever is done with it by then. On the heap,
-    /// with `borrower`: as arrays they made the compiling function's
-    /// frame bigger than a page, and the stack probe that calls for is
-    /// not in the driver's DLL (__chkstk, unresolved at link).
-    lent: Vec<Option<(usize, V)>>,
-    /// The lent registers by when their values wake, soonest first.
-    waking: BinaryHeap<Reverse<(usize, u8)>>,
-    /// The value holding a lent register now, if any.
-    borrower: Vec<Option<V>>,
+    /// The values asleep in each register: in a hole of their lives,
+    /// the register theirs again when they wake. A register whose
+    /// values are all asleep is free (`used` false) to a temporary, and
+    /// to a value that is alive nowhere any of them is (`take`) - which
+    /// may sleep there in its turn. On the heap: as arrays these made
+    /// the compiling function's frame bigger than a page, and the stack
+    /// probe that calls for is not in the driver's DLL (__chkstk,
+    /// unresolved at link).
+    asleep: Vec<Vec<V>>,
+    /// The sleeping values by when they wake, soonest first.
+    waking: BinaryHeap<Reverse<(usize, V)>>,
     /// Each hole's beginning: the values going dead there, and where
-    /// each is needed again (`last_uses`). Empty: nothing is lent.
+    /// each is needed again (`holes_of`). Empty: nothing sleeps.
     holes: BTreeMap<usize, Vec<(V, usize)>>,
-    /// The last position what is being given registers now is needed
-    /// at: a lent register must be back before its value wakes.
-    need_until: usize,
+    /// Each value's runs (`lives`): where it is alive.
+    runs: BTreeMap<V, Vec<(usize, usize)>>,
+    /// Where what is being given registers now is alive, in order: a
+    /// register with a sleeper that is alive anywhere in these is not
+    /// free to it.
+    need: Vec<(usize, usize)>,
+    /// When the operation being allocated defines one value, and that
+    /// value's life ends in a copy into another: the copy's position
+    /// and the other (`feeds`, looked up once for the operation).
+    hands: Option<(usize, V)>,
+    /// Each value whose life ends in a copy into another: the copy's
+    /// position and that other (the first, if it is copied into
+    /// several). And the same the other way: what a copy's destination
+    /// is fed by there.
+    feeds: BTreeMap<V, (usize, V)>,
+    fed_by: BTreeMap<(usize, V), V>,
+    /// Every register taken, with the position it was taken at: what
+    /// compile/check.rs holds against the lives.
+    taken: Vec<(usize, u8)>,
+    /// The position being allocated, and the one at which the highest
+    /// register was first taken.
+    now: usize,
+    highest_at: usize,
+    /// Why the holes were not used, when they were not (`allocate`).
+    without_holes: Option<String>,
 }
 
 fn uses(ir: &Ir) -> Vec<V> {
@@ -5370,8 +5422,58 @@ fn defs(ir: &Ir) -> Vec<V> {
 /// one begins, with where the value is needed again. A value read in an
 /// else-branch only is dead through the then-branch before it; one
 /// a loop's exit reads is dead through the loop's other paths. The
-/// allocator lends the register out for them (`Alloc::lend`).
+/// value sleeps through them, and its register is free meanwhile to
+/// whatever is alive only where it is not (`Alloc::lend`, `take`).
 fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usize, Vec<(V, usize)>>) {
+    let (last, first, runs) = lives(ir);
+    (last, first, holes_of(&runs))
+}
+
+/// The holes between each value's runs, by where one begins, with where
+/// the value is needed again.
+fn holes_of(runs: &BTreeMap<V, Vec<(usize, usize)>>) -> BTreeMap<usize, Vec<(V, usize)>> {
+    let mut holes: BTreeMap<usize, Vec<(V, usize)>> = BTreeMap::new();
+    for (v, rs) in runs.iter() {
+        for w in rs.windows(2) {
+            if w[1].0 > w[0].1 + 1 {
+                holes.entry(w[0].1 + 1).or_default().push((*v, w[1].0));
+            }
+        }
+    }
+    holes
+}
+
+/// What `last_uses` works from: where each value is last needed, where
+/// its life begins, and its runs - the stretches (first and last
+/// position) where it holds something, in order; between two that do
+/// not touch is a hole.
+#[allow(clippy::type_complexity)]
+fn lives(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<(usize, usize)>>) {
+    let (last_at, first_at, run_list) = lives_by_value(ir);
+    // Into maps, a key at a time: collected, a map's sort keeps a page
+    // of scratch on the stack, and the probe for it is not in the
+    // driver's DLL (__chkstk).
+    let mut runs: BTreeMap<V, Vec<(usize, usize)>> = BTreeMap::new();
+    let (mut last, mut first) = (BTreeMap::new(), BTreeMap::new());
+    for (v, rs) in run_list.into_iter().enumerate() {
+        if !rs.is_empty() {
+            runs.insert(v as V, rs);
+        }
+        if last_at[v] != usize::MAX {
+            last.insert(v as V, last_at[v]);
+        }
+        if first_at[v] != usize::MAX {
+            first.insert(v as V, first_at[v]);
+        }
+    }
+    (last, first, runs)
+}
+
+/// `lives`, each answer a list with a place for every value: `usize::MAX`
+/// for a value never read (its last need) or never written nor live
+/// into a block (its beginning), no runs for one that is neither.
+#[allow(clippy::type_complexity)]
+fn lives_by_value(ir: &[Ir]) -> (Vec<usize>, Vec<usize>, Vec<Vec<(usize, usize)>>) {
     // Blocks: [start, end) positions, split at labels.
     let mut starts = vec![0usize];
     for (k, i) in ir.iter().enumerate() {
@@ -5406,40 +5508,65 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usi
             succ[b].push(b + 1);
         }
     }
-    let mut gen: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
-    let mut kill: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+    // Sets of values as bits, a word for every 64: a game's shader has
+    // thousands of values and hundreds of blocks, and as ordered sets
+    // this was most of what compiling it took once it was done again
+    // for every round of relief (compile/relieve.rs).
+    let mut top: V = 0;
+    for i in ir {
+        for v in defs(i).into_iter().chain(uses(i)) {
+            top = top.max(v);
+        }
+    }
+    let words = top as usize / 64 + 1;
+    let has = |set: &[u64], v: V| set[v as usize / 64] >> (v % 64) & 1 != 0;
+    let put = |set: &mut [u64], v: V| set[v as usize / 64] |= 1 << (v % 64);
+    let take = |set: &mut [u64], v: V| set[v as usize / 64] &= !(1 << (v % 64));
+    let each = |set: &[u64], f: &mut dyn FnMut(V)| {
+        for (w, bits) in set.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                f((w * 64 + bits.trailing_zeros() as usize) as V);
+                bits &= bits - 1;
+            }
+        }
+    };
+    let mut gen: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    let mut kill: Vec<Vec<u64>> = vec![vec![0; words]; n];
     for b in 0..n {
         for i in &ir[starts[b]..end(b)] {
             for u in uses(i) {
-                if !kill[b].contains(&u) {
-                    gen[b].insert(u);
+                if !has(&kill[b], u) {
+                    put(&mut gen[b], u);
                 }
             }
-            kill[b].extend(defs(i));
+            for d in defs(i) {
+                put(&mut kill[b], d);
+            }
         }
     }
-    let mut live_in: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
-    let mut live_out: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+    let mut live_in: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    let mut live_out: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    let mut out: Vec<u64> = vec![0; words];
     loop {
         let mut changed = false;
         for b in (0..n).rev() {
-            let mut out: BTreeSet<V> = BTreeSet::new();
+            out.fill(0);
             for s in &succ[b] {
-                for v in &live_in[*s] {
-                    out.insert(*v);
+                for (o, i) in out.iter_mut().zip(live_in[*s].iter()) {
+                    *o |= *i;
                 }
             }
-            let mut inn: BTreeSet<V> = BTreeSet::new();
-            for v in &out {
-                if !kill[b].contains(v) {
-                    inn.insert(*v);
-                }
-            }
-            inn.extend(gen[b].iter().copied());
-            if out != live_out[b] || inn != live_in[b] {
-                live_out[b] = out;
-                live_in[b] = inn;
+            if out != live_out[b] {
+                live_out[b].copy_from_slice(&out);
                 changed = true;
+            }
+            for w in 0..words {
+                let inn = (out[w] & !kill[b][w]) | gen[b][w];
+                if inn != live_in[b][w] {
+                    live_in[b][w] = inn;
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -5455,82 +5582,82 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usi
     // k too. And a run can only open where a value is read or written,
     // or at the block's end for what it is live out of. So each step
     // looks at the instruction's own values, not at everything live.
-    let mut runs: BTreeMap<V, Vec<(usize, usize)>> = BTreeMap::new();
+    const SHUT: usize = usize::MAX;
+    let mut run_list: Vec<Vec<(usize, usize)>> = vec![Vec::new(); top as usize + 1];
+    // Where each value's open run ends, and the values with one open.
+    let mut open: Vec<usize> = vec![SHUT; top as usize + 1];
+    let mut opened: Vec<V> = Vec::new();
+    let mut live: Vec<u64> = vec![0; words];
     for b in 0..n {
         if starts[b] == end(b) {
             continue;
         }
-        let mut live: BTreeSet<V> = live_out[b].clone();
-        // Inserted one by one: collected, the map's sort keeps a page of
-        // scratch on the stack, and the probe for it is not in the
-        // driver's DLL (__chkstk).
-        let mut open: BTreeMap<V, usize> = BTreeMap::new();
-        for v in &live {
-            open.insert(*v, end(b) - 1);
-        }
+        live.copy_from_slice(&live_out[b]);
+        each(&live, &mut |v| {
+            open[v as usize] = end(b) - 1;
+            opened.push(v);
+        });
         let mut wrote: Vec<V> = Vec::new();
         for k in (starts[b]..end(b)).rev() {
             let made = defs(&ir[k]);
             for d in &made {
-                live.remove(d);
+                take(&mut live, *d);
             }
             let read = uses(&ir[k]);
-            live.extend(read.iter().copied());
+            for u in &read {
+                put(&mut live, *u);
+            }
             // Held at k: live into it, or written by it.
             for v in wrote.drain(..) {
-                if !live.contains(&v) && !made.contains(&v) {
-                    if let Some(e) = open.remove(&v) {
-                        runs.entry(v).or_default().push((k + 1, e));
-                    }
+                if !has(&live, v) && !made.contains(&v) && open[v as usize] != SHUT {
+                    run_list[v as usize].push((k + 1, open[v as usize]));
+                    open[v as usize] = SHUT;
                 }
             }
             for v in read.iter().chain(made.iter()) {
-                open.entry(*v).or_insert(k);
+                if open[*v as usize] == SHUT {
+                    open[*v as usize] = k;
+                    opened.push(*v);
+                }
             }
             wrote = made;
         }
-        for (v, e) in open {
-            runs.entry(v).or_default().push((starts[b], e));
-        }
-    }
-    let mut holes: BTreeMap<usize, Vec<(V, usize)>> = BTreeMap::new();
-    for (v, rs) in runs.iter_mut() {
-        rs.sort_unstable();
-        for w in rs.windows(2) {
-            if w[1].0 > w[0].1 + 1 {
-                holes.entry(w[0].1 + 1).or_default().push((*v, w[1].0));
+        for v in opened.drain(..) {
+            if open[v as usize] != SHUT {
+                run_list[v as usize].push((starts[b], open[v as usize]));
+                open[v as usize] = SHUT;
             }
         }
     }
-    let mut last: BTreeMap<V, usize> = BTreeMap::new();
+    for rs in run_list.iter_mut() {
+        rs.sort_unstable();
+    }
+    const NEVER: usize = usize::MAX;
+    let mut last: Vec<usize> = vec![NEVER; top as usize + 1];
+    let later = |at: &mut usize, k: usize| *at = if *at == NEVER { k } else { (*at).max(k) };
     for (k, i) in ir.iter().enumerate() {
         for u in uses(i) {
-            let e = last.entry(u).or_insert(0);
-            *e = (*e).max(k);
+            later(&mut last[u as usize], k);
         }
     }
     for b in 0..n {
-        for v in &live_out[b] {
-            let e = last.entry(*v).or_insert(0);
-            *e = (*e).max(end(b).saturating_sub(1));
-        }
+        each(&live_out[b], &mut |v| later(&mut last[v as usize], end(b).saturating_sub(1)));
     }
     // Where each value's life begins: its first definition, or the start
     // of the first block it is live into - earlier, for a variable
     // first stored inside a loop but read after it.
-    let mut first: BTreeMap<V, usize> = BTreeMap::new();
+    let mut first: Vec<usize> = vec![NEVER; top as usize + 1];
     for (k, i) in ir.iter().enumerate() {
         for d in defs(i) {
-            first.entry(d).or_insert(k);
+            if first[d as usize] == NEVER {
+                first[d as usize] = k;
+            }
         }
     }
     for b in 0..n {
-        for v in &live_in[b] {
-            let e = first.entry(*v).or_insert(starts[b]);
-            *e = (*e).min(starts[b]);
-        }
+        each(&live_in[b], &mut |v| first[v as usize] = first[v as usize].min(starts[b]));
     }
-    (last, first, holes)
+    (last, first, run_list)
 }
 
 /// Operations whose results nothing reads, removed - repeatedly, since
@@ -5546,6 +5673,9 @@ fn last_uses(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<usi
 /// way - a run-time-indexed local array ran out (its compares are cheap
 /// to make again).
 fn pure_key(i: &Ir) -> Option<String> {
+    if !is_pure(i) {
+        return None;
+    }
     let mut c = i.clone();
     match &mut c {
         Ir::MuFu { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::FMul { dst, .. }
@@ -5561,6 +5691,15 @@ fn pure_key(i: &Ir) -> Option<String> {
         _ => return None,
     }
     Some(format!("{c:?}"))
+}
+
+/// Whether an operation is one `pure_key` has a key for.
+fn is_pure(i: &Ir) -> bool {
+    matches!(i, Ir::MuFu { .. } | Ir::FMnMx { .. } | Ir::Mov { .. } | Ir::FMul { .. } | Ir::FAdd { .. }
+        | Ir::FFma { .. } | Ir::IMad { .. } | Ir::Shf { .. } | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. }
+        | Ir::IMulHi { .. } | Ir::F2F16 { .. } | Ir::F2FP { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
+        | Ir::PopC { .. } | Ir::BRev { .. } | Ir::IAbs { .. } | Ir::Flo { .. } | Ir::BMsk { .. }
+        | Ir::IMadWide { .. } | Ir::Ldc { .. })
 }
 
 /// Local value numbering: within a block, an instruction that computes
@@ -5775,9 +5914,16 @@ fn rematerialize(ir: &mut Vec<Ir>) {
 }
 
 /// An instruction's results renamed, in `defs` order, to `to`. Only for
-/// what `pure_key` takes and LDC: what rematerializing makes again.
+/// what `pure_key` takes and LDC - what rematerializing makes again -
+/// and what relieving makes again besides (compile/relieve.rs): a load
+/// from memory, its bounds check, a system register.
 fn rename_defs(ir: &mut Ir, to: &[V]) {
     match ir {
+        Ir::SetP { dst, .. } | Ir::S2R { dst, .. } => *dst = to[0],
+        Ir::Ldg { dst, .. } => {
+            let n = dst.len();
+            dst.copy_from_slice(&to[..n]);
+        }
         Ir::MuFu { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::FMul { dst, .. }
         | Ir::FAdd { dst, .. } | Ir::FFma { dst, .. } | Ir::IMad { dst, .. } | Ir::Shf { dst, .. }
         | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } | Ir::IMulHi { dst, .. }
@@ -5789,7 +5935,7 @@ fn rename_defs(ir: &mut Ir, to: &[V]) {
             let n = dst.len();
             dst.copy_from_slice(&to[..n]);
         }
-        _ => unreachable!("rematerialized only what pure_key and LDC cover"),
+        _ => unreachable!("made again only what pure_key, LDC and again_able cover"),
     }
 }
 
@@ -5868,37 +6014,75 @@ fn fold_constants(ir: &mut Vec<Ir>) {
 }
 
 fn drop_dead(ir: &mut Vec<Ir>) {
-    loop {
-        let mut read: BTreeSet<V> = BTreeSet::new();
-        for i in ir.iter() {
-            read.extend(uses(i));
-        }
-        let before = ir.len();
-        let mut moves_dropped = false;
-        for i in ir.iter_mut() {
-            if let Ir::Copy { moves } = i {
-                let n = moves.len();
-                moves.retain(|(d, _)| read.contains(d));
-                moves_dropped |= moves.len() != n;
-            }
-        }
-        ir.retain(|i| match i {
-            Ir::Copy { moves } => !moves.is_empty(),
-            Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
-            | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => true,
-            // A geometry shader's emits and its last OUT.
-            Ir::Emit { .. } | Ir::OutFinal { .. } => true,
-            // Memory writes and barriers do something whether or not
-            // their result is read.
-            Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
-            | Ir::MemBar { .. } | Ir::CCtl { .. } => true,
-            Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => true,
-            other => defs(other).iter().any(|v| read.contains(v)),
-        });
-        if ir.len() == before && !moves_dropped {
-            return;
+    // By how many operations read each value, counted once and kept as
+    // operations go: the set of everything read, made afresh for every
+    // pass, was a tenth of a game shader's compile once relieving
+    // (compile/relieve.rs) ran this after each of its rounds.
+    let mut top: V = 0;
+    for i in ir.iter() {
+        for v in defs(i).into_iter().chain(uses(i)) {
+            top = top.max(v);
         }
     }
+    let mut reads = vec![0u32; top as usize + 1];
+    for i in ir.iter() {
+        for u in uses(i) {
+            reads[u as usize] += 1;
+        }
+    }
+    let mut gone = vec![false; ir.len()];
+    loop {
+        let mut changed = false;
+        // From the end: what reads a value mostly follows what makes it,
+        // so one pass takes a whole chain.
+        for k in (0..ir.len()).rev() {
+            if gone[k] {
+                continue;
+            }
+            match &mut ir[k] {
+                Ir::Copy { moves } => {
+                    let n = moves.len();
+                    moves.retain(|(d, s)| {
+                        if reads[*d as usize] > 0 {
+                            return true;
+                        }
+                        if let Val::V(x) | Val::N(x) = s {
+                            reads[*x as usize] -= 1;
+                        }
+                        false
+                    });
+                    changed |= moves.len() != n;
+                    gone[k] = moves.is_empty();
+                }
+                Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
+                | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => {}
+                // A geometry shader's emits and its last OUT.
+                Ir::Emit { .. } | Ir::OutFinal { .. } => {}
+                // Memory writes and barriers do something whether or not
+                // their result is read.
+                Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
+                | Ir::MemBar { .. } | Ir::CCtl { .. } => {}
+                Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => {}
+                other => {
+                    if !defs(other).iter().any(|v| reads[*v as usize] > 0) {
+                        for u in uses(other) {
+                            reads[u as usize] -= 1;
+                        }
+                        gone[k] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut k = 0;
+    ir.retain(|_| {
+        k += 1;
+        !gone[k - 1]
+    });
 }
 
 /// Every value an operation reads, renamed by `f`.
@@ -6186,54 +6370,116 @@ impl Alloc {
     }
 
     fn take(&mut self, n: usize) -> Result<u8, String> {
+        // A value a copy will hand to a sleeping phi goes into the
+        // phi's own register, when nothing else asleep there is in its
+        // way: then the copy is no move, and the two are one register.
+        if let (1, Some((_, d))) = (n, self.hands) {
+            if let Some(&r) = self.reg.get(&d) {
+                let r = r as usize;
+                if !self.used[r] && self.asleep[r].contains(&d) && !self.asleep[r].iter().any(|w| self.clashes(*w)) {
+                    self.used[r] = true;
+                    self.taken.push((self.now, r as u8));
+                    return Ok(r as u8);
+                }
+            }
+        }
         let align = n.next_power_of_two();
         'base: for base in (0..=(255 - n)).step_by(align) {
             for r in base..base + n {
-                if self.used[r] || self.lent[r].is_some_and(|(wake, _)| wake <= self.need_until) {
+                if self.used[r] || self.asleep[r].iter().any(|w| self.clashes(*w)) {
                     continue 'base;
                 }
             }
             for r in base..base + n {
                 self.used[r] = true;
+                self.taken.push((self.now, r as u8));
             }
-            self.highest = self.highest.max((base + n - 1) as u8);
+            if (base + n - 1) as u8 > self.highest {
+                self.highest = (base + n - 1) as u8;
+                self.highest_at = self.now;
+            }
             return Ok(base as u8);
         }
         Err("out of registers".into())
     }
 
-    /// At `at`: registers whose values wake here taken back - nothing
-    /// may still hold one - and those whose values go dead here lent
-    /// out. A value holding a borrowed register lends nothing: its
-    /// register is due back to the value it came from.
+    /// Whether sleeping value `w` is alive anywhere what is being given
+    /// registers now is (`need`): both lists in order. But for one
+    /// position: where the value being given a register ends in a copy
+    /// into `w`, which wakes there (`hands`) - the copy is then from
+    /// the register to itself.
+    fn clashes(&self, w: V) -> bool {
+        let Some(theirs) = self.runs.get(&w) else { return false };
+        let handed = self.hands.filter(|f| f.1 == w).map(|f| f.0);
+        let (mut a, mut b) = (0, 0);
+        while a < theirs.len() && b < self.need.len() {
+            if theirs[a].1 < self.need[b].0 {
+                a += 1;
+            } else if self.need[b].1 < theirs[a].0 {
+                b += 1;
+            } else if handed.is_some_and(|p| theirs[a].0 == p && self.need[b].1 == p) {
+                b += 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `need` for values `vs` taking registers at `at`: their runs, or
+    /// for one with none (nothing reads it) the position itself.
+    fn needing(&mut self, at: usize, vs: &[V]) {
+        self.need.clear();
+        self.need.push((at, at));
+        for v in vs {
+            if let Some(r) = self.runs.get(v) {
+                self.need.extend(r.iter().copied().filter(|x| x.1 >= at));
+            }
+        }
+        self.need.sort_unstable();
+    }
+
+    /// At `at`: the values whose holes begin here go to sleep, their
+    /// registers free until they wake to whatever is alive only while
+    /// they are not; and the values that wake here have their registers
+    /// again - nothing may still hold one. In that order: what slept
+    /// through a hole that ends here and what lived only in it can be
+    /// the same register's.
     fn lend(&mut self, at: usize) -> Result<(), String> {
-        while let Some(&Reverse((wake, r))) = self.waking.peek() {
+        if let Some(going) = self.holes.get(&at) {
+            for &(v, wake) in going {
+                let Some(&r) = self.reg.get(&v) else { continue };
+                let r = r as usize;
+                if self.freed.contains(&v) || !self.used[r] || self.asleep[r].contains(&v) {
+                    continue;
+                }
+                self.used[r] = false;
+                self.asleep[r].push(v);
+                self.waking.push(Reverse((wake, v)));
+            }
+        }
+        while let Some(&Reverse((wake, v))) = self.waking.peek() {
             if wake > at {
                 break;
             }
             self.waking.pop();
-            let r = r as usize;
-            // Still lent, by the value that lent it for this hole.
-            let Some((w, owner)) = self.lent[r] else { continue };
-            if w != wake {
-                continue;
-            }
-            if let Some(b) = self.borrower[r] {
-                return Err(alloc::format!("R{r} lent by value {owner} is still held by {b} at {at}"));
-            }
-            self.lent[r] = None;
-            self.used[r] = true;
-        }
-        let Some(going) = self.holes.get(&at) else { return Ok(()) };
-        for &(v, wake) in going {
             let Some(&r) = self.reg.get(&v) else { continue };
             let r = r as usize;
-            if self.freed.contains(&v) || !self.used[r] || self.lent[r].is_some() || self.borrower[r].is_some() {
-                continue;
+            // Still asleep there: not given back meanwhile.
+            let Some(k) = self.asleep[r].iter().position(|x| *x == v) else { continue };
+            self.asleep[r].swap_remove(k);
+            if self.used[r] {
+                // Held by the value the copy here hands to it, which
+                // was put there for that (`take`): the register is the
+                // waker's from here, with that value in it.
+                match self.fed_by.get(&(at, v)).copied() {
+                    Some(x) if self.reg.get(&x) == Some(&(r as u8)) && !self.freed.contains(&x) => {
+                        self.freed.insert(x);
+                    }
+                    _ => return Err(alloc::format!("R{r} of sleeping value {v} is held when it wakes at {at}")),
+                }
             }
-            self.used[r] = false;
-            self.lent[r] = Some((wake, v));
-            self.waking.push(Reverse((wake, r as u8)));
+            self.used[r] = true;
         }
         Ok(())
     }
@@ -6253,13 +6499,12 @@ impl Alloc {
         }
         if let Some(&r) = self.reg.get(&v) {
             let r = r as usize;
-            if self.borrower[r] == Some(v) {
-                self.borrower[r] = None;
+            // Asleep, the register is not its own to give up now:
+            // whatever holds it meanwhile keeps it.
+            match self.asleep[r].iter().position(|x| *x == v) {
+                Some(k) => { self.asleep[r].swap_remove(k); }
+                None => self.used[r] = false,
             }
-            if self.lent[r].is_some_and(|(_, owner)| owner == v) {
-                self.lent[r] = None;
-            }
-            self.used[r] = false;
         }
         if let Some(p) = self.preg.get(&v) {
             self.pused[*p as usize] = false;
@@ -6280,9 +6525,6 @@ impl Alloc {
 
     /// A value's register, noted for `sweep`.
     fn assign(&mut self, v: V, r: u8) {
-        if self.lent[r as usize].is_some() {
-            self.borrower[r as usize] = Some(v);
-        }
         self.reg.insert(v, r);
         self.expiry.push(Reverse((self.last_use.get(&v).copied().unwrap_or(0), v)));
     }
@@ -6318,6 +6560,7 @@ impl Alloc {
                     let tmp = (0..255u8).find(|q| !self.used[*q as usize] && !keep.contains(q))
                         .ok_or("out of registers")?;
                     self.used[tmp as usize] = true;
+                    self.taken.push((self.now, tmp));
                     temps.push(tmp);
                     self.highest = self.highest.max(tmp);
                     self.out.push(Op::Mov { dst: tmp, src: Src::R(t) });
@@ -6363,21 +6606,33 @@ impl Alloc {
 
     fn run(&mut self, ir: &[Ir]) -> Result<(), String> {
         for (at, i) in ir.iter().enumerate() {
+            self.now = at;
             self.sweep(at);
             self.lend(at)?;
             if let Some(vs) = self.early.get(&at).cloned() {
                 for v in vs {
+                    // One this very copy defines is given its register
+                    // by the copy, which may have one to hand it.
+                    if matches!(i, Ir::Copy { moves } if moves.iter().any(|m| m.0 == v)) {
+                        continue;
+                    }
                     if !self.reg.contains_key(&v) {
-                        self.need_until = self.last_use.get(&v).copied().unwrap_or(at).max(at);
+                        self.hands = None;
+                        self.needing(at, &[v]);
                         let r = self.take(1)?;
                         self.assign(v, r);
                     }
                 }
             }
-            // What this instruction defines keeps its registers to its
-            // last use; anything else taken here is given back by the
+            // What this instruction defines keeps its registers wherever
+            // it is alive; anything else taken here is given back by the
             // instruction's end.
-            self.need_until = defs(i).iter().map(|d| self.last_use.get(d).copied().unwrap_or(at)).fold(at, usize::max);
+            let made = defs(i);
+            self.hands = match made.as_slice() {
+                [x] => self.feeds.get(x).copied(),
+                _ => None,
+            };
+            self.needing(at, &made);
             let read = uses(i);
             match i {
                 Ir::Label(l) => self.out.push(Op::Label(*l)),
@@ -6452,7 +6707,37 @@ impl Alloc {
                     // A destination gets its register at its first
                     // definition and keeps it; a destination already
                     // dead takes no move.
+                    //
+                    // One whose life begins here, copied from a value
+                    // that ends here, takes that value's register and
+                    // there is no move: both were held through the copy
+                    // before, so a block that ended by handing eleven
+                    // loaded words to the next held twenty-two
+                    // registers for them (HDRP's lighting, 2026-12-31).
+                    // Not a register in which something sleeps that is
+                    // alive where the destination is, and each source
+                    // handed on once.
                     let mut regs = Vec::new();
+                    let mut handed: Vec<V> = Vec::new();
+                    for (d, s) in moves {
+                        if self.freed.contains(d) || self.reg.contains_key(d) {
+                            continue;
+                        }
+                        let Val::V(x) = s else { continue };
+                        if self.last_use.get(x).copied().unwrap_or(0) > at || handed.contains(x)
+                            || self.freed.contains(x) || !self.last_use.contains_key(d)
+                        {
+                            continue;
+                        }
+                        let Some(&r) = self.reg.get(x) else { continue };
+                        if self.asleep[r as usize].iter().any(|w| self.clashes(*w)) {
+                            continue;
+                        }
+                        handed.push(*x);
+                        self.free(*x);
+                        self.used[r as usize] = true;
+                        self.assign(*d, r);
+                    }
                     for (d, s) in moves {
                         if self.freed.contains(d) {
                             continue;
@@ -6741,15 +7026,20 @@ impl Alloc {
                     for k in 0..n {
                         let r = base + k as u8;
                         self.used[r as usize] = true;
+                        if !matches!(vals[k], Val::V(x) if self.reg.get(&x) == Some(&r)) {
+                            self.taken.push((at, r));
+                        }
                         self.highest = self.highest.max(r);
                         self.mov(r, vals[k]);
                     }
                     self.out.push(Op::ASt { data: base, addr: *addr, comps: n as u8, vtx: vreg });
-                    // The slots that held no live value are free again.
+                    // The slots that held no live value are free again: a
+                    // value asleep in one does not hold it.
                     for k in 0..n {
                         let r = base + k as u8;
                         let live = self.reg.iter().any(|(v, reg)| {
                             *reg == r && self.last_use.get(v).copied().unwrap_or(0) > at
+                                && !self.freed.contains(v) && !self.asleep[r as usize].contains(v)
                         });
                         if !live {
                             self.used[r as usize] = false;
@@ -7389,8 +7679,28 @@ fn mark_reuse(instrs: &mut [Instr]) {
 }
 
 /// Registers for the IR's values, and the instructions with them.
-fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Alloc, String> {
-    let (last_use, first, holes) = last_uses(ir);
+///
+/// On the heap, and never inlined: the allocator's own size, twice over
+/// for the second try, made the compiling function's frame bigger than
+/// a page, and the stack probe that calls for is not in the driver's
+/// DLL (__chkstk, unresolved at link).
+#[inline(never)]
+fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Box<Alloc>, String> {
+    let (last_use, first, runs) = lives(ir);
+    let holes = holes_of(&runs);
+    // The values whose lives end in a copy into another value.
+    let mut feeds: BTreeMap<V, (usize, V)> = BTreeMap::new();
+    let mut fed_by: BTreeMap<(usize, V), V> = BTreeMap::new();
+    for (k, i) in ir.iter().enumerate() {
+        let Ir::Copy { moves } = i else { continue };
+        for (d, s) in moves {
+            let Val::V(x) = s else { continue };
+            if last_use.get(x) == Some(&k) && !moves.iter().any(|m| m.0 == *x) && !feeds.contains_key(x) {
+                feeds.insert(*x, (k, *d));
+                fed_by.insert((k, *d), *x);
+            }
+        }
+    }
     let mut early: BTreeMap<usize, Vec<V>> = BTreeMap::new();
     for i in ir {
         if let Ir::Copy { moves } = i {
@@ -7413,15 +7723,18 @@ fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Alloc, String> {
         reg: BTreeMap::new(), used, last_use: last_use.clone(), out: Vec::new(), highest: 0,
         freed: BTreeSet::new(), early: early.clone(), preg: BTreeMap::new(), pused: [false; 7],
         expiry: BinaryHeap::new(), constant_loads,
-        lent: vec![None; 255], waking: BinaryHeap::new(), borrower: vec![None; 255], holes, need_until: 0,
+        asleep: vec![Vec::new(); 255], waking: BinaryHeap::new(), holes, runs: runs.clone(), need: Vec::new(),
+        hands: None, feeds: feeds.clone(), fed_by: fed_by.clone(),
+        taken: Vec::new(), now: 0, highest_at: 0, without_holes: None,
     };
-    // With the holes' registers lent out, then - should a lent register
-    // be found held when its value wakes, which the deadline in `take`
-    // is there to prevent - without.
-    let mut a = alloc(holes);
-    if a.run(ir).is_err() {
-        a = alloc(BTreeMap::new());
+    // With the holes' registers free to others, then - should a register
+    // be found held when a value asleep in it wakes, which the check in
+    // `take` is there to prevent - without.
+    let mut a = Box::new(alloc(holes));
+    if let Err(why) = a.run(ir) {
+        *a = alloc(BTreeMap::new());
         a.run(ir)?;
+        a.without_holes = Some(why);
     }
     Ok(a)
 }
@@ -7481,6 +7794,15 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
 /// `compile_specialized`, with what `opts` asks for as well.
 pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options)
                        -> Result<Compiled, String> {
+    compile_seen(words, bind, spec, opts, &mut |_, _| {})
+}
+
+/// `compile_options`, showing `seen` the operations the allocator was
+/// given and what it made of them (compile/pressure.rs looks at what
+/// they hold, compile/check.rs at whether the registers are right).
+fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options,
+                seen: &mut dyn FnMut(&[Ir], &Alloc))
+                -> Result<Compiled, String> {
     let m = spirv::parse_specialized(words, spec)?;
     let stage = match m.model {
         spirv::MODEL_VERTEX => Stage::Vertex,
@@ -7586,6 +7908,18 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     rematerialize(&mut l.ir);
     fold_constants(&mut l.ir);
     drop_dead(&mut l.ir);
+    // Whether global loads take the read-only path (`Alloc`'s
+    // `constant_loads`) - asked before the shared memory check adds its
+    // record's stores, which write a buffer no load of the shader's
+    // reads.
+    let constant_loads = !l.ir.iter().any(|i| matches!(i, Ir::Stg { .. } | Ir::AtomG { .. }));
+    // What is held where the most is held, made again where it is read
+    // (compile/relieve.rs) - before the constant loads are moved up,
+    // so that the ones it makes are too.
+    let held = if opts.hold { None } else { relieve::relieve(&l.ir, constant_loads) };
+    if let Some(r) = held {
+        l.ir = r;
+    }
     hoist_constant_loads(&mut l.ir);
     define_undefined(&mut l.ir);
     mark_nodep(&mut l.ir);
@@ -7593,9 +7927,6 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     // see: every access left is one the code holds, in order. Its words
     // are in the push constants' constant buffer, which the layout must
     // have.
-    // Before the shared memory check adds its record's stores, which
-    // write a buffer no load of the shader's reads.
-    let constant_loads = !l.ir.iter().any(|i| matches!(i, Ir::Stg { .. } | Ir::AtomG { .. }));
     let sites = if opts.shared_check && stage == Stage::Compute {
         let (cb, _) = bind(0, 0, Kind::Push).ok_or("the shared memory check, and no push constants' constant buffer")?;
         shared_check::instrument(&mut l.ir, cb, shared_limit(l.shared_bytes), m.local_size)
@@ -7604,6 +7935,7 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
     };
 
     let a = allocate(&l.ir, constant_loads)?;
+    seen(&l.ir, &a);
     let mut instrs = schedule(&a.out)?;
     mark_reuse(&mut instrs);
     // Each site's instruction: each IR shared access became one LDS,
@@ -7699,7 +8031,8 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
         shared_bytes: l.shared_bytes,
         barriers: l.barrier,
     });
-    let registers = register_count(a.highest);
+    // No fewer than the code needs, whatever was asked for.
+    let registers = register_count(a.highest).max(opts.registers as u32);
     let mut code = crate::encode::encode_all(&instrs);
     if opts.bar_bit80 {
         for w in code.chunks_mut(4) {
@@ -8192,5 +8525,316 @@ mod holes {
         // And everything live at once has a register of its own.
         assert_ne!(a.reg[&1], a.reg[&2]);
         assert_ne!(a.reg[&4], a.reg[&2]);
+        assert_eq!(check::check_allocation(&ir, &a), Ok(()));
+    }
+
+    /// Two variables written and read by turns: v1 alive at 0-1 and
+    /// 4-5, v2 at 2-3 and 6-7. Neither's life lies inside a hole of the
+    /// other's, and they are never alive together.
+    fn by_turns() -> Vec<Ir> {
+        let one = 0x3f80_0000;
+        vec![
+            Ir::Copy { moves: vec![(1, Val::Imm(one))] },
+            Ir::FAdd { dst: 10, a: Val::V(1), b: Val::Imm(one), sat: false },
+            Ir::Copy { moves: vec![(2, Val::Imm(one))] },
+            Ir::FAdd { dst: 11, a: Val::V(2), b: Val::V(10), sat: false },
+            Ir::Copy { moves: vec![(1, Val::V(11))] },
+            Ir::FAdd { dst: 12, a: Val::V(1), b: Val::Imm(one), sat: false },
+            Ir::Copy { moves: vec![(2, Val::V(12))] },
+            Ir::FAdd { dst: 13, a: Val::V(2), b: Val::Imm(one), sat: false },
+            Ir::Out { vals: vec![(0, Val::V(13))] },
+        ]
+    }
+
+    #[test]
+    fn values_alive_by_turns_share_a_register() {
+        let ir = by_turns();
+        let a = allocate(&ir, false).unwrap();
+        assert!(a.without_holes.is_none(), "{:?}", a.without_holes);
+        assert_eq!(a.reg[&1], a.reg[&2], "{:?}", a.reg);
+        assert_eq!(check::check_allocation(&ir, &a), Ok(()));
+    }
+
+    /// A phi set on both ways into a block: the first copy hands its
+    /// source's register to the phi, and the second's source is made in
+    /// the phi's register, which sleeps meanwhile. Neither copy is a
+    /// move.
+    #[test]
+    fn what_a_copy_hands_to_a_sleeping_phi_is_made_in_its_register() {
+        let one = 0x3f80_0000;
+        let ir = vec![
+            Ir::Mov { dst: 1, src: Val::Imm(one) },
+            Ir::SetP { dst: 3, a: Val::V(1), b: Val::Imm(0), cmp: Cmp::F(FCmp::OrdLt) },
+            Ir::Bra { to: 1, cond: Some((3, false)) },
+            Ir::Label(0),
+            Ir::FAdd { dst: 4, a: Val::V(1), b: Val::Imm(one), sat: false },
+            Ir::Copy { moves: vec![(6, Val::V(4))] },
+            Ir::Bra { to: 2, cond: None },
+            Ir::Label(1),
+            Ir::FMul { dst: 2, a: Val::V(1), b: Val::Imm(one), rnd: Round::NearestEven, ftz: false },
+            Ir::FAdd { dst: 5, a: Val::V(2), b: Val::V(1), sat: false },
+            Ir::Copy { moves: vec![(6, Val::V(5))] },
+            Ir::Label(2),
+            Ir::Out { vals: vec![(0, Val::V(6))] },
+        ];
+        let a = allocate(&ir, false).unwrap();
+        assert!(a.without_holes.is_none(), "{:?}", a.without_holes);
+        assert_eq!((a.reg[&4], a.reg[&5]), (a.reg[&6], a.reg[&6]), "{:?}", a.reg);
+        let r = a.reg[&6];
+        assert!(!a.out.iter().any(|o| matches!(o, Op::Mov { dst, .. } if *dst == r)), "a move into the phi's R{r}");
+        assert_eq!(check::check_allocation(&ir, &a), Ok(()));
+    }
+
+    /// The check itself: the same allocation with a value moved into a
+    /// register another is alive in is refused, and says which.
+    #[test]
+    fn two_values_alive_in_one_register_are_found() {
+        let ir = by_turns();
+        let mut a = allocate(&ir, false).unwrap();
+        // v10 is alive from 1 to 3, v2 from 2.
+        let r = a.reg[&2];
+        a.reg.insert(10, r);
+        let found = check::check_allocation(&ir, &a);
+        assert!(found.as_ref().is_err_and(|e| e.contains(&alloc::format!("R{r} "))), "{found:?}");
+    }
+}
+
+#[cfg(test)]
+mod lives_tests {
+    use super::*;
+    extern crate std;
+
+    /// `lives` as it was, with ordered sets: what the bits must agree
+    /// with.
+    #[allow(clippy::type_complexity)]
+    fn lives_by_sets(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<(usize, usize)>>) {
+        // Blocks: [start, end) positions, split at labels.
+        let mut starts = vec![0usize];
+        for (k, i) in ir.iter().enumerate() {
+            if let Ir::Label(_) = i {
+                if k != 0 {
+                    starts.push(k);
+                }
+            }
+        }
+        let n = starts.len();
+        let end = |b: usize| if b + 1 < n { starts[b + 1] } else { ir.len() };
+        let mut block_of_label: BTreeMap<u32, usize> = BTreeMap::new();
+        for (b, st) in starts.iter().enumerate() {
+            if let Some(Ir::Label(l)) = ir.get(*st) {
+                block_of_label.insert(*l, b);
+            }
+        }
+        let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            let mut falls = true;
+            for i in &ir[starts[b]..end(b)] {
+                if let Ir::Bra { to, cond } = i {
+                    if let Some(t) = block_of_label.get(to) {
+                        succ[b].push(*t);
+                    }
+                    if cond.is_none() {
+                        falls = false;
+                    }
+                }
+            }
+            if falls && b + 1 < n {
+                succ[b].push(b + 1);
+            }
+        }
+        let mut gen: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        let mut kill: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        for b in 0..n {
+            for i in &ir[starts[b]..end(b)] {
+                for u in uses(i) {
+                    if !kill[b].contains(&u) {
+                        gen[b].insert(u);
+                    }
+                }
+                kill[b].extend(defs(i));
+            }
+        }
+        let mut live_in: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        let mut live_out: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        loop {
+            let mut changed = false;
+            for b in (0..n).rev() {
+                let mut out: BTreeSet<V> = BTreeSet::new();
+                for s in &succ[b] {
+                    for v in &live_in[*s] {
+                        out.insert(*v);
+                    }
+                }
+                let mut inn: BTreeSet<V> = BTreeSet::new();
+                for v in &out {
+                    if !kill[b].contains(v) {
+                        inn.insert(*v);
+                    }
+                }
+                inn.extend(gen[b].iter().copied());
+                if out != live_out[b] || inn != live_in[b] {
+                    live_out[b] = out;
+                    live_in[b] = inn;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Each value's runs of positions where it holds something: read
+        // there, written there, or needed after - walked back through each
+        // block from what it is live out of.
+        //
+        // Going back, a value held at k + 1 and not at k can only be one
+        // k + 1 wrote: what is live into k + 1 is live out of k, so held at
+        // k too. And a run can only open where a value is read or written,
+        // or at the block's end for what it is live out of. So each step
+        // looks at the instruction's own values, not at everything live.
+        let mut runs: BTreeMap<V, Vec<(usize, usize)>> = BTreeMap::new();
+        for b in 0..n {
+            if starts[b] == end(b) {
+                continue;
+            }
+            let mut live: BTreeSet<V> = live_out[b].clone();
+            // Inserted one by one: collected, the map's sort keeps a page of
+            // scratch on the stack, and the probe for it is not in the
+            // driver's DLL (__chkstk).
+            let mut open: BTreeMap<V, usize> = BTreeMap::new();
+            for v in &live {
+                open.insert(*v, end(b) - 1);
+            }
+            let mut wrote: Vec<V> = Vec::new();
+            for k in (starts[b]..end(b)).rev() {
+                let made = defs(&ir[k]);
+                for d in &made {
+                    live.remove(d);
+                }
+                let read = uses(&ir[k]);
+                live.extend(read.iter().copied());
+                // Held at k: live into it, or written by it.
+                for v in wrote.drain(..) {
+                    if !live.contains(&v) && !made.contains(&v) {
+                        if let Some(e) = open.remove(&v) {
+                            runs.entry(v).or_default().push((k + 1, e));
+                        }
+                    }
+                }
+                for v in read.iter().chain(made.iter()) {
+                    open.entry(*v).or_insert(k);
+                }
+                wrote = made;
+            }
+            for (v, e) in open {
+                runs.entry(v).or_default().push((starts[b], e));
+            }
+        }
+        for rs in runs.values_mut() {
+            rs.sort_unstable();
+        }
+        let mut last: BTreeMap<V, usize> = BTreeMap::new();
+        for (k, i) in ir.iter().enumerate() {
+            for u in uses(i) {
+                let e = last.entry(u).or_insert(0);
+                *e = (*e).max(k);
+            }
+        }
+        for b in 0..n {
+            for v in &live_out[b] {
+                let e = last.entry(*v).or_insert(0);
+                *e = (*e).max(end(b).saturating_sub(1));
+            }
+        }
+        // Where each value's life begins: its first definition, or the start
+        // of the first block it is live into - earlier, for a variable
+        // first stored inside a loop but read after it.
+        let mut first: BTreeMap<V, usize> = BTreeMap::new();
+        for (k, i) in ir.iter().enumerate() {
+            for d in defs(i) {
+                first.entry(d).or_insert(k);
+            }
+        }
+        for b in 0..n {
+            for v in &live_in[b] {
+                let e = first.entry(*v).or_insert(starts[b]);
+                *e = (*e).min(starts[b]);
+            }
+        }
+        (last, first, runs)
+    }
+
+
+    /// `drop_dead` as it was, a set of everything read for each pass.
+    fn drop_dead_by_sets(ir: &mut Vec<Ir>) {
+        loop {
+            let mut read: BTreeSet<V> = BTreeSet::new();
+            for i in ir.iter() {
+                read.extend(uses(i));
+            }
+            let before = ir.len();
+            let mut moves_dropped = false;
+            for i in ir.iter_mut() {
+                if let Ir::Copy { moves } = i {
+                    let n = moves.len();
+                    moves.retain(|(d, _)| read.contains(d));
+                    moves_dropped |= moves.len() != n;
+                }
+            }
+            ir.retain(|i| match i {
+                Ir::Copy { moves } => !moves.is_empty(),
+                Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
+                | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => true,
+                // A geometry shader's emits and its last OUT.
+                Ir::Emit { .. } | Ir::OutFinal { .. } => true,
+                // Memory writes and barriers do something whether or not
+                // their result is read.
+                Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
+                | Ir::MemBar { .. } | Ir::CCtl { .. } => true,
+                Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => true,
+                other => defs(other).iter().any(|v| read.contains(v)),
+            });
+            if ir.len() == before && !moves_dropped {
+                return;
+            }
+        }
+    }
+
+    /// Every module of the corpus that compiles with the plain bindings:
+    /// the operations the allocator is given have the same lives by bits
+    /// as by sets.
+    #[test]
+    fn lives_by_bits_are_lives_by_sets() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let (mut seen, mut dropped) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "spv") {
+                continue;
+            }
+            let b = std::fs::read(&p).unwrap();
+            let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let _ = compile_seen(&w, &|set, binding, kind| match kind {
+                Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
+                Kind::Uniform => Some(((5 + binding) as u8, 0)),
+                Kind::Push => Some((0, 0)),
+                Kind::Storage | Kind::UniformMemory => Some(((1 + set) as u8, (16 * binding) as u16)),
+                Kind::DynamicOffset => None,
+            }, &[], Options::default(), &mut |ir, _| {
+                assert!(lives(ir) == lives_by_sets(ir), "{}", p.display());
+                // And with every other operation's results unread, the
+                // same operations are dropped either way.
+                let mut cut: Vec<Ir> = ir.iter().enumerate()
+                    .filter(|(k, i)| k % 2 == 0 || defs(i).is_empty() || matches!(i, Ir::Copy { .. }))
+                    .map(|(_, i)| i.clone()).collect();
+                let mut by_sets = cut.clone();
+                let before = cut.len();
+                drop_dead(&mut cut);
+                drop_dead_by_sets(&mut by_sets);
+                assert!(alloc::format!("{cut:?}") == alloc::format!("{by_sets:?}"), "{}", p.display());
+                dropped += before - cut.len();
+                seen += 1;
+            });
+        }
+        assert!(seen >= 30 && dropped >= 100, "{seen} modules compared, {dropped} operations dropped");
     }
 }

@@ -124,11 +124,17 @@ fn run(dir: &Path) -> Vec<(String, Result<usize, String>)> {
             Some(l) => compile_specialized(&w, &bind_for(l, is_compute(&w)), &l.spec),
             None => compile_specialized(&w, &any_binding, &[]),
         });
+        // And the registers it was given, against the lives they were
+        // given for (compile/check.rs).
+        let registers = match &layout {
+            Some(l) => shader::allocation_checked(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default()),
+            None => shader::allocation_checked(&w, &any_binding, &[], Default::default()),
+        };
         out.push((name, match r {
             Ok(Ok(c)) => match highest_written(&c.code) {
                 Some(r) if c.registers < r as u32 + 3 => Err(format!(
                     "writes R{r} under a register count of {} - the card would stop it, register out of range", c.registers)),
-                _ => Ok(c.code.len() / 4),
+                _ => registers.map(|()| c.code.len() / 4),
             },
             Ok(Err(e)) => Err(e),
             Err(_) => Err("PANIC".into()),
@@ -194,6 +200,36 @@ fn every_shader_in_the_corpus_compiles() {
     }
 }
 
+/// The corpus run on the build machine with and without relief
+/// (compile/relieve.rs, compile/run.rs): threads with made-up worlds
+/// must do the same either way. Few of these modules hold enough for
+/// relief to touch them; the private corpus' do
+/// (`relief_changes_nothing_a_private_corpus_does`).
+#[test]
+fn relief_changes_nothing_the_corpus_does() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spv")).collect();
+    names.sort();
+    let mut compared = 0;
+    for p in names {
+        let b = std::fs::read(&p).unwrap();
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+        let r = match &layout {
+            Some(l) => shader::relief_agrees(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default(), 16, 2000),
+            None => shader::relief_agrees(&w, &any_binding, &[], Default::default(), 16, 2000),
+        };
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        match (REFUSED.iter().any(|x| x.0 == name), r) {
+            (true, _) => {}
+            (false, Ok(_)) => compared += 1,
+            (false, Err(e)) => panic!("{name} does something else with relief: {e}"),
+        }
+    }
+    assert!(compared >= 30, "{compared} modules compared");
+}
+
 #[test]
 #[ignore]
 fn every_shader_in_a_private_corpus_compiles() {
@@ -227,9 +263,71 @@ fn the_registers_a_private_corpus_takes() {
         }
     }
     rows.sort_by(|a, b| b.cmp(a));
-    for (registers, instructions, compute, name) in rows.iter().take(40) {
+    // The forty heaviest, or as many as SHADER_ROWS says.
+    let shown = std::env::var("SHADER_ROWS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
+    for (registers, instructions, compute, name) in rows.iter().take(shown) {
         println!("{registers:4} registers  {instructions:6} instructions  {}  {name}", if *compute { "compute" } else { "       " });
     }
     let over = |n: u32| rows.iter().filter(|r| r.0 > n).count();
     println!("{} modules; over 32 registers: {}, over 64: {}, over 128: {}", rows.len(), over(32), over(64), over(128));
+}
+
+/// What holds the registers of one module of a private corpus
+/// (SHADER_MODULE, its file name without the extension): where the most
+/// values are alive at once and what they are.
+#[test]
+#[ignore]
+fn what_a_module_holds() {
+    let (Ok(dir), Ok(name)) = (std::env::var("SHADER_CORPUS"), std::env::var("SHADER_MODULE")) else { return };
+    let p = Path::new(&dir).join(format!("{name}.spv"));
+    let b = std::fs::read(&p).unwrap();
+    let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+    let listing = std::env::var("SHADER_LISTING").is_ok();
+    let r = match &layout {
+        Some(l) => shader::pressure(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default(), listing),
+        None => shader::pressure(&w, &any_binding, &[], Default::default(), listing),
+    };
+    println!("{}", r.unwrap());
+}
+
+/// Every module of a private corpus run on the build machine with and
+/// without relief (compile/relieve.rs, compile/run.rs): threads with
+/// made-up worlds must do the same either way. Says, for the modules
+/// relief changed, how much of what it made the threads ran.
+#[test]
+#[ignore]
+fn relief_changes_nothing_a_private_corpus_does() {
+    let Ok(dir) = std::env::var("SHADER_CORPUS") else { return };
+    let threads = std::env::var("SHADER_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or(48);
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spv")).collect();
+    names.sort();
+    let (mut changed, mut again, mut again_run, mut wrong) = (0, 0, 0, 0);
+    for p in names {
+        let b = std::fs::read(&p).unwrap();
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+        let r = match &layout {
+            Some(l) => shader::relief_agrees(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default(), threads, 6000),
+            None => shader::relief_agrees(&w, &any_binding, &[], Default::default(), threads, 6000),
+        };
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        match r {
+            Ok(a) if a.again > 0 => {
+                println!("{name}: {} operations, {} with relief; {} made again, {} of them run; {} things done, {} of {threads} threads to the end",
+                         a.held, a.relieved, a.again, a.again_run, a.effects, a.ended);
+                changed += 1;
+                again += a.again;
+                again_run += a.again_run;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                println!("WRONG {name}: {e}");
+                wrong += 1;
+            }
+        }
+    }
+    println!("{changed} modules changed by relief; {again} operations made again, {again_run} of them run by some thread");
+    assert_eq!(wrong, 0, "modules that do something else with relief");
 }
