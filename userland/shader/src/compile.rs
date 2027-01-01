@@ -5258,9 +5258,10 @@ struct Alloc {
     /// register with a sleeper that is alive anywhere in these is not
     /// free to it.
     need: Vec<(usize, usize)>,
-    /// The one value the operation being allocated defines, if it
-    /// defines one.
-    taking: Option<V>,
+    /// When the operation being allocated defines one value, and that
+    /// value's life ends in a copy into another: the copy's position
+    /// and the other (`feeds`, looked up once for the operation).
+    hands: Option<(usize, V)>,
     /// Each value whose life ends in a copy into another: the copy's
     /// position and that other (the first, if it is copied into
     /// several). And the same the other way: what a copy's destination
@@ -6372,7 +6373,7 @@ impl Alloc {
         // A value a copy will hand to a sleeping phi goes into the
         // phi's own register, when nothing else asleep there is in its
         // way: then the copy is no move, and the two are one register.
-        if let (1, Some((_, d))) = (n, self.taking.and_then(|x| self.feeds.get(&x).copied())) {
+        if let (1, Some((_, d))) = (n, self.hands) {
             if let Some(&r) = self.reg.get(&d) {
                 let r = r as usize;
                 if !self.used[r] && self.asleep[r].contains(&d) && !self.asleep[r].iter().any(|w| self.clashes(*w)) {
@@ -6404,12 +6405,12 @@ impl Alloc {
 
     /// Whether sleeping value `w` is alive anywhere what is being given
     /// registers now is (`need`): both lists in order. But for one
-    /// position: where the value being given a register (`taking`)
-    /// ends in a copy into `w`, which wakes there (`feeds`) - the copy
-    /// is then from the register to itself.
+    /// position: where the value being given a register ends in a copy
+    /// into `w`, which wakes there (`hands`) - the copy is then from
+    /// the register to itself.
     fn clashes(&self, w: V) -> bool {
         let Some(theirs) = self.runs.get(&w) else { return false };
-        let handed = self.taking.and_then(|x| self.feeds.get(&x)).filter(|f| f.1 == w).map(|f| f.0);
+        let handed = self.hands.filter(|f| f.1 == w).map(|f| f.0);
         let (mut a, mut b) = (0, 0);
         while a < theirs.len() && b < self.need.len() {
             if theirs[a].1 < self.need[b].0 {
@@ -6616,7 +6617,7 @@ impl Alloc {
                         continue;
                     }
                     if !self.reg.contains_key(&v) {
-                        self.taking = None;
+                        self.hands = None;
                         self.needing(at, &[v]);
                         let r = self.take(1)?;
                         self.assign(v, r);
@@ -6627,8 +6628,8 @@ impl Alloc {
             // it is alive; anything else taken here is given back by the
             // instruction's end.
             let made = defs(i);
-            self.taking = match made.as_slice() {
-                [x] => Some(*x),
+            self.hands = match made.as_slice() {
+                [x] => self.feeds.get(x).copied(),
                 _ => None,
             };
             self.needing(at, &made);
@@ -7723,7 +7724,7 @@ fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Box<Alloc>, String> {
         freed: BTreeSet::new(), early: early.clone(), preg: BTreeMap::new(), pused: [false; 7],
         expiry: BinaryHeap::new(), constant_loads,
         asleep: vec![Vec::new(); 255], waking: BinaryHeap::new(), holes, runs: runs.clone(), need: Vec::new(),
-        taking: None, feeds: feeds.clone(), fed_by: fed_by.clone(),
+        hands: None, feeds: feeds.clone(), fed_by: fed_by.clone(),
         taken: Vec::new(), now: 0, highest_at: 0, without_holes: None,
     };
     // With the holes' registers free to others, then - should a register
