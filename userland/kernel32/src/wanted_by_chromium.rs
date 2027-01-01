@@ -1004,12 +1004,12 @@ pub unsafe extern "win64" fn FileTimeToLocalFileTime(utc: *const u64, local: *mu
 
 /// A resource's type or name as a program gives it: a number where a
 /// pointer would be, or text.
-enum Named<'a> {
+pub(super) enum Named<'a> {
     Id(u16),
     Text(&'a [u16]),
 }
 
-unsafe fn named<'a>(p: *const u16) -> Named<'a> {
+pub(super) unsafe fn named<'a>(p: *const u16) -> Named<'a> {
     if p as usize <= 0xFFFF {
         return Named::Id(p as usize as u16);
     }
@@ -1028,13 +1028,13 @@ unsafe fn named<'a>(p: *const u16) -> Named<'a> {
 /// The entries of one level of the resource tree, named ones first: what
 /// each is called - the text's place in the section, or a number - and
 /// what it leads to.
-unsafe fn level(root: *const u8, at: *const u8) -> impl Iterator<Item = (u32, u32)> {
+pub(super) unsafe fn level(root: *const u8, at: *const u8) -> impl Iterator<Item = (u32, u32)> {
     let count = unsafe { u16_at(at, 12) as usize + u16_at(at, 14) as usize };
     let _ = root;
     (0..count).map(move |i| unsafe { (u32_at(at, 16 + 8 * i), u32_at(at, 20 + 8 * i)) })
 }
 
-const DEEPER: u32 = 0x8000_0000;
+pub(super) const DEEPER: u32 = 0x8000_0000;
 
 unsafe fn is_called(root: *const u8, entry: u32, want: &Named) -> bool {
     match want {
@@ -1052,7 +1052,7 @@ unsafe fn is_called(root: *const u8, entry: u32, want: &Named) -> bool {
 }
 
 /// The table under an entry of that name, if there is one.
-unsafe fn under(root: *const u8, at: *const u8, want: &Named) -> Option<*const u8> {
+pub(super) unsafe fn under(root: *const u8, at: *const u8, want: &Named) -> Option<*const u8> {
     unsafe {
         level(root, at)
             .find(|&(name, to)| to & DEEPER != 0 && is_called(root, name, want))

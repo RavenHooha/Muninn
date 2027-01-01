@@ -35,7 +35,11 @@ use core::ffi::c_void;
 // The Universal CRT's additions, in a file of their own - see its top.
 mod descriptors;
 mod environment;
+mod math;
+mod paths;
+mod small;
 mod ucrt;
+mod wide;
 use descriptors::*;
 use environment::*;
 
@@ -712,24 +716,6 @@ unsafe fn parse_double(s: *const u8) -> (f64, usize) {
         }
         (if negative { -whole } else { whole }, i)
     }
-}
-
-/// `ldexp`, by repeated multiplication rather than by assembling an
-/// exponent field. Slower and obviously correct; the fast version is a
-/// bit-twiddle that is wrong for subnormals in ways that are hard to see.
-#[unsafe(no_mangle)]
-pub extern "C" fn ldexp(value: f64, exponent: i32) -> f64 {
-    let mut out = value;
-    if exponent >= 0 {
-        for _ in 0..exponent {
-            out *= 2.0;
-        }
-    } else {
-        for _ in 0..-exponent {
-            out /= 2.0;
-        }
-    }
-    out
 }
 
 /// The same generator everybody's C library had: a 32-bit linear
@@ -1757,7 +1743,10 @@ pub unsafe extern "C" fn __std_init_once_link_alternate_names_and_abort() -> ! {
 pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     const PROCESS_ATTACH: u32 = 1;
     if reason == PROCESS_ATTACH {
-        unsafe { environment::begin() };
+        unsafe {
+            environment::begin();
+            small::begin();
+        }
     }
     1
 }
@@ -2642,13 +2631,21 @@ unsafe fn say_failed(call: &[u8], mode: *const u8, why: u32) {
 /// only to be widened again.
 unsafe fn open_stream(wide: *const u16, mode: *const u8) -> *mut FileHandle {
     unsafe {
+        let Some(f) = free_slot() else {
+            return failed(ENOMEM, core::ptr::null_mut());
+        };
+        open_stream_in(f, wide, mode)
+    }
+}
+
+/// The same into a stream that is already chosen and not open: a free
+/// one of the table's for `fopen`, the program's own for `freopen`.
+unsafe fn open_stream_in(f: *mut FileHandle, wide: *const u16, mode: *const u8) -> *mut FileHandle {
+    unsafe {
         let wants_write = !strpbrk(mode, b"wa+\0".as_ptr()).is_null();
         let appending = !strchr(mode, b'a' as i32).is_null();
         let truncating = !strchr(mode, b'w' as i32).is_null();
         let plus = !strchr(mode, b'+' as i32).is_null();
-        let Some(f) = free_slot() else {
-            return failed(ENOMEM, core::ptr::null_mut());
-        };
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const FILE_APPEND_DATA: u32 = 0x4;
@@ -2675,7 +2672,7 @@ unsafe fn open_stream(wide: *const u16, mode: *const u8) -> *mut FileHandle {
         };
         // For a child too, unless `N` says otherwise.
         let own = !strchr(mode, b'N' as i32).is_null();
-        let handle = open_for_children(wide, access, disposition, !own);
+        let handle = open_for_children(wide, access, SHARE_ALL, disposition, !own);
         if handle as isize == -1 || handle.is_null() {
             let why = GetLastError();
             say_failed(b"fopen", mode, why);
@@ -3630,26 +3627,13 @@ pub extern "C" fn signal(_number: i32, handler: *mut c_void) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn raise(_number: i32) -> i32 { 0 }
 
-/// `strerror`, for the handful of numbers anything here produces.
+/// `strerror`: the message for a C error, in the wording Windows' own
+/// runtime has - a program prints it straight into a message beside its
+/// own words. The table is `_sys_errlist`, which a program may also read
+/// for itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn strerror(number: i32) -> *const u8 {
-    // The text the C runtime uses, capital and all, because a program
-    // prints it straight into a message beside its own words and a
-    // lowercase one reads as part of the sentence rather than as the
-    // reason.
-    match number {
-        0 => b"No error\0".as_ptr(),
-        ENOENT => b"No such file or directory\0".as_ptr(),
-        EBADF => b"Bad file descriptor\0".as_ptr(),
-        ENOMEM => b"Not enough space\0".as_ptr(),
-        EACCES => b"Permission denied\0".as_ptr(),
-        EEXIST => b"File exists\0".as_ptr(),
-        EINVAL => b"Invalid argument\0".as_ptr(),
-        21 => b"Is a directory\0".as_ptr(),
-        28 => b"No space left on device\0".as_ptr(),
-        32 => b"Broken pipe\0".as_ptr(),
-        _ => b"Unknown error\0".as_ptr(),
-    }
+    small::message(number)
 }
 
 /// `struct lconv`, the "C" locale's, in the full layout the UCRT header

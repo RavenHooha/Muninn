@@ -78,6 +78,9 @@ def checks():
     # GDI's fonts: gdi32's own file for them, on DirectWrite's font code.
     out.append(Check("tools/gdicheck tests", "tools/gdicheck", ["cargo", "test", "-q", "-p", "gdicheck"],
                      "workspace", needs=["userland/dwrite", "userland/gdi32/src/face.rs"]))
+    # The C runtime's maths, against this machine's own msvcrt.dll.
+    out.append(Check("tools/mathcheck tests", "tools/mathcheck", ["cargo", "test", "-q", "-p", "mathcheck"],
+                     "workspace", needs=["userland/msvcrt/src/math.rs"]))
     out.append(Check("tools/intrcheck", "tools/intrcheck", ["cargo", "run", "-q", "-p", "intrcheck"], "workspace"))
     out.append(Check("xtask", "xtask", ["cargo", "build", "-q", "-p", "xtask"], "workspace"))
     out.append(Check("tools/hivecheck", "tools/hivecheck", ["cargo", "build", "--release", "-q"], "tools/hivecheck"))

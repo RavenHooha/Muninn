@@ -32,6 +32,7 @@ mod fileop;
 mod folders;
 #[path = "../../common/heap.rs"]
 mod heap;
+mod icons;
 mod items;
 mod ops;
 mod places;

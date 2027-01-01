@@ -947,7 +947,8 @@ unsafe fn peek(into: *mut Msg, only: Handle, first: u32, last: u32, how: u32) ->
     }
     let kinds = match how >> 16 { 0 => u32::MAX, k => k };
     match next(only, first, last, kinds, how & PM_REMOVE != 0) {
-        Some(m) => {
+        Some(mut m) => {
+            crate::hooks::got_message(&mut m, how & PM_REMOVE != 0);
             unsafe { into.write_unaligned(m) };
             1
         }
@@ -970,7 +971,8 @@ unsafe fn get(into: *mut Msg, only: Handle, first: u32, last: u32) -> i32 {
             fail(crate::ERROR_INVALID_WINDOW_HANDLE);
             return -1;
         }
-        if let Some(m) = next(only, first, last, u32::MAX, true) {
+        if let Some(mut m) = next(only, first, last, u32::MAX, true) {
+            crate::hooks::got_message(&mut m, true);
             unsafe { into.write_unaligned(m) };
             return (m.message != WM_QUIT) as i32;
         }

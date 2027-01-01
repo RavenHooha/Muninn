@@ -567,9 +567,10 @@ unsafe fn hooks() {
                   && last_error() == ERROR_NOT_SUPPORTED,
               b"WH_KEYBOARD, a thread hook, is refused with ERROR_NOT_SUPPORTED");
         set_last_error(0);
+        const ERROR_INVALID_HOOK_FILTER: u32 = 1426;
         check(SetWindowsHookExW(99, quiet_hook as *const c_void, core::ptr::null_mut(), 0).is_null()
-                  && last_error() == ERROR_INVALID_PARAMETER,
-              b"a kind of hook that does not exist is ERROR_INVALID_PARAMETER");
+                  && last_error() == ERROR_INVALID_HOOK_FILTER,
+              b"a kind of hook that does not exist is ERROR_INVALID_HOOK_FILTER");
         check(UnhookWindowsHookEx(keyboard) != 0 && UnhookWindowsHookEx(mouse) != 0,
               b"UnhookWindowsHookEx takes both out");
         set_last_error(0);

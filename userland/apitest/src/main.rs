@@ -45,6 +45,7 @@ mod explorer;
 mod family;
 mod setup;
 mod version;
+mod vlc;
 mod handles;
 mod jobs;
 mod k32;
@@ -262,6 +263,7 @@ const GROUPS: &[(&str, fn())] = &[
     ("times", times::run),
     ("audio", audio::run),
     ("dialogs", dialogs::run),
+    ("vlc", vlc::run),
 ];
 
 /// Whether to run a group: all of them, or after `only` those named.

@@ -147,3 +147,122 @@ pub unsafe extern "system" fn PathMatchSpecW(name: *const u16, patterns: *const 
     });
     (patterns.is_empty() || each.any(|pattern| fits(name, pattern))) as i32
 }
+
+// ---- what kind of path it is ---------------------------------------------------
+//
+// What each answers is what this machine's Windows answered: forward
+// slashes are not separators to these three, a null path is relative and
+// is neither of the other two, and of the paths that begin `\\?\` only
+// those that go on `UNC\` name a server.
+
+/// Whether a path names a server and a share: it begins with two
+/// backslashes, and is not a `\\?\` path to a drive.
+fn is_unc(path: &[u16]) -> bool {
+    if !path.starts_with(&[BACKSLASH, BACKSLASH]) {
+        return false;
+    }
+    if path.len() >= 4 && path[2] == ANY && path[3] == BACKSLASH {
+        // `\\?\UNC\server\share`, in either case.
+        let rest = &path[4..];
+        return rest.len() >= 4
+            && rest[..3].iter().zip(b"UNC").all(|(&c, &want)| c < 128 && (c as u8).to_ascii_uppercase() == want)
+            && rest[3] == BACKSLASH;
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PathIsUNCW(path: *const u16) -> i32 {
+    (!path.is_null() && is_unc(unsafe { text(path) })) as i32
+}
+
+/// Whether a path is on the network: a server's, or on a drive letter
+/// that stands for one. No drive letter here stands for a server, so it
+/// is the first alone.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PathIsNetworkPathW(path: *const u16) -> i32 {
+    unsafe { PathIsUNCW(path) }
+}
+
+/// Whether a path is to be taken from wherever one is: it does not begin
+/// with a backslash and has no drive's colon second. No path at all is
+/// relative.
+fn is_relative(path: &[u16]) -> bool {
+    !(path.first() == Some(&BACKSLASH) || path.get(1) == Some(&COLON))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PathIsRelativeW(path: *const u16) -> i32 {
+    (path.is_null() || is_relative(unsafe { text(path) })) as i32
+}
+
+/// A directory and a file put together, and the `.` and `..` in the
+/// result worked out. A file that says where it is from the top - a
+/// server, or a drive - is the answer by itself; one that begins with a
+/// backslash goes on the directory's root; any other goes after the
+/// directory. Either may be missing; with neither there is no answer,
+/// and the buffer is left empty.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PathCombineW(out: *mut u16, directory: *const u16, file: *const u16) -> *mut u16 {
+    unsafe {
+        if out.is_null() {
+            return out;
+        }
+        let directory = if directory.is_null() { &[][..] } else { text(directory) };
+        let named = !file.is_null();
+        let file = if named { text(file) } else { &[][..] };
+        if directory.is_empty() && !named {
+            out.write_unaligned(0);
+            return core::ptr::null_mut();
+        }
+        // Joined in a buffer of its own: `out` may be one of the two.
+        let mut joined = core::mem::MaybeUninit::<[u16; crate::MAX_PATH + 1]>::uninit();
+        let at = joined.as_mut_ptr() as *mut u16;
+        let mut n = 0;
+        let put = |part: &[u16], n: &mut usize| {
+            for &c in part {
+                if *n >= crate::MAX_PATH {
+                    return false;
+                }
+                at.add(*n).write_volatile(c);
+                *n += 1;
+            }
+            true
+        };
+        let rooted = is_unc(file) || file.get(1) == Some(&COLON) || file.starts_with(&[BACKSLASH, BACKSLASH]);
+        let fits = if rooted || directory.is_empty() {
+            put(file, &mut n)
+        } else if file.first() == Some(&BACKSLASH) {
+            // The directory's root: its drive, or its server and share.
+            let root = if directory.get(1) == Some(&COLON) {
+                2
+            } else if is_unc(directory) {
+                let mut parts = directory.iter().enumerate().skip(2).filter(|&(_, &c)| c == BACKSLASH).map(|(i, _)| i);
+                parts.next();
+                parts.next().unwrap_or(directory.len())
+            } else {
+                0
+            };
+            put(&directory[..root], &mut n) && put(file, &mut n)
+        } else {
+            put(directory, &mut n)
+                && (file.is_empty() || directory.last() == Some(&BACKSLASH) || put(&[BACKSLASH], &mut n))
+                && put(file, &mut n)
+        };
+        if !fits {
+            out.write_unaligned(0);
+            return core::ptr::null_mut();
+        }
+        // A drive with nothing after it is the drive's top.
+        if n == 2 && at.add(1).read_volatile() == COLON {
+            at.add(n).write_volatile(BACKSLASH);
+            n += 1;
+        }
+        at.add(n).write_volatile(0);
+        if crate::PathCanonicalizeW(out, at) == 0 {
+            out.write_unaligned(0);
+            return core::ptr::null_mut();
+        }
+        out
+    }
+}

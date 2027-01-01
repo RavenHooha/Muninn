@@ -273,62 +273,133 @@ WANTED = [
     "TzSpecificLocalTimeToSystemTime",
     # A socket's completion-port association ends with it (ws2_32's closesocket).
     "muninn_iocp_forget",
+    # What VLC's libraries import (userland/kernel32/src/wanted_by_vlc.rs),
+    # and the timer queue beside the thread pool's timers.
+    "CreateTimerQueue", "CreateTimerQueueTimer", "ChangeTimerQueueTimer", "DeleteTimerQueueTimer",
+    "DeleteTimerQueueEx", "DeleteTimerQueue", "EnumResourceLanguagesW", "EnumResourceLanguagesA",
+    "EnumSystemLocalesA", "IsDBCSLeadByte", "GetProcessWorkingSetSize", "GetSystemTimeAdjustment",
+    "SetConsoleTitleW", "SearchPathW", "SearchPathA",
 ]
 
-TABLE_SIZE = 0x10000  # must match link.ld
+TABLE_SIZE = 0x20000  # must match link.ld
+# Where in those bytes kernelbase's own headers start: a second front,
+# for the handle a program is given when it asks for kernelbase by name.
+KERNELBASE = 0x10000
 PAGE = 0x1000
 R, W, X = 0x4000_0000, 0x8000_0000, 0x2000_0000
 CODE, DATA = 0x20, 0x40
+HOMES = os.path.join(ROOT, "tools", "shimhomes.txt")
+# In the DOS header's reserved words: where the byte for each name is.
+HOMES_AT = 0x28
 
 
-def front(symbols, wanted, base, file_size):
-    """The image's first TABLE_SIZE bytes, as a Windows library has them.
-    Offsets in the file are addresses in memory: the image is laid out flat.
+def homes(wanted):
+    """Which of Windows' libraries exports each name, as tools/shimhomes.py
+    read it off them: bit 0 kernel32, bit 1 kernelbase, bit 2 ntdll. A
+    name that is none of theirs is answered under any of the three.
     """
-    out = bytearray(TABLE_SIZE)
+    known = {}
+    for line in io.open(HOMES, encoding="ascii"):
+        name, letters = line.split()
+        known[name] = 7 if letters == "-" else sum(1 << "kbn".index(c) for c in letters)
+    missing = [name for name, _ in wanted if name not in known]
+    if missing:
+        sys.exit("tools/shimhomes.txt does not say which of Windows' libraries exports "
+                 f"{', '.join(missing)}: run tools/shimhomes.py")
+    return known
+
+
+def headers(out, at, name, exports, sections, image_base, image_end, code, data_size):
+    """A library's headers at `at` in the front, and its export directory
+    a page further on: what a module handle is the address of. Every
+    offset in them is from `at`; `exports` are (name, address - base of
+    the front) pairs, and so are the sections' places.
+
+    Returns where the directory's bytes end.
+    """
     # Sorted by their bytes, which a reader is entitled to search by halves.
-    names = sorted((n.encode(), symbols[sym] - base) for n, sym in wanted)
-    n = len(names)
-    directory = PAGE
+    exports = sorted(exports)
+    n = len(exports)
+    directory = at + PAGE
     functions = directory + 40
     name_list = functions + 4 * n
     ordinals = name_list + 4 * n
-    at = ordinals + 2 * n
+    end = ordinals + 2 * n
     texts = []
-    for text in [b"KERNEL32.dll"] + [t for t, _ in names]:
-        texts.append(at)
-        at += len(text) + 1
-    if at > TABLE_SIZE:
-        sys.exit(f"{n} exports need {at} bytes, link.ld reserves {TABLE_SIZE}")
-    struct.pack_into("<IIHHIIIIIII", out, directory, 0, 0, 0, 0, texts[0], 1, n, n,
-                     functions, name_list, ordinals)
-    out[texts[0]:texts[0] + 12] = b"KERNEL32.dll"
-    for i, (text, rva) in enumerate(names):
-        struct.pack_into("<I", out, functions + 4 * i, rva)
-        struct.pack_into("<I", out, name_list + 4 * i, texts[i + 1])
+    for text in [name] + [t for t, _ in exports]:
+        texts.append(end)
+        end += len(text) + 1
+    struct.pack_into("<IIHHIIIIIII", out, directory, 0, 0, 0, 0, texts[0] - at, 1, n, n,
+                     functions - at, name_list - at, ordinals - at)
+    out[texts[0]:texts[0] + len(name)] = name
+    for i, (text, rva) in enumerate(exports):
+        struct.pack_into("<I", out, functions + 4 * i, rva - at)
+        struct.pack_into("<I", out, name_list + 4 * i, texts[i + 1] - at)
         struct.pack_into("<H", out, ordinals + 2 * i, i)
         out[texts[i + 1]:texts[i + 1] + len(text)] = text
 
+    sections = [(b".edata", directory, end - directory, end - directory, DATA | R)] + sections
+    out[at:at + 2] = b"MZ"
+    pe = at + 0x80
+    struct.pack_into("<I", out, at + 0x3C, 0x80)
+    # A library, for 64 bits, that is where it was linked for and stays there.
+    struct.pack_into("<4sHHIIIHH", out, pe, b"PE\0\0", 0x8664, len(sections), 0, 0, 0, 240, 0x2023)
+    opt = pe + 24
+    struct.pack_into("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", out, opt, 0x20B, 14, 0, code[1],
+                     data_size, 0, 0, code[0] - at, image_base + at, PAGE, PAGE, 10, 0, 10, 0, 10, 0, 0,
+                     (image_end - at + PAGE - 1) & -PAGE, PAGE, 0, 3, 0x100, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    struct.pack_into("<II", out, opt + 112, directory - at, end - directory)
+    for i, (label, rva, size, held, may) in enumerate(sections):
+        struct.pack_into("<8sIIIIIIHHI", out, opt + 240 + 40 * i, label, size, rva - at, held, rva - at, 0, 0, 0, 0, may)
+    return end
+
+
+def front(symbols, wanted, base, file_size):
+    """The image's first TABLE_SIZE bytes: what a Windows library starts
+    with, twice. Offsets in the file are addresses in memory: the image
+    is laid out flat.
+
+    At the base are the headers the kernel reads, and a program that
+    asked for kernel32 or ntdll: every name the shim has, whichever of
+    Windows' libraries it is the export of, because the kernel binds a
+    program's imports from all three against this one directory. After
+    the names is a byte for each, in the directory's order, saying which
+    of Windows' libraries do export it; the shim's `GetProcAddress` reads
+    it, and does not answer kernel32 with a name only kernelbase has.
+
+    At KERNELBASE are headers of kernelbase's own, with only its names:
+    the address a program is given for kernelbase, which is then a
+    library in its own right to whoever reads its headers.
+    """
+    out = bytearray(TABLE_SIZE)
+    home = homes(wanted)
+    every = [(n.encode(), symbols[sym] - base) for n, sym in wanted]
     rodata, data, end = (symbols[s] - base for s in ("__shim_rodata", "__shim_data", "__shim_end"))
     # Name, where, how long in memory, how long in the file, what it may do.
-    sections = [
-        (b".edata", PAGE, at - PAGE, at - PAGE, DATA | R),
+    body = [
         (b".text", TABLE_SIZE, rodata - TABLE_SIZE, rodata - TABLE_SIZE, CODE | R | X),
         (b".rdata", rodata, data - rodata, data - rodata, DATA | R),
         (b".data", data, end - data, file_size - data, DATA | R | W),
     ]
-    out[0:2] = b"MZ"
-    pe = 0x80
-    struct.pack_into("<I", out, 0x3C, pe)
-    # A library, for 64 bits, that is where it was linked for and stays there.
-    struct.pack_into("<4sHHIIIHH", out, pe, b"PE\0\0", 0x8664, len(sections), 0, 0, 0, 240, 0x2023)
-    opt = pe + 24
-    struct.pack_into("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", out, opt, 0x20B, 14, 0, rodata - TABLE_SIZE,
-                     end - rodata, 0, 0, TABLE_SIZE, base, PAGE, PAGE, 10, 0, 10, 0, 10, 0, 0,
-                     (end + PAGE - 1) & -PAGE, PAGE, 0, 3, 0x100, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
-    struct.pack_into("<II", out, opt + 112, directory, at - directory)
-    for i, (name, rva, size, held, may) in enumerate(sections):
-        struct.pack_into("<8sIIIIIIHHI", out, opt + 240 + 40 * i, name, size, rva, held, rva, 0, 0, 0, 0, may)
+    code = (TABLE_SIZE, rodata - TABLE_SIZE)
+
+    theirs = [(text, rva) for text, rva in every if home[text.decode()] & 2]
+    theirs_end = headers(out, KERNELBASE, b"KERNELBASE.dll", theirs, body, base, end, code, end - rodata)
+    if theirs_end > TABLE_SIZE:
+        sys.exit(f"kernelbase's {len(theirs)} exports end at {theirs_end:#x}, link.ld reserves {TABLE_SIZE:#x}")
+
+    # kernelbase's front is part of this image, and is to be read.
+    view = (b".kbase", KERNELBASE, theirs_end - KERNELBASE, theirs_end - KERNELBASE, DATA | R)
+    at = headers(out, 0, b"KERNEL32.dll", every, [view] + body, base, end, code, end - rodata)
+    for i, (text, _) in enumerate(sorted(every)):
+        out[at + i] = home[text.decode()]
+    struct.pack_into("<I", out, HOMES_AT, at)
+    if at + len(every) > KERNELBASE:
+        sys.exit(f"{len(every)} exports need {at + len(every):#x} bytes, and kernelbase's front starts at {KERNELBASE:#x}")
+    # The directory's section holds the bytes too.
+    opt = 0x80 + 24
+    struct.pack_into("<II", out, opt + 240 + 8, at + len(every) - PAGE, PAGE)
+    struct.pack_into("<I", out, opt + 240 + 16, at + len(every) - PAGE)
     return out
 
 

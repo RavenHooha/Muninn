@@ -9,13 +9,15 @@ SECTIONS {
        it. */
     . = 0x0000080000400000;
 
-    /* Sixty-four kilobytes at the front, left empty by the linker and
-       filled in by tools/mkshim.py with what a Windows library starts
-       with: its headers, and in a section of its own the export
-       directory, which says where every function ended up. The tool
-       says so if it does not fit. */
+    /* Twice sixty-four kilobytes at the front, left empty by the linker
+       and filled in by tools/mkshim.py with what a Windows library
+       starts with: its headers, and in a section of its own the export
+       directory, which says where every function ended up. Twice,
+       because the shim answers for kernelbase as well as kernel32 and
+       the second half is kernelbase's own headers and directory. The
+       tool says so if either does not fit. */
     __shim_table = .;
-    . += 0x10000;
+    . += 0x20000;
 
     .text   : { *(.text .text.* .ltext .ltext.*) }
     /* Each on pages of its own, so that code is not written and data

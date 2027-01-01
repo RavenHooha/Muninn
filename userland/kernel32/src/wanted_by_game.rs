@@ -158,9 +158,12 @@ pub unsafe extern "win64" fn K32GetModuleInformation(
         set_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    let (base, extent, entry) = if module == wanted_by_putty::SHIM_HANDLE {
+    let (base, extent, entry) = if wanted_by_putty::is_the_shim(module) {
+        // kernelbase's headers are further into the same image, which is
+        // that much shorter seen from them.
         let (b, s) = shim_extent();
-        (b, s, 0)
+        let into = module as u64 - b;
+        (module as u64, s - into as u32, 0)
     } else {
         let Some((base, _, _)) = module_index(module) else {
             set_error(ERROR_INVALID_HANDLE);
@@ -193,8 +196,8 @@ fn module_text(module: Handle, full: bool, out: &mut [u16; 520]) -> Option<usize
         out[..n].copy_from_slice(&path.get()[..n]);
         return Some(n);
     }
-    if module == wanted_by_putty::SHIM_HANDLE {
-        let name: &[u8] = b"kernel32.dll";
+    if wanted_by_putty::is_the_shim(module) {
+        let name: &[u8] = if module == wanted_by_putty::KERNELBASE_HANDLE { b"KERNELBASE.dll" } else { b"kernel32.dll" };
         for (i, &b) in name.iter().enumerate() {
             out[i] = b as u16;
         }

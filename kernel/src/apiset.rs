@@ -135,15 +135,21 @@ pub fn present(lower: &str) -> bool {
 }
 
 /// `SYS_LIBRARY` 8: what a name is to the loader. 0 - not a set name
-/// (or an unknown one), 1 - the shim, 2 - a library (its file name in
-/// `out`), 3 - a set with no host here. Bit 8 is set when the set is
+/// (or an unknown one), 1 - the shim (the library Windows hosts the set
+/// in, in `out`), 2 - a library (its file name in `out`), 3 - a set with
+/// no host here. Bit 8 is set when the set is
 /// present in the sense of `present`, bit 9 when the schema names it.
 pub fn query(lower: &str, out: &mut String) -> u64 {
     let presence = if present(lower) { 0x100 } else { 0 }
         | if windows_host(lower).is_some() { 0x200 } else { 0 };
     match host(lower) {
         None => 0,
-        Some(Host::Shim) => 1 | presence,
+        Some(Host::Shim) => {
+            // Which of the three the shim stands for Windows hosts it in:
+            // the shim gives a program that library's handle.
+            out.push_str(windows_host(lower).unwrap_or("kernelbase.dll"));
+            1 | presence
+        }
         Some(Host::Library(name)) => {
             out.push_str(name);
             2 | presence

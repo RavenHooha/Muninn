@@ -1,4 +1,5 @@
-//! Hooks: the low-level keyboard and mouse hooks, and no others.
+//! Hooks: the low-level keyboard and mouse hooks, and a thread's hook on
+//! the messages it retrieves.
 //!
 //! `WH_KEYBOARD_LL` and `WH_MOUSE_LL` are told of input before any
 //! window's queue is: Windows calls each hook procedure, newest first,
@@ -40,26 +41,52 @@
 //! the same instant would share it, which no program seen does (a game
 //! retrieves input on one thread).
 //!
-//! Every other kind of hook - the thread hooks on messages, the
-//! keyboard, the mouse, window procedures, and the journal hooks - is
-//! refused with ERROR_NOT_SUPPORTED, as before: this library has no place
-//! to call them from that would be honest.
+//! `WH_GETMESSAGE` is a thread's own: its procedure is called each time
+//! that thread's `GetMessage` or `PeekMessage` has a message to hand
+//! back, with the message - which it may change - and whether it is being
+//! taken or only looked at. Qt's event loop installs one on its thread
+//! and will not start without it. What it is told and when is what
+//! Windows does, asked of it with a hook on a thread of its own: newest
+//! hook first, for WM_QUIT as for any other, not at all when there is no
+//! message, and a procedure that does not pass the call on ends the
+//! chain without stopping the message. Here a hook may be on any thread
+//! of this process, or on all of them; there is no reaching into another
+//! process's threads.
+//!
+//! The chain being run is the running thread's own: it is kept where
+//! `run` is on that thread's stack, and a thread-local slot says where.
+//! It was one for the whole process, which two threads running hooks at
+//! once would have shared.
+//!
+//! Every other kind of hook - the thread hooks on the keyboard, the
+//! mouse, window procedures and the rest, and the journal hooks - is
+//! refused with ERROR_NOT_SUPPORTED: this library has no place yet to
+//! call them from that would be honest. Windows installs them.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{fail, Handle, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn OpenThread(access: u32, inherit: i32, thread: u32) -> Handle;
+    fn GetProcessIdOfThread(thread: Handle) -> u32;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn TlsAlloc() -> u32;
+    fn TlsGetValue(index: u32) -> *mut c_void;
+    fn TlsSetValue(index: u32, value: *mut c_void) -> i32;
 }
 
+const WH_GETMESSAGE: i32 = 3;
 const WH_KEYBOARD_LL: i32 = 13;
 const WH_MOUSE_LL: i32 = 14;
 const HC_ACTION: i32 = 0;
 
 const ERROR_INVALID_HOOK_HANDLE: u32 = 1404;
+const ERROR_INVALID_HOOK_FILTER: u32 = 1426;
 const ERROR_INVALID_FILTER_PROC: u32 = 1427;
 const ERROR_GLOBAL_ONLY_HOOK: u32 = 1429;
 
@@ -105,11 +132,44 @@ const FREE: Hook = Hook {
 static mut HOOKS: [Hook; MAX_HOOKS] = [FREE; MAX_HOOKS];
 static NEXT_ORDER: AtomicU32 = AtomicU32::new(1);
 
-/// The chain being run: the hooks still to call, newest first, and the
-/// event they are being called for. `CallNextHookEx` takes the next one.
-static mut CHAIN: [usize; MAX_HOOKS] = [0; MAX_HOOKS];
-static CHAIN_LEN: AtomicUsize = AtomicUsize::new(0);
-static CHAIN_AT: AtomicUsize = AtomicUsize::new(0);
+/// The chain a thread is running: the hooks still to call, newest first,
+/// and how far it has got. `CallNextHookEx` takes the next one.
+struct Chain {
+    hooks: [usize; MAX_HOOKS],
+    len: usize,
+    at: usize,
+}
+
+/// The thread-local slot that says where the running thread's chain is,
+/// if it is running one: made the first time it is wanted.
+fn chain_slot() -> u32 {
+    const NONE: u32 = u32::MAX;
+    static SLOT: AtomicU32 = AtomicU32::new(NONE);
+    let slot = SLOT.load(Ordering::Acquire);
+    if slot != NONE {
+        return slot;
+    }
+    let made = unsafe { TlsAlloc() };
+    match SLOT.compare_exchange(NONE, made, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => made,
+        // Another thread made it first; this one's is not used again.
+        Err(theirs) => theirs,
+    }
+}
+
+/// Runs a chain on this thread: `f` with it in place, and whatever chain
+/// the thread was in the middle of - a hook procedure that retrieves
+/// messages itself - put back afterwards.
+fn with_chain<R>(chain: &mut Chain, f: impl FnOnce() -> R) -> R {
+    let slot = chain_slot();
+    unsafe {
+        let before = TlsGetValue(slot);
+        TlsSetValue(slot, chain as *mut Chain as *mut c_void);
+        let r = f();
+        TlsSetValue(slot, before);
+        r
+    }
+}
 
 type HookProc = extern "win64" fn(i32, usize, isize) -> isize;
 
@@ -126,26 +186,61 @@ fn slot(hook: Handle) -> Option<usize> {
     }
 }
 
-/// `SetWindowsHookExW`. A low-level hook is global by definition: a
-/// thread id is ERROR_GLOBAL_ONLY_HOOK and a null procedure is
-/// ERROR_INVALID_FILTER_PROC, as on Windows. The module handle is not
-/// needed - the procedure is in this process and is called here - and
-/// is not checked. Every other kind is refused (see the top of the file).
-#[unsafe(no_mangle)]
-pub extern "win64" fn SetWindowsHookExW(kind: i32, proc_: *const c_void, _module: Handle, thread: u32) -> Handle {
-    if kind != WH_KEYBOARD_LL && kind != WH_MOUSE_LL {
-        // -1 (WH_MSGFILTER) to 14 are hook kinds; anything else is not.
-        fail(if (-1..=14).contains(&kind) { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_PARAMETER });
-        return core::ptr::null_mut();
+/// Whether a thread id names a thread of this process.
+fn is_ours(thread: u32) -> bool {
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    unsafe {
+        if thread == GetCurrentThreadId() {
+            return true;
+        }
+        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
+        if handle.is_null() {
+            return false;
+        }
+        let ours = GetProcessIdOfThread(handle) == GetCurrentProcessId();
+        CloseHandle(handle);
+        ours
     }
-    if thread != 0 {
-        fail(ERROR_GLOBAL_ONLY_HOOK);
+}
+
+/// `SetWindowsHookExW`. A low-level hook is global by definition: a
+/// thread id is ERROR_GLOBAL_ONLY_HOOK. A message hook is a thread's: the
+/// thread named, which must be one of this process's, or with none named
+/// every thread of this process - for which Windows wants the module the
+/// procedure is in, since it would be put into other processes too, and
+/// says ERROR_HOOK_NEEDS_HMOD without one. A null procedure is
+/// ERROR_INVALID_FILTER_PROC. Every other kind is refused (see the top
+/// of the file).
+#[unsafe(no_mangle)]
+pub extern "win64" fn SetWindowsHookExW(kind: i32, proc_: *const c_void, module: Handle, thread: u32) -> Handle {
+    const ERROR_HOOK_NEEDS_HMOD: u32 = 1428;
+    if kind != WH_KEYBOARD_LL && kind != WH_MOUSE_LL && kind != WH_GETMESSAGE {
+        // -1 (WH_MSGFILTER) to 14 are hook kinds; anything else is not.
+        fail(if (-1..=14).contains(&kind) { ERROR_NOT_SUPPORTED } else { ERROR_INVALID_HOOK_FILTER });
         return core::ptr::null_mut();
     }
     if proc_.is_null() {
         fail(ERROR_INVALID_FILTER_PROC);
         return core::ptr::null_mut();
     }
+    let thread = if kind == WH_GETMESSAGE {
+        if thread == 0 && module.is_null() {
+            fail(ERROR_HOOK_NEEDS_HMOD);
+            return core::ptr::null_mut();
+        }
+        if thread != 0 && !is_ours(thread) {
+            fail(ERROR_INVALID_PARAMETER);
+            return core::ptr::null_mut();
+        }
+        thread
+    } else {
+        if thread != 0 {
+            fail(ERROR_GLOBAL_ONLY_HOOK);
+            return core::ptr::null_mut();
+        }
+        // A low-level hook runs on the thread that installed it.
+        unsafe { GetCurrentThreadId() }
+    };
     unsafe {
         let hooks = &raw mut HOOKS as *mut Hook;
         for i in 0..MAX_HOOKS {
@@ -153,7 +248,7 @@ pub extern "win64" fn SetWindowsHookExW(kind: i32, proc_: *const c_void, _module
                 hooks.add(i).write(Hook {
                     kind,
                     proc_: proc_ as usize,
-                    thread: GetCurrentThreadId(),
+                    thread,
                     order: NEXT_ORDER.fetch_add(1, Ordering::Relaxed),
                     ..FREE
                 });
@@ -183,26 +278,62 @@ pub extern "win64" fn UnhookWindowsHookEx(hook: Handle) -> i32 {
     1
 }
 
-/// Passes the event on to the next hook in the chain being run, and
-/// returns what that hook returned - or zero at the end of the chain, or
-/// when no chain is being run. The hook handle is not consulted, as on
-/// Windows, where the parameter is documented as ignored: the chain knows
-/// where it is.
+/// Passes the event on to the next hook in the chain this thread is
+/// running, and returns what that hook returned - or zero at the end of
+/// the chain, or when the thread is running none. The hook handle is not
+/// consulted, as on Windows, where the parameter is documented as
+/// ignored: the chain knows where it is.
 #[unsafe(no_mangle)]
 pub extern "win64" fn CallNextHookEx(_hook: Handle, code: i32, wparam: usize, lparam: isize) -> isize {
-    let at = CHAIN_AT.load(Ordering::Relaxed);
-    if at >= CHAIN_LEN.load(Ordering::Relaxed) {
+    let chain = unsafe { TlsGetValue(chain_slot()) } as *mut Chain;
+    if chain.is_null() {
         return 0;
     }
-    CHAIN_AT.store(at + 1, Ordering::Relaxed);
-    let i = unsafe { (&raw const CHAIN as *const usize).add(at).read() };
-    let hook = unsafe { (&raw const HOOKS as *const Hook).add(i).read() };
-    if hook.order == 0 {
-        // Unhooked by an earlier procedure in this chain: skipped.
-        return CallNextHookEx(_hook, code, wparam, lparam);
+    loop {
+        let i = unsafe {
+            if (*chain).at >= (*chain).len {
+                return 0;
+            }
+            (*chain).at += 1;
+            (*chain).hooks[(*chain).at - 1]
+        };
+        let hook = unsafe { (&raw const HOOKS as *const Hook).add(i).read() };
+        // One unhooked by an earlier procedure in this chain is skipped.
+        if hook.order != 0 {
+            let f: HookProc = unsafe { core::mem::transmute(hook.proc_) };
+            return f(code, wparam, lparam);
+        }
     }
-    let f: HookProc = unsafe { core::mem::transmute(hook.proc_) };
-    f(code, wparam, lparam)
+}
+
+/// Calls the hooks in `mine` - (when installed, which) pairs - newest
+/// first, as one chain on this thread, and says what the first answered.
+fn call_chain(mine: &mut [(u32, usize)], wparam: usize, lparam: isize) -> isize {
+    mine.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut chain = Chain { hooks: [0; MAX_HOOKS], len: mine.len(), at: 0 };
+    for (k, &(_, i)) in mine.iter().enumerate() {
+        chain.hooks[k] = i;
+    }
+    with_chain(&mut chain, || CallNextHookEx(core::ptr::null_mut(), HC_ACTION, wparam, lparam))
+}
+
+/// A message is about to be handed back to this thread from its queue,
+/// taken or only looked at: through the thread's message hooks, which
+/// may change it.
+pub(crate) fn got_message(message: &mut crate::Msg, taken: bool) {
+    let me = unsafe { GetCurrentThreadId() };
+    let mut mine = [(0u32, 0usize); MAX_HOOKS];
+    let mut n = 0;
+    for i in 0..MAX_HOOKS {
+        let h = unsafe { &*(&raw const HOOKS as *const Hook).add(i) };
+        if h.order != 0 && h.kind == WH_GETMESSAGE && (h.thread == me || h.thread == 0) {
+            mine[n] = (h.order, i);
+            n += 1;
+        }
+    }
+    if n != 0 {
+        call_chain(&mut mine[..n], taken as usize, message as *mut crate::Msg as isize);
+    }
 }
 
 /// Runs the hooks of one kind for one event: the chain of those
@@ -235,24 +366,7 @@ fn run(kind: i32, wparam: usize, data: &mut [u8; 32]) -> bool {
     if n == 0 {
         return false;
     }
-    mine[..n].sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    // A chain already running - a hook procedure that pumps messages -
-    // is put back afterwards, so its CallNextHookEx goes on where it was.
-    let saved_len = CHAIN_LEN.load(Ordering::Relaxed);
-    let saved_at = CHAIN_AT.load(Ordering::Relaxed);
-    let saved = unsafe { (&raw const CHAIN as *const [usize; MAX_HOOKS]).read() };
-    unsafe {
-        for (k, &(_, i)) in mine[..n].iter().enumerate() {
-            (&raw mut CHAIN as *mut usize).add(k).write(i);
-        }
-    }
-    CHAIN_LEN.store(n, Ordering::Relaxed);
-    CHAIN_AT.store(0, Ordering::Relaxed);
-    let answer = CallNextHookEx(core::ptr::null_mut(), HC_ACTION, wparam, data.as_mut_ptr() as isize);
-    unsafe { (&raw mut CHAIN as *mut [usize; MAX_HOOKS]).write(saved) };
-    CHAIN_LEN.store(saved_len, Ordering::Relaxed);
-    CHAIN_AT.store(saved_at, Ordering::Relaxed);
-    answer != 0
+    call_chain(&mut mine[..n], wparam, data.as_mut_ptr() as isize) != 0
 }
 
 /// The events kept for this thread's hooks, each run now and on its
@@ -272,13 +386,11 @@ pub(crate) fn run_pending() {
                 h.pending_len -= 1;
                 (h.proc_, e)
             };
-            let saved_len = CHAIN_LEN.swap(0, Ordering::Relaxed);
-            let saved_at = CHAIN_AT.swap(0, Ordering::Relaxed);
+            // A chain of that one hook: its CallNextHookEx finds the end.
             let mut data = event.data;
+            let mut alone = Chain { hooks: [0; MAX_HOOKS], len: 0, at: 0 };
             let f: HookProc = unsafe { core::mem::transmute(proc_) };
-            f(HC_ACTION, event.wparam, data.as_mut_ptr() as isize);
-            CHAIN_LEN.store(saved_len, Ordering::Relaxed);
-            CHAIN_AT.store(saved_at, Ordering::Relaxed);
+            with_chain(&mut alone, || f(HC_ACTION, event.wparam, data.as_mut_ptr() as isize));
         }
     }
 }

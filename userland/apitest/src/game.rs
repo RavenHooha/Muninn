@@ -127,6 +127,7 @@ unsafe extern "system" {
     fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
     fn PeekMessageW(msg: *mut [u64; 6], window: Handle, first: u32, last: u32, remove: u32) -> i32;
     fn SetWindowsHookExW(kind: i32, proc: *const c_void, module: Handle, thread: u32) -> Handle;
+    fn UnhookWindowsHookEx(hook: Handle) -> i32;
     fn LoadStringW(module: Handle, id: u32, into: *mut u16, room: i32) -> i32;
 }
 
@@ -580,10 +581,15 @@ fn api_sets() {
         let version = LoadLibraryA(b"version.dll\0".as_ptr());
         check(!version.is_null() && LoadLibraryA(b"api-ms-win-core-version-l1-1-0.dll\0".as_ptr()) == version,
               b"the version set is version.dll");
+        // Which of Windows' libraries a set's name is the name of: the
+        // thread pool's is kernelbase and the I/O set's kernel32, and the
+        // two are not one library.
         let kernel32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-        check(GetModuleHandleA(b"api-ms-win-core-threadpool-l1-2-0.dll\0".as_ptr()) == kernel32
+        let kernelbase = GetModuleHandleA(b"kernelbase.dll\0".as_ptr());
+        check(!kernelbase.is_null() && kernelbase != kernel32
+                  && GetModuleHandleA(b"api-ms-win-core-threadpool-l1-2-0.dll\0".as_ptr()) == kernelbase
                   && GetModuleHandleA(b"api-ms-win-core-io-l1-1-0.dll\0".as_ptr()) == kernel32,
-              b"the thread-pool and I/O sets are kernel32's");
+              b"the thread-pool set is kernelbase's and the I/O set kernel32's");
         let mut present = 9u8;
         let registry = counted(w!("api-ms-win-core-registry-l1-1-0"));
         check(ApiSetQueryApiSetPresence(registry.as_ptr() as *const u8, &mut present) == 0 && present == 1,
@@ -719,10 +725,11 @@ fn odds_and_ends() {
             }
         }
         check(found, b"and PeekMessageW finds it with no window");
-        set_last_error(0);
-        check(SetWindowsHookExW(3, fake_query as *const c_void, core::ptr::null_mut(), me_id).is_null()
-                  && last_error() == 50,
-              b"SetWindowsHookExW(WH_GETMESSAGE) refuses with ERROR_NOT_SUPPORTED (the low-level hooks are screen.rs's)");
+        // A hook on this thread's own messages (vlc.rs has what it is
+        // told and when).
+        let hook = SetWindowsHookExW(3, fake_query as *const c_void, core::ptr::null_mut(), me_id);
+        check(!hook.is_null() && UnhookWindowsHookEx(hook) != 0,
+              b"SetWindowsHookExW(WH_GETMESSAGE) on this thread, and it is taken off again");
         let mut text = [0u16; 16];
         set_last_error(0);
         check(LoadStringW(core::ptr::null_mut(), 1, text.as_mut_ptr(), 16) == 0 && last_error() == 1814,
