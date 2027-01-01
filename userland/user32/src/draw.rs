@@ -9,13 +9,22 @@
 //! goes nowhere - as on Windows, where nobody sees it either.
 //!
 //! Not here, though Windows has it: a window's shape limits what is drawn
-//! on it, but the desktop shows its pane whole; and a layered window's
-//! transparency is remembered and answered, not shown.
+//! on it, but the desktop shows its pane whole.
+//!
+//! A window that is see-through is shown so. Three things a program does
+//! make it one, and the kernel is told what they come to together
+//! (`composition`): a layered window given its attributes - a weight
+//! over all of it, a colour that is not drawn - or given its picture,
+//! whose pixels carry their own alpha; a window whose frame was extended
+//! over all of it, which Chromium does to every menu, tooltip and bubble
+//! so that their rounded corners and shadows show what is behind them;
+//! and a swapchain that asked for its alpha to count.
 
 use crate::queue::send;
 use crate::wm::{self, WS_CHILD};
-use crate::{fail, Handle, PaintStruct, Rect, WindowPos, DESKTOP, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-            ERROR_INVALID_WINDOW_HANDLE, RESIZE, REFUSED, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING};
+use crate::{fail, Handle, PaintStruct, Rect, WindowPos, COMPOSE, DESKTOP, ERROR_INVALID_HANDLE,
+            ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, RESIZE, REFUSED, WM_WINDOWPOSCHANGED,
+            WM_WINDOWPOSCHANGING};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr::{null, null_mut};
@@ -72,7 +81,9 @@ pub(crate) fn objects(most: bool) -> u32 {
 enum Layer {
     Not,
     Attributes { key: u32, alpha: u8, flags: u32 },
-    Picture,
+    /// Whether the picture's pixels carry their own alpha, how solid all
+    /// of it is, and the colour that is not drawn, if there is one.
+    Picture { pixels: bool, constant: u8, key: Option<u32> },
 }
 
 /// What a window has here that few windows have.
@@ -83,6 +94,16 @@ struct Beside {
     /// The one context of a window whose class says it keeps one.
     own_dc: usize,
     layer: Layer,
+    /// Its frame was extended over all of it (dwmapi): what it draws is
+    /// blended by its own alpha.
+    sheet: bool,
+    /// A swapchain on it asked for its alpha to count.
+    swapchain: bool,
+    /// That its frame was asked part of the way in, which changes
+    /// nothing here, has been said in the log.
+    part_said: bool,
+    /// What the kernel was last told of how it is composed.
+    told: u64,
 }
 
 struct Kept {
@@ -120,7 +141,8 @@ fn beside<R>(window: Handle, make: bool, f: impl FnOnce(&mut Beside) -> R) -> Op
         let i = match all.iter().position(|b| b.window == window as usize) {
             Some(i) => i,
             None if make => {
-                all.push(Beside { window: window as usize, shape: 0, own_dc: 0, layer: Layer::Not });
+                all.push(Beside { window: window as usize, shape: 0, own_dc: 0, layer: Layer::Not,
+                                  sheet: false, swapchain: false, part_said: false, told: SOLID });
                 all.len() - 1
             }
             None => return None,
@@ -950,11 +972,125 @@ pub unsafe extern "win64" fn GetWindowRgnBox(window: Handle, into: *mut Rect) ->
     if shape == 0 || into.is_null() { 0 } else { unsafe { GetRgnBox(shape as Handle, into) } }
 }
 
-// ---- layered windows ----------------------------------------------------------------------------------
+// ---- layered windows, and others that are seen through ---------------------------------------------
 
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const LWA_COLORKEY: u32 = 1;
 const LWA_ALPHA: u32 = 2;
+
+/// What the kernel is told of a window laid down whole: solid, and
+/// nothing else.
+const SOLID: u64 = 255 << 8;
+
+/// Tells the kernel how a window is to be put over what is under it, if
+/// that has changed: what its layered state, its frame and its swapchain
+/// ask together. `new` is a window the kernel has only now a number for,
+/// which has been told nothing yet.
+///
+/// The word: bit 0, its pixels' own alpha counts; bit 1, a colour is its
+/// key, in bits 32 to 55 as a pixel has it - blue lowest, where a
+/// COLORREF has red; bit 2, a press goes through where nothing is drawn -
+/// a pixel wholly clear, one of the key's colour, or all of a window
+/// whose weight is nothing - which Windows does for a layered window and
+/// for no other; bits 8 to 15, how solid all of it is; bits 56 up, which
+/// of the three asked.
+pub(crate) fn composition(window: Handle, new: bool) {
+    let Some(g) = wm::glass(window) else { return };
+    let layered = wm::with(|s| s.window(window).is_some_and(|w| w.ex & WS_EX_LAYERED != 0));
+    let word = beside(window, false, |b| {
+        let (mut pixels, mut constant, mut key, mut through) = (b.sheet || b.swapchain, 255u8, None, false);
+        let mut why = b.sheet as u64 | (b.swapchain as u64) << 3;
+        match b.layer {
+            Layer::Attributes { key: k, alpha, flags } if layered => {
+                if flags & LWA_ALPHA != 0 {
+                    constant = alpha;
+                }
+                if flags & LWA_COLORKEY != 0 {
+                    key = Some(k);
+                }
+                through = flags & (LWA_ALPHA | LWA_COLORKEY) != 0;
+                why |= (through as u64) << 2;
+            }
+            Layer::Picture { pixels: own, constant: c, key: k } if layered => {
+                pixels |= own;
+                (constant, key, through) = (c, k, true);
+                why |= 2;
+            }
+            _ => {}
+        }
+        // The key as a pixel has it: a COLORREF's red and blue change
+        // places.
+        let keyed = key.map_or(0, |k: u32| 2 | (((k & 0xFF) << 16 | k & 0xFF00 | k >> 16 & 0xFF) as u64) << 32);
+        let word = pixels as u64 | keyed | (through as u64) << 2 | (constant as u64) << 8 | why << 56;
+        let told = if new { SOLID } else { b.told };
+        b.told = word;
+        (word, told)
+    });
+    let Some((word, told)) = word else { return };
+    // The weight and the key, not who asked: the same composition asked
+    // for again is not told again.
+    if word & !(0xFF << 56) != told & !(0xFF << 56) {
+        unsafe { crate::muninn_window(COMPOSE, g as u64, word, 0) };
+    }
+}
+
+/// A window's extended style changed: one that is layered no longer has
+/// lost what layering gave it, as on Windows, where the attributes are
+/// given again if the style is.
+pub(crate) fn layering_changed(window: Handle, layered: bool) {
+    if !layered {
+        beside(window, false, |b| b.layer = Layer::Not);
+    }
+    composition(window, false);
+}
+
+/// For dwmapi's `DwmExtendFrameIntoClientArea`: a top-level window's
+/// frame reaches into it by these margins - left, right, top, bottom. A
+/// margin below zero is all of it, the "sheet of glass": what the window
+/// draws is then blended by its own alpha - how Windows shows such a
+/// window, and what Chromium asks for every window of its own that has a
+/// rounded corner. Margins of nothing put it back as it was made.
+///
+/// Margins above zero change nothing, and the log says so once for the
+/// window: on Windows the frame's own colour would show behind that much
+/// of the window, and a window here has no frame inside its rectangle -
+/// the desktop draws one round it.
+///
+/// Zero when the window is none, is a child, or is only for messages.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn muninn_window_sheet(window: Handle, margins: *const [i32; 4]) -> i32 {
+    if margins.is_null() || !wm::with(|s| s.window(window).is_some_and(|w| w.style & WS_CHILD == 0 && !w.message_only)) {
+        return 0;
+    }
+    let m = unsafe { margins.read_unaligned() };
+    let sheet = m.iter().any(|v| *v < 0);
+    let was = beside(window, true, |b| core::mem::replace(&mut b.sheet, sheet)).unwrap_or(false);
+    if !sheet && m.iter().any(|v| *v > 0) {
+        let said = beside(window, true, |b| core::mem::replace(&mut b.part_said, true)).unwrap_or(true);
+        if !said {
+            crate::say(&[b"a window asked for its frame to reach ", b", ", b", ", b" and ",
+                         b" pixels into it from the left, right, top and bottom: nothing changes, the frame here is round the window"],
+                       &[m[0] as i64, m[1] as i64, m[2] as i64, m[3] as i64, i64::MIN]);
+        }
+    }
+    if was != sheet {
+        composition(window, false);
+    }
+    1
+}
+
+/// For the Vulkan driver: a swapchain on this window asked for its alpha
+/// to count (VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR), or one that did
+/// is gone.
+#[unsafe(no_mangle)]
+pub extern "win64" fn muninn_window_alpha(window: Handle, counts: i32) {
+    let top = wm::GetAncestor(window, 2);
+    if wm::with(|s| s.window(top).is_none()) {
+        return;
+    }
+    beside(top, true, |b| b.swapchain = counts != 0);
+    composition(top, false);
+}
 
 /// Whether a window is layered: an error, already set, where it is not or
 /// is no window.
@@ -993,6 +1129,7 @@ pub extern "win64" fn SetLayeredWindowAttributes(window: Handle, key: u32, alpha
             flags,
         };
     });
+    composition(window, false);
     1
 }
 
@@ -1018,13 +1155,16 @@ const ULW_OPAQUE: u32 = 4;
 const ERROR_GEN_FAILURE: u32 = 31;
 
 /// Gives a layered window its picture, its size and its place at once,
-/// without a message. How solid each pixel is is not shown: the desktop
-/// here puts panes on it whole.
+/// without a message. How the picture is put over what is under it comes
+/// with it: by each pixel's own alpha and a weight over all of it
+/// (ULW_ALPHA, whose BLENDFUNCTION says which), without one colour
+/// (ULW_COLORKEY), or whole (ULW_OPAQUE). The pixels are copied as they
+/// are, alpha and all, and the kernel blends them.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn UpdateLayeredWindow(
     window: Handle, _screen: Handle, place: *const [i32; 2], size: *const [i32; 2], from: Handle, at: *const [i32; 2],
-    _key: u32, blend: *const u32, flags: u32,
+    key: u32, blend: *const u32, flags: u32,
 ) -> i32 {
     unsafe {
         if !layered(window) {
@@ -1062,7 +1202,15 @@ pub unsafe extern "win64" fn UpdateLayeredWindow(
             }
             wm::with(|s| if let Some(v) = s.window(window) { (v.w, v.h) = (w, h); });
         }
-        beside(window, true, |b| b.layer = Layer::Picture);
+        // A BLENDFUNCTION: the operation, flags, the weight over all of
+        // it, and whether the pixels have an alpha of their own
+        // (AC_SRC_ALPHA).
+        let how = if flags & ULW_ALPHA != 0 { blend.read_unaligned() } else { 0x00FF_0000 };
+        beside(window, true, |b| b.layer = Layer::Picture {
+            pixels: flags & ULW_ALPHA != 0 && how >> 24 & 1 != 0,
+            constant: (how >> 16) as u8,
+            key: (flags & ULW_COLORKEY != 0).then_some(key & 0xFF_FFFF),
+        });
         let [sx, sy] = if at.is_null() { [0, 0] } else { at.read_unaligned() };
         let dc = context(window);
         if dc.is_null() {
@@ -1070,6 +1218,12 @@ pub unsafe extern "win64" fn UpdateLayeredWindow(
         }
         let r = BitBlt(dc, 0, 0, w, h, from, sx, sy, SRCCOPY);
         ReleaseDC(window, dc);
+        // Told before the picture is shown, so that it is never on the
+        // screen laid down whole.
+        composition(window, false);
+        if let Some(g) = wm::glass(window) {
+            crate::muninn_window(crate::PRESENT, g as u64, 0, 0);
+        }
         r
     }
 }

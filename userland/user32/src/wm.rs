@@ -632,6 +632,7 @@ const WS_EX_NOPARENTNOTIFY: u32 = 4;
 /// A top-level window that a press of a button does not make the active
 /// one: a tooltip, a list dropped from a box, an on-screen keyboard.
 pub(crate) const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
 
 pub(crate) const HWND_MESSAGE: Handle = -3isize as Handle;
 /// The window every message-only window is a child of.
@@ -787,8 +788,14 @@ impl State {
             p.children.retain(|&c| c != h);
             p.children.insert(0, h);
         } else if !self.message_only.contains(&h) {
-            self.top.retain(|&c| c != h);
-            self.top.push(h);
+            // With it come the window that owns it and all that one
+            // owns, each owner under what it owns, as Windows orders
+            // them and as the kernel orders them on the screen.
+            let owners: Vec<(u32, u32)> = self.all().filter(|w| w.style & WS_CHILD == 0)
+                .map(|w| (w.handle, w.parent)).collect();
+            let mut top = core::mem::take(&mut self.top);
+            crate::stack::raise(&mut top, h, |w| owners.iter().find(|o| o.0 == w).map(|o| o.1).filter(|p| *p != 0));
+            self.top = top;
         }
     }
 
@@ -884,7 +891,40 @@ pub(crate) fn glass_made(h: Handle) -> Option<usize> {
     }
     let class = narrowed(&class_name(h).unwrap_or_default());
     crate::say(&[b"window ", b" of class ", &class, b" ", b"x"], &[g as i64, i64::MIN, i64::MIN, w as i64, ht as i64]);
+    // The kernel knows nothing of this window yet: how it is to be put
+    // over what is under it, and which window owns it - and that this
+    // one may own others it had a number for already.
+    crate::draw::composition(h, true);
+    tell_owners();
     Some(g)
+}
+
+/// Tells the kernel which window owns each of this program's top-level
+/// windows that it has a number for: the nearest up the line of owners
+/// that it has a number for too. The kernel keeps a window above the one
+/// that owns it, as Windows does (kernel/src/stack.rs); it is told again
+/// whenever a window gets its number or an owner changes, and nothing
+/// happens when what it is told is what it knew.
+pub(crate) fn tell_owners() {
+    let pairs: Vec<(usize, Option<usize>)> = with(|s| {
+        let tops: Vec<(usize, u32)> = s.all().filter(|w| w.style & WS_CHILD == 0 && !w.message_only)
+            .filter_map(|w| w.glass.map(|g| (g, w.parent))).collect();
+        tops.into_iter().map(|(g, mut up)| {
+            let mut by = None;
+            for _ in 0..16 {
+                let Some(o) = s.window(as_handle(up)) else { break };
+                if let Some(og) = o.glass.filter(|og| *og != g && o.style & WS_CHILD == 0) {
+                    by = Some(og);
+                    break;
+                }
+                up = o.parent;
+            }
+            (g, by)
+        }).collect()
+    });
+    for (g, by) in pairs {
+        unsafe { crate::muninn_window(crate::OWNER, g as u64, by.map_or(u64::MAX, |b| b as u64), 0) };
+    }
 }
 
 /// For the Vulkan driver, which draws on a window: the kernel's number for a
@@ -1395,6 +1435,9 @@ pub extern "win64" fn SetParent(h: Handle, parent: Handle) -> Handle {
         s.link(v, parent as usize as u32, child, only);
         Ok(was)
     });
+    if r.is_ok() {
+        tell_owners();
+    }
     r.unwrap_or_else(|code| {
         fail(code);
         null_mut()
@@ -1561,6 +1604,10 @@ const GWLP_USERDATA: i32 = -21;
 
 /// One of a window's words, `size` bytes of it, and what it becomes.
 fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> isize {
+    // What the kernel is told of when it changes: whether the window is
+    // layered, and which window owns it.
+    let mut layered = None;
+    let mut owner = false;
     let r = with(|s| {
         let w = s.window(h).ok_or(crate::ERROR_INVALID_WINDOW_HANDLE)?;
         Ok(match index {
@@ -1583,7 +1630,12 @@ fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> i
             }
             GWL_EXSTYLE => {
                 let was = w.ex as i32 as isize;
-                if let Some(v) = set { w.ex = v as u32; }
+                if let Some(v) = set {
+                    w.ex = v as u32;
+                    if (was as u32 ^ w.ex) & WS_EX_LAYERED != 0 {
+                        layered = Some(w.ex & WS_EX_LAYERED != 0);
+                    }
+                }
                 was
             }
             GWLP_USERDATA => {
@@ -1604,7 +1656,10 @@ fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> i
             GWLP_HWNDPARENT => {
                 let was = w.parent as isize;
                 if let Some(v) = set {
-                    if w.style & WS_CHILD == 0 { w.parent = v as u32; }
+                    if w.style & WS_CHILD == 0 {
+                        w.parent = v as u32;
+                        owner = true;
+                    }
                 }
                 was
             }
@@ -1619,6 +1674,12 @@ fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> i
             _ => return Err(ERROR_INVALID_INDEX),
         })
     });
+    if let Some(layered) = layered {
+        crate::draw::layering_changed(h, layered);
+    }
+    if owner {
+        tell_owners();
+    }
     r.unwrap_or_else(|code| {
         fail(code);
         0

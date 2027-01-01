@@ -238,6 +238,7 @@ unsafe extern "system" {
     fn DwmGetWindowAttribute(window: Handle, attribute: u32, value: *mut c_void, size: u32) -> i32;
     fn DwmDefWindowProc(window: Handle, message: u32, wparam: usize, lparam: isize, result: *mut isize) -> i32;
     fn DwmExtendFrameIntoClientArea(window: Handle, margins: *const [i32; 4]) -> i32;
+    fn DwmIsCompositionEnabled(enabled: *mut i32) -> i32;
     fn DwmSetWindowAttribute(window: Handle, attribute: u32, value: *const c_void, size: u32) -> i32;
 }
 
@@ -866,8 +867,17 @@ unsafe fn dwmapi() {
         let mut result = 77isize;
         let r = DwmDefWindowProc(BOGUS, 0x84, 0, 0, &mut result);
         check(r == 0 && result == 77, b"DwmDefWindowProc: no message is the compositor's, and the result is left alone", r as u64);
+        // Asked of Windows 11 with windows nobody sees (2026-12-31): no
+        // window is an argument it will not have here, where the two
+        // calls above say the handle is none.
+        const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
         let r = DwmExtendFrameIntoClientArea(BOGUS, &[0; 4]);
-        check(r == E_HANDLE, b"DwmExtendFrameIntoClientArea on no window: E_HANDLE", r as u64);
+        check(r == E_INVALIDARG, b"DwmExtendFrameIntoClientArea on no window: E_INVALIDARG", r as u64);
+        let mut on = 7i32;
+        let r = DwmIsCompositionEnabled(&mut on);
+        check(r == 0 && on == 1, b"DwmIsCompositionEnabled: S_OK, and it is", on as u64);
+        let r = DwmIsCompositionEnabled(core::ptr::null_mut());
+        check(r == E_INVALIDARG, b"  with nowhere to say so: E_INVALIDARG", r as u64);
     }
 }
 

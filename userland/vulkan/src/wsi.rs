@@ -18,6 +18,8 @@ unsafe extern "system" {
     fn GetClientRect(window: isize, rect: *mut [i32; 4]) -> i32;
     /// The kernel's number for a window, given it now if it had none.
     fn muninn_glass(window: isize) -> u64;
+    /// Whether what is presented on a window is blended by its own alpha.
+    fn muninn_window_alpha(window: isize, counts: i32);
 }
 
 pub struct Surface {
@@ -85,7 +87,13 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
             max_image_array_layers: 1,
             supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
             current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
-            supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+            // What NVIDIA's driver for Windows says of a Win32 surface
+            // on this card, asked of it with a window nobody sees: the
+            // image laid down whole, or blended by its own alpha with
+            // its colours multiplied by it already. The second is done:
+            // the desktop blends the window's pane so.
+            supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE
+                | vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
             supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_DST,
         };
@@ -166,8 +174,14 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
         images.push(handle(image));
     }
     let fifo = info.present_mode != vk::PresentModeKHR::MAILBOX;
-    log!("vulkan: a swapchain of {} images, {}x{}, {}", count, width, height,
-         if fifo { "FIFO" } else { "mailbox" });
+    // The window is blended by what its newest swapchain asked. One that
+    // asked for nothing is laid down whole, unless the window itself was
+    // made see-through some other way, which is user32's to know.
+    let blended = info.composite_alpha == vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+    unsafe { muninn_window_alpha(surface.hwnd, blended as i32) };
+    log!("vulkan: a swapchain of {} images, {}x{}, {}{}", count, width, height,
+         if fifo { "FIFO" } else { "mailbox" },
+         if blended { ", blended by its own alpha" } else { "" });
     crate::capture::swapchain_made(width);
     let extent = vk::Extent2D { width, height };
     unsafe { *out = handle(Swapchain { window, hwnd: surface.hwnd, extent, fifo, images }) };
