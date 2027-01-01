@@ -32,10 +32,12 @@ use alloc::vec::Vec;
 
 mod image;
 mod memory;
+mod pressure;
 mod sample;
 mod shared_check;
 use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
+pub use pressure::pressure;
 pub use shared_check::{
     read_shared_record, shared_limit, SharedRecord, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
     SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
@@ -7481,6 +7483,13 @@ pub fn compile_specialized(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)
 /// `compile_specialized`, with what `opts` asks for as well.
 pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options)
                        -> Result<Compiled, String> {
+    compile_seen(words, bind, spec, opts, &mut |_| {})
+}
+
+/// `compile_options`, showing `seen` the operations the allocator is
+/// about to be given (compile/pressure.rs looks at what they hold).
+fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Options, seen: &mut dyn FnMut(&[Ir]))
+                -> Result<Compiled, String> {
     let m = spirv::parse_specialized(words, spec)?;
     let stage = match m.model {
         spirv::MODEL_VERTEX => Stage::Vertex,
@@ -7603,6 +7612,7 @@ pub fn compile_options(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], o
         0
     };
 
+    seen(&l.ir);
     let a = allocate(&l.ir, constant_loads)?;
     let mut instrs = schedule(&a.out)?;
     mark_reuse(&mut instrs);

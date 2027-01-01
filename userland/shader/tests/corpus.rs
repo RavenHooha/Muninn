@@ -227,9 +227,30 @@ fn the_registers_a_private_corpus_takes() {
         }
     }
     rows.sort_by(|a, b| b.cmp(a));
-    for (registers, instructions, compute, name) in rows.iter().take(40) {
+    // The forty heaviest, or as many as SHADER_ROWS says.
+    let shown = std::env::var("SHADER_ROWS").ok().and_then(|n| n.parse().ok()).unwrap_or(40);
+    for (registers, instructions, compute, name) in rows.iter().take(shown) {
         println!("{registers:4} registers  {instructions:6} instructions  {}  {name}", if *compute { "compute" } else { "       " });
     }
     let over = |n: u32| rows.iter().filter(|r| r.0 > n).count();
     println!("{} modules; over 32 registers: {}, over 64: {}, over 128: {}", rows.len(), over(32), over(64), over(128));
+}
+
+/// What holds the registers of one module of a private corpus
+/// (SHADER_MODULE, its file name without the extension): where the most
+/// values are alive at once and what they are.
+#[test]
+#[ignore]
+fn what_a_module_holds() {
+    let (Ok(dir), Ok(name)) = (std::env::var("SHADER_CORPUS"), std::env::var("SHADER_MODULE")) else { return };
+    let p = Path::new(&dir).join(format!("{name}.spv"));
+    let b = std::fs::read(&p).unwrap();
+    let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+    let listing = std::env::var("SHADER_LISTING").is_ok();
+    let r = match &layout {
+        Some(l) => shader::pressure(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default(), listing),
+        None => shader::pressure(&w, &any_binding, &[], Default::default(), listing),
+    };
+    println!("{}", r.unwrap());
 }
