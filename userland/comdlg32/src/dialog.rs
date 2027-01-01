@@ -524,8 +524,15 @@ unsafe extern "system" fn unadvise(this: Object, cookie: u32) -> i32 {
     }
 }
 
+/// What must be true of the answer, and how it is asked for. One file
+/// cannot be saved as several: a save dialog refuses
+/// FOS_ALLOWMULTISELECT, and keeps the options it had.
 unsafe extern "system" fn set_options(this: Object, options: u32) -> i32 {
-    unsafe { dialog(this) }.options = options;
+    let d = unsafe { dialog(this) };
+    if d.save && options & FOS_ALLOWMULTISELECT != 0 {
+        return E_INVALIDARG;
+    }
+    d.options = options;
     S_OK
 }
 
@@ -547,7 +554,13 @@ unsafe extern "system" fn set_default_folder(this: Object, item: Object) -> i32 
     }
 }
 
+/// The folder to begin in. No item is taken too, as Windows takes it,
+/// and means that none was said.
 unsafe extern "system" fn set_folder(this: Object, item: Object) -> i32 {
+    if item.is_null() {
+        unsafe { dialog(this) }.folder.clear();
+        return S_OK;
+    }
     match unsafe { path_of(item) } {
         Some(path) => {
             unsafe { dialog(this) }.folder = path;
@@ -720,7 +733,7 @@ unsafe extern "system" fn get_results(this: Object, out: *mut Object) -> i32 {
     let d = unsafe { dialog(this) };
     unsafe { out.write_unaligned(core::ptr::null_mut()) };
     if d.results.is_empty() {
-        return E_UNEXPECTED;
+        return E_FAIL;
     }
     unsafe { items(&d.results, out) }
 }
@@ -765,13 +778,15 @@ unsafe extern "system" fn get_properties(_this: Object, out: *mut Object) -> i32
 
 // ---- IOleWindow ----------------------------------------------------------------
 
+/// The window that stands for the picker while it is up; none, and no
+/// failure in that, while it is not - as Windows says of a dialog that
+/// is not showing.
 unsafe extern "system" fn get_window(this: Object, out: *mut Handle) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let d = unsafe { dialog(this) };
-    unsafe { out.write_unaligned(d.stand_in) };
-    if d.stand_in.is_null() { E_FAIL } else { S_OK }
+    unsafe { out.write_unaligned(dialog(this).stand_in) };
+    S_OK
 }
 
 unsafe extern "system" fn context_sensitive_help(_this: Object, _enter: i32) -> i32 {
@@ -815,7 +830,9 @@ fn new_dialog(save: bool) -> Object {
         },
         kinds: Vec::new(),
         kinds_set: false,
-        kind: 1,
+        // None, until there are kinds to choose among: what Windows
+        // says of a dialog that has been told of none.
+        kind: 0,
         title: Vec::new(),
         accept: Vec::new(),
         name: Vec::new(),

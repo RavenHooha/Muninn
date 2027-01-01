@@ -188,7 +188,7 @@ const EXPECTED: [(&str, &str); 16] = [
     ("open-mouse", "1 <D>\\beta.txt off=1 ext=6 kind=1 title=beta.txt flags=0x81808 err=0x0"),
     ("com-open", "0x0 <D>\\sub\\inner.txt kind=1 folders=2 ok=1 kinds=1"),
     ("com-many", "0x0 2: <D>\\alpha.txt <D>\\beta.txt kind=1"),
-    ("com-folder", "0x0 <D>\\sub kind=1 folders=1 ok=1 kinds=0"),
+    ("com-folder", "0x0 <D>\\sub kind=0 folders=1 ok=1 kinds=0"),
     ("com-save", "0x0 <D>\\page.htm kind=1"),
     ("com-cancel", "0x800704c7 result=0x8000ffff"),
     ("com-refuse", "0x0 <D>\\alpha.txt kind=1 folders=1 ok=2 kinds=1"),
