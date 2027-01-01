@@ -183,14 +183,31 @@ pub fn run() {
                     why = Some("the picker went under the window it was for when that was brought to the front");
                     break;
                 }
-                // The asker's own thread first takes the front it was
-                // given, and only then hands it on: both have to have
-                // happened and be done with before a key is sent.
+                // The asker's own thread takes the front it was given when
+                // it next looks - which may be after the picker has come
+                // forward, and is then a second taking - and the library
+                // hands it on each time it finds it so. All of that has
+                // to be over before a key is sent: the picker in front,
+                // and still in front after the asker has come round to
+                // its messages several times with nothing to do.
                 let began = time::cycles();
-                let mut back = 0;
-                while back < 200 && time::ms_since(began) < 5000 {
-                    back = if up() { back + 1 } else { 0 };
-                    thread::yield_now();
+                let mut calm = false;
+                while !calm && time::ms_since(began) < 8000 {
+                    let (_, asked) = desk::settled(asker);
+                    let waited = time::cycles();
+                    while desk::settled(asker).1 < asked + 12 && time::ms_since(waited) < 2000 {
+                        thread::yield_now();
+                    }
+                    calm = up() && desk::settled(asker).0;
+                    if calm {
+                        // And once more round, to see that it stays.
+                        let (_, asked) = desk::settled(asker);
+                        let waited = time::cycles();
+                        while desk::settled(asker).1 < asked + 12 && time::ms_since(waited) < 2000 {
+                            thread::yield_now();
+                        }
+                        calm = up();
+                    }
                 }
                 if !up() {
                     crate::serial_println!("  the asking window kept the front, and the keys with it");
