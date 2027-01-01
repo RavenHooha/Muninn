@@ -567,6 +567,12 @@ pub struct Entry {
     pub cluster: u32,
     pub size: u32,
     pub directory: bool,
+    /// When it was made, last written and last looked at (the day only),
+    /// as Windows counts time - 100 ns since 1601 - or zero where the
+    /// record does not say.
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
 }
 
 // ---- names -----------------------------------------------------------
@@ -888,9 +894,100 @@ fn records_for(units: &[u16], short: &[u8; 11], long: bool, body: &[u8; 21]) -> 
 
 /// Bytes 11..32 of a short record: attribute, cluster split across its
 /// two halves, size; every time field zero.
+// ---- when ------------------------------------------------------------
+//
+// A record says when its file was made, when it was last written and the
+// day it was last looked at: a date as years from 1980, month and day in
+// sixteen bits, a time as hours, minutes and seconds by twos in sixteen
+// more, and for the making a byte of hundredths to make up the odd
+// second. No zone: the time is the one on the wall of whoever wrote it.
+// Muninn's wall is UTC until it has a zone of its own to be set to.
+//
+// Everything Muninn wrote said 1980-00-00 0:00, which is no date at all:
+// the fields were left zero. On a stick that did not matter much. With
+// the system on a disk of its own, programs keep what they know by when
+// a file last changed.
+
+/// The time new and changed records are stamped with, as Windows counts
+/// it (100 ns since 1601, UTC), or zero for none: the driver has no clock
+/// of its own, and whoever changes a volume says when it is (`set_now`).
+static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Says what time it is, for the records written from here on.
+pub fn set_now(filetime: u64) {
+    NOW.store(filetime, Ordering::Relaxed);
+}
+
+const SECOND: u64 = 10_000_000;
+/// From 1601 to 1970, in seconds.
+const TO_1970: u64 = 11_644_473_600;
+
+/// Days from 1970-01-01 to a date of the calendar in use.
+fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// The date that many days from 1970-01-01.
+fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe + era * 400 + (month <= 2) as i64, month, day)
+}
+
+/// A record's date, time and hundredths as Windows counts time, or zero
+/// for a date that is none (all zeroes, a month or a day that is not).
+pub fn when(date: u16, time: u16, hundredths: u8) -> u64 {
+    let (year, month, day) = (1980 + (date >> 9) as i64, (date >> 5 & 15) as i64, (date & 31) as i64);
+    let (hour, minute, second) = ((time >> 11) as u64, (time >> 5 & 63) as u64, (time & 31) as u64 * 2);
+    if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 || hundredths > 199 {
+        return 0;
+    }
+    let seconds = days_to(year, month, day) as u64 * 86_400 + hour * 3600 + minute * 60 + second;
+    (seconds + TO_1970) * SECOND + hundredths as u64 * (SECOND / 100)
+}
+
+/// The other way: (date, time, hundredths), or None for a time a record
+/// cannot hold - before 1980, after 2107, or none.
+pub fn stamp(filetime: u64) -> Option<(u16, u16, u8)> {
+    let seconds = (filetime / SECOND).checked_sub(TO_1970)?;
+    let (year, month, day) = date_of((seconds / 86_400) as i64);
+    if filetime == 0 || !(1980..=2107).contains(&year) {
+        return None;
+    }
+    let of_day = seconds % 86_400;
+    let date = ((year - 1980) << 9 | month << 5 | day) as u16;
+    let time = (of_day / 3600 << 11 | of_day / 60 % 60 << 5 | of_day % 60 / 2) as u16;
+    Some((date, time, (of_day % 2 * 100 + filetime % SECOND / (SECOND / 100)) as u8))
+}
+
+/// A short record written to now: when, and the day it was looked at.
+fn touch(record: &mut [u8]) {
+    if let Some((date, time, _)) = stamp(NOW.load(Ordering::Relaxed)) {
+        record[18..20].copy_from_slice(&date.to_le_bytes());
+        record[22..24].copy_from_slice(&time.to_le_bytes());
+        record[24..26].copy_from_slice(&date.to_le_bytes());
+    }
+}
+
 fn body(attr: u8, cluster: u32, size: u32) -> [u8; 21] {
     let mut r = [0u8; 32];
     r[11] = attr;
+    // Made now, and written now.
+    if let Some((date, time, hundredths)) = stamp(NOW.load(Ordering::Relaxed)) {
+        r[13] = hundredths;
+        r[14..16].copy_from_slice(&time.to_le_bytes());
+        r[16..18].copy_from_slice(&date.to_le_bytes());
+        touch(&mut r);
+    }
     r[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
     r[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
     r[28..32].copy_from_slice(&size.to_le_bytes());
@@ -937,6 +1034,11 @@ struct Record {
     attr: u8,
     cluster: u32,
     size: u32,
+    /// When it was made, last written and last looked at, as Windows
+    /// counts time; zero for what the record does not say.
+    created: u64,
+    modified: u64,
+    accessed: u64,
 }
 
 impl Record {
@@ -1037,6 +1139,9 @@ fn records(d: &Dir) -> Vec<Record> {
             attr,
             cluster: ((le16(r, 20) as u32) << 16) | le16(r, 26) as u32,
             size: le32(r, 28),
+            created: when(le16(r, 16), le16(r, 14), r[13]),
+            modified: when(le16(r, 24), le16(r, 22), 0),
+            accessed: when(le16(r, 18), 0, 0),
         });
     }
     out
@@ -1061,6 +1166,9 @@ impl Fat {
             cluster,
             size: if directory { 0 } else { r.size },
             directory,
+            created: r.created,
+            modified: r.modified,
+            accessed: r.accessed,
         }
     }
 
@@ -1834,6 +1942,7 @@ impl Fat {
                 let old = r.cluster;
                 let rec = &mut d.bytes[at * 32..at * 32 + 32];
                 rec[11] |= 0x20; // changed since the last backup
+                touch(rec);
                 rec[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
                 rec[26..28].copy_from_slice(&(first as u16).to_le_bytes());
                 rec[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
@@ -1989,6 +2098,9 @@ impl Fat {
             cluster: self.root_cluster,
             size: 0,
             directory: true,
+            created: 0,
+            modified: 0,
+            accessed: 0,
         };
         for part in path.split(['/', '\\']) {
             if part.is_empty() || part == "." {
@@ -2398,6 +2510,7 @@ impl Fat {
     fn set_record(&self, dev: &mut (impl Blocks + ?Sized), place: &mut Place, first: u32, size: u64) -> bool {
         let Some((lba, at, mut s)) = self.record(dev, place) else { return false };
         s[at + 11] |= 0x20; // changed since the last backup
+        touch(&mut s[at..at + 32]);
         s[at + 20..at + 22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
         s[at + 26..at + 28].copy_from_slice(&(first as u16).to_le_bytes());
         s[at + 28..at + 32].copy_from_slice(&(size as u32).to_le_bytes());

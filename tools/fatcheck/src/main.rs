@@ -1541,6 +1541,59 @@ mod tests {
         assert_eq!(next.same, 1);
     }
 
+    /// When: a record's date and time to Windows' count and back, and what
+    /// the driver writes when it is told the time - a file made now, one
+    /// written later with its making kept, a name changed with both kept,
+    /// a file put in another's place with the first one's making kept, a
+    /// directory - and that with no time said, nothing is written, as it
+    /// always was.
+    #[test]
+    fn records_say_when() {
+        // 2027-01-01 12:34:56.78 UTC.
+        let then: u64 = (1_798_806_896 + 11_644_473_600) * 10_000_000 + 7_800_000;
+        let (date, time, hundredths) = fat::stamp(then).unwrap();
+        assert_eq!((date >> 9, date >> 5 & 15, date & 31), (47, 1, 1));
+        assert_eq!((time >> 11, time >> 5 & 63, time & 31, hundredths), (12, 34, 28, 78));
+        assert_eq!(fat::when(date, time, hundredths), then);
+        // The last day of a leap February, the first second of 1980 and
+        // the last a record can hold.
+        for (y, m, d, h, mi, sec) in [(2028u64, 2u64, 29u64, 23u64, 59u64, 58u64), (1980, 1, 1, 0, 0, 0), (2107, 12, 31, 23, 59, 58)] {
+            let date = ((y - 1980) << 9 | m << 5 | d) as u16;
+            let time = (h << 11 | mi << 5 | sec / 2) as u16;
+            assert_eq!(fat::stamp(fat::when(date, time, 0)), Some((date, time, 0)), "{y}-{m}-{d}");
+        }
+        assert_eq!(fat::when(0, 0, 0), 0, "no date is none");
+        assert_eq!(fat::stamp(0), None);
+        assert_eq!(fat::stamp(116_444_736_000_000_000), None, "1970 is before a record's first year");
+
+        let (fs, mut dev) = fresh(8);
+        let later = then + 3_600 * 10_000_000;
+        fat::set_now(0);
+        fs.create(&mut dev, "UNSAID.TXT", b"x").unwrap();
+        fat::set_now(then);
+        fs.create(&mut dev, "made now.txt", b"first").unwrap();
+        fs.create(&mut dev, "REPLACED.TXT", b"first").unwrap();
+        fs.mkdir(&mut dev, "a folder").unwrap();
+        let made = fs.walk(&mut dev, "made now.txt").unwrap();
+        assert_eq!(made.created, then);
+        // Written to the two seconds, looked at to the day.
+        assert_eq!(made.modified, then - then % 20_000_000);
+        assert_eq!(made.accessed, then - then % 864_000_000_000);
+        assert_eq!(fs.walk(&mut dev, "a folder").unwrap().created, then);
+        assert_eq!(fs.walk(&mut dev, "UNSAID.TXT").unwrap().created, 0);
+
+        fat::set_now(later);
+        assert!(fs.append(&mut dev, "made now.txt", b" and more"));
+        fs.create(&mut dev, "REPLACED.TXT", b"second, and longer").unwrap();
+        assert!(fs.rename(&mut dev, "made now.txt", "called otherwise.txt"));
+        for name in ["called otherwise.txt", "REPLACED.TXT"] {
+            let e = fs.walk(&mut dev, name).unwrap();
+            assert_eq!(e.created, then, "{name}: made when it was made");
+            assert_eq!(e.modified, later - later % 20_000_000, "{name}: written when it was written");
+        }
+        fat::set_now(0);
+    }
+
     #[test]
     fn scenario_small_clusters() {
         let (fs, mut dev) = fresh(1);

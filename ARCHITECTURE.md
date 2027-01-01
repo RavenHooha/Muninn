@@ -532,6 +532,12 @@ where it is, and a directory that is on one volume only gets what is
 made in it: a folder that exists on the stick alone is how a program's
 output is sent to the stick on purpose.
 
+A file on any of Muninn's volumes says when it was made and when it was
+last written (`fat::set_now`, `vfs::stat_times`): the driver has no
+clock, so whoever changes a volume says what time it is, and a record is
+stamped with it. Every file used to say 1980. The time is UTC, which is
+the wall Muninn has until it has a zone of its own to be set to.
+
 With no such partition, or one nobody has said `settle` to, everything is
 as it was, on the stick. `tools/settlecheck.py` holds all of this from
 outside, in the emulator, against a disk every block of which is filled:

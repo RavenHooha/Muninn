@@ -2970,6 +2970,15 @@ fn file_info(what: u64, path: u64, len: u64, into: u64) -> u64 {
                 out[0..4].copy_from_slice(&attributes.to_le_bytes());
                 out[4..8].copy_from_slice(&(directory as u32).to_le_bytes());
                 out[8..16].copy_from_slice(&size.to_le_bytes());
+                // When, as its record has it: a record says when it was
+                // written and not when anything else about it changed, so
+                // that is both.
+                if let Some((created, modified, accessed)) = crate::vfs::stat_times(&name) {
+                    out[16..24].copy_from_slice(&created.to_le_bytes());
+                    out[24..32].copy_from_slice(&modified.to_le_bytes());
+                    out[32..40].copy_from_slice(&accessed.to_le_bytes());
+                    out[40..48].copy_from_slice(&modified.to_le_bytes());
+                }
             }
             if crate::vm::copy_to_user(into, &out) { 0 } else { REFUSED }
         }

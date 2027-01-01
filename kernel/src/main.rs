@@ -6660,6 +6660,25 @@ fn file_writes() {
     check::record("files can be changed", true,
                   "appended, emptied, renamed and deleted, refused a full \
                    directory, and grew one past its first cluster");
+
+    // And a file says when: one made now was made now, by the clock the
+    // machine has, and not in 1980, which is what every file said.
+    match crate::clock::now() {
+        Some(now) => {
+            let _ = vfs::write("WHEN.TXT", b"now\n");
+            let times = vfs::stat_times("WHEN.TXT");
+            let _ = vfs::remove("WHEN.TXT");
+            let unix = |filetime: u64| (filetime / 10_000_000).saturating_sub(11_644_473_600);
+            let good = times.is_some_and(|(made, written, _)| {
+                unix(made).abs_diff(now) <= 5 && unix(written).abs_diff(now) <= 5
+            });
+            if let Some((made, written, _)) = times {
+                serial_println!("  a file made now says it was made at {} and written at {}", clock::text(unix(made)), clock::text(unix(written)));
+            }
+            check::record("a file says when it was made and written", good, "the time the clock has, within seconds");
+        }
+        None => check::absent("a file says when it was made and written", "this machine's clock could not be read"),
+    }
 }
 
 /// Long file names: made, listed, found, read, renamed and deleted.

@@ -686,6 +686,9 @@ fn changed<T>(disk: Disk, f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> O
     // Before and after: a reader that made its runs while this was
     // under way must not keep them.
     FAT_GEN.fetch_add(1, Ordering::AcqRel);
+    // What time it is, for the records this writes: the driver has no
+    // clock. Nothing, on a machine whose clock could not be read.
+    crate::fat::set_now(crate::clock::now().map_or(0, |s| (s + 11_644_473_600) * 10_000_000));
     with_disk(disk, |b| {
         let done = f(b);
         FAT_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1116,6 +1119,9 @@ pub fn list_dir(path: &str) -> Option<(String, Vec<crate::fat::Entry>)> {
         cluster: 0,
         size: e.attr.size.min(u32::MAX as u64) as u32,
         directory: e.attr.directory,
+        created: e.attr.created,
+        modified: e.attr.modified,
+        accessed: e.attr.accessed,
     }).collect()))
 }
 
@@ -2320,6 +2326,16 @@ pub fn stat(path: &str) -> Option<bool> {
 /// `stat`, and the size: what the directory record says, which for a
 /// directory is zero. Answered from the record, so asking costs a walk
 /// and not a read of the file.
+/// When something on one of Muninn's own volumes was made, last written
+/// and last looked at, as Windows counts time; zero for what its record
+/// does not say. None if it is on none of them.
+pub fn stat_times(path: &str) -> Option<(u64, u64, u64)> {
+    let mounts = MOUNTS.look();
+    mounts.iter()
+        .find_map(|m| with_disk(m.disk, |b| m.fs.walk(b, path)).flatten())
+        .map(|e| (e.created, e.modified, e.accessed))
+}
+
 pub fn stat_size(path: &str) -> Option<(bool, u64)> {
     let mounts = MOUNTS.look();
     for m in mounts.iter() {
@@ -2436,9 +2452,9 @@ impl Listed {
             size: e.size as u64,
             directory: e.directory,
             attributes: if e.directory { 0x10 } else { 0x80 },
-            created: 0,
-            modified: 0,
-            accessed: 0,
+            created: e.created,
+            modified: e.modified,
+            accessed: e.accessed,
         }
     }
     fn from_ntfs(e: &crate::ntfs::DirEntry) -> Listed {
