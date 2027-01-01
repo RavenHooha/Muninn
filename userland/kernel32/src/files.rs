@@ -1439,6 +1439,11 @@ struct Search {
     pattern_len: usize,
     list: *mut u8,
     list_len: usize,
+    /// How many of the directory's own two names, `.` and `..`, have
+    /// been offered: they come first, as Windows lists them, in every
+    /// directory but a drive's top, which has neither. The kernel's
+    /// list does not hold them.
+    own: u8,
     // Then the directory's bytes, then the pattern's units (aligned).
 }
 
@@ -1500,6 +1505,18 @@ fn search_of(handle: Handle) -> Option<&'static mut Search> {
 /// matches. False when there are no more.
 fn next_match(s: &mut Search, into: &mut FindDataW) -> bool {
     const HEAD: usize = core::mem::size_of::<Entry>();
+    // The directory's own two names first, if the pattern takes them.
+    while s.own < 2 {
+        s.own += 1;
+        let dots = [b'.' as u16; 2];
+        let name = &dots[..s.own as usize];
+        if winpath::matches(s.pattern(), name) {
+            unsafe { core::ptr::write_bytes(into as *mut FindDataW as *mut u8, 0, core::mem::size_of::<FindDataW>()) };
+            into.attributes = FILE_ATTRIBUTE_DIRECTORY;
+            into.name[..name.len()].copy_from_slice(name);
+            return true;
+        }
+    }
     loop {
         if s.at + HEAD > s.list_len {
             return false;
@@ -1559,7 +1576,10 @@ fn find_first(path: KernelPath, into: &mut FindDataW) -> Handle {
     };
     let s = block as *mut Search;
     unsafe {
-        s.write(Search { at: 0, dir_len: dir.len(), pattern_len: units, list, list_len });
+        // A drive's top is the one directory with no `.` and `..`: its
+        // two are counted as offered already.
+        let top = dir.is_empty() || dir == b"\\";
+        s.write(Search { at: 0, dir_len: dir.len(), pattern_len: units, list, list_len, own: if top { 2 } else { 0 } });
         let base = s.add(1) as *mut u8;
         core::ptr::copy_nonoverlapping(dir.as_ptr(), base, dir.len());
         let pat = core::slice::from_raw_parts_mut(base.add((dir.len() + 1) & !1) as *mut u16, units);
