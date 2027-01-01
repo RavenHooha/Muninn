@@ -127,6 +127,7 @@ unsafe extern "system" {
     fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
     fn PeekMessageW(msg: *mut [u64; 6], window: Handle, first: u32, last: u32, remove: u32) -> i32;
     fn SetWindowsHookExW(kind: i32, proc: *const c_void, module: Handle, thread: u32) -> Handle;
+    fn UnhookWindowsHookEx(hook: Handle) -> i32;
     fn LoadStringW(module: Handle, id: u32, into: *mut u16, room: i32) -> i32;
 }
 
@@ -719,10 +720,11 @@ fn odds_and_ends() {
             }
         }
         check(found, b"and PeekMessageW finds it with no window");
-        set_last_error(0);
-        check(SetWindowsHookExW(3, fake_query as *const c_void, core::ptr::null_mut(), me_id).is_null()
-                  && last_error() == 50,
-              b"SetWindowsHookExW(WH_GETMESSAGE) refuses with ERROR_NOT_SUPPORTED (the low-level hooks are screen.rs's)");
+        // A hook on this thread's own messages (vlc.rs has what it is
+        // told and when).
+        let hook = SetWindowsHookExW(3, fake_query as *const c_void, core::ptr::null_mut(), me_id);
+        check(!hook.is_null() && UnhookWindowsHookEx(hook) != 0,
+              b"SetWindowsHookExW(WH_GETMESSAGE) on this thread, and it is taken off again");
         let mut text = [0u16; 16];
         set_last_error(0);
         check(LoadStringW(core::ptr::null_mut(), 1, text.as_mut_ptr(), 16) == 0 && last_error() == 1814,
