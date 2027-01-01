@@ -11,6 +11,9 @@
 
 use core::ffi::c_void;
 
+// What VLC's libraries ask of the runtime, in a file of its own.
+mod vlc;
+
 type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
@@ -272,6 +275,8 @@ pub extern "win64" fn start() -> ! {
                 say(out, b"  WRONG invalid parameter handler: installed, called once, handed back\n");
             }
         }
+
+        vlc::check(out);
 
         if FAILURES == 0 {
             say(out, b"  every format and function matched what was expected\n");

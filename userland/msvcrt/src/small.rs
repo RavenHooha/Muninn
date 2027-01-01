@@ -229,15 +229,17 @@ pub unsafe extern "C" fn _swab(from: *const u8, to: *mut u8, bytes: i32) {
 
 /// The C locale's classes of a character, as the bits the `is...` macros
 /// of Microsoft's header test: upper 1, lower 2, digit 4, space 8,
-/// punctuation 0x10, control 0x20, blank 0x40, hexadecimal 0x80 - and
-/// 0x100, a letter, for either case.
+/// punctuation 0x10, control 0x20, blank 0x40, hexadecimal 0x80. The
+/// header has a ninth, 0x100 for a letter, which Windows' table does not
+/// set for the letters of the C locale: they are letters by being upper
+/// or lower.
 fn classes(c: u8) -> i32 {
     let mut bits = 0;
     if c.is_ascii_uppercase() {
-        bits |= 0x101;
+        bits |= 0x1;
     }
     if c.is_ascii_lowercase() {
-        bits |= 0x102;
+        bits |= 0x2;
     }
     if c.is_ascii_digit() {
         bits |= 0x4;

@@ -63,9 +63,11 @@ unsafe fn refused() -> i32 {
     unsafe { failed(errno_of(GetLastError()), -1) }
 }
 
-/// A FILETIME as seconds since 1970.
+/// A FILETIME as seconds since 1970. A FILETIME of nought is no time at
+/// all - a volume that keeps none says it - and stays nought: a time a
+/// program can see is missing, and not a date in 1601.
 fn seconds_of(filetime: u64) -> i64 {
-    (filetime / 10_000_000) as i64 - 11_644_473_600
+    if filetime == 0 { 0 } else { (filetime / 10_000_000) as i64 - 11_644_473_600 }
 }
 
 // ---- making, removing, renaming ------------------------------------------
@@ -118,6 +120,10 @@ pub unsafe extern "C" fn _waccess(name: *const u16, mode: i32) -> i32 {
 
 /// The one permission Windows keeps for a file: without the owner's
 /// write bit it is marked read-only, and with it the mark is taken off.
+///
+/// Nothing under kernel32 sets a file's attributes yet, so a change of
+/// the mark is refused there and the refusal is this call's: -1. Asking
+/// for what the file already is succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _wchmod(name: *const u16, mode: i32) -> i32 {
     unsafe {
