@@ -1163,7 +1163,12 @@ fn put_on(s: &Seat) {
     // may have held a bigger window before, and a pane made
     // larger than this window showed what was left of that
     // one below it - PuTTY's settings box under its terminal.
-    clear_images(s.k, true);
+    // Not one the card draws, shown again on the surface it kept while
+    // hidden: what is in its images is its program's own drawing, which
+    // may be going on now.
+    if !s.gpu_drawn {
+        clear_images(s.k, true);
+    }
     forget_asks(s.k);
     paint(s.handle);
     let (blend, _, _) = on_the_desktop(&s.compose, s.gpu_drawn);
@@ -1213,7 +1218,9 @@ fn seat_waiting() {
 /// nothing when it is hidden.
 pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
     // On the desktop, a first show claims a GPU surface and opens a
-    // pane; a hide closes the pane and gives the surface back. A window
+    // pane; a hide closes the pane and gives the surface back - unless
+    // the card draws the window, which keeps it until it is destroyed
+    // (below). A window
     // shown while every surface is another window's waits for one and
     // the log says so. Until it has one it has no pane: what it
     // presents is painted into the console's shadow as it is without a
@@ -1239,28 +1246,49 @@ pub fn show(handle: usize, visible: bool, quiet: bool, bare: bool) {
             }
             return;
         }
-        let gave = {
+        // (the surface given back, the surface kept with only its pane closed)
+        let (gave, kept) = {
             let mut windows = WINDOWS.lock();
             match windows.get_mut(handle) {
                 Some(Some(w)) => {
                     w.visible = false;
                     w.waiting = 0;
-                    // Hidden, so the surface goes back: a program that
-                    // hides a window it may never show again - PuTTY
-                    // does, before its configuration box - would
-                    // otherwise hold one forever. Its pixels are in its
-                    // own frames, so showing it again only claims a
-                    // surface and paints.
-                    w.gpu_drawn = false;
-                    w.surface.take()
+                    if w.gpu_drawn {
+                        // A window the card draws keeps its surface while
+                        // it is hidden. Its program's channel has the
+                        // surface's images mapped and may be drawing into
+                        // one this moment, on another thread than the one
+                        // that hides the window: a browser hid the list
+                        // under its address bar with a frame of it in
+                        // flight, the images were taken out of its channel
+                        // at once, the card found no page where it was
+                        // told to draw, and the firmware took the whole
+                        // channel down - the browser with it. Hidden, it
+                        // is only not shown; the surface goes back when
+                        // the window is destroyed.
+                        (None, w.surface)
+                    } else {
+                        // Hidden, so the surface goes back: a program that
+                        // hides a window it may never show again - PuTTY
+                        // does, before its configuration box - would
+                        // otherwise hold one forever. Its pixels are in
+                        // its own frames, so showing it again only claims
+                        // a surface and paints.
+                        (w.surface.take(), None)
+                    }
                 }
-                _ => None,
+                _ => (None, None),
             }
         };
         if let Some(k) = gave {
-            // The card may be mapped onto it; it stops being before
-            // the slot is anyone else's.
+            // Nothing of a channel's is mapped onto a surface the
+            // processor paints; asked all the same, before the slot is
+            // anyone else's.
             crate::gpu::forget_surface(k);
+            crate::commands::win_pane_close(k);
+            forget_asks(k);
+        }
+        if let Some(k) = kept {
             crate::commands::win_pane_close(k);
             forget_asks(k);
         }
