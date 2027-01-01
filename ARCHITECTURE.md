@@ -766,7 +766,27 @@ strictly as Windows' shell takes one, and comes back as the disk spells
 it. An item list is checked in full before it is used, since it comes
 back from the program it was given to. `ShellExecuteEx` starts programs
 and says ERROR_NO_ASSOCIATION for everything else; no call here opens a
-window. A window has a property store of its own, and the program's
+window. Files and folders are moved, copied, renamed, deleted and made
+through the shell both ways a program asks (`fileop.rs`): the
+`IFileOperation` object, which is how Chromium puts a finished download
+under its name, and `SHFileOperation` with its lists of names. The work
+is `ops.rs`'s: a move is a rename where the filesystem can make one,
+which is within a folder, and a copy and then the original taken away
+anywhere else; a folder onto a folder is the two made one. What each
+answers - to `PerformOperations`, to the listener given with an
+operation, to `GetAnyOperationsAborted`, with and without
+FOFX_EARLYFAILURE - is what Windows 11 answered to the same program
+(`FILEOPT.EXE`), for everything that can be asked there without a window
+coming up. Where Windows would put one up there is none, and nobody to
+answer it: progress is not shown; a question the program said not to ask
+is answered yes, as Windows answers it unasked; a question that would
+have been asked - replace this? delete that for good? make this folder? -
+is answered no, so that nothing is replaced or destroyed on a yes nobody
+gave, and that one thing is said to have been cancelled. Deleting "to
+the recycle bin" is refused (ERROR_NOT_SUPPORTED): there is no bin, and
+what was asked to be undoable is not deleted for good. A change on the
+laptop's Windows volume comes back as the kernel refused it,
+ERROR_WRITE_PROTECT. A window has a property store of its own, and the program's
 name for itself is kept; the desktop's furniture - a notification area,
 a taskbar, a file manager, icons for files - is not there, and its
 calls say so (`wanted_by_chromium.rs`). The functions programs import by
@@ -777,9 +797,10 @@ object of a window's own to whoever asks, inside one process. `dxcore`
 lists adapters with a Direct3D 12 or compute driver, and there are none.
 
 `ole32` has COM's streams, initialising with its counts and spies, and
-the ends of clipboard media. Classes are Muninn's own, of which there is
-one so far, and those a program registered with a library to be in; none
-that would run in another process. A new compound file
+the ends of clipboard media. Classes are Muninn's own - the sound
+devices, the two file dialogs and the shell's file operation so far -
+and those a program registered with a library to be in; none that would
+run in another process. A new compound file
 (`docfile/`) is a tree in memory, written whole to its byte array when it
 is committed or let go; an old one is not opened. A thread is told the
 apartment it asked for - its own, the shared one, or none - because
@@ -1310,6 +1331,163 @@ anything after showing a window without moving the window. Redrawing
 everything on every change is the simplest thing that works and not the
 cheapest; nothing here draws enough for that to matter.
 
+## Choosing a file (`userland/picker`, `userland/comdlg32`)
+
+There is one way of asking the person at the machine for a file, and it
+belongs to the desktop, not to either kind of guest. `PICKER.EXE` is a
+program of Muninn's own: a window with the folder's path, the places a
+person goes, what is in the folder, a box for the name, the kinds of file
+and two buttons, in the desktop's own colours. A program never draws a
+file dialog and no library has one inside it. The library a program calls
+for one is an **adapter**: it starts the picker, says what is wanted, and
+hands back what was chosen in the shape its caller expects. `comdlg32` is
+the adapter for Windows programs; one for Linux programs would say the
+same lines and need nothing changed here. (The picker is itself built on
+`user32` and `gdi32`, because those are the windows and the drawing
+Muninn has. That is how it is made, not what it is: nothing of theirs is
+in what it says.)
+
+**What is said.** The asker starts the picker with a pipe as its standard
+input and another as its standard output. Each side writes lines of
+UTF-8 ending in a line feed: a word, and after one space the rest of the
+line. A word a side does not know it skips, so more can be said later.
+Paths are as the kernel spells them - from the root, `\` between the
+parts, no drive - and each adapter turns them into its guest's spelling.
+
+The asker's request, in any order, ended by `show`:
+
+| line | means |
+|---|---|
+| `muninn-picker 1` | this conversation, and its version |
+| `want open` \| `open-many` \| `save` \| `folder` | one file that is there; one or more; a name to write under; a folder |
+| `title Save page as` | the words at the top; the picker has its own for each `want` |
+| `accept Upload` | the words on the button that says yes |
+| `folder \Downloads` | where to begin; the person's own folder if it is not there or not said |
+| `name page.htm` | the name to begin with |
+| `type Web pages<tab>*.htm;*.html` | a kind of file: its words, a tab, its patterns; one line each, in order |
+| `type-at 2` | which kind is chosen at first, counted from 1 |
+| `extension htm` | what a name typed without an ending is saved with - or the chosen kind's own ending, if its first pattern is a plain one |
+| `must file` | what is chosen must be there already |
+| `must folder` | the folder of what is chosen must be there |
+| `ask replace` | ask before a name that is already a file is the answer (saving) |
+| `ask create` | ask before a name that is no file is the answer (opening) |
+| `hidden` | show what is hidden too |
+| `for 3` | the desktop's number for the window this is for; the picker comes up over it |
+| `show` | that is all: come up |
+
+The picker, while it is up:
+
+| line | means |
+|---|---|
+| `shown 5` | it is on the screen, as the desktop's window 5 |
+| `folder \Downloads` | the folder it shows, at first and whenever it changes |
+| `type 2` | the kind of file chosen, at first (if any were named) and whenever it changes |
+| `marked \Downloads\a.txt` | what is lit in the list; `marked` alone for nothing |
+| `chose \Downloads\a.txt` | one of what the person chose; one line each |
+| `settle` | those are the choice: will they do? |
+| `none` | nothing was chosen, and the picker is ending |
+| `error` and words | the request made no sense, and the picker is ending |
+
+and the asker, while it is up:
+
+| line | means |
+|---|---|
+| `yes` | to `settle`: the picker ends, and the `chose` lines before it stand |
+| `no` and words | to `settle`: the picker stays up and shows the words, if there are any |
+| `front` | the window this is for was brought to the front: come forward over it |
+| `close` | go away: the picker answers `none` and ends |
+
+A pipe that closes is the other side gone: the picker ends when the
+asker's does, and a picker that ends without a `yes` has chosen nothing.
+It ends with 0 for something chosen, 1 for nothing and 2 for a request it
+could not take. The choice is put to the asker before it stands because
+some askers have a say (a Windows program's `OnFileOk`; a buffer the
+answer does not fit), and the person should still be at the dialog when
+they are told no.
+
+**What the picker holds a choice to** is what the asker said it must be,
+and what is true of this machine whatever the asker said: a name to save
+under is refused, with the reason, when the file would land on the
+laptop's Windows volume, which Muninn only reads (`vfs::writable`, asked
+through kernel32's `muninn_writable`) - there, in front of the person,
+and not later when the program's write fails. A folder where nothing can
+be saved says so as soon as it is shown.
+
+**Keys and the pointer.** Typing always goes to the name, and lights the
+first thing in the list that begins with it; Tab finishes the name from
+what is lit. The arrows, Page Up and Down and Ctrl+Home and End move
+through the list and put a file's name in the box. Enter takes the box if
+it was typed in - a name here, a path from the root, a folder to go to, a
+pattern such as `*.log` to show - and what is lit if it was not: a folder
+is gone into, a file is the answer. Backspace on an empty box, or Alt+Up,
+goes up a folder. Escape is no. Where several may be chosen, Shift with
+the arrows or a press marks a run, Ctrl with a press one more, Ctrl+A
+every file. F4 or Alt+Down opens the kinds, F5 reads the folder again,
+Ctrl+H shows what is hidden. For a folder, Enter goes into the one lit
+and Ctrl+Enter or the button chooses it - or the folder shown, when none
+is lit. "Replace it?" is answered Y or N, and Enter is not an answer to
+it. The pointer does the same: a row, a row twice, the parts of the path,
+the places, the headings to order by, the bar, the buttons.
+
+**The Windows adapter** (`userland/comdlg32`). `GetOpenFileName` and
+`GetSaveFileName`, wide and ANSI, take an `OPENFILENAME` for what it
+says - filters and which is chosen, the default extension, the folder to
+begin in, a name to begin with, `OFN_ALLOWMULTISELECT`,
+`OFN_FILEMUSTEXIST`, `OFN_PATHMUSTEXIST`, `OFN_OVERWRITEPROMPT`,
+`OFN_CREATEPROMPT` - and put back what Windows puts back: the path, where
+its name and extension begin, the name alone, the filter chosen, for
+several files the folder and each name with a zero after each and after
+the last, `OFN_EXTENSIONDIFFERENT`, the current folder moved unless
+`OFN_NOCHANGEDIR`, and for a buffer too small FNERR_BUFFERTOOSMALL with
+the room needed in its first two bytes. A hook or a template of the
+program's is not called or shown. `IFileOpenDialog` and `IFileSaveDialog`
+(`CLSID_FileOpenDialog`, `CLSID_FileSaveDialog`, which `ole32` knows as
+classes of `comdlg32.dll`) are the same through an object: `Show` is
+where the picker comes up, and the results are shell items and lists of
+them (`shell32`'s, which has an item for a path that is not yet a file).
+A listener (`Advise`) hears the folder shown, what is lit, the kind
+chosen and `OnFileOk`, whose refusal keeps the picker up;
+`OnFolderChanging` comes after the fact and `OnOverwrite` never, because
+the picker has asked the person itself by then. `IOleWindow::GetWindow`
+gives a window of comdlg32's that stands for the picker and is never
+seen, and closing it closes the picker. There is no `IFileDialogCustomize`:
+a program's own controls are not in the picker. `ChooseFont` and
+`ChooseColor` are as they were - cancelled, as far as a program can tell.
+
+**Modal, as a Windows program expects.** While the picker is up the
+calling thread goes on taking its messages, as a thread inside
+`DialogBox` does, and the window the dialog is for is disabled, so that
+no key or press reaches it; it is enabled and brought to the front again
+after. If that window is brought to the front meanwhile - by its
+program, or by a press on its frame - the adapter tells the picker
+(`front`), and the picker comes forward, as on Windows it is the dialog
+that comes forward when its disabled owner is pressed. And the picker
+stays above that window, whichever of the two is
+brought to the front: the adapter says which window the dialog is for by
+the desktop's number for it (`for`), the picker tells `user32` that its
+window is owned by that one (`muninn_owned_by` - the owner is another
+program's, and has no handle in the picker's), and the kernel keeps an
+owned window above its owner whoever's either is (`kernel/src/stack.rs`).
+
+One asker cannot say which window it is for: a program that asks on
+behalf of another program's window. Chromium does - its dialogs are
+asked for by a helper process, with the browser's window as the owner -
+and a window's handle means something in its own process only (see
+"Where it is thin"). Its picker comes up in the middle of the screen, in
+front, and is not held above the browser's window; the browser disables
+that window itself for as long as the dialog is up.
+
+`PICKT.EXE` asks every one of those ways while the kernel's check plays
+the person (`kernel/src/pickcheck.rs`), and brings the asking window to
+the front to see that the picker is still on top of it and comes
+forward by itself. The lines it expects are the ones Windows 11 printed
+for the same program, its own dialogs given a name and an OK by messages
+on a desktop that is never shown (`tools/unseen.py`,
+`tools/pickdrive.py`) - all but a name that is not there and a file to
+be replaced, which bring up a box of Windows' own that makes a sound and
+were not asked of it. What the objects answer before anything is shown
+is held to Windows 11's answers too (`apitest only dialogs nowrite`).
+
 ## The graphics card and Vulkan (`userland/vulkan`, `userland/nvpush`, `userland/shader`)
 
 Muninn's Vulkan driver is its own, for one card: an RTX 3060, whose 3D
@@ -1475,7 +1653,10 @@ its headline is how a gap survives.
   desk is the machine's - one pointer, one front, one order of windows
   across every program - but `EnumWindows`, `FindWindow`,
   `GetForegroundWindow` and `WindowFromPoint` answer with this process's
-  windows, and a message cannot be posted to another's.
+  windows, and a message cannot be posted to another's. So a program
+  handed another program's window cannot name it to anybody: a file
+  dialog Chromium's helper process asks for on the browser's behalf is
+  not tied to the browser's window.
 - **Input not done:** no horizontal wheel (no device here reports one);
   RIDEV_INPUTSINK is taken and gives no input in the background; the
   low-level hooks see their own program's input, not the machine's; a
