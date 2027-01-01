@@ -81,7 +81,13 @@ static TABLES: [[u32; 256]; 8] = {
 };
 
 pub fn sum(data: &[u8]) -> u32 {
-    let mut c = !0u32;
+    !more(!0, data)
+}
+
+/// The same a piece at a time: begun with all ones, each piece in the
+/// order it comes, and all of its bits turned over at the end.
+pub fn more(sum: u32, data: &[u8]) -> u32 {
+    let mut c = sum;
     let (eights, rest) = data.as_chunks::<8>();
     for b in eights {
         let v = u64::from_le_bytes(*b) ^ c as u64;
@@ -93,7 +99,7 @@ pub fn sum(data: &[u8]) -> u32 {
     for &b in rest {
         c = c >> 8 ^ TABLES[0][((c ^ b as u32) & 0xFF) as usize];
     }
-    !c
+    c
 }
 
 /// A page that is to change: its number on the disk, which of its sectors,

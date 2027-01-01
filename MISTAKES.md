@@ -4675,3 +4675,17 @@ The kind: *a limit on waiting that turns slow into never*. What is
 given up after a time is given up for that caller, not for good: the
 work is handed on and finished when it can be, and what is said of it
 is what happened.
+
+## 2027-01-01: a new file written over one that was there
+
+The module for Muninn's partition was to be `own.rs`. There was an
+`own.rs` already - the kernel's own code, looked at again and again -
+and the new one was written straight over it, with a redirect, without
+looking whether the name was taken. The compiler said so a minute later,
+with errors about functions of the old file that were gone. It was in
+the repository and unchanged, so it came back whole with one command;
+a file that had not been committed would not have.
+
+The kind: *writing to a name without looking at what has it*. A new
+file's name is looked for first - in the tree, and as a module and a
+command - and a file is made with a tool that refuses one that exists.

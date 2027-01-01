@@ -7,6 +7,7 @@
 //!
 //!     cargo test -p fatcheck                       the unit tests and the scenario, in memory
 //!     cargo run -p fatcheck -- format IMG [MiB] [sectors-per-cluster]
+//!     cargo run -p fatcheck -- make IMG [MiB]      a volume as the kernel makes one for itself
 //!     cargo run -p fatcheck -- scenario IMG        long names made, renamed and deleted on IMG
 //!     cargo run -p fatcheck -- inplace IMG         files written at offsets, grown and cut where they lie
 //!     cargo run -p fatcheck -- poke IMG            changes inside an image mtools made (see below)
@@ -36,6 +37,10 @@ mod journal;
 #[path = "../../../kernel/src/pages.rs"]
 #[allow(dead_code)]
 mod pages;
+
+#[path = "../../../kernel/src/sysman.rs"]
+#[allow(dead_code)]
+mod sysman;
 
 use fat::{Blocks, Fat};
 
@@ -641,6 +646,14 @@ fn main() {
             let mib = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(40);
             let spc = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
             std::fs::write(path, format(mib, spc, "MUNINN")).expect("write image");
+        }
+        // As the kernel makes one for itself (`fat::format`), for the
+        // same second opinion.
+        "make" => {
+            let mib: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(96);
+            let mut dev = Image { bytes: vec![0xA5u8; mib << 20], writes: 0, commands: 0 };
+            fat::format(&mut dev, (mib << 11) as u64, 2048, "MUNINN-DISK", 0x2027_0101).expect("too small to be FAT32");
+            std::fs::write(path, &dev.bytes).expect("write image");
         }
         "scenario" | "inplace" | "poke" | "list" => {
             let mut dev = Image { bytes: std::fs::read(path).expect("read image"), writes: 0, commands: 0 };
@@ -1434,6 +1447,98 @@ mod tests {
             assert_eq!(free_by_table(&fs, &mut dev), free0 - clusters, "pass {pass}: the old chain freed");
         }
         assert_eq!(free_by_table(&fs, &mut dev), free_by_fsinfo(&fs, &mut dev), "FSInfo agrees with the table");
+    }
+
+    /// A volume the kernel makes itself (`fat::format`) is one: it mounts,
+    /// says what it was told, counts its free clusters right, and takes
+    /// the whole scenario the others take. With the sizes its clusters
+    /// change at, by the numbers, up to the 81 GiB of a laptop's partition
+    /// and past what 32 bits count.
+    #[test]
+    fn a_volume_made_here_is_one() {
+        for mib in [96usize, 300] {
+            let mut dev = Image { bytes: vec![0xA5u8; mib << 20], writes: 0, commands: 0 };
+            let l = fat::format(&mut dev, (mib << 11) as u64, 4096, "muninn-disk", 0x2027_0101).expect("a volume");
+            let fs = Fat::mount_at(&mut dev, 0).expect("it mounts");
+            assert_eq!(fs.label, "MUNINN-DISK");
+            assert_eq!(fs.end(), 32 + 2 * l.fat_sectors as u64 + l.clusters as u64 * l.sectors_per_cluster as u64);
+            assert!(fs.end() <= (mib << 11) as u64, "it fits what it was given");
+            assert_eq!(free_by_table(&fs, &mut dev), l.clusters - 1, "everything free but the root");
+            assert_eq!(free_by_table(&fs, &mut dev), free_by_fsinfo(&fs, &mut dev));
+            assert!(names(&fs, &mut dev, "").is_empty(), "nothing in it: {:?}", names(&fs, &mut dev, ""));
+            // Its two tables are the same, and nothing of what was there
+            // before is in them or in the root.
+            let (a, b) = (32 * 512, (32 + l.fat_sectors as usize) * 512);
+            let len = l.fat_sectors as usize * 512;
+            assert!(dev.bytes[a..a + len] == dev.bytes[b..b + len]);
+            assert!(dev.bytes[a + 12..a + len].iter().all(|&x| x == 0));
+            assert_eq!(dev.bytes[6 * 512..7 * 512], dev.bytes[0..512], "the boot sector's copy");
+            scenario(&fs, &mut dev).unwrap();
+            inplace(&fs, &mut dev).unwrap();
+        }
+        let of = |gib: u64| fat::Layout::of(gib << 21).unwrap();
+        assert_eq!(fat::Layout::of(96 << 11).unwrap().sectors_per_cluster, 1);
+        assert_eq!(fat::Layout::of(300 << 11).unwrap().sectors_per_cluster, 8);
+        assert_eq!((of(7).sectors_per_cluster, of(8).sectors_per_cluster), (8, 16));
+        assert_eq!((of(16).sectors_per_cluster, of(32).sectors_per_cluster), (32, 64));
+        // The laptop's: 169,863,168 sectors.
+        let l = fat::Layout::of(169_863_168).unwrap();
+        assert_eq!(l.sectors_per_cluster, 64);
+        assert!(l.fat_sectors as u64 * 128 >= l.clusters as u64 + 2, "an entry for every cluster");
+        assert!(32 + 2 * l.fat_sectors as u64 + l.clusters as u64 * 64 <= 169_863_168);
+        assert!(169_863_168 - (32 + 2 * l.fat_sectors as u64 + l.clusters as u64 * 64) < 64 + 2 * 8, "and little left over");
+        assert_eq!(fat::Layout::of(5 << 41).unwrap().sectors, u32::MAX);
+        assert!(fat::Layout::of(16 << 11).is_none(), "too small to be FAT32");
+        assert!(fat::Layout::of(0).is_none());
+    }
+
+    /// The list of what the stick carries: read back as written, refused
+    /// when it is cut short, changed or names anywhere but down from the
+    /// root; and what is made of two of them - copy what is new, changed or
+    /// gone missing, remove what the stick no longer carries, and leave
+    /// alone what is in neither.
+    #[test]
+    fn the_list_of_what_the_stick_carries() {
+        use sysman::{parse, plan, write, Carried};
+        let c = |sum: u32, size: u64, path: &str| Carried { sum, size, path: path.into() };
+        let stick = vec![c(0x1c291ca3, 52736, "KERNEL32.DLL"), c(0xf3b9a11, 1200, "page\\PAGE.HTM"),
+                         c(7, 0, "a name with spaces.txt"), c(0xffffffff, 5 << 30, "vlc\\plugins\\x.dll")];
+        let text = write(&stick);
+        assert!(text.starts_with("MUNINN SYSTEM 1\n1c291ca3 52736 KERNEL32.DLL\n0f3b9a11 1200 page\\PAGE.HTM\n"));
+        assert_eq!(parse(text.as_bytes()), Some(stick.clone()));
+        assert_eq!(parse(write(&[]).as_bytes()), Some(vec![]));
+        // The same sum zlib gives, which is what the tool that writes the
+        // list uses.
+        assert_eq!(journal::sum(b"123456789"), 0xCBF43926);
+        assert_eq!(!journal::more(journal::more(!0, b"1234"), b"56789"), 0xCBF43926);
+
+        for cut in 0..text.len() {
+            assert_eq!(parse(text[..cut].as_bytes()), None, "cut at {cut}");
+        }
+        for at in 0..text.len() {
+            let mut changed = text.clone().into_bytes();
+            changed[at] ^= 1;
+            assert_eq!(parse(&changed), None, "a bit changed at {at}");
+        }
+        for bad in ["\\from the root", "..\\up", "a\\..\\b", "a\\\\b", "ends\\", "a/b", "."] {
+            assert_eq!(parse(write(&[c(1, 1, bad)]).as_bytes()), None, "{bad}");
+        }
+
+        // The first time: everything.
+        let first = plan(&stick, &[], |_, _| false);
+        assert_eq!((first.copy.len(), first.remove.len(), first.same), (4, 0, 0));
+        // Nothing new: nothing.
+        let again = plan(&stick, &stick, |_, _| true);
+        assert_eq!((again.copy.len(), again.remove.len(), again.same), (0, 0, 4));
+        // One changed, one no longer carried, one new, one gone from the
+        // partition though its list has it - and case is no difference.
+        let own = vec![c(0x1c291ca3, 52736, "kernel32.dll"), c(1, 1200, "page\\PAGE.HTM"),
+                       c(9, 9, "OLD.DLL"), c(7, 0, "a name with spaces.txt")];
+        let next = plan(&stick, &own, |path, _| path != "a name with spaces.txt");
+        let copied: Vec<&str> = next.copy.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(copied, ["page\\PAGE.HTM", "a name with spaces.txt", "vlc\\plugins\\x.dll"]);
+        assert_eq!(next.remove, ["OLD.DLL"]);
+        assert_eq!(next.same, 1);
     }
 
     #[test]

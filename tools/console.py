@@ -93,7 +93,14 @@ args = [
       if UEFI else []),
     "-drive", f"format=raw,file={ROOT}/target/muninn-{FIRMWARE}.img",
     "-drive", f"file={ROOT}/target/muninn-disk.img,if=none,id=nvm,format=raw",
-    "-device", "nvme,serial=muninn0,drive=nvm",
+    # MUNINN_OWN=<image>: a second namespace behind the same controller, as
+    # the suite has - a disk with a partition table, for what is done with
+    # a partition of Muninn's own on somebody else's disk.
+    *(["-drive", f"file={os.environ['MUNINN_OWN']},if=none,id=own,format=raw",
+       "-device", "nvme,id=nvme0,serial=muninn0",
+       "-device", "nvme-ns,drive=nvm,bus=nvme0,nsid=1",
+       "-device", "nvme-ns,drive=own,bus=nvme0,nsid=2"]
+      if os.environ.get("MUNINN_OWN") else ["-device", "nvme,serial=muninn0,drive=nvm"]),
     "-device", "qemu-xhci,id=xhci",
     "-device", "usb-kbd,bus=xhci.0",
     # MUNINN_MOUSE=1: a mouse as well, moved with mon:mouse_move and

@@ -986,7 +986,7 @@ fn serve(r: &mut Regs) {
                     let mut data = alloc::vec![0u8; r.r10 as usize];
                     if !crate::vm::copy_from_user(&mut data, r.rdx) {
                         REFUSED
-                    } else if crate::vfs::append(&name, &data).is_some() { 0 } else { REFUSED }
+                    } else if crate::vfs::append_keep(&name, &data).is_some() { 0 } else { REFUSED }
                 }
             }
             None => REFUSED,

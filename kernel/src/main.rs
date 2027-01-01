@@ -74,6 +74,8 @@ mod cstates;
 mod fan;
 mod fat;
 mod gpt;
+mod settle;
+mod sysman;
 mod idle;
 mod needs;
 mod power;
@@ -601,9 +603,15 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     if mounted == 0 {
         println!("  nothing mounted.");
     }
-    for (label, internal) in vfs::volumes() {
-        println!("  {:<12} {}", label,
-                 if internal { "the internal disk" } else { "a usb disk" });
+    for (label, on) in vfs::volumes_said() {
+        println!("  {:<12} {}", label, on);
+    }
+    // Muninn's partition, if it has been made a volume: what the stick
+    // carries that is new goes to it now, before anything is read.
+    if vfs::own_mounted() {
+        println!("  Muninn's partition: {}", settle::bring());
+    } else if nvme::disk().is_some_and(|d| d.own().is_some()) {
+        println!("  Muninn's partition holds no volume of Muninn's: left as it is until `settle` is said");
     }
     // The registry, now that there is somewhere to have kept it. Read
     // before it is seeded, so what a previous boot wrote wins over the
@@ -1836,7 +1844,7 @@ fn mount(
 ) -> Option<u64> {
     let _ = (mapper, frames);
     let ours = c.is_ours(1);
-    let mut disk = nvme::Shim { nvme: c };
+    let mut disk = nvme::Shim::whole(c);
 
     let found = if ours { fat::Fat::mount_at(&mut disk, 0) } else { None };
     let Some(fs) = found else {

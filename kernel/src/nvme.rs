@@ -1054,11 +1054,22 @@ spun {}, interrupts seen {}, preemptible {}",
         }
     }
 
-    /// Reads whole blocks of any namespace into a kernel buffer. There is
-    /// deliberately no `write_ns`: the only namespace anything writes is
-    /// the first, through `write_from`.
+    /// Reads whole blocks of any namespace into a kernel buffer.
     pub fn read_ns(&self, nsid: u32, lba: u64, into: &mut [u8]) -> bool {
         self.transfer_ns(READ, nsid, lba, into.as_mut_ptr() as u64, into.len(), false)
+    }
+
+    /// Writes whole blocks of any namespace. Not public: the two things
+    /// that write are in this file, the first namespace when it is
+    /// Muninn's whole (`write_from`) and Muninn's partition (`Shim`), and
+    /// `start` refuses anything else whoever sends it.
+    fn write_ns(&self, nsid: u32, lba: u64, from: &[u8]) -> bool {
+        self.transfer_ns(WRITE, nsid, lba, from.as_ptr() as u64, from.len(), false)
+    }
+
+    /// `flush`, for the namespace that was written.
+    fn flush_ns(&self, nsid: u32) -> bool {
+        self.one(Command { opcode: FLUSH, nsid, ..Default::default() }, Data::None)
     }
 
     /// Whether a write of `blocks` blocks at `lba` on namespace `nsid`
@@ -1365,7 +1376,20 @@ pub fn with_blocks<T>(f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Optio
     if nvme.block_size != 512 {
         return None;
     }
-    let mut shim = Shim { nvme };
+    let mut shim = Shim::whole(nvme);
+    Some(f(&mut shim))
+}
+
+/// The same for Muninn's partition of a disk that is otherwise somebody
+/// else's, if the boot proved there is one: a disk of its own, whose
+/// block 0 is the partition's first and which ends where it does.
+pub fn with_own<T>(f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let nvme = DISK.get()?;
+    let own = nvme.own()?;
+    if nvme.namespace(own.nsid)?.block_size != 512 {
+        return None;
+    }
+    let mut shim = Shim { nvme, nsid: own.nsid, base: own.first, blocks: own.end - own.first };
     Some(f(&mut shim))
 }
 
@@ -1376,8 +1400,17 @@ pub fn with_blocks<T>(f: impl FnOnce(&mut dyn crate::fat::Blocks) -> T) -> Optio
 /// controller requires, goes through an aligned copy instead; a write
 /// that covers part of a block reads that block first, so the rest of it
 /// survives.
+///
+/// Of a stretch of one namespace: all of the first, or Muninn's
+/// partition. Blocks are counted from the start of the stretch, and one
+/// that is not inside it is refused here, before the controller - where
+/// `start` would refuse a write to it again, by the blocks themselves.
 pub struct Shim<'a> {
-    pub nvme: &'a Nvme,
+    nvme: &'a Nvme,
+    nsid: u32,
+    /// The stretch's first block on the namespace, and how many it has.
+    base: u64,
+    blocks: u64,
 }
 
 /// A buffer of whole blocks, aligned for the controller.
@@ -1390,9 +1423,29 @@ fn as_bytes(v: &mut [u64]) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 8) }
 }
 
-impl Shim<'_> {
+impl<'a> Shim<'a> {
+    /// All of the first namespace.
+    pub fn whole(nvme: &'a Nvme) -> Shim<'a> {
+        Shim { nvme, nsid: 1, base: 0, blocks: nvme.max_lba }
+    }
+
     fn bs(&self) -> usize {
         self.nvme.block_size.max(512) as usize
+    }
+
+    /// Where `bytes` from block `lba` of the stretch are on the namespace,
+    /// if all of them are inside the stretch.
+    fn place(&self, lba: u64, bytes: usize) -> Option<u64> {
+        let count = bytes.div_ceil(self.bs()) as u64;
+        (lba.checked_add(count)? <= self.blocks).then(|| self.base + lba)
+    }
+
+    fn get(&self, lba: u64, into: &mut [u8]) -> bool {
+        self.place(lba, into.len()).is_some_and(|at| self.nvme.read_ns(self.nsid, at, into))
+    }
+
+    fn put(&self, lba: u64, from: &[u8]) -> bool {
+        self.place(lba, from.len()).is_some_and(|at| self.nvme.write_ns(self.nsid, at, from))
     }
 
     /// Reads enough blocks from `lba` to fill `into`; a part block at the
@@ -1402,13 +1455,13 @@ impl Shim<'_> {
         let whole = into.len() / bs * bs;
         let direct = into.as_ptr() as usize & 3 == 0;
         if whole > 0 && direct {
-            if !self.nvme.read_into(lba, &mut into[..whole]) {
+            if !self.get(lba, &mut into[..whole]) {
                 return false;
             }
         } else if whole > 0 {
             let mut tmp = aligned(whole);
             let tmp = as_bytes(&mut tmp);
-            if !self.nvme.read_into(lba, &mut tmp[..whole]) {
+            if !self.get(lba, &mut tmp[..whole]) {
                 return false;
             }
             into[..whole].copy_from_slice(&tmp[..whole]);
@@ -1417,7 +1470,7 @@ impl Shim<'_> {
         if rest > 0 {
             let mut tmp = aligned(bs);
             let tmp = as_bytes(&mut tmp);
-            if !self.nvme.read_into(lba + (whole / bs) as u64, &mut tmp[..bs]) {
+            if !self.get(lba + (whole / bs) as u64, &mut tmp[..bs]) {
                 return false;
             }
             into[whole..].copy_from_slice(&tmp[..rest]);
@@ -1430,14 +1483,14 @@ impl Shim<'_> {
         let whole = from.len() / bs * bs;
         let direct = from.as_ptr() as usize & 3 == 0;
         if whole > 0 && direct {
-            if !self.nvme.write_from(lba, &from[..whole], false) {
+            if !self.put(lba, &from[..whole]) {
                 return false;
             }
         } else if whole > 0 {
             let mut tmp = aligned(whole);
             let tmp = as_bytes(&mut tmp);
             tmp[..whole].copy_from_slice(&from[..whole]);
-            if !self.nvme.write_from(lba, &tmp[..whole], false) {
+            if !self.put(lba, &tmp[..whole]) {
                 return false;
             }
         }
@@ -1449,11 +1502,11 @@ impl Shim<'_> {
             let at = lba + (whole / bs) as u64;
             let mut tmp = aligned(bs);
             let tmp = as_bytes(&mut tmp);
-            if !self.nvme.read_into(at, &mut tmp[..bs]) {
+            if !self.get(at, &mut tmp[..bs]) {
                 return false;
             }
             tmp[..rest].copy_from_slice(&from[whole..]);
-            if !self.nvme.write_from(at, &tmp[..bs], false) {
+            if !self.put(at, &tmp[..bs]) {
                 return false;
             }
         }
@@ -1483,7 +1536,7 @@ impl crate::fat::Blocks for Shim<'_> {
     }
 
     fn flush(&mut self) -> bool {
-        self.nvme.flush()
+        self.nvme.flush_ns(self.nsid)
     }
 
     fn block_size(&self) -> u32 {

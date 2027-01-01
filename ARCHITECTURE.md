@@ -446,7 +446,9 @@ It is mounted **read-only, by construction, three times over**:
 
 - the NVMe driver fences any namespace whose block 1 says `EFI PART`, as
   soon as its I/O queue exists, and `start` - which every command goes
-  through - refuses everything but read and flush to a fenced namespace;
+  through - refuses everything but read and flush to a fenced namespace,
+  but for a write that lies whole inside Muninn's own partition of it,
+  where there is one (below);
 - the NTFS driver's device is `nvme::ReadOnlyPart`, a type with no write
   method that does not implement `fat::Blocks`;
 - the VFS refuses any change whose path resolves to the Windows volume
@@ -466,6 +468,68 @@ Startup or hibernated Windows is mounted anyway and said so, since
 nothing is written. `tools/ntfscheck` holds the reader to ntfs-3g on a
 WSL-built image, and the emulator boots with that image as the Windows
 partition of a GPT disk on a second NVMe namespace (`tools/mkntfsdisk.py`).
+
+### Muninn's own partition (`gpt.rs`, `nvme.rs`, `settle.rs`, `sysman.rs`)
+
+A disk that is somebody else's can have one partition that is Muninn's:
+one of type `8C06C72A-5588-4EA4-8CB2-EEF9609457AA`, which its owner makes
+beside the other system. No other system gives a partition of that type
+a letter, mounts it or offers to format it. It is the only place on a
+disk with a partition table that Muninn writes, and the rule has three
+parts that do not depend on each other:
+
+- **Which blocks.** `gpt::own` gives leave only from a table that holds
+  in every part: a protective record in block 0 and no other account of
+  the disk there, both headers whole by their checksums and each pointing
+  at the other, both copies of the entries whole, the same, and outside
+  the blocks they hand out, no entry backwards or outside those, no two
+  sharing a block, and exactly one of Muninn's type, 64 MiB at the least.
+  Anything else is no leave at all, and the boot log says which part
+  failed. The decision is made once, at bring-up, before anything can
+  write.
+- **Every write.** The namespace stays fenced. `start` reads the blocks
+  out of the command itself, as the drive will, and lets a write through
+  only if all of it is inside the partition: one block over and the whole
+  write is refused. `write_allowed` asks the same function, so a check
+  can hold the driver to it without sending anything.
+- **When.** Nothing is written to the partition until somebody types
+  `settle`. One with no volume of Muninn's on it is left as it was found,
+  every boot. `settle` makes a FAT32 volume there (`fat::format`, laid out
+  as Windows lays one out), and refuses a partition that holds another
+  system's volume unless told `settle over`.
+
+The volume is kept as the stick is (`stick.rs`, at `OWN`): a write is
+done when it is in memory, what says where files are goes by way of a
+journal on the volume itself, and a program that asks for its file waits
+for that file. So a power cut leaves it as it leaves the stick. The disk
+under it does many things at once, so nobody stands back for anybody
+there.
+
+It is mounted before the stick, and what the stick carries for the system
+is copied to it: at `settle`, and at each boot whatever is new
+(`settle::bring`). What is new is known from a list, `SYSTEM.MAN`, which
+`tools/carries.py` writes when the stick is staged - a line a file with
+the CRC-32 of its bytes - and not from reading the stick, which would be
+forty seconds of every boot. Each file is summed on its way across and
+one that is not what the list says is not kept. The partition keeps the
+list it was brought up to date from, written after everything it speaks
+of; what the stick no longer carries is removed by that list, and a file
+that is in no list - anything a program made - is never touched.
+
+Which volume a new file goes to (`vfs::For`): what programs make is made
+on the partition, and what the kernel saves to be carried away - the
+boot log, a verdict, a picture of the screen - on the stick, where
+another machine can read it. A file that is there already is changed
+where it is, and a directory that is on one volume only gets what is
+made in it: a folder that exists on the stick alone is how a program's
+output is sent to the stick on purpose.
+
+With no such partition, or one nobody has said `settle` to, everything is
+as it was, on the stick. `tools/settlecheck.py` holds all of this from
+outside, in the emulator, against a disk every block of which is filled:
+not told to settle, not one byte changes; told to, every byte outside the
+partition is as it was, the volume passes `fsck.fat`, and its files are
+the stick's byte for byte as mtools reads them.
 
 ---
 

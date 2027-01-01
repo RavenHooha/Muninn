@@ -279,7 +279,7 @@ pub fn save() -> bool {
         }
     }
     drop(tree);
-    match crate::vfs::write(FILE, &out) {
+    match crate::vfs::keep(FILE, &out) {
         Some(_) => {
             CHANGED.store(false, core::sync::atomic::Ordering::Relaxed);
             true

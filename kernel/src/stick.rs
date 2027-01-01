@@ -47,6 +47,13 @@
 //! nobody waits, a piece at a time, and stops between two pieces for
 //! whoever asks.
 //!
+//! Muninn's partition of the internal disk is kept the same way, in a place
+//! of its own here (`OWN`): what says where its files are goes by way of a
+//! journal on it, a write is done when it is in memory, and a program that
+//! asks for its file waits for that file. What is different is the disk. It
+//! does many things at once, so nobody stands back for anybody there
+//! (`one_at_a_time`), and it is never taken out.
+//!
 //! What a power cut leaves is in ARCHITECTURE.md, "What a power cut
 //! leaves". In short: what says where files are is whole, always; a file
 //! somebody asked for is all there, and so is one that took another's
@@ -61,7 +68,39 @@ use crate::thread::hold;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-const STICKS: usize = 4;
+const STICKS: usize = 5;
+/// The place that is not a stick: Muninn's partition of the internal disk
+/// (`nvme::with_own`). After every stick there could be.
+pub const OWN: usize = STICKS - 1;
+
+/// A place as the log names it.
+struct Named(usize);
+
+impl core::fmt::Display for Named {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            OWN => f.write_str("Muninn's partition"),
+            n => write!(f, "stick {}", n),
+        }
+    }
+}
+
+/// Whether a place's disk does one thing at a time, as a stick does, so
+/// that those who read it and whoever writes it stand back for each other.
+fn one_at_a_time(place: usize) -> bool {
+    place != OWN
+}
+
+/// Something done to a place's blocks past everything kept of them: a
+/// stick's with the USB stack's lock held for it (`raw`), the partition's
+/// as they are.
+fn device<T>(place: usize, f: impl FnOnce(&mut dyn Blocks) -> T) -> Option<T> {
+    if place == OWN {
+        crate::nvme::with_own(f)
+    } else {
+        raw(place, |d| f(d))
+    }
+}
 /// What it keeps of each that the stick has too, at the least; and what
 /// may be owed before whoever writes more does the writing.
 ///
@@ -196,6 +235,12 @@ pub fn block(stick: usize) -> Option<usize> {
     if known != 0 {
         return Some(known as usize);
     }
+    if stick == OWN {
+        // There, and of 512-byte blocks, or `with_own` gives nothing.
+        crate::nvme::with_own(|_| ())?;
+        OF[OWN].block.store(SECTOR as u32, Ordering::Relaxed);
+        return Some(SECTOR);
+    }
     let bs = hold(&crate::usb::STACK).get(stick)?.disk.as_ref()?.block_size.max(512);
     if let Some(s) = OF.get(stick) {
         s.block.store(bs, Ordering::Relaxed);
@@ -240,10 +285,10 @@ const KEEPS: u64 = 100;
 /// Whether somebody is reading a stick, waiting to, or - `lately` - has
 /// only just read.
 fn read(stick: usize, lately: bool) -> bool {
-    READING.get(stick).is_some_and(|r| r.load(Ordering::Acquire) != 0)
+    one_at_a_time(stick) && (READING.get(stick).is_some_and(|r| r.load(Ordering::Acquire) != 0)
         || lately && READ_LAST.get(stick).is_some_and(|r| {
             crate::time::cycles().saturating_sub(r.load(Ordering::Relaxed)) < crate::time::ms(QUIET)
-        })
+        }))
 }
 
 /// One round of a wait for something another thread does.
@@ -332,12 +377,12 @@ impl Raw {
         for chunk in into.chunks_mut((PIECE / bs).max(1) * bs) {
             // Not for ever, if whoever has it does not come back.
             let began = crate::time::cycles();
-            while stands_back && WRITING.get(self.0).is_some_and(|w| w.load(Ordering::Acquire) != 0)
+            while stands_back && one_at_a_time(self.0) && WRITING.get(self.0).is_some_and(|w| w.load(Ordering::Acquire) != 0)
                 && crate::time::ms_since(began) < 1000
             {
                 stand_by();
             }
-            if !raw(self.0, |d| d.read_many(lba, chunk)).unwrap_or(false) {
+            if !device(self.0, |d| d.read_many(lba, chunk)).unwrap_or(false) {
                 return false;
             }
             lba += chunk.len().div_ceil(bs) as u64;
@@ -405,7 +450,7 @@ impl Dev for Taken {
         let mut lba = lba;
         for chunk in from.chunks((PIECE / bs).max(1) * bs) {
             self.take();
-            if !raw(self.stick, |d| d.write_many(lba, chunk)).unwrap_or(false) {
+            if !device(self.stick, |d| d.write_many(lba, chunk)).unwrap_or(false) {
                 return false;
             }
             SENT[0].fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -417,7 +462,7 @@ impl Dev for Taken {
     fn flush(&mut self) -> bool {
         self.take();
         let began = crate::time::cycles();
-        let done = raw(self.stick, |d| d.flush()).unwrap_or(false);
+        let done = device(self.stick, |d| d.flush()).unwrap_or(false);
         timed(&EMPTIED, began);
         done
     }
@@ -578,7 +623,7 @@ impl Blocks for Kept {
     /// says `sync`, and whoever left a lot says `catch_up`, both once they
     /// have let go of the volumes.
     fn flush(&mut self) -> bool {
-        self.of().is_some() || raw(self.0, |d| d.flush()).unwrap_or(false)
+        self.of().is_some() || device(self.0, |d| d.flush()).unwrap_or(false)
     }
 
     /// Before the next thing that says where files are, with what those
@@ -667,7 +712,7 @@ fn write_all(stick: usize, s: &Stick, map: Option<Vec<journal::Owed>>, which: Wh
                 // What is owed belongs to a stick that is not there any more.
                 hold(&s.journal).take();
                 hold(&s.pages).empty();
-                crate::serial_println!("  stick {}: is another than it was; {} KiB for the old one are lost", stick, map.len() * PAGE / 1024);
+                crate::serial_println!("  {}: is another than it was; {} KiB for the old one are lost", Named(stick), map.len() * PAGE / 1024);
                 safe(false);
                 return false;
             }
@@ -727,7 +772,7 @@ fn wait(stick: usize, s: &Stick, done: &AtomicU64, mine: u64, into: &[AtomicU64;
 /// or no sleeping - before the threads, with the machine ending - it is done
 /// here.
 pub fn sync(stick: usize) -> bool {
-    let Some(s) = OF.get(stick) else { return raw(stick, |d| d.flush()).unwrap_or(false) };
+    let Some(s) = OF.get(stick) else { return device(stick, |d| d.flush()).unwrap_or(false) };
     if !can_ask() {
         return sync_now(stick, s);
     }
@@ -890,14 +935,27 @@ pub fn finish_the_last(stick: usize, runs: Vec<(u64, u64)>) -> bool {
     let found = journal::recover(&mut Raw(stick), &Place(runs));
     match found {
         Found::Nothing => {}
-        Found::Finished(n) => crate::serial_println!("  stick {}: the last boot was cut off in the middle of a change to its files; {} page(s) of it finished now", stick, n),
-        Found::Overtaken => crate::serial_println!("  stick {}: the last boot was cut off in the middle of a change to its files, and somebody has written to it since: left as it is", stick),
-        Found::Refused => crate::serial_println!("  stick {}: its journal could not be read", stick),
+        Found::Finished(n) => crate::serial_println!("  {}: the last boot was cut off in the middle of a change to its files; {} page(s) of it finished now", Named(stick), n),
+        Found::Overtaken => crate::serial_println!("  {}: the last boot was cut off in the middle of a change to its files, and somebody has written to it since: left as it is", Named(stick)),
+        Found::Refused => crate::serial_println!("  {}: its journal could not be read", Named(stick)),
     }
     matches!(found, Found::Finished(_)) && {
         hold(&s.pages).empty();
         true
     }
+}
+
+/// A place's disk was written past all of this and is another than what
+/// was read of it: a volume was just made there (`settle::make`). Nothing
+/// that was kept of it is kept, and it has no journal until it is given
+/// one.
+pub fn forget_all(place: usize) {
+    let Some(s) = OF.get(place) else { return };
+    let _writer = hold(&s.writer);
+    hold(&s.journal).take();
+    let mut pages = hold(&s.pages);
+    pages.empty();
+    s.note(&pages);
 }
 
 /// From now on what says where files are goes by way of this file.
@@ -921,7 +979,8 @@ pub fn begin_journal(stick: usize, runs: Vec<(u64, u64)>) -> bool {
 /// For `crash journal`: what is owed is written down and not done, as if the
 /// power went at that moment. Whether there was anything.
 pub fn half_done() -> bool {
-    OF.iter().enumerate().any(|(i, s)| {
+    // Every place that has one, and not only the first.
+    OF.iter().enumerate().fold(false, |any, (i, s)| any | {
         let _between = crate::vfs::between();
         let writer = hold(&s.writer);
         let Some((place, id)) = hold(&s.journal).clone() else { return false };
@@ -943,6 +1002,11 @@ pub fn journals() -> (u64, u64, u64) {
 
 pub fn has_journal() -> bool {
     OF.iter().any(|s| hold(&s.journal).is_some())
+}
+
+/// Whether a stick has one: the partition's is its own matter.
+pub fn stick_has_journal() -> bool {
+    OF.iter().enumerate().any(|(i, s)| i != OWN && hold(&s.journal).is_some())
 }
 
 /// So that nobody but this writes to it, moves it or takes it away.
@@ -1030,7 +1094,7 @@ fn turn(i: usize, s: &Stick, due: bool) {
     let took = if s.block.load(Ordering::Relaxed) == 0 {
         // Nobody has read or written it by way of here.
         !asked || sync_now(i, s)
-    } else if hold(&crate::usb::STACK).get(i).is_none_or(|s| s.disk.is_none()) {
+    } else if i != OWN && hold(&crate::usb::STACK).get(i).is_none_or(|s| s.disk.is_none()) {
         s.block.store(0, Ordering::Relaxed);
         hold(&s.journal).take();
         let lost = {
@@ -1039,7 +1103,7 @@ fn turn(i: usize, s: &Stick, due: bool) {
             s.note(&pages);
             lost
         };
-        crate::log_println!("  stick {}: taken out with {} KiB still to be written to it", i, lost / 1024);
+        crate::log_println!("  {}: taken out with {} KiB still to be written to it", Named(i), lost / 1024);
         false
     } else {
         // Each of these tells whoever it served.
@@ -1052,7 +1116,7 @@ fn turn(i: usize, s: &Stick, due: bool) {
             true
         };
         if !took {
-            crate::log_println!("  stick {}: did not take what is to be written to it; again in a second", i);
+            crate::log_println!("  {}: did not take what is to be written to it; again in a second", Named(i));
         }
         return;
     };

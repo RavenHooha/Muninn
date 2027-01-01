@@ -32,11 +32,56 @@ use crate::fat::Fat;
 /// disks this kernel has is honest about that and is two arms long.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Disk {
-    /// The internal NVMe.
+    /// The internal NVMe, when all of it is Muninn's: the emulator's.
     Internal,
-    /// A USB mass storage device, by position in the controller list.
+    /// A volume kept by `stick.rs`, by its place there: a USB mass
+    /// storage device by position in the controller list, or - at
+    /// `stick::OWN` - Muninn's partition of an internal disk that is
+    /// otherwise somebody else's.
     Stick(usize),
 }
+
+impl Disk {
+    /// Muninn's partition: where the system is kept once it has one.
+    const OWN: Disk = Disk::Stick(crate::stick::OWN);
+
+    /// A stick: what can be taken out and read on another machine.
+    fn carried(self) -> bool {
+        matches!(self, Disk::Stick(i) if i != crate::stick::OWN)
+    }
+}
+
+/// What a new file is for, which decides the volume it is offered to
+/// first. Only where there is something to choose: a file that is there
+/// already is changed where it is, and a directory that is on one volume
+/// only gets what is made in it.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    /// To be carried away: a log, a verdict, a picture of the screen -
+    /// what the kernel saves for whoever will read it on another machine.
+    /// A stick first, because that is the disk that goes there.
+    Carrying,
+    /// To be kept: what programs make. Muninn's partition first, because
+    /// that is the disk the system is on, and the fast one.
+    Keeping,
+}
+
+/// The volumes in the order a new file is offered to them. The whole
+/// internal disk last in both: it is the emulator's, and was always the
+/// fallback.
+fn offered(mounts: &[Mount], what: For) -> Vec<&Mount> {
+    let rank = |m: &Mount| match (m.disk, what) {
+        (Disk::Internal, _) => 2,
+        (d, For::Carrying) => if d.carried() { 0 } else { 1 },
+        (d, For::Keeping) => if d.carried() { 1 } else { 0 },
+    };
+    let mut all: Vec<&Mount> = mounts.iter().collect();
+    all.sort_by_key(|m| rank(m));
+    all
+}
+
+/// The label of the volume Muninn makes on its partition.
+pub const OWN_LABEL: &str = "MUNINN-DISK";
 
 pub struct Mount {
     pub disk: Disk,
@@ -682,29 +727,28 @@ pub fn sync() {
 /// file's, in order, as runs. For somebody who writes them by number
 /// (`blackbox.rs`); never the internal disk.
 pub fn fixed_file(name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u64, u64)>)> {
-    let sticks: Vec<Disk> = MOUNTS.look().iter().map(|m| m.disk).filter(|d| matches!(d, Disk::Stick(_))).collect();
-    for disk in sticks {
-        let there = || {
-            let mounts = MOUNTS.look();
+    let sticks: Vec<Disk> = MOUNTS.look().iter().map(|m| m.disk).filter(|d| d.carried()).collect();
+    sticks.into_iter().find_map(|disk| fixed_on(disk, name, bytes))
+}
+
+/// The same on one volume that `stick.rs` keeps.
+fn fixed_on(disk: Disk, name: &str, bytes: usize) -> Option<(usize, usize, Vec<(u64, u64)>)> {
+    let there = || {
+        let mounts = MOUNTS.look();
+        let m = mounts.iter().find(|m| m.disk == disk)?;
+        runs_of(m, name, bytes)
+    };
+    there().or_else(|| {
+        let empty = crate::heap::filled(bytes, b'\n')?;
+        {
+            let mounts = MOUNTS.alone();
             let m = mounts.iter().find(|m| m.disk == disk)?;
-            runs_of(m, name, bytes)
-        };
-        let found = there().or_else(|| {
-            let empty = crate::heap::filled(bytes, b'\n')?;
-            {
-                let mounts = MOUNTS.alone();
-                let m = mounts.iter().find(|m| m.disk == disk)?;
-                durable(disk, |b| m.fs.create(b, name, &empty)).flatten()?;
-            }
-            // Whoever asks reads and writes it past what is in memory.
-            sync_disk(disk);
-            there()
-        });
-        if found.is_some() {
-            return found;
+            durable(disk, |b| m.fs.create(b, name, &empty)).flatten()?;
         }
-    }
-    None
+        // Whoever asks reads and writes it past what is in memory.
+        sync_disk(disk);
+        there()
+    })
 }
 
 /// The blocks of a file of exactly `bytes` on this volume, if it is there.
@@ -732,6 +776,27 @@ fn mount_stick(i: usize) -> Option<Mount> {
         let fs = with_disk(Disk::Stick(i), |b| Fat::mount(b))??;
         Some(Mount { disk: Disk::Stick(i), label: fs.label.clone(), fs: Arc::new(fs) })
     };
+    mount_kept(i, look)
+}
+
+/// The volume on Muninn's partition, if it has made one there (`settle.rs`):
+/// the one it makes, by its label, from the partition's first block and
+/// ending inside it. Anything else there is not mounted and so not
+/// written to - a partition of Muninn's type with somebody's volume in it
+/// is left for whoever is asked to make it Muninn's.
+fn mount_own() -> Option<Mount> {
+    let blocks = crate::nvme::disk()?.own().map(|o| o.end - o.first)?;
+    let look = || {
+        let fs = with_disk(Disk::OWN, |b| Fat::mount_at(b, 0))??;
+        (fs.label == OWN_LABEL && fs.end() <= blocks)
+            .then(|| Mount { disk: Disk::OWN, label: fs.label.clone(), fs: Arc::new(fs) })
+    };
+    mount_kept(crate::stick::OWN, look)
+}
+
+/// A volume `stick.rs` keeps, looked at, and looked at again if its
+/// journal had something of the last boot's to finish.
+fn mount_kept(i: usize, look: impl Fn() -> Option<Mount>) -> Option<Mount> {
     let m = look()?;
     match runs_of(&m, crate::journal::NAME, crate::journal::SIZE) {
         Some((_, _, runs)) => if crate::stick::finish_the_last(i, runs) { look() } else { Some(m) },
@@ -744,9 +809,78 @@ fn mount_stick(i: usize) -> Option<Mount> {
 fn begin_journal() {
     let begun = fixed_file(crate::journal::NAME, crate::journal::SIZE)
         .is_some_and(|(stick, _, runs)| crate::stick::begin_journal(stick, runs));
-    if !begun && MOUNTS.look().iter().any(|m| m.disk != Disk::Internal) {
+    if !begun && MOUNTS.look().iter().any(|m| m.disk.carried()) {
         crate::serial_println!("  vfs: no journal on the stick; every change to its files is written at once");
     }
+}
+
+/// And the partition's own, on it.
+fn begin_own_journal() {
+    if !MOUNTS.look().iter().any(|m| m.disk == Disk::OWN) {
+        return;
+    }
+    let begun = fixed_on(Disk::OWN, crate::journal::NAME, crate::journal::SIZE)
+        .is_some_and(|(place, _, runs)| crate::stick::begin_journal(place, runs));
+    if !begun {
+        crate::serial_println!("  vfs: no journal on Muninn's partition; every change to its files is written at once");
+    }
+}
+
+/// Muninn's partition has just been made a volume (`settle::make`): it is
+/// mounted, after the whole internal disk if there is one and before
+/// every stick, as `mount_all` would have. Whether it is there now.
+pub fn mount_own_now() -> bool {
+    if MOUNTS.look().iter().any(|m| m.disk == Disk::OWN) {
+        return true;
+    }
+    let Some(m) = mount_own() else { return false };
+    crate::imgcache::changed("");
+    {
+        let mut mounts = MOUNTS.alone();
+        let at = mounts.iter().position(|m| m.disk != Disk::Internal).unwrap_or(mounts.len());
+        mounts.insert(at, m);
+    }
+    begin_own_journal();
+    true
+}
+
+/// Whether Muninn's partition is mounted.
+pub fn own_mounted() -> bool {
+    MOUNTS.look().iter().any(|m| m.disk == Disk::OWN)
+}
+
+/// Muninn's partition, if it is mounted: for `settle.rs`, which moves files
+/// between two volumes by which they are and not by name.
+pub fn own_disk() -> Option<Disk> {
+    own_mounted().then_some(Disk::OWN)
+}
+
+/// The first stick that has a file of this name in its root.
+pub fn carrier(name: &str) -> Option<Disk> {
+    let mounts = MOUNTS.look();
+    mounts.iter().filter(|m| m.disk.carried())
+        .find(|m| with_disk(m.disk, |b| m.fs.walk(b, name)).flatten().is_some_and(|e| !e.directory))
+        .map(|m| m.disk)
+}
+
+/// Something read from one volume, with the volumes held to look.
+pub fn looked<T>(disk: Disk, f: impl FnOnce(&Fat, &mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let mounts = MOUNTS.look();
+    let m = mounts.iter().find(|m| m.disk == disk)?;
+    with_disk(m.disk, |b| f(&m.fs, b))
+}
+
+/// Something changed on one volume, with the volumes had alone for it;
+/// and, once they are let go, whoever left a lot owed waits for the
+/// writer (`stick::catch_up`).
+pub fn altered<T>(disk: Disk, f: impl FnOnce(&Fat, &mut dyn crate::fat::Blocks) -> T) -> Option<T> {
+    let done = {
+        let mounts = MOUNTS.alone();
+        let m = mounts.iter().find(|m| m.disk == disk)?;
+        durable(m.disk, |b| f(&m.fs, b))
+    };
+    crate::stick::catch_up();
+    done
 }
 
 /// Something done with the table of volumes held: for `crash`.
@@ -780,7 +914,11 @@ pub fn mount_all() -> usize {
         }
     }
 
-    let count = crate::thread::hold(&crate::usb::STACK).len();
+    // Muninn's partition of a disk that is otherwise somebody else's,
+    // before every stick: what is on both is read from here.
+    found.extend(mount_own());
+
+    let count = crate::thread::hold(&crate::usb::STACK).len().min(crate::stick::OWN);
     for i in 0..count {
         found.extend(mount_stick(i));
     }
@@ -788,6 +926,7 @@ pub fn mount_all() -> usize {
     let n = found.len();
     *MOUNTS.alone() = found;
     begin_journal();
+    begin_own_journal();
 
     // And Windows' own drive, if the internal disk has one, read-only.
     // After Muninn's volumes, so it is last in every lookup.
@@ -804,7 +943,7 @@ pub fn mount_all() -> usize {
 /// Mounts a USB disk that arrived after `mount_all` (see `usb::rescan`),
 /// leaving every volume already mounted as it is. Returns how many.
 pub fn mount_new_sticks() -> usize {
-    let count = crate::thread::hold(&crate::usb::STACK).len();
+    let count = crate::thread::hold(&crate::usb::STACK).len().min(crate::stick::OWN);
     let mut n = 0;
     for i in 0..count {
         if MOUNTS.look().iter().any(|m| m.disk == Disk::Stick(i)) {
@@ -818,7 +957,7 @@ pub fn mount_new_sticks() -> usize {
             n += 1;
         }
     }
-    if n > 0 && !crate::stick::has_journal() {
+    if n > 0 && !crate::stick::stick_has_journal() {
         begin_journal();
     }
     n
@@ -828,8 +967,17 @@ pub fn volumes() -> Vec<(String, bool)> {
     MOUNTS
         .look()
         .iter()
-        .map(|m| (m.label.clone(), m.disk == Disk::Internal))
+        .map(|m| (m.label.clone(), !m.disk.carried()))
         .collect()
+}
+
+/// The same, with what each is on in words.
+pub fn volumes_said() -> Vec<(String, &'static str)> {
+    MOUNTS.look().iter().map(|m| (m.label.clone(), match m.disk {
+        Disk::Internal => "the internal disk",
+        Disk::OWN => "Muninn's partition of the internal disk",
+        Disk::Stick(_) => "a usb disk",
+    })).collect()
 }
 
 /// Everything in the root of every volume.
@@ -926,16 +1074,12 @@ fn mkdir_now(path: &str) -> Option<String> {
         return None;
     }
     let mounts = MOUNTS.alone();
-    // Removable first, the same two-pass shape `write` uses - a mount
-    // does not record whether it is removable, it is known from the disk.
-    for removable in [true, false] {
-        for m in mounts.iter() {
-            if (m.disk != Disk::Internal) != removable {
-                continue;
-            }
-            if durable(m.disk, |b| m.fs.mkdir(b, path)).flatten().is_some() {
-                return Some(m.label.clone());
-            }
+    // Where the directory it is made in is, and of those where things
+    // are kept (`For`): a directory is somewhere to put what programs
+    // make.
+    for m in offered(&mounts, For::Keeping) {
+        if durable(m.disk, |b| m.fs.mkdir(b, path)).flatten().is_some() {
+            return Some(m.label.clone());
         }
     }
     None
@@ -995,41 +1139,50 @@ pub fn write_if_free(name: &str, data: &[u8]) -> Option<String> {
     if crate::usb::STACK.try_lock().is_none() {
         return None;
     }
-    for removable in [true, false] {
-        for m in mounts.iter() {
-            if (m.disk != Disk::Internal) != removable {
-                continue;
-            }
-            if changed(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
-                return Some(m.label.clone());
-            }
+    for m in offered(&mounts, For::Carrying) {
+        if changed(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+            return Some(m.label.clone());
         }
     }
     None
 }
 
 pub fn write(name: &str, data: &[u8]) -> Option<String> {
-    let done = write_now(name, data);
+    let done = write_now(name, data, For::Carrying);
     // With the volumes let go: see `stick::catch_up`.
     crate::stick::catch_up();
     done
 }
 
-fn write_now(name: &str, data: &[u8]) -> Option<String> {
+/// Writes a whole file that a program made, or that is the system's own
+/// to keep: on Muninn's partition first, where there is one. Otherwise as
+/// `write`.
+pub fn keep(name: &str, data: &[u8]) -> Option<String> {
+    let done = write_now(name, data, For::Keeping);
+    crate::stick::catch_up();
+    done
+}
+
+fn write_now(name: &str, data: &[u8], what: For) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if refused(name) {
         return None;
     }
     let mounts = MOUNTS.alone();
-    for removable in [true, false] {
-        for m in mounts.iter() {
-            if (m.disk != Disk::Internal) != removable {
-                continue;
-            }
-            if durable(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
-                return Some(m.label.clone());
-            }
+    // What is kept is read back by name, and a name is read from the
+    // first volume that has it: a file of that name already there is the
+    // one written over, wherever a new one would have gone. What is
+    // carried goes to the stick whatever else has the name - it is for
+    // reading on another machine, and only the stick gets there.
+    let first = mounts.iter().filter(|_| what == For::Keeping)
+        .find(|m| with_disk(m.disk, |b| m.fs.walk(b, name)).flatten().is_some_and(|e| !e.directory));
+    if let Some(m) = first {
+        return durable(m.disk, |b| m.fs.create(b, name, data)).flatten().map(|_| m.label.clone());
+    }
+    for m in offered(&mounts, what) {
+        if durable(m.disk, |b| m.fs.create(b, name, data)).flatten().is_some() {
+            return Some(m.label.clone());
         }
     }
     None
@@ -1281,7 +1434,7 @@ fn open_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32,
     if missing(name) == Error::PathNotFound {
         return Err(Error::PathNotFound);
     }
-    if write(name, &[]).is_none() {
+    if keep(name, &[]).is_none() {
         // The name was checked and its directory is there: a name FAT
         // reserves, or a full disk.
         return Err(Error::Denied);
@@ -2114,13 +2267,20 @@ pub fn truncate(path: &str) -> Option<String> {
 /// Removable first for a new file, the same order `write` uses; an
 /// existing file is extended wherever it already is.
 pub fn append(path: &str, data: &[u8]) -> Option<String> {
-    let done = append_now(path, data);
+    let done = append_now(path, data, For::Carrying);
     // With the volumes let go: see `stick::catch_up`.
     crate::stick::catch_up();
     done
 }
 
-fn append_now(path: &str, data: &[u8]) -> Option<String> {
+/// `append` for a program: a new file is one to keep (`keep`).
+pub fn append_keep(path: &str, data: &[u8]) -> Option<String> {
+    let done = append_now(path, data, For::Keeping);
+    crate::stick::catch_up();
+    done
+}
+
+fn append_now(path: &str, data: &[u8], what: For) -> Option<String> {
     // The Windows volume is read-only, and a change meant for it does
     // not go to the stick instead.
     if refused(path) {
@@ -2143,7 +2303,7 @@ fn append_now(path: &str, data: &[u8]) -> Option<String> {
             let mounts = MOUNTS.look();
             mounts.get(volume).map(|m| m.label.clone())
         }
-        None => write(path, data),
+        None => write_now(path, data, what),
     }
 }
 

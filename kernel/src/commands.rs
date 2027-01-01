@@ -78,8 +78,22 @@ pub const TABLE: &[Command] = &[
     Command { name: "close", help: "close - ask the program in the top window pane to close its window; asked again after 2 s untaken, it is ended", run: close_cmd },
     Command { name: "resize", help: "resize <w> <h> - ask the program in the top window to take this size, as dragging its pane's corner does", run: resize_cmd },
     Command { name: "checks", help: "checks - run the whole suite now, as a full boot does, and save the verdict", run: checks_cmd },
+    Command { name: "settle", help: "settle [over | state | bring] - make Muninn's partition of the internal disk a volume of its own and bring the system to it from the stick; over: even where it holds a volume of another kind, which is gone then; state: where it is and what is on it, and nothing done; bring: up to date from the stick now", run: settle_cmd },
     Command { name: "poweroff", help: "stop everything and turn the machine off", run: poweroff },
 ];
+
+/// `settle`: the one command that begins writing to the internal disk.
+fn settle_cmd(args: &[&str], _: &mut Ctx) {
+    match args {
+        [] | ["over"] => match crate::settle::make(args == ["over"]) {
+            Ok(done) => crate::println!("  {}", done),
+            Err(why) => crate::println!("  {}", why),
+        },
+        ["state"] => crate::settle::say(),
+        ["bring"] => crate::println!("  {}", crate::settle::bring()),
+        _ => crate::println!("  settle, settle over, settle state or settle bring"),
+    }
+}
 
 /// The palette, as a program would get it.
 ///

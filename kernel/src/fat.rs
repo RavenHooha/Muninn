@@ -180,6 +180,144 @@ pub struct Fat {
     fsinfo_stale: AtomicBool,
 }
 
+/// How a new volume of `sectors` 512-byte sectors is laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub sectors: u32,
+    pub sectors_per_cluster: u32,
+    pub fat_sectors: u32,
+    pub clusters: u32,
+}
+
+/// Sectors before the first table on a volume made here, as on one
+/// Windows makes: the boot sector, FSInfo at 1, their copies at 6 and 7.
+const RESERVED: u32 = 32;
+
+impl Layout {
+    /// The layout for a volume of that many sectors, or None for one too
+    /// small to be FAT32 at all.
+    ///
+    /// Cluster sizes are the ones Microsoft's own table gives for FAT32
+    /// (fatgen103, "FAT Volume Initialization"): a sector up to 260 MiB,
+    /// 4 KiB to 8 GiB, 8 KiB to 16 GiB, 16 KiB to 32 GiB and 32 KiB
+    /// above. A volume counts as FAT32 to everybody else by having 65,525
+    /// clusters or more, and is refused here with fewer. One of more
+    /// sectors than 32 bits count is made as large as they do: 2 TiB.
+    pub fn of(sectors: u64) -> Option<Layout> {
+        let sectors = sectors.min(u32::MAX as u64) as u32;
+        let mib = |n: u32| n * 2048;
+        let spc = match sectors {
+            s if s < mib(260) => 1,
+            s if s < mib(8 * 1024) => 8,
+            s if s < mib(16 * 1024) => 16,
+            s if s < mib(32 * 1024) => 32,
+            _ => 64,
+        };
+        if sectors <= RESERVED {
+            return None;
+        }
+        // A table entry for every cluster there could be if the tables
+        // took no room, and the two that stand for none: a sector or two
+        // more than is needed, and never one too few.
+        let fat_sectors = ((sectors - RESERVED) / spc + 2).div_ceil(128);
+        let clusters = sectors.checked_sub(RESERVED + 2 * fat_sectors)? / spc;
+        (65_525..=0x0FFF_FFF5).contains(&clusters).then_some(Layout { sectors, sectors_per_cluster: spc, fat_sectors, clusters })
+    }
+}
+
+/// Makes an empty FAT32 volume of `sectors` sectors from block 0 of
+/// `dev`, which is a partition or a disk of Muninn's own and nothing
+/// else: whatever was there is gone. Laid out as Windows lays one out,
+/// so that anything able to read FAT32 reads it.
+///
+/// `hidden` is what the boot sector says comes before the volume on its
+/// disk, which is where its partition starts; `serial` is the volume's
+/// number.
+///
+/// The boot sector goes last. Cut off before it, the volume is not one
+/// - its first sector was emptied before anything else - and is made
+/// again; there is no moment at which a half-made one would mount.
+pub fn format(dev: &mut (impl Blocks + ?Sized), sectors: u64, hidden: u32, label: &str, serial: u32) -> Option<Layout> {
+    let l = Layout::of(sectors)?;
+    if dev.block_size() != 512 {
+        return None;
+    }
+    let zero = [0u8; 512];
+    if !dev.write(0, &zero) || !dev.flush() {
+        return None;
+    }
+    // Everything before the data, and the root's cluster, as zeroes: the
+    // tables' free entries are zeroes and so is an empty directory. A
+    // megabyte at a time - the tables of a large volume are tens of them.
+    let meta = RESERVED as u64 + 2 * l.fat_sectors as u64;
+    let upto = meta + l.sectors_per_cluster as u64;
+    // At most a megabyte.
+    let zeroes = alloc::vec![0u8; 1 << 20];
+    let mut at = 1u64;
+    while at < upto {
+        let n = ((upto - at) as usize * 512).min(zeroes.len());
+        if !dev.write_many(at, &zeroes[..n]) {
+            return None;
+        }
+        at += (n / 512) as u64;
+    }
+    let mut name = [b' '; 11];
+    for (to, from) in name.iter_mut().zip(label.bytes()) {
+        *to = from.to_ascii_uppercase();
+    }
+    // The first two entries stand for no cluster, and the root's is the
+    // end of its own chain.
+    let mut first = [0u8; 512];
+    first[0..4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+    first[4..8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    first[8..12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    for copy in 0..2u64 {
+        if !dev.write(RESERVED as u64 + copy * l.fat_sectors as u64, &first) {
+            return None;
+        }
+    }
+    // The label again, as a record in the root, where Windows and
+    // fsck.fat both look for it.
+    let mut root = [0u8; 512];
+    root[..11].copy_from_slice(&name);
+    root[11] = 0x08;
+    if !dev.write(meta, &root) {
+        return None;
+    }
+    let mut fsi = [0u8; 512];
+    fsi[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    fsi[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    fsi[488..492].copy_from_slice(&(l.clusters - 1).to_le_bytes());
+    fsi[492..496].copy_from_slice(&3u32.to_le_bytes());
+    fsi[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    let mut bs = [0u8; 512];
+    bs[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    bs[3..11].copy_from_slice(b"MUNINN  ");
+    bs[11..13].copy_from_slice(&512u16.to_le_bytes());
+    bs[13] = l.sectors_per_cluster as u8;
+    bs[14..16].copy_from_slice(&(RESERVED as u16).to_le_bytes());
+    bs[16] = 2;
+    bs[21] = 0xF8;
+    bs[24..26].copy_from_slice(&63u16.to_le_bytes());
+    bs[26..28].copy_from_slice(&255u16.to_le_bytes());
+    bs[28..32].copy_from_slice(&hidden.to_le_bytes());
+    bs[32..36].copy_from_slice(&l.sectors.to_le_bytes());
+    bs[36..40].copy_from_slice(&l.fat_sectors.to_le_bytes());
+    bs[44..48].copy_from_slice(&2u32.to_le_bytes());
+    bs[48..50].copy_from_slice(&1u16.to_le_bytes());
+    bs[50..52].copy_from_slice(&6u16.to_le_bytes());
+    bs[64] = 0x80;
+    bs[66] = 0x29;
+    bs[67..71].copy_from_slice(&serial.to_le_bytes());
+    bs[71..82].copy_from_slice(&name);
+    bs[82..90].copy_from_slice(b"FAT32   ");
+    bs[510] = 0x55;
+    bs[511] = 0xAA;
+    let made = dev.write(7, &fsi) && dev.write(6, &bs) && dev.write(1, &fsi) && dev.flush()
+        && dev.write(0, &bs) && dev.flush();
+    made.then_some(l)
+}
+
 fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }

@@ -270,6 +270,19 @@ if ADD:
         row = entries(os.path.basename(top), i, folder(top, 0), 0, 0x10)
         for e in range(0, len(row), 32):
             add(row[e:e + 32])
+    # MUNINN_CARRIES: and the list of them (tools/carries.py), as a real
+    # stick has once it is staged - what a machine with a partition of
+    # Muninn's own copies there, and how it knows what is new.
+    if os.environ.get("MUNINN_CARRIES"):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import carries
+        listed = [(os.path.relpath(os.path.join(d, f), os.path.dirname(top)), open(os.path.join(d, f), "rb").read())
+                  for top in ADD if os.path.basename(top).lower() != "fonts"
+                  for d, _, fs in os.walk(top) for f in fs]
+        listing = carries.of_bytes(listed)
+        row = entries(carries.NAME, len(ADD), claim(listing), len(listing), 0x20)
+        for e in range(0, len(row), 32):
+            add(row[e:e + 32])
 add(bytearray(32))                                       # the terminator
 
 put(cluster_offset(2), root)
