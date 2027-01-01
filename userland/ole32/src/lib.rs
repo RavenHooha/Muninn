@@ -36,6 +36,7 @@ mod class;
 mod docfile;
 mod drag;
 mod init;
+mod lock;
 mod lockbytes;
 mod marshal;
 mod medium;

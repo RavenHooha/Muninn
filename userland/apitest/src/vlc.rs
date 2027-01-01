@@ -1,6 +1,7 @@
 //! What VLC media player's libraries ask of the system libraries that was
 //! not here: timer queues and the rest of what they import from kernel32,
-//! a function asked of kernel32 that only kernelbase has, a thread's hook
+//! an object locked and the task allocator as an object, a function asked
+//! of kernel32 that only kernelbase has, a thread's hook
 //! on its own messages, the clipboard viewer chain, a menu item's state,
 //! shlwapi's questions about a path, UUIDs, Winsock under its old name,
 //! a profile folder as bytes and the icon a program file carries.
@@ -29,6 +30,8 @@ unsafe extern "system" {
     fn CloseHandle(h: Handle) -> i32;
     fn Sleep(ms: u32);
     fn GetCurrentThreadId() -> u32;
+    fn CreateThread(security: *const c_void, stack: usize, start: unsafe extern "system" fn(usize) -> u32, parameter: usize, flags: u32, id: *mut u32) -> Handle;
+    fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn LoadLibraryW(name: *const u16) -> Handle;
@@ -68,6 +71,15 @@ unsafe extern "system" {
     fn GetMessageW(into: *mut Message, window: Handle, first: u32, last: u32) -> i32;
     fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
     fn DestroyIcon(icon: Handle) -> i32;
+}
+
+#[link(name = "ole32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
+    fn CoUninitialize();
+    fn CoLockObjectExternal(object: *mut c_void, lock: i32, last_unlock_releases: i32) -> i32;
+    fn CoGetMalloc(context: u32, out: *mut *mut c_void) -> i32;
+    fn CoTaskMemAlloc(bytes: usize) -> *mut c_void;
 }
 
 #[link(name = "shlwapi", kind = "raw-dylib")]
@@ -788,8 +800,117 @@ fn shell() {
     }
 }
 
+// ---- ole32 ------------------------------------------------------------------------------
+
+/// An object that counts its own references and is nothing else: it
+/// answers for IUnknown and for no other interface.
+#[repr(C)]
+struct Counted {
+    table: *const [*const c_void; 3],
+    references: AtomicU32,
+}
+
+unsafe extern "system" fn counted_query(this: *mut Counted, iid: *const [u8; 16], out: *mut *mut c_void) -> i32 {
+    const IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    unsafe {
+        if *iid == IUNKNOWN {
+            (*this).references.fetch_add(1, SeqCst);
+            *out = this as *mut c_void;
+            return 0;
+        }
+        *out = null_mut();
+        0x8000_4002u32 as i32
+    }
+}
+
+unsafe extern "system" fn counted_add(this: *mut Counted) -> u32 {
+    unsafe { (*this).references.fetch_add(1, SeqCst) + 1 }
+}
+
+unsafe extern "system" fn counted_release(this: *mut Counted) -> u32 {
+    unsafe { (*this).references.fetch_sub(1, SeqCst) - 1 }
+}
+
+fn objects() {
+    section(b"an object locked, and the task allocator as an object");
+    unsafe {
+        const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+        const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0u32 as i32;
+        let table: [*const c_void; 3] = [counted_query as *const c_void, counted_add as *const c_void, counted_release as *const c_void];
+        let object = Counted { table: &table, references: AtomicU32::new(1) };
+        let it = &object as *const Counted as *mut c_void;
+        let count = || object.references.load(SeqCst);
+
+        // On a thread of its own, so that whether this one is in an
+        // apartment does not matter: a new thread is in none.
+        unsafe extern "system" fn in_no_apartment(object: usize) -> u32 {
+            unsafe { CoLockObjectExternal(object as *mut c_void, 1, 0) as u32 }
+        }
+        let mut answer = 0u32;
+        let thread = CreateThread(null(), 0, in_no_apartment, it as usize, 0, null_mut());
+        WaitForSingleObject(thread, u32::MAX);
+        GetExitCodeThread(thread, &mut answer);
+        CloseHandle(thread);
+        check(answer as i32 == CO_E_NOTINITIALIZED && count() == 1,
+              b"CoLockObjectExternal on a thread in no apartment: CO_E_NOTINITIALIZED, and the object is not touched");
+
+        let began = CoInitializeEx(null_mut(), 2);
+        check(CoLockObjectExternal(it, 1, 0) == 0 && count() == 2, b"a first lock takes one reference on the object");
+        check(CoLockObjectExternal(it, 1, 0) == 0 && count() == 2, b"a second takes no more");
+        check(CoLockObjectExternal(it, 0, 0) == 0 && count() == 2, b"one lock taken off, the reference is still held");
+        check(CoLockObjectExternal(it, 0, 0) == 0 && count() == 1, b"the last lock taken off, it is given back");
+        check(CoLockObjectExternal(it, 0, 0) == 0 && count() == 1, b"an unlock of an object that is not locked: S_OK, and nothing changes");
+        check(CoLockObjectExternal(it, 1, 1) == 0 && count() == 2 && CoLockObjectExternal(it, 0, 1) == 0 && count() == 1,
+              b"said to release at the last unlock, the object sees the same");
+        check(CoLockObjectExternal(null_mut(), 1, 0) == E_INVALIDARG && CoLockObjectExternal(null_mut(), 0, 0) == E_INVALIDARG,
+              b"no object: E_INVALIDARG");
+
+        let (mut malloc, mut again, mut none) = (null_mut(), null_mut(), 7 as *mut c_void);
+        check(CoGetMalloc(1, &mut malloc) == 0 && !malloc.is_null() && CoGetMalloc(1, &mut again) == 0 && again == malloc,
+              b"CoGetMalloc: the task's allocator, the same object each time");
+        check([0, 2, 3, 4].iter().all(|&context| {
+            none = 7 as *mut c_void;
+            CoGetMalloc(context, &mut none) == E_INVALIDARG && none.is_null()
+        }), b"any context but the task's: E_INVALIDARG, and the pointer cleared");
+        if !malloc.is_null() {
+            let table = *(malloc as *const *const [*const c_void; 9]);
+            let call_count: unsafe extern "system" fn(*mut c_void) -> u32 = core::mem::transmute((*table)[1]);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = core::mem::transmute((*table)[2]);
+            let alloc: unsafe extern "system" fn(*mut c_void, usize) -> *mut c_void = core::mem::transmute((*table)[3]);
+            let realloc: unsafe extern "system" fn(*mut c_void, *mut c_void, usize) -> *mut c_void = core::mem::transmute((*table)[4]);
+            let free: unsafe extern "system" fn(*mut c_void, *mut c_void) = core::mem::transmute((*table)[5]);
+            let size: unsafe extern "system" fn(*mut c_void, *mut c_void) -> usize = core::mem::transmute((*table)[6]);
+            let did: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = core::mem::transmute((*table)[7]);
+            let query: unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32 = core::mem::transmute((*table)[0]);
+            check(call_count(malloc) == 1 && release(malloc) == 1 && release(malloc) == 1, b"it is not counted: AddRef and Release both say one");
+            let block = alloc(malloc, 100);
+            check(!block.is_null() && size(malloc, block) == 100 && did(malloc, block) == 1, b"Alloc, GetSize and DidAlloc of a block of a hundred bytes");
+            let block = realloc(malloc, block, 300);
+            check(!block.is_null() && size(malloc, block) == 300, b"Realloc to three hundred");
+            free(malloc, block);
+            let empty = alloc(malloc, 0);
+            check(!empty.is_null() && size(malloc, empty) == 0, b"a block of no bytes is a block");
+            free(malloc, empty);
+            check(size(malloc, null_mut()) == usize::MAX && did(malloc, null_mut()) == -1, b"of no block: a size of all ones, and DidAlloc cannot tell");
+            let fresh = realloc(malloc, null_mut(), 50);
+            check(!fresh.is_null() && realloc(malloc, fresh, 0).is_null(), b"Realloc of no block allocates, and to no bytes frees");
+            let task = CoTaskMemAlloc(40);
+            check(size(malloc, task) == 40 && did(malloc, task) == 1, b"a block from CoTaskMemAlloc is this allocator's");
+            free(malloc, task);
+            const IMALLOC: [u8; 16] = [2, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+            let mut out = null_mut();
+            check(query(malloc, &IMALLOC, &mut out) == 0 && out == malloc, b"it answers for IMalloc");
+            check(query(malloc, &[9; 16], &mut out) == 0x8000_4002u32 as i32 && out.is_null(), b"and not for an interface it has not: E_NOINTERFACE");
+        }
+        if began >= 0 {
+            CoUninitialize();
+        }
+    }
+}
+
 pub fn run() {
     timers();
+    objects();
     kernel();
     chain();
     menus();
