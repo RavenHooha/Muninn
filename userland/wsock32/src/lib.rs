@@ -23,16 +23,20 @@ mod bare;
 
 use core::ffi::c_void;
 
-// ws2_32's four, under the names this library reaches them by.
+// ws2_32's four, by their numbers in it. Not by their names: this
+// library has functions of the same four names, and a function here
+// that asked the linker for `setsockopt` was given itself - each of the
+// four called itself for ever. The numbers are Winsock's own, the same
+// in every ws2_32 there has been.
 #[link(name = "ws2_32", kind = "raw-dylib")]
 unsafe extern "system" {
-    #[link_name = "getsockopt"]
+    #[link_ordinal(7)]
     fn ws2_getsockopt(socket: usize, level: i32, option: i32, value: *mut c_void, length: *mut i32) -> i32;
-    #[link_name = "setsockopt"]
+    #[link_ordinal(21)]
     fn ws2_setsockopt(socket: usize, level: i32, option: i32, value: *const c_void, length: i32) -> i32;
-    #[link_name = "recv"]
+    #[link_ordinal(16)]
     fn ws2_recv(socket: usize, into: *mut u8, room: i32, flags: i32) -> i32;
-    #[link_name = "recvfrom"]
+    #[link_ordinal(17)]
     fn ws2_recvfrom(socket: usize, into: *mut u8, room: i32, flags: i32, from: *mut c_void, length: *mut i32) -> i32;
 }
 
