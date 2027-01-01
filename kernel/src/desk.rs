@@ -588,6 +588,18 @@ pub fn window_gone(window: usize) -> bool {
     false
 }
 
+/// A process destroyed a window: what was queued for the process about
+/// that window is dropped. Its number will be another window's, which
+/// was not pressed and did not lose the front.
+pub fn forget(owner: u64, window: usize) {
+    let _np = crate::thread::NoPreempt::new();
+    let mut d = DESK.lock();
+    let gone = tag(window);
+    if let Some(q) = d.queues.iter_mut().find(|q| q.0 == owner) {
+        q.1.retain(|e| e.window != gone || gone == 0);
+    }
+}
+
 /// A process has ended: nothing waits for it, and nothing it asked of
 /// the pointer holds.
 pub fn owner_gone(owner: u64) {

@@ -2669,6 +2669,11 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
             else {
                 return REFUSED;
             };
+            // A number the program gave up with a window it destroyed:
+            // the new window's buffer is already where the program has it.
+            if crate::window::describe(handle).is_some_and(|d| d.0 != 0) {
+                return handle as u64;
+            }
             // Mapped straight away rather than on request: a window
             // whose buffer a program has not been given is a window it
             // cannot draw in, and the two acts have no reason to be
@@ -2735,9 +2740,11 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
         3 => {
             if crate::window::present(a as usize) { 0 } else { REFUSED }
         }
-        // Gone for good: hidden, and its surface given back.
+        // Gone for good: hidden, and its surface given back. Its number
+        // is the program's next window's.
         5 => {
-            crate::window::release(a as usize);
+            let Some(process) = crate::process::current() else { return REFUSED };
+            crate::window::release(a as usize, process.id);
             0
         }
         // The display: the panel's width and height as the firmware set

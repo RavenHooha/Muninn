@@ -771,6 +771,10 @@ pub struct Window {
     /// The window of the same program that owns it, which it is kept
     /// above (stack.rs).
     owned_by: Option<usize>,
+    /// Its program destroyed it. It is off the screen for good and keeps
+    /// its number and its buffer only until the program makes another
+    /// window, which takes both over (`create`).
+    given_up: bool,
 }
 
 /// Turns handed to the windows waiting for a surface.
@@ -783,9 +787,22 @@ static WINDOWS: crate::lock::Mutex<Vec<Option<Window>>> = crate::lock::Mutex::ne
 /// The frames are allocated here and mapped by the caller, which is the
 /// division that matters: this module knows what a window is and
 /// `user::map_window` knows how to put pages in a process.
+///
+/// A window the program destroyed is made into the new one, number and
+/// all. A window's number was its for as long as its program ran, and a
+/// program has eight: Chrome's ninth window - a tooltip is a window, and
+/// so is every menu - was refused, and Chrome ended itself over the
+/// refusal a minute or so into every run.
 pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Option<usize> {
     if width == 0 || height == 0 || width * height > MAX_PIXELS {
         return None;
+    }
+    let gone = WINDOWS.lock().iter()
+        .position(|w| w.as_ref().is_some_and(|w| w.owner == owner && w.given_up && w.mapped_at != 0));
+    if let Some(handle) = gone {
+        if take_over(handle, x, y, width, height) {
+            return Some(handle);
+        }
     }
     let bytes = width * height * 4;
     let pages = bytes.div_ceil(0x1000);
@@ -835,6 +852,7 @@ pub fn create(owner: u64, x: usize, y: usize, width: usize, height: usize) -> Op
         refused: false,
         compose: Compose::SOLID,
         owned_by: None,
+        given_up: false,
     });
     Some(slot)
 }
@@ -864,6 +882,37 @@ pub fn note_mapping(handle: usize, at: u64) {
 /// its terminal - where the answer to a typed command appears - drew
 /// past the end of the window and was never seen.
 pub fn resize(handle: usize, width: usize, height: usize) -> bool {
+    reshape(handle, width, height, false)
+}
+
+/// A window its program destroyed becomes a new window of that program:
+/// the same number, new frames of the new size where the old ones were
+/// if they fit there, and nothing else of the old window kept. The old
+/// frames are not taken from the program until now, long after it
+/// stopped drawing on a window it destroyed - taken at the moment it was
+/// destroyed, a thread still drawing its last frame would have faulted.
+fn take_over(handle: usize, x: usize, y: usize, width: usize, height: usize) -> bool {
+    if !reshape(handle, width, height, true) {
+        return false;
+    }
+    let mut windows = WINDOWS.lock();
+    let Some(Some(w)) = windows.get_mut(handle) else { return false };
+    w.x = x;
+    w.y = y;
+    w.visible = false;
+    w.gpu_drawn = false;
+    w.quiet = false;
+    w.bare = false;
+    w.waiting = 0;
+    w.refused = false;
+    w.compose = Compose::SOLID;
+    w.owned_by = None;
+    w.given_up = false;
+    true
+}
+
+/// `resize`; with `anew`, new and empty frames even at the size it has.
+fn reshape(handle: usize, width: usize, height: usize, anew: bool) -> bool {
     if width == 0 || height == 0 || width * height > MAX_PIXELS {
         return false;
     }
@@ -874,7 +923,7 @@ pub fn resize(handle: usize, width: usize, height: usize) -> bool {
         if w.owner != me || w.mapped_at == 0 {
             return false;
         }
-        if w.width == width && w.height == height {
+        if w.width == width && w.height == height && !anew {
             return true;
         }
         (w.mapped_at, w.frames.len() as u64, w.reserved, w.surface)
@@ -1426,24 +1475,40 @@ fn paint_in(handle: usize, within: Option<Place>) -> bool {
     true
 }
 
-/// Takes a window off the screen for good: hidden, its pane closed and
-/// its surface slot given back, so that the next window to show can
-/// have it - a dialog that has ended is never shown again, and one that
-/// kept its surface would in the end leave none for the next. The
-/// buffer stays mapped until the process goes, because the program may
-/// still hold a pointer into it.
-pub fn release(handle: usize) {
+/// Takes a window off the screen for good, for the program that
+/// destroyed it: hidden, its pane closed and its surface slot given
+/// back, so that the next window to show can have it - a dialog that has
+/// ended is never shown again, and one that kept its surface would in
+/// the end leave none for the next. The buffer stays mapped, because a
+/// thread of the program may still be drawing into it; the number and
+/// the buffer are the program's next window's (`create`), or go when the
+/// process does.
+pub fn release(handle: usize, owner: u64) {
+    if !owned(handle, owner) {
+        return;
+    }
     show(handle, false, false, false);
     let freed = {
         let mut windows = WINDOWS.lock();
+        // Nothing is owned by a window that is no more.
+        for o in windows.iter_mut().flatten() {
+            if o.owned_by == Some(handle) {
+                o.owned_by = None;
+            }
+        }
         match windows.get_mut(handle) {
             Some(Some(w)) => {
                 w.gpu_drawn = false;
+                w.given_up = true;
+                w.owned_by = None;
                 w.surface.take()
             }
             _ => None,
         }
     };
+    // What the desk had queued for it is for no window now, and would be
+    // told of the next window to have its number.
+    crate::desk::forget(owner, handle);
     if let Some(k) = freed {
         crate::gpu::forget_surface(k);
         seat_waiting();
