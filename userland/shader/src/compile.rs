@@ -5412,6 +5412,31 @@ fn holes_of(runs: &BTreeMap<V, Vec<(usize, usize)>>) -> BTreeMap<usize, Vec<(V, 
 /// not touch is a hole.
 #[allow(clippy::type_complexity)]
 fn lives(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<(usize, usize)>>) {
+    let (last_at, first_at, run_list) = lives_by_value(ir);
+    // Into maps, a key at a time: collected, a map's sort keeps a page
+    // of scratch on the stack, and the probe for it is not in the
+    // driver's DLL (__chkstk).
+    let mut runs: BTreeMap<V, Vec<(usize, usize)>> = BTreeMap::new();
+    let (mut last, mut first) = (BTreeMap::new(), BTreeMap::new());
+    for (v, rs) in run_list.into_iter().enumerate() {
+        if !rs.is_empty() {
+            runs.insert(v as V, rs);
+        }
+        if last_at[v] != usize::MAX {
+            last.insert(v as V, last_at[v]);
+        }
+        if first_at[v] != usize::MAX {
+            first.insert(v as V, first_at[v]);
+        }
+    }
+    (last, first, runs)
+}
+
+/// `lives`, each answer a list with a place for every value: `usize::MAX`
+/// for a value never read (its last need) or never written nor live
+/// into a block (its beginning), no runs for one that is neither.
+#[allow(clippy::type_complexity)]
+fn lives_by_value(ir: &[Ir]) -> (Vec<usize>, Vec<usize>, Vec<Vec<(usize, usize)>>) {
     // Blocks: [start, end) positions, split at labels.
     let mut starts = vec![0usize];
     for (k, i) in ir.iter().enumerate() {
@@ -5446,40 +5471,64 @@ fn lives(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<
             succ[b].push(b + 1);
         }
     }
-    let mut gen: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
-    let mut kill: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+    // Sets of values as bits, a word for every 64: a game's shader has
+    // thousands of values and hundreds of blocks, and as ordered sets
+    // this was a good part of what compiling it took.
+    let mut top: V = 0;
+    for i in ir {
+        for v in defs(i).into_iter().chain(uses(i)) {
+            top = top.max(v);
+        }
+    }
+    let words = top as usize / 64 + 1;
+    let has = |set: &[u64], v: V| set[v as usize / 64] >> (v % 64) & 1 != 0;
+    let put = |set: &mut [u64], v: V| set[v as usize / 64] |= 1 << (v % 64);
+    let take = |set: &mut [u64], v: V| set[v as usize / 64] &= !(1 << (v % 64));
+    let each = |set: &[u64], f: &mut dyn FnMut(V)| {
+        for (w, bits) in set.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                f((w * 64 + bits.trailing_zeros() as usize) as V);
+                bits &= bits - 1;
+            }
+        }
+    };
+    let mut gen: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    let mut kill: Vec<Vec<u64>> = vec![vec![0; words]; n];
     for b in 0..n {
         for i in &ir[starts[b]..end(b)] {
             for u in uses(i) {
-                if !kill[b].contains(&u) {
-                    gen[b].insert(u);
+                if !has(&kill[b], u) {
+                    put(&mut gen[b], u);
                 }
             }
-            kill[b].extend(defs(i));
+            for d in defs(i) {
+                put(&mut kill[b], d);
+            }
         }
     }
-    let mut live_in: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
-    let mut live_out: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+    let mut live_in: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    let mut live_out: Vec<Vec<u64>> = vec![vec![0; words]; n];
+    let mut out: Vec<u64> = vec![0; words];
     loop {
         let mut changed = false;
         for b in (0..n).rev() {
-            let mut out: BTreeSet<V> = BTreeSet::new();
+            out.fill(0);
             for s in &succ[b] {
-                for v in &live_in[*s] {
-                    out.insert(*v);
+                for (o, i) in out.iter_mut().zip(live_in[*s].iter()) {
+                    *o |= *i;
                 }
             }
-            let mut inn: BTreeSet<V> = BTreeSet::new();
-            for v in &out {
-                if !kill[b].contains(v) {
-                    inn.insert(*v);
-                }
-            }
-            inn.extend(gen[b].iter().copied());
-            if out != live_out[b] || inn != live_in[b] {
-                live_out[b] = out;
-                live_in[b] = inn;
+            if out != live_out[b] {
+                live_out[b].copy_from_slice(&out);
                 changed = true;
+            }
+            for w in 0..words {
+                let inn = (out[w] & !kill[b][w]) | gen[b][w];
+                if inn != live_in[b][w] {
+                    live_in[b][w] = inn;
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -5495,76 +5544,82 @@ fn lives(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<
     // k too. And a run can only open where a value is read or written,
     // or at the block's end for what it is live out of. So each step
     // looks at the instruction's own values, not at everything live.
-    let mut runs: BTreeMap<V, Vec<(usize, usize)>> = BTreeMap::new();
+    const SHUT: usize = usize::MAX;
+    let mut run_list: Vec<Vec<(usize, usize)>> = vec![Vec::new(); top as usize + 1];
+    // Where each value's open run ends, and the values with one open.
+    let mut open: Vec<usize> = vec![SHUT; top as usize + 1];
+    let mut opened: Vec<V> = Vec::new();
+    let mut live: Vec<u64> = vec![0; words];
     for b in 0..n {
         if starts[b] == end(b) {
             continue;
         }
-        let mut live: BTreeSet<V> = live_out[b].clone();
-        // Inserted one by one: collected, the map's sort keeps a page of
-        // scratch on the stack, and the probe for it is not in the
-        // driver's DLL (__chkstk).
-        let mut open: BTreeMap<V, usize> = BTreeMap::new();
-        for v in &live {
-            open.insert(*v, end(b) - 1);
-        }
+        live.copy_from_slice(&live_out[b]);
+        each(&live, &mut |v| {
+            open[v as usize] = end(b) - 1;
+            opened.push(v);
+        });
         let mut wrote: Vec<V> = Vec::new();
         for k in (starts[b]..end(b)).rev() {
             let made = defs(&ir[k]);
             for d in &made {
-                live.remove(d);
+                take(&mut live, *d);
             }
             let read = uses(&ir[k]);
-            live.extend(read.iter().copied());
+            for u in &read {
+                put(&mut live, *u);
+            }
             // Held at k: live into it, or written by it.
             for v in wrote.drain(..) {
-                if !live.contains(&v) && !made.contains(&v) {
-                    if let Some(e) = open.remove(&v) {
-                        runs.entry(v).or_default().push((k + 1, e));
-                    }
+                if !has(&live, v) && !made.contains(&v) && open[v as usize] != SHUT {
+                    run_list[v as usize].push((k + 1, open[v as usize]));
+                    open[v as usize] = SHUT;
                 }
             }
             for v in read.iter().chain(made.iter()) {
-                open.entry(*v).or_insert(k);
+                if open[*v as usize] == SHUT {
+                    open[*v as usize] = k;
+                    opened.push(*v);
+                }
             }
             wrote = made;
         }
-        for (v, e) in open {
-            runs.entry(v).or_default().push((starts[b], e));
+        for v in opened.drain(..) {
+            if open[v as usize] != SHUT {
+                run_list[v as usize].push((starts[b], open[v as usize]));
+                open[v as usize] = SHUT;
+            }
         }
     }
-    for rs in runs.values_mut() {
+    for rs in run_list.iter_mut() {
         rs.sort_unstable();
     }
-    let mut last: BTreeMap<V, usize> = BTreeMap::new();
+    const NEVER: usize = usize::MAX;
+    let mut last: Vec<usize> = vec![NEVER; top as usize + 1];
+    let later = |at: &mut usize, k: usize| *at = if *at == NEVER { k } else { (*at).max(k) };
     for (k, i) in ir.iter().enumerate() {
         for u in uses(i) {
-            let e = last.entry(u).or_insert(0);
-            *e = (*e).max(k);
+            later(&mut last[u as usize], k);
         }
     }
     for b in 0..n {
-        for v in &live_out[b] {
-            let e = last.entry(*v).or_insert(0);
-            *e = (*e).max(end(b).saturating_sub(1));
-        }
+        each(&live_out[b], &mut |v| later(&mut last[v as usize], end(b).saturating_sub(1)));
     }
     // Where each value's life begins: its first definition, or the start
     // of the first block it is live into - earlier, for a variable
     // first stored inside a loop but read after it.
-    let mut first: BTreeMap<V, usize> = BTreeMap::new();
+    let mut first: Vec<usize> = vec![NEVER; top as usize + 1];
     for (k, i) in ir.iter().enumerate() {
         for d in defs(i) {
-            first.entry(d).or_insert(k);
+            if first[d as usize] == NEVER {
+                first[d as usize] = k;
+            }
         }
     }
     for b in 0..n {
-        for v in &live_in[b] {
-            let e = first.entry(*v).or_insert(starts[b]);
-            *e = (*e).min(starts[b]);
-        }
+        each(&live_in[b], &mut |v| first[v as usize] = first[v as usize].min(starts[b]));
     }
-    (last, first, runs)
+    (last, first, run_list)
 }
 
 /// Operations whose results nothing reads, removed - repeatedly, since
@@ -5902,37 +5957,74 @@ fn fold_constants(ir: &mut Vec<Ir>) {
 }
 
 fn drop_dead(ir: &mut Vec<Ir>) {
-    loop {
-        let mut read: BTreeSet<V> = BTreeSet::new();
-        for i in ir.iter() {
-            read.extend(uses(i));
-        }
-        let before = ir.len();
-        let mut moves_dropped = false;
-        for i in ir.iter_mut() {
-            if let Ir::Copy { moves } = i {
-                let n = moves.len();
-                moves.retain(|(d, _)| read.contains(d));
-                moves_dropped |= moves.len() != n;
-            }
-        }
-        ir.retain(|i| match i {
-            Ir::Copy { moves } => !moves.is_empty(),
-            Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
-            | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => true,
-            // A geometry shader's emits and its last OUT.
-            Ir::Emit { .. } | Ir::OutFinal { .. } => true,
-            // Memory writes and barriers do something whether or not
-            // their result is read.
-            Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
-            | Ir::MemBar { .. } | Ir::CCtl { .. } => true,
-            Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => true,
-            other => defs(other).iter().any(|v| read.contains(v)),
-        });
-        if ir.len() == before && !moves_dropped {
-            return;
+    // By how many operations read each value, counted once and kept as
+    // operations go: not the set of everything read, made afresh for
+    // every pass.
+    let mut top: V = 0;
+    for i in ir.iter() {
+        for v in defs(i).into_iter().chain(uses(i)) {
+            top = top.max(v);
         }
     }
+    let mut reads = vec![0u32; top as usize + 1];
+    for i in ir.iter() {
+        for u in uses(i) {
+            reads[u as usize] += 1;
+        }
+    }
+    let mut gone = vec![false; ir.len()];
+    loop {
+        let mut changed = false;
+        // From the end: what reads a value mostly follows what makes it,
+        // so one pass takes a whole chain.
+        for k in (0..ir.len()).rev() {
+            if gone[k] {
+                continue;
+            }
+            match &mut ir[k] {
+                Ir::Copy { moves } => {
+                    let n = moves.len();
+                    moves.retain(|(d, s)| {
+                        if reads[*d as usize] > 0 {
+                            return true;
+                        }
+                        if let Val::V(x) | Val::N(x) = s {
+                            reads[*x as usize] -= 1;
+                        }
+                        false
+                    });
+                    changed |= moves.len() != n;
+                    gone[k] = moves.is_empty();
+                }
+                Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
+                | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => {}
+                // A geometry shader's emits and its last OUT.
+                Ir::Emit { .. } | Ir::OutFinal { .. } => {}
+                // Memory writes and barriers do something whether or not
+                // their result is read.
+                Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
+                | Ir::MemBar { .. } | Ir::CCtl { .. } => {}
+                Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => {}
+                other => {
+                    if !defs(other).iter().any(|v| reads[*v as usize] > 0) {
+                        for u in uses(other) {
+                            reads[u as usize] -= 1;
+                        }
+                        gone[k] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut k = 0;
+    ir.retain(|_| {
+        k += 1;
+        !gone[k - 1]
+    });
 }
 
 /// Every value an operation reads, renamed by `f`.
@@ -8353,5 +8445,245 @@ mod holes {
         a.reg.insert(10, r);
         let found = check::check_allocation(&ir, &a);
         assert!(found.as_ref().is_err_and(|e| e.contains(&alloc::format!("R{r} "))), "{found:?}");
+    }
+}
+
+#[cfg(test)]
+mod lives_tests {
+    use super::*;
+    extern crate std;
+
+    /// `lives` as it was, with ordered sets: what the bits must agree
+    /// with.
+    #[allow(clippy::type_complexity)]
+    fn lives_by_sets(ir: &[Ir]) -> (BTreeMap<V, usize>, BTreeMap<V, usize>, BTreeMap<V, Vec<(usize, usize)>>) {
+        // Blocks: [start, end) positions, split at labels.
+        let mut starts = vec![0usize];
+        for (k, i) in ir.iter().enumerate() {
+            if let Ir::Label(_) = i {
+                if k != 0 {
+                    starts.push(k);
+                }
+            }
+        }
+        let n = starts.len();
+        let end = |b: usize| if b + 1 < n { starts[b + 1] } else { ir.len() };
+        let mut block_of_label: BTreeMap<u32, usize> = BTreeMap::new();
+        for (b, st) in starts.iter().enumerate() {
+            if let Some(Ir::Label(l)) = ir.get(*st) {
+                block_of_label.insert(*l, b);
+            }
+        }
+        let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            let mut falls = true;
+            for i in &ir[starts[b]..end(b)] {
+                if let Ir::Bra { to, cond } = i {
+                    if let Some(t) = block_of_label.get(to) {
+                        succ[b].push(*t);
+                    }
+                    if cond.is_none() {
+                        falls = false;
+                    }
+                }
+            }
+            if falls && b + 1 < n {
+                succ[b].push(b + 1);
+            }
+        }
+        let mut gen: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        let mut kill: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        for b in 0..n {
+            for i in &ir[starts[b]..end(b)] {
+                for u in uses(i) {
+                    if !kill[b].contains(&u) {
+                        gen[b].insert(u);
+                    }
+                }
+                kill[b].extend(defs(i));
+            }
+        }
+        let mut live_in: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        let mut live_out: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+        loop {
+            let mut changed = false;
+            for b in (0..n).rev() {
+                let mut out: BTreeSet<V> = BTreeSet::new();
+                for s in &succ[b] {
+                    for v in &live_in[*s] {
+                        out.insert(*v);
+                    }
+                }
+                let mut inn: BTreeSet<V> = BTreeSet::new();
+                for v in &out {
+                    if !kill[b].contains(v) {
+                        inn.insert(*v);
+                    }
+                }
+                inn.extend(gen[b].iter().copied());
+                if out != live_out[b] || inn != live_in[b] {
+                    live_out[b] = out;
+                    live_in[b] = inn;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Each value's runs of positions where it holds something: read
+        // there, written there, or needed after - walked back through each
+        // block from what it is live out of.
+        //
+        // Going back, a value held at k + 1 and not at k can only be one
+        // k + 1 wrote: what is live into k + 1 is live out of k, so held at
+        // k too. And a run can only open where a value is read or written,
+        // or at the block's end for what it is live out of. So each step
+        // looks at the instruction's own values, not at everything live.
+        let mut runs: BTreeMap<V, Vec<(usize, usize)>> = BTreeMap::new();
+        for b in 0..n {
+            if starts[b] == end(b) {
+                continue;
+            }
+            let mut live: BTreeSet<V> = live_out[b].clone();
+            // Inserted one by one: collected, the map's sort keeps a page of
+            // scratch on the stack, and the probe for it is not in the
+            // driver's DLL (__chkstk).
+            let mut open: BTreeMap<V, usize> = BTreeMap::new();
+            for v in &live {
+                open.insert(*v, end(b) - 1);
+            }
+            let mut wrote: Vec<V> = Vec::new();
+            for k in (starts[b]..end(b)).rev() {
+                let made = defs(&ir[k]);
+                for d in &made {
+                    live.remove(d);
+                }
+                let read = uses(&ir[k]);
+                live.extend(read.iter().copied());
+                // Held at k: live into it, or written by it.
+                for v in wrote.drain(..) {
+                    if !live.contains(&v) && !made.contains(&v) {
+                        if let Some(e) = open.remove(&v) {
+                            runs.entry(v).or_default().push((k + 1, e));
+                        }
+                    }
+                }
+                for v in read.iter().chain(made.iter()) {
+                    open.entry(*v).or_insert(k);
+                }
+                wrote = made;
+            }
+            for (v, e) in open {
+                runs.entry(v).or_default().push((starts[b], e));
+            }
+        }
+        for rs in runs.values_mut() {
+            rs.sort_unstable();
+        }
+        let mut last: BTreeMap<V, usize> = BTreeMap::new();
+        for (k, i) in ir.iter().enumerate() {
+            for u in uses(i) {
+                let e = last.entry(u).or_insert(0);
+                *e = (*e).max(k);
+            }
+        }
+        for b in 0..n {
+            for v in &live_out[b] {
+                let e = last.entry(*v).or_insert(0);
+                *e = (*e).max(end(b).saturating_sub(1));
+            }
+        }
+        // Where each value's life begins: its first definition, or the start
+        // of the first block it is live into - earlier, for a variable
+        // first stored inside a loop but read after it.
+        let mut first: BTreeMap<V, usize> = BTreeMap::new();
+        for (k, i) in ir.iter().enumerate() {
+            for d in defs(i) {
+                first.entry(d).or_insert(k);
+            }
+        }
+        for b in 0..n {
+            for v in &live_in[b] {
+                let e = first.entry(*v).or_insert(starts[b]);
+                *e = (*e).min(starts[b]);
+            }
+        }
+        (last, first, runs)
+    }
+
+
+    /// `drop_dead` as it was, a set of everything read for each pass.
+    fn drop_dead_by_sets(ir: &mut Vec<Ir>) {
+        loop {
+            let mut read: BTreeSet<V> = BTreeSet::new();
+            for i in ir.iter() {
+                read.extend(uses(i));
+            }
+            let before = ir.len();
+            let mut moves_dropped = false;
+            for i in ir.iter_mut() {
+                if let Ir::Copy { moves } = i {
+                    let n = moves.len();
+                    moves.retain(|(d, _)| read.contains(d));
+                    moves_dropped |= moves.len() != n;
+                }
+            }
+            ir.retain(|i| match i {
+                Ir::Copy { moves } => !moves.is_empty(),
+                Ir::Ast { .. } | Ir::Out { .. } | Ir::Label(_) | Ir::Bra { .. } | Ir::Kill { .. }
+                | Ir::BSsy { .. } | Ir::BSync { .. } | Ir::Break { .. } | Ir::BClear { .. } | Ir::Nop => true,
+                // A geometry shader's emits and its last OUT.
+                Ir::Emit { .. } | Ir::OutFinal { .. } => true,
+                // Memory writes and barriers do something whether or not
+                // their result is read.
+                Ir::Stg { .. } | Ir::Sts { .. } | Ir::AtomG { .. } | Ir::AtomS { .. } | Ir::Bar
+                | Ir::MemBar { .. } | Ir::CCtl { .. } => true,
+                Ir::Su { op: SuOp::St { .. } | SuOp::Atom { .. }, .. } => true,
+                other => defs(other).iter().any(|v| read.contains(v)),
+            });
+            if ir.len() == before && !moves_dropped {
+                return;
+            }
+        }
+    }
+
+    /// Every module of the corpus that compiles with the plain bindings:
+    /// the operations the allocator is given have the same lives by bits
+    /// as by sets.
+    #[test]
+    fn lives_by_bits_are_lives_by_sets() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let (mut seen, mut dropped) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "spv") {
+                continue;
+            }
+            let b = std::fs::read(&p).unwrap();
+            let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let _ = compile_seen(&w, &|set, binding, kind| match kind {
+                Kind::Texture => Some(((1 + set) as u8, (4 * binding) as u16)),
+                Kind::Uniform => Some(((5 + binding) as u8, 0)),
+                Kind::Push => Some((0, 0)),
+                Kind::Storage | Kind::UniformMemory => Some(((1 + set) as u8, (16 * binding) as u16)),
+                Kind::DynamicOffset => None,
+            }, &[], Options::default(), &mut |ir, _| {
+                assert!(lives(ir) == lives_by_sets(ir), "{}", p.display());
+                // And with every other operation's results unread, the
+                // same operations are dropped either way.
+                let mut cut: Vec<Ir> = ir.iter().enumerate()
+                    .filter(|(k, i)| k % 2 == 0 || defs(i).is_empty() || matches!(i, Ir::Copy { .. }))
+                    .map(|(_, i)| i.clone()).collect();
+                let mut by_sets = cut.clone();
+                let before = cut.len();
+                drop_dead(&mut cut);
+                drop_dead_by_sets(&mut by_sets);
+                assert!(alloc::format!("{cut:?}") == alloc::format!("{by_sets:?}"), "{}", p.display());
+                dropped += before - cut.len();
+                seen += 1;
+            });
+        }
+        assert!(seen >= 30 && dropped >= 100, "{seen} modules compared, {dropped} operations dropped");
     }
 }
