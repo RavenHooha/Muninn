@@ -4689,3 +4689,16 @@ a file that had not been committed would not have.
 The kind: *writing to a name without looking at what has it*. A new
 file's name is looked for first - in the tree, and as a module and a
 command - and a file is made with a tool that refuses one that exists.
+
+## 2027-01-01: the thing under test, changed while it was tested
+
+The partition's outside-in test boots the kernel ten times and takes
+some minutes. While it ran, the next change to the kernel was begun in
+the same tree. The console tool refuses to boot an image older than its
+sources - rightly - so every boot after the first edit was refused, and
+the run came back with 21 failures that said nothing about the kernel.
+Ten minutes, and a result that had to be thrown away and run again.
+
+The kind: *a long check and the next edit in one tree*. While a check
+runs, what it builds from is left alone: the next change waits, or is
+made somewhere the check does not read.

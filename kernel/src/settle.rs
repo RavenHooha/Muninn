@@ -203,18 +203,72 @@ pub fn bring() -> String {
             removed += 1;
         }
     }
+    let ms = crate::time::ms_since(began).max(1);
+    // What was summed on the way across was what the stick gave. Whether
+    // the disk has it is another question, and the first time anything
+    // is written to a machine's own disk it is the one that matters. So
+    // everything is put on the disk, and then each file that came is read
+    // back from the disk itself - past what is kept of it in memory - and
+    // held against the list. One that is not what was written is not
+    // listed, and is brought again.
+    vfs::sync();
+    let checking = crate::time::cycles();
+    let (mut read_back, mut wrong) = (0u64, 0usize);
+    let came: Vec<&Carried> = plan.copy.iter().filter(|c| !failed.iter().any(|f| f.path == c.path)).collect();
+    for c in came {
+        match on_the_disk(to, c, &mut buf) {
+            Some(sum) if sum == c.sum => read_back += c.size,
+            got => {
+                crate::println!("    {}: THE DISK DOES NOT HOLD WHAT WAS WRITTEN ({})", c.path,
+                    got.map_or("it could not be read back".into(), |sum| format!("sum {:08x}, written {:08x}", sum, c.sum)));
+                wrong += 1;
+                failed.push(c);
+            }
+        }
+    }
+    crate::println!("    read back from the disk itself: {} MiB, {} - {} ms", read_back >> 20,
+        if wrong == 0 { "every file the same as was written".into() } else { format!("{} FILES NOT WHAT WAS WRITTEN", wrong) },
+        crate::time::ms_since(checking));
     // The list last, and only of what is there: what did not come is
     // tried again the next time.
     let kept: Vec<Carried> = stick.iter().filter(|c| !failed.iter().any(|f| f.path == c.path)).cloned().collect();
     let listed = vfs::altered(to, |fs, b| fs.create(b, sysman::NAME, sysman::write(&kept).as_bytes())).flatten().is_some();
     vfs::sync();
     crate::imgcache::changed("");
-    let ms = crate::time::ms_since(began).max(1);
-    format!("{} files brought from the stick, {} MiB in {}.{} s ({} MiB/s){}{}{}",
+    format!("{} files brought from the stick, {} MiB in {}.{} s ({} MiB/s){}{}{}{}",
         plan.copy.len() - failed.len(), done >> 20, ms / 1000, ms % 1000 / 100, (done >> 20) * 1000 / ms,
         if removed > 0 { format!(", {} it no longer carries removed", removed) } else { String::new() },
         if failed.is_empty() { String::new() } else { format!(", {} DID NOT COME", failed.len()) },
-        if listed { "" } else { "; its list could not be written, and all of it is brought again next time" })
+        if listed { "" } else { "; its list could not be written, and all of it is brought again next time" },
+        if wrong == 0 { "" } else { "; THE DISK DOES NOT HOLD WHAT WAS WRITTEN TO IT - this volume is not to be relied on" })
+}
+
+/// The sum of a file's bytes as the disk has them: its blocks read from
+/// the partition past everything that is kept of it in memory.
+fn on_the_disk(to: Disk, c: &Carried, buf: &mut Vec<u8>) -> Option<u32> {
+    // Where it lies: (first block, how many), in order.
+    let runs: Vec<(u64, u64)> = vfs::looked(to, |fs, b| {
+        let e = fs.walk(b, &c.path).filter(|e| !e.directory && e.size as u64 == c.size)?;
+        let per = (fs.cluster_bytes() / 512) as u64;
+        Some(fs.extents(b, e.cluster, e.size as u64).iter()
+            .map(|&(first, count)| (fs.cluster_lba(first), count as u64 * per)).collect())
+    }).flatten()?;
+    let (mut left, mut sum) = (c.size, !0u32);
+    for (mut lba, mut blocks) in runs {
+        while blocks > 0 && left > 0 {
+            let n = (blocks as usize * 512).min(buf.len());
+            let piece = &mut buf[..n];
+            if !crate::nvme::with_own(|b| b.read_many(lba, piece)).unwrap_or(false) {
+                return None;
+            }
+            let counted = (n as u64).min(left) as usize;
+            sum = crate::journal::more(sum, &piece[..counted]);
+            left -= counted as u64;
+            lba += (n / 512) as u64;
+            blocks -= (n / 512) as u64;
+        }
+    }
+    (left == 0).then_some(!sum)
 }
 
 /// What there is to say about the partition, for whoever asks.

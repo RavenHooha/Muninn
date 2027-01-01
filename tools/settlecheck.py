@@ -133,6 +133,8 @@ def make_tree():
         "big.bin": rng.randbytes(37 * MIB + 12345),
         "deep/er/and deeper/still.bin": rng.randbytes(3 * MIB + 1),
         "goes.txt": b"carried once and then not\r\n",
+        # A file of commands, for `script`.
+        "AFTER.TXT": b"# what a person would otherwise type\r\nmkdir FROM-SCRIPT\r\nwrite FROM-SCRIPT/SAID.TXT so\r\n",
     }
     for n in range(150):
         files[f"many/file number {n:03}.txt"] = f"file {n}\r\n".encode() * (n + 1)
@@ -227,16 +229,20 @@ def main():
 
     # ---- settled, kept ----
     log = boot("settle;settle state;mkdir KEPT;write KEPT/NOTE.TXT kept on the partition;write LOOSE.TXT carried;"
-               "cat system/small.txt;sync;poweroff", 40)
+               "cat system/small.txt;script system/AFTER.TXT;sync;poweroff", 40)
     want = tree_of(os.path.dirname(TREE))
     want = {k: v for k, v in want.items() if k.startswith("system/")}
     say("Muninn's partition is a volume of its own now" in log and f"{len(want)} files brought" in log
         and "DID NOT COME" not in log, "told to settle: a volume made and what the stick carries brought",
         next((l.strip() for l in log.splitlines() if "volume of its own" in l or "settle" in l and "nothing" in l), "no line"))
+    say("read back from the disk itself" in log and "every file the same as was written" in log and "NOT WHAT WAS WRITTEN" not in log,
+        "what was written is read back from the disk and is the same")
     say("what the stick carried first" in log, "a file of the stick's is read after it")
     say("made KEPT on MUNINN-DISK" in log and "KEPT/NOTE.TXT - 22 bytes on MUNINN-DISK" in log,
         "a directory, and what is made in it, are on the partition")
     say("LOOSE.TXT - 8 bytes on ESD-USB" in log, "what is to be carried goes to the stick")
+    say("system/AFTER.TXT: 2 command(s)" in log and "made FROM-SCRIPT on MUNINN-DISK" in log
+        and "FROM-SCRIPT/SAID.TXT - 3 bytes on MUNINN-DISK" in log, "a file of commands is run when `script` names it")
     say(outside(ours) == before_out, "settled: every byte outside the partition is as it was")
     say("nvme: refused" not in log, "and nothing was sent that had to be refused")
     got = second_opinion(ours, "settled")

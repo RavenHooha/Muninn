@@ -21,6 +21,8 @@ pub struct Shell {
     /// autorun, and nothing at the prompt, where the person waiting can
     /// see for themselves and has another terminal to act from.
     limit: Option<u64>,
+    /// Whether what is being run now is a line of a file of commands.
+    in_script: bool,
 }
 
 /// How long an autorun line's program gets when the line does not say.
@@ -59,7 +61,7 @@ pub struct Command {
 
 impl Shell {
     pub fn new() -> Self {
-        Self { line: String::new(), history: Vec::new(), limit: None }
+        Self { line: String::new(), history: Vec::new(), limit: None, in_script: false }
     }
 
     /// Runs until told to stop. Polls rather than waits on an interrupt,
@@ -158,9 +160,29 @@ impl Shell {
             for c in table {
                 crate::serial_println!("    {:<10} {}", c.name, c.help);
             }
+            crate::serial_println!("    {:<10} {}", "script", "script <FILE> - run the commands in a file, a line each, as AUTORUN.TXT is run at boot");
             crate::serial_println!("    {:<10} {}", "help", "this");
             crate::serial_println!("    {:<10} {}", "exit", "leave the shell");
             return false;
+        }
+        // A file of commands, as the boot runs AUTORUN.TXT: so that what a
+        // boot is to do after something only a person may say - `settle`
+        // is one - is one word to type and not forty lines.
+        if name == "script" {
+            return match parts.get(1) {
+                Some(file) if !file.eq_ignore_ascii_case("AUTORUN.TXT") || !self.in_script => {
+                    let file = String::from(*file);
+                    self.run_lines(&file, table, ctx)
+                }
+                Some(_) => {
+                    crate::println!("  a script does not run itself");
+                    false
+                }
+                None => {
+                    crate::println!("  script <FILE>");
+                    false
+                }
+            };
         }
         if name == "history" {
             for (i, h) in self.history.iter().enumerate() {
@@ -253,13 +275,29 @@ impl Shell {
                 }
             }
         }
-        let Some(bytes) = crate::vfs::read("AUTORUN.TXT") else {
+        self.run_lines("AUTORUN.TXT", table, ctx)
+    }
+
+    /// The commands in a file, a line each: `autorun`'s, and `script`'s.
+    fn run_lines(&mut self, file: &str, table: &[Command], ctx: &mut Ctx) -> bool {
+        let Some(bytes) = crate::vfs::read(file) else {
+            if file != "AUTORUN.TXT" {
+                crate::println!("  no {} on any volume", file);
+            }
             return false;
         };
         let Ok(text) = core::str::from_utf8(&bytes) else {
-            crate::println!("  AUTORUN.TXT is not text, so it was not run.");
+            crate::println!("  {} is not text, so it was not run.", file);
             return false;
         };
+        // One inside another is run; one that names itself would never end.
+        let was = core::mem::replace(&mut self.in_script, true);
+        let stop = self.run_text(file, text, table, ctx);
+        self.in_script = was;
+        stop
+    }
+
+    fn run_text(&mut self, file: &str, text: &str, table: &[Command], ctx: &mut Ctx) -> bool {
 
         let lines: alloc::vec::Vec<&str> = text
             .lines()
@@ -270,7 +308,7 @@ impl Shell {
             return false;
         }
         crate::serial_println!("");
-        crate::println!("  AUTORUN.TXT: {} command(s)", lines.len());
+        crate::println!("  {}: {} command(s)", file, lines.len());
 
         for line in lines {
             crate::serial_println!("");
@@ -308,7 +346,7 @@ impl Shell {
         }
         // Written now, so a session that ends in a freeze still leaves
         // everything the boot did on the stick.
-        crate::serial::save_now("after AUTORUN");
+        crate::serial::save_now(if file == "AUTORUN.TXT" { "after AUTORUN" } else { "after a script" });
         false
     }
 }
