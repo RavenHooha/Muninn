@@ -52,7 +52,7 @@ fn pixlds(code: &[u32]) -> Vec<u32> {
 }
 
 const FOUR: Options = Options {
-    shared_check: false, bar_bit80: false, shared_plain: false, samples: 4, force_sample_shading: false, passes: 0,
+    shared_check: false, bar_bit80: false, shared_plain: false, samples: 4, force_sample_shading: false, passes: 0, hold: false,
 };
 
 macro_rules! shader {

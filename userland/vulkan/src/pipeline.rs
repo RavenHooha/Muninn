@@ -269,10 +269,13 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
         }
     };
     // VKCOMPUTE step 12's experiment (shader::Options::bar_bit80), asked
-    // for by a specialization constant no shader declares.
+    // for by a specialization constant no shader declares - as are the
+    // others: the shared memory form, and a compile that holds its
+    // values instead of making them again where they are read.
     let plain = shader::Options {
         bar_bit80: spec.iter().any(|&(id, v)| id == shader::BAR_BIT80_SPEC_ID && v != 0),
         shared_plain: spec.iter().any(|&(id, v)| id == shader::SHARED_PLAIN_SPEC_ID && v != 0),
+        hold: spec.iter().any(|&(id, v)| id == shader::NO_RELIEF_SPEC_ID && v != 0),
         samples: sampling.samples as u8,
         force_sample_shading: sampling.forced,
         passes: sampling.passes as u8,

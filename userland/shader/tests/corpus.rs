@@ -200,6 +200,36 @@ fn every_shader_in_the_corpus_compiles() {
     }
 }
 
+/// The corpus run on the build machine with and without relief
+/// (compile/relieve.rs, compile/run.rs): threads with made-up worlds
+/// must do the same either way. Few of these modules hold enough for
+/// relief to touch them; the private corpus' do
+/// (`relief_changes_nothing_a_private_corpus_does`).
+#[test]
+fn relief_changes_nothing_the_corpus_does() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spv")).collect();
+    names.sort();
+    let mut compared = 0;
+    for p in names {
+        let b = std::fs::read(&p).unwrap();
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+        let r = match &layout {
+            Some(l) => shader::relief_agrees(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default(), 16, 2000),
+            None => shader::relief_agrees(&w, &any_binding, &[], Default::default(), 16, 2000),
+        };
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        match (REFUSED.iter().any(|x| x.0 == name), r) {
+            (true, _) => {}
+            (false, Ok(_)) => compared += 1,
+            (false, Err(e)) => panic!("{name} does something else with relief: {e}"),
+        }
+    }
+    assert!(compared >= 30, "{compared} modules compared");
+}
+
 #[test]
 #[ignore]
 fn every_shader_in_a_private_corpus_compiles() {
@@ -259,4 +289,45 @@ fn what_a_module_holds() {
         None => shader::pressure(&w, &any_binding, &[], Default::default(), listing),
     };
     println!("{}", r.unwrap());
+}
+
+/// Every module of a private corpus run on the build machine with and
+/// without relief (compile/relieve.rs, compile/run.rs): threads with
+/// made-up worlds must do the same either way. Says, for the modules
+/// relief changed, how much of what it made the threads ran.
+#[test]
+#[ignore]
+fn relief_changes_nothing_a_private_corpus_does() {
+    let Ok(dir) = std::env::var("SHADER_CORPUS") else { return };
+    let threads = std::env::var("SHADER_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or(48);
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spv")).collect();
+    names.sort();
+    let (mut changed, mut again, mut again_run, mut wrong) = (0, 0, 0, 0);
+    for p in names {
+        let b = std::fs::read(&p).unwrap();
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+        let r = match &layout {
+            Some(l) => shader::relief_agrees(&w, &bind_for(l, is_compute(&w)), &l.spec, Default::default(), threads, 6000),
+            None => shader::relief_agrees(&w, &any_binding, &[], Default::default(), threads, 6000),
+        };
+        let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        match r {
+            Ok(a) if a.again > 0 => {
+                println!("{name}: {} operations, {} with relief; {} made again, {} of them run; {} things done, {} of {threads} threads to the end",
+                         a.held, a.relieved, a.again, a.again_run, a.effects, a.ended);
+                changed += 1;
+                again += a.again;
+                again_run += a.again_run;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                println!("WRONG {name}: {e}");
+                wrong += 1;
+            }
+        }
+    }
+    println!("{changed} modules changed by relief; {again} operations made again, {again_run} of them run by some thread");
+    assert_eq!(wrong, 0, "modules that do something else with relief");
 }

@@ -25,6 +25,7 @@ use crate::spirv::{self, op, Id, Inst, Module, Type};
 use crate::sph::{Header, PixelImap, Stage};
 use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use core::cmp::Reverse;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -34,11 +35,14 @@ mod check;
 mod image;
 mod memory;
 mod pressure;
+mod relieve;
+mod run;
 mod sample;
 mod shared_check;
 use image::{Comp, ImageKind};
 pub use memory::NUM_WORKGROUPS_AT;
 pub use pressure::{allocation_checked, pressure};
+pub use run::{relief_agrees, Agreed};
 pub use shared_check::{
     read_shared_record, shared_limit, SharedRecord, SHARED_CHECK_AT, SHARED_CHECK_BYTES, SHARED_GRANULE,
     SHARED_RECORD_MAGIC, SHARED_RECORD_WORDS,
@@ -121,6 +125,12 @@ pub struct Options {
     /// is one): which samples each run covers follows from it
     /// (`pass_samples`).
     pub passes: u8,
+    /// Nothing made again where it is read (compile/relieve.rs): the
+    /// values a shader holds at its peak stay held, as before that
+    /// pass. For telling its work apart from the rest on the card - the
+    /// same shader both ways - and what a test asks for to see what the
+    /// pass did (`NO_RELIEF_SPEC_ID`).
+    pub hold: bool,
 }
 
 /// Vulkan's standard sample locations for one sample and for four, in
@@ -187,6 +197,8 @@ pub const NO_SHARED_CHECK_SPEC_ID: u32 = 0x4d55_0c0f;
 /// A specialization constant ID no shader declares, by which a program
 /// asks the driver for `Options::bar_bit80` on one pipeline.
 pub const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
+/// The specialization constant that asks for `Options::hold`.
+pub const NO_RELIEF_SPEC_ID: u32 = 0x4d55_0a9a;
 
 /// The colour targets a pixel shader can write (SPHV3_T2's OMAP_TARGET
 /// has eight; NVK_MAX_RTS).
@@ -5473,7 +5485,8 @@ fn lives_by_value(ir: &[Ir]) -> (Vec<usize>, Vec<usize>, Vec<Vec<(usize, usize)>
     }
     // Sets of values as bits, a word for every 64: a game's shader has
     // thousands of values and hundreds of blocks, and as ordered sets
-    // this was a good part of what compiling it took.
+    // this was most of what compiling it took once it was done again
+    // for every round of relief (compile/relieve.rs).
     let mut top: V = 0;
     for i in ir {
         for v in defs(i).into_iter().chain(uses(i)) {
@@ -5635,6 +5648,9 @@ fn lives_by_value(ir: &[Ir]) -> (Vec<usize>, Vec<usize>, Vec<Vec<(usize, usize)>
 /// way - a run-time-indexed local array ran out (its compares are cheap
 /// to make again).
 fn pure_key(i: &Ir) -> Option<String> {
+    if !is_pure(i) {
+        return None;
+    }
     let mut c = i.clone();
     match &mut c {
         Ir::MuFu { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::FMul { dst, .. }
@@ -5650,6 +5666,15 @@ fn pure_key(i: &Ir) -> Option<String> {
         _ => return None,
     }
     Some(format!("{c:?}"))
+}
+
+/// Whether an operation is one `pure_key` has a key for.
+fn is_pure(i: &Ir) -> bool {
+    matches!(i, Ir::MuFu { .. } | Ir::FMnMx { .. } | Ir::Mov { .. } | Ir::FMul { .. } | Ir::FAdd { .. }
+        | Ir::FFma { .. } | Ir::IMad { .. } | Ir::Shf { .. } | Ir::ShfR { .. } | Ir::Lop3 { .. } | Ir::Cvt { .. }
+        | Ir::IMulHi { .. } | Ir::F2F16 { .. } | Ir::F2FP { .. } | Ir::Sel { .. } | Ir::IMnMx { .. }
+        | Ir::PopC { .. } | Ir::BRev { .. } | Ir::IAbs { .. } | Ir::Flo { .. } | Ir::BMsk { .. }
+        | Ir::IMadWide { .. } | Ir::Ldc { .. })
 }
 
 /// Local value numbering: within a block, an instruction that computes
@@ -5864,9 +5889,16 @@ fn rematerialize(ir: &mut Vec<Ir>) {
 }
 
 /// An instruction's results renamed, in `defs` order, to `to`. Only for
-/// what `pure_key` takes and LDC: what rematerializing makes again.
+/// what `pure_key` takes and LDC - what rematerializing makes again -
+/// and what relieving makes again besides (compile/relieve.rs): a load
+/// from memory, its bounds check, a system register.
 fn rename_defs(ir: &mut Ir, to: &[V]) {
     match ir {
+        Ir::SetP { dst, .. } | Ir::S2R { dst, .. } => *dst = to[0],
+        Ir::Ldg { dst, .. } => {
+            let n = dst.len();
+            dst.copy_from_slice(&to[..n]);
+        }
         Ir::MuFu { dst, .. } | Ir::FMnMx { dst, .. } | Ir::Mov { dst, .. } | Ir::FMul { dst, .. }
         | Ir::FAdd { dst, .. } | Ir::FFma { dst, .. } | Ir::IMad { dst, .. } | Ir::Shf { dst, .. }
         | Ir::ShfR { dst, .. } | Ir::Lop3 { dst, .. } | Ir::Cvt { dst, .. } | Ir::IMulHi { dst, .. }
@@ -5878,7 +5910,7 @@ fn rename_defs(ir: &mut Ir, to: &[V]) {
             let n = dst.len();
             dst.copy_from_slice(&to[..n]);
         }
-        _ => unreachable!("rematerialized only what pure_key and LDC cover"),
+        _ => unreachable!("made again only what pure_key, LDC and again_able cover"),
     }
 }
 
@@ -5958,8 +5990,9 @@ fn fold_constants(ir: &mut Vec<Ir>) {
 
 fn drop_dead(ir: &mut Vec<Ir>) {
     // By how many operations read each value, counted once and kept as
-    // operations go: not the set of everything read, made afresh for
-    // every pass.
+    // operations go: the set of everything read, made afresh for every
+    // pass, was a tenth of a game shader's compile once relieving
+    // (compile/relieve.rs) ran this after each of its rounds.
     let mut top: V = 0;
     for i in ir.iter() {
         for v in defs(i).into_iter().chain(uses(i)) {
@@ -7588,7 +7621,13 @@ fn mark_reuse(instrs: &mut [Instr]) {
 }
 
 /// Registers for the IR's values, and the instructions with them.
-fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Alloc, String> {
+///
+/// On the heap, and never inlined: the allocator's own size, twice over
+/// for the second try, made the compiling function's frame bigger than
+/// a page, and the stack probe that calls for is not in the driver's
+/// DLL (__chkstk, unresolved at link).
+#[inline(never)]
+fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Box<Alloc>, String> {
     let (last_use, first, runs) = lives(ir);
     let holes = holes_of(&runs);
     let mut early: BTreeMap<usize, Vec<V>> = BTreeMap::new();
@@ -7619,9 +7658,9 @@ fn allocate(ir: &[Ir], constant_loads: bool) -> Result<Alloc, String> {
     // With the holes' registers free to others, then - should a register
     // be found held when a value asleep in it wakes, which the check in
     // `take` is there to prevent - without.
-    let mut a = alloc(holes);
+    let mut a = Box::new(alloc(holes));
     if let Err(why) = a.run(ir) {
-        a = alloc(BTreeMap::new());
+        *a = alloc(BTreeMap::new());
         a.run(ir)?;
         a.without_holes = Some(why);
     }
@@ -7797,6 +7836,18 @@ fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Op
     rematerialize(&mut l.ir);
     fold_constants(&mut l.ir);
     drop_dead(&mut l.ir);
+    // Whether global loads take the read-only path (`Alloc`'s
+    // `constant_loads`) - asked before the shared memory check adds its
+    // record's stores, which write a buffer no load of the shader's
+    // reads.
+    let constant_loads = !l.ir.iter().any(|i| matches!(i, Ir::Stg { .. } | Ir::AtomG { .. }));
+    // What is held where the most is held, made again where it is read
+    // (compile/relieve.rs) - before the constant loads are moved up,
+    // so that the ones it makes are too.
+    let held = if opts.hold { None } else { relieve::relieve(&l.ir, constant_loads) };
+    if let Some(r) = held {
+        l.ir = r;
+    }
     hoist_constant_loads(&mut l.ir);
     define_undefined(&mut l.ir);
     mark_nodep(&mut l.ir);
@@ -7804,9 +7855,6 @@ fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Op
     // see: every access left is one the code holds, in order. Its words
     // are in the push constants' constant buffer, which the layout must
     // have.
-    // Before the shared memory check adds its record's stores, which
-    // write a buffer no load of the shader's reads.
-    let constant_loads = !l.ir.iter().any(|i| matches!(i, Ir::Stg { .. } | Ir::AtomG { .. }));
     let sites = if opts.shared_check && stage == Stage::Compute {
         let (cb, _) = bind(0, 0, Kind::Push).ok_or("the shared memory check, and no push constants' constant buffer")?;
         shared_check::instrument(&mut l.ir, cb, shared_limit(l.shared_bytes), m.local_size)
