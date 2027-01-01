@@ -286,6 +286,10 @@ LIBRARIES = [
     # Sound (2026-12-29): the devices and WASAPI, and the threads that play.
     ("mmdevapi", "x86_64-pc-windows-msvc", "mmdevapi.dll", "MMDEVAPI.DLL"),
     ("avrt", "x86_64-pc-windows-msvc", "avrt.dll", "AVRT.DLL"),
+    # What VLC asks for by name as it starts (2026-12-31): UUIDs.
+    ("rpcrt4", "x86_64-pc-windows-msvc", "rpcrt4.dll", "RPCRT4.DLL"),
+    # And Winsock under its old name, which one of its plugins imports.
+    ("wsock32", "x86_64-pc-windows-msvc", "wsock32.dll", "WSOCK32.DLL"),
     ("wtsapi32", "x86_64-pc-windows-msvc", "wtsapi32.dll", "WTSAPI32.DLL"),
     ("cfgmgr32", "x86_64-pc-windows-msvc", "cfgmgr32.dll", "CFGMGR32.DLL"),
     ("urlmon", "x86_64-pc-windows-msvc", "urlmon.dll", "URLMON.DLL"),

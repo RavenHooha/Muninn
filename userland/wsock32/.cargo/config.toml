@@ -1,0 +1,12 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+# Rust's own linker: Microsoft's (14.51) takes `/EXPORT:Name=OTHER.Name`
+# for a function that ought to be in this library, and refuses.
+linker = "rust-lld"
+rustflags = [
+    # No C runtime: what one would bring is in common/bare.rs.
+    "-C", "link-arg=/NODEFAULTLIB",
+    "-C", "link-arg=/ENTRY:DllMain",
+]
