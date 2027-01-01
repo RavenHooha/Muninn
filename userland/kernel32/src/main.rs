@@ -1041,15 +1041,17 @@ pub struct LoadedLibrary {
     pub entry: u64,
 }
 
-/// Sixty-four, and it has to match `SHIM_LIBRARIES` in kernel/src/user.rs.
-/// Sixteen was more than anything here loaded until DXVK, which brings
-/// two libraries that between them import from a dozen more. A fixed
-/// array means the kernel can write it without the shim having a heap.
+/// How many libraries the kernel may place at once - with the program,
+/// or for one `LoadLibrary` - and it has to match `SHIM_LIBRARIES` in
+/// kernel/src/user.rs. A fixed array means the kernel can write it
+/// without the shim having a heap.
 ///
 /// The kernel appends here for a library loaded at run time as well as
 /// for those placed with the program, always in the order they must be
-/// started in; `loader::start_pending` starts whatever has not been.
-pub const MAX_LIBRARIES: usize = 64;
+/// started in. It is not the list of the process's libraries: the loader
+/// takes what is here onto a list of its own and empties this
+/// (`loader::take_placed`), so a process may have any number.
+pub const MAX_LIBRARIES: usize = 256;
 
 #[unsafe(no_mangle)]
 pub static mut DLL_TABLE: [LoadedLibrary; MAX_LIBRARIES] =

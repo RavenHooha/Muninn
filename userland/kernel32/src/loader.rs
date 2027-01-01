@@ -156,26 +156,112 @@ const DLL_THREAD_DETACH: u32 = 3;
 type DllMain = unsafe extern "win64" fn(base: u64, reason: u32, reserved: u64) -> i32;
 type TlsCallback = unsafe extern "win64" fn(base: u64, reason: u32, reserved: u64);
 
-/// How many entries of `DLL_TABLE` have been started, which is also
-/// the next one to start. The kernel only ever appends, so a library
-/// loaded at run time is simply the next entry.
-static STARTED: AtomicUsize = AtomicUsize::new(0);
-/// How many were placed with the program rather than loaded later. Their
-/// `reserved` argument is non-zero, which is how Windows tells a library
-/// it was loaded statically, and some libraries look.
-static STATIC_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Which libraries asked, with `DisableThreadLibraryCalls`, not to be
-/// told about threads - by their entry in `DLL_TABLE`.
-static QUIET: [AtomicBool; MAX_LIBRARIES] = [const { AtomicBool::new(false) }; MAX_LIBRARIES];
-
-use core::sync::atomic::AtomicBool;
-
-fn library(i: usize) -> LoadedLibrary {
-    unsafe { (&raw const DLL_TABLE[i]).read() }
+/// One library the process has, in the order they were placed - which
+/// is the order they start in, each after the libraries it imports from.
+#[derive(Clone, Copy)]
+struct Library {
+    base: u64,
+    /// Its `DllMain`, or zero if it has none.
+    entry: u64,
+    /// Its start-up has been called, or is being.
+    started: bool,
+    /// It asked, with `DisableThreadLibraryCalls`, not to be told about
+    /// threads.
+    quiet: bool,
+    /// Placed with the program rather than loaded later. Its `reserved`
+    /// argument is non-zero, which is how Windows tells a library it was
+    /// loaded statically, and some libraries look.
+    with_program: bool,
 }
 
-fn placed() -> usize {
-    DLL_COUNT.load(Ordering::Acquire).min(MAX_LIBRARIES)
+/// The libraries, under the loader lock. `DLL_TABLE` is only where the
+/// kernel leaves the ones it has just placed: it writes there because it
+/// cannot call in, and `take_placed` moves them here and empties it. So
+/// the table bounds how many one load may bring, and nothing bounds how
+/// many a process may have - VLC looks through some three hundred
+/// plugins as it starts, and the sixty-fifth used to be placed and never
+/// started.
+///
+/// The first so many are in the image, for a process that starts before
+/// its heap is there; past them the list is on the heap.
+struct Libraries {
+    first: core::cell::UnsafeCell<[Library; FIRST]>,
+    more: core::cell::UnsafeCell<*mut Library>,
+    room: core::cell::UnsafeCell<usize>,
+    count: core::cell::UnsafeCell<usize>,
+}
+
+// Only touched with the loader lock held.
+unsafe impl Sync for Libraries {}
+
+const FIRST: usize = 64;
+const NOT_ONE: Library = Library { base: 0, entry: 0, started: false, quiet: false, with_program: false };
+
+static LIBRARIES: Libraries = Libraries {
+    first: core::cell::UnsafeCell::new([NOT_ONE; FIRST]),
+    more: core::cell::UnsafeCell::new(core::ptr::null_mut()),
+    room: core::cell::UnsafeCell::new(FIRST),
+    count: core::cell::UnsafeCell::new(0),
+};
+
+/// How many libraries there are. With the loader lock held.
+fn count() -> usize {
+    unsafe { *LIBRARIES.count.get() }
+}
+
+/// Where the i-th is. With the loader lock held, and not kept across a
+/// call that may load another: the list may have moved.
+fn at(i: usize) -> *mut Library {
+    unsafe {
+        let more = *LIBRARIES.more.get();
+        if more.is_null() { (LIBRARIES.first.get() as *mut Library).add(i) } else { more.add(i) }
+    }
+}
+
+fn library(i: usize) -> Library {
+    unsafe { at(i).read() }
+}
+
+/// Adds one to the end. False if there is no memory to grow into.
+fn add(lib: Library) -> bool {
+    unsafe {
+        let n = count();
+        if n == *LIBRARIES.room.get() {
+            let room = n * 2;
+            let grown = crate::mem::heap_alloc(room * core::mem::size_of::<Library>()) as *mut Library;
+            if grown.is_null() {
+                return false;
+            }
+            core::ptr::copy_nonoverlapping(at(0), grown, n);
+            let old = *LIBRARIES.more.get();
+            if !old.is_null() {
+                crate::mem::heap_free(old as *mut u8);
+            }
+            *LIBRARIES.more.get() = grown;
+            *LIBRARIES.room.get() = room;
+        }
+        at(n).write(lib);
+        *LIBRARIES.count.get() = n + 1;
+        true
+    }
+}
+
+/// Moves what the kernel has placed since the last time out of
+/// `DLL_TABLE` and onto the list.
+///
+/// With the loader lock held - and the kernel only places a library for
+/// a thread that holds it (`LoadLibrary`, and `GetProcAddress` for a
+/// function that is another library's), so nothing is being written
+/// there while this reads.
+fn take_placed(with_program: bool) {
+    let n = DLL_COUNT.load(Ordering::Acquire).min(MAX_LIBRARIES);
+    for i in 0..n {
+        let placed = unsafe { (&raw const DLL_TABLE[i]).read() };
+        if !add(Library { base: placed.base, entry: placed.entry, with_program, ..NOT_ONE }) {
+            crate::wanted_by_putty::log_line(&[b"  kernel32: no memory to keep a library by - it will not be started"]);
+        }
+    }
+    DLL_COUNT.store(0, Ordering::Release);
 }
 
 /// Where an image's thread-local storage directory is, from its own
@@ -238,21 +324,19 @@ unsafe fn tls_callbacks(base: u64, reason: u32, reserved: u64) {
 /// Windows uses - a MinGW library's callbacks set up the thread-local
 /// state its constructors then use.
 ///
-/// The count moves before the call, not after. A `DllMain` that loads
-/// another library comes back in here, and must find this one already
-/// under way rather than start it a second time.
+/// It is marked started before the call, not after. A `DllMain` that
+/// loads another library comes back in here, and must find this one
+/// already under way rather than start it a second time.
 ///
 /// # Safety
 /// Called with the loader lock held.
 pub(crate) unsafe fn start_pending() -> Option<u64> {
     loop {
-        let i = STARTED.load(Ordering::Relaxed);
-        if i >= placed() {
-            return None;
-        }
-        STARTED.store(i + 1, Ordering::Relaxed);
+        take_placed(false);
+        let Some(i) = (0..count()).find(|&i| !library(i).started) else { return None };
+        unsafe { (*at(i)).started = true };
         let lib = library(i);
-        let reserved = if i < STATIC_COUNT.load(Ordering::Relaxed) { 1 } else { 0 };
+        let reserved = lib.with_program as u64;
         unsafe { tls_callbacks(lib.base, DLL_PROCESS_ATTACH, reserved) };
         if lib.entry != 0 {
             let f: DllMain = unsafe { core::mem::transmute(lib.entry) };
@@ -266,11 +350,10 @@ pub(crate) unsafe fn start_pending() -> Option<u64> {
 /// Starts what a call that is not `LoadLibrary` brought in:
 /// `GetProcAddress` for a function its library says is another's. False if
 /// one of them refused.
-pub(crate) fn settle() -> bool {
-    if STARTED.load(Ordering::Relaxed) >= placed() {
-        return true;
-    }
-    let _held = hold();
+///
+/// # Safety
+/// Called with the loader lock held.
+pub(crate) unsafe fn settle() -> bool {
     unsafe { start_pending() }.is_none()
 }
 
@@ -288,7 +371,7 @@ pub(crate) fn settle() -> bool {
 pub(crate) unsafe fn start_process() {
     register_thread(teb() as u64);
     let _held = hold();
-    STATIC_COUNT.store(placed(), Ordering::Relaxed);
+    take_placed(true);
     if unsafe { start_pending() }.is_some() {
         ExitProcess(69)
     }
@@ -308,11 +391,15 @@ pub(crate) unsafe fn start_process() {
 pub(crate) unsafe fn thread_attach() {
     register_thread(teb() as u64);
     let _held = hold();
-    let started = STARTED.load(Ordering::Relaxed).min(MAX_LIBRARIES);
-    for i in 0..started {
+    // Counted once: a library one of these calls loads is started with
+    // this thread already there, and is not told of it again.
+    for i in 0..count() {
         let lib = library(i);
+        if !lib.started {
+            continue;
+        }
         unsafe { tls_callbacks(lib.base, DLL_THREAD_ATTACH, 0) };
-        if lib.entry != 0 && !QUIET[i].load(Ordering::Relaxed) {
+        if lib.entry != 0 && !lib.quiet {
             let f: DllMain = unsafe { core::mem::transmute(lib.entry) };
             unsafe { f(lib.base, DLL_THREAD_ATTACH, 0) };
         }
@@ -330,11 +417,13 @@ pub(crate) unsafe fn thread_attach() {
 pub(crate) unsafe fn thread_detach() {
     {
         let _held = hold();
-        let started = STARTED.load(Ordering::Relaxed).min(MAX_LIBRARIES);
-        for i in (0..started).rev() {
+        for i in (0..count()).rev() {
             let lib = library(i);
+            if !lib.started {
+                continue;
+            }
             unsafe { tls_callbacks(lib.base, DLL_THREAD_DETACH, 0) };
-            if lib.entry != 0 && !QUIET[i].load(Ordering::Relaxed) {
+            if lib.entry != 0 && !lib.quiet {
                 let f: DllMain = unsafe { core::mem::transmute(lib.entry) };
                 unsafe { f(lib.base, DLL_THREAD_DETACH, 0) };
             }
@@ -352,9 +441,11 @@ pub(crate) unsafe fn thread_detach() {
 /// the request is honoured rather than merely agreed to.
 #[unsafe(no_mangle)]
 pub extern "win64" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
-    for i in 0..placed() {
+    let _held = hold();
+    take_placed(false);
+    for i in 0..count() {
         if library(i).base == module as u64 {
-            QUIET[i].store(true, Ordering::Relaxed);
+            unsafe { (*at(i)).quiet = true };
             return 1;
         }
     }

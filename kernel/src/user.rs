@@ -3008,10 +3008,11 @@ pub fn initialisation_order(libs: &[Library]) -> alloc::vec::Vec<usize> {
     order
 }
 
-/// How many libraries the shim's table holds. Two places know this
-/// number - here and `MAX_LIBRARIES` in userland/kernel32 - and there is
-/// no third to check them against.
-const SHIM_LIBRARIES: usize = 64;
+/// How many libraries the shim's table holds: how many may be placed at
+/// once, since the shim empties it each time it has started what is
+/// there. Two places know this number - here and `MAX_LIBRARIES` in
+/// userland/kernel32 - and there is no third to check them against.
+const SHIM_LIBRARIES: usize = 256;
 
 /// Appends libraries to the shim's table of what to start, in `order`.
 /// Returns how many have an entry point.

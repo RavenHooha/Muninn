@@ -1294,10 +1294,16 @@ unsafe fn shim_export(module: Handle, name: *const u8) -> *mut c_void {
     }
 }
 
-/// A function's address, once the library it turned out to be in has been
-/// started; null if that would not start.
-fn settled(address: u64) -> *mut c_void {
-    if loader::settle() { address as *mut c_void } else { core::ptr::null_mut() }
+/// A function in a library the kernel keeps, by name or by number: the
+/// kernel's operation 2 or 3. A function that is another library's makes
+/// the kernel load that library, so this is done with the loader lock
+/// held - the kernel leaves what it placed where only the lock's holder
+/// reads - and whatever came is started before the address is handed
+/// back; null if one of them would not start.
+unsafe fn library_export(operation: u64, module: Handle, a: u64, b: u64) -> *mut c_void {
+    let _held = loader::hold();
+    let address = unsafe { call_four(SYS_LIBRARY, operation, module as u64, a, b) };
+    if unsafe { loader::settle() } { address as *mut c_void } else { core::ptr::null_mut() }
 }
 
 pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_void {
@@ -1318,7 +1324,7 @@ pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_voi
             {
                 core::ptr::null_mut()
             } else {
-                settled(call_four(SYS_LIBRARY, 3, module as u64, ordinal, 0))
+                library_export(3, module, ordinal, 0)
             };
             if found.is_null() {
                 // The number, in decimal, written from the right.
@@ -1343,7 +1349,7 @@ pub(super) unsafe fn proc_address(module: Handle, name: *const u8) -> *mut c_voi
         } else if module as usize == IMAGE_BASE.load(Ordering::Relaxed) {
             core::ptr::null_mut()
         } else {
-            settled(call_four(SYS_LIBRARY, 2, module as u64, name as u64, narrow_len(name) as u64))
+            library_export(2, module, name as u64, narrow_len(name) as u64)
         };
         if found.is_null() {
             // Said aloud, because a program treats a missing function as
