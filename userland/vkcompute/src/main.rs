@@ -21,6 +21,17 @@
 //!   a 64x64 target: entry (quadrant xor 1). The buffer's words and the
 //!   four quadrants' pixels are read back.
 //!
+//! Before them, the steps: one kind of instruction more at a time, then
+//! the barrier's failure taken apart (7 to 23), and four that are about
+//! registers. **24 and 25**: a record of 80 words loaded whole from a
+//! uniform buffer read by address and read through branches and loops -
+//! compiled as the driver compiles now, the loads made again where they
+//! are read, and compiled to hold them; every thread's answer worked
+//! out here. **26 and 27**: one grid run with its threads' register
+//! count declared higher and higher, and the card's own time for each
+//! run - threads that wait on memory, and threads that wait on nothing
+//! - to see what a register costs on this card.
+//!
 //! Exit codes: 0 every value right; 3 no card or no desktop; 5 a value
 //! came back wrong; 10 and up name the call that failed.
 
@@ -44,6 +55,7 @@ unsafe extern "system" {
     fn GetProcessHeap() -> Handle;
     fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut c_void;
     fn HeapFree(heap: Handle, flags: u32, at: *mut c_void) -> i32;
+    fn GetTickCount() -> u32;
 }
 
 type Cb = *const c_void;
@@ -118,6 +130,12 @@ unsafe extern "system" {
     fn vkDestroyDevice(d: vk::Device, cb: Cb);
     fn vkCreateFence(d: vk::Device, info: *const vk::FenceCreateInfo<'_>, cb: Cb, out: *mut vk::Fence) -> vk::Result;
     fn vkWaitForFences(d: vk::Device, n: u32, fences: *const vk::Fence, all: vk::Bool32, timeout: u64) -> vk::Result;
+    fn vkCreateQueryPool(d: vk::Device, info: *const vk::QueryPoolCreateInfo<'_>, cb: Cb,
+                         out: *mut vk::QueryPool) -> vk::Result;
+    fn vkGetQueryPoolResults(d: vk::Device, p: vk::QueryPool, first: u32, n: u32, size: usize, data: *mut c_void,
+                             stride: u64, flags: vk::QueryResultFlags) -> vk::Result;
+    fn vkCmdResetQueryPool(c: vk::CommandBuffer, p: vk::QueryPool, first: u32, n: u32);
+    fn vkCmdWriteTimestamp(c: vk::CommandBuffer, stage: vk::PipelineStageFlags, p: vk::QueryPool, q: u32);
 }
 
 
@@ -263,11 +281,16 @@ unsafe fn memory_for(device: vk::Device, req: &vk::MemoryRequirements, code: u32
 
 /// A storage buffer of `bytes`, its memory, and where the program sees it.
 unsafe fn storage(device: vk::Device, bytes: u64, code: u32) -> (vk::Buffer, *mut u32) {
+    unsafe { buffer_of(device, bytes, vk::BufferUsageFlags::STORAGE_BUFFER, code) }
+}
+
+/// A buffer of `bytes` for `usage` in memory the program sees: it, and
+/// where.
+unsafe fn buffer_of(device: vk::Device, bytes: u64, usage: vk::BufferUsageFlags, code: u32) -> (vk::Buffer, *mut u32) {
     let null = core::ptr::null();
     unsafe {
         let mut b = vk::Buffer::null();
-        check(vkCreateBuffer(device, &vk::BufferCreateInfo {
-            size: bytes, usage: vk::BufferUsageFlags::STORAGE_BUFFER, ..Default::default() }, null, &mut b),
+        check(vkCreateBuffer(device, &vk::BufferCreateInfo { size: bytes, usage, ..Default::default() }, null, &mut b),
               code, b"vkCreateBuffer");
         let mut req = vk::MemoryRequirements::default();
         vkGetBufferMemoryRequirements(device, b, &mut req);
@@ -493,6 +516,428 @@ unsafe fn step(physical: vk::PhysicalDevice, name: &[u8], spirv: &[u8], bindings
     }
 }
 
+// ---- steps 24 and 25: values made again where they are read ----------------
+
+static STEP_RELIEF: &[u8] = include_bytes!("../shaders/steps/24relief.comp.spv");
+/// The driver's shader::NO_RELIEF_SPEC_ID and shader::REGISTERS_SPEC_ID:
+/// a pipeline compiled to hold its values, and one that declares the
+/// register count the constant says.
+const NO_RELIEF_SPEC_ID: u32 = 0x4d55_0a9a;
+const REGISTERS_SPEC_ID: u32 = 0x4d55_0ec0;
+
+/// Word `i` of step 24's records.
+fn relief_word(i: u32) -> u32 {
+    i.wrapping_mul(2654435761).wrapping_add(12345) ^ (i << 7)
+}
+
+/// What thread `t` of step 24 must store: the shader's arithmetic
+/// (shaders/steps/24relief.comp), on the processor.
+fn relief_answer(t: u32, a: u32, b: u32, c: u32) -> u32 {
+    let (x, y, z, w) = (0, 1, 2, 3);
+    let mut acc = c;
+    for turn in 0..2 {
+        let r = (t.wrapping_mul(a).wrapping_add(b).wrapping_add(turn * 3)) & 7;
+        let v = |k: u32, comp: u32| relief_word(4 * (20 * r + k) + comp);
+        if t & 1 != 0 {
+            acc = acc.wrapping_add(v(0, x).wrapping_mul(3).wrapping_add(v(1, y)));
+        } else {
+            acc ^= v(2, z).wrapping_add(v(3, w));
+        }
+        for _ in 0..(t & 3) + 1 {
+            acc = acc.wrapping_mul(31).wrapping_add(v(4, x));
+            acc = acc.wrapping_add(if acc & 1 != 0 { v(5, y) } else { v(6, z) });
+            acc ^= v(7, w);
+        }
+        acc = acc.wrapping_add(v(8, x)).wrapping_add(v(9, y).wrapping_mul(7)).wrapping_add(v(10, z)).wrapping_add(v(11, w));
+        for _ in 0..((t >> 2) & 3) + 1 {
+            if acc & 2 != 0 {
+                acc = acc.wrapping_mul(5).wrapping_add(v(12, x));
+            } else {
+                acc ^= v(13, y);
+            }
+            acc = acc.wrapping_add(v(14, z) ^ v(15, w));
+        }
+        acc = acc.wrapping_add(v(16, x)).wrapping_add(v(17, y)).wrapping_add(v(18, z)).wrapping_add(v(19, w));
+        for k in 0..20 {
+            let rest = (0..4).filter(|c| *c != k % 4).fold(0, |m, c| m ^ v(k, c));
+            acc = acc.wrapping_add(rest);
+        }
+    }
+    acc
+}
+
+/// A device of its own for one step, its queue and a command buffer.
+unsafe fn own_device(physical: vk::PhysicalDevice) -> (vk::Device, vk::Queue, vk::CommandBuffer) {
+    let null = core::ptr::null();
+    unsafe {
+        let priority = [1.0f32];
+        let qinfo = vk::DeviceQueueCreateInfo {
+            queue_family_index: 0, queue_count: 1, p_queue_priorities: priority.as_ptr(), ..Default::default()
+        };
+        let mut device = vk::Device::null();
+        check(vkCreateDevice(physical, &vk::DeviceCreateInfo {
+            queue_create_info_count: 1, p_queue_create_infos: &qinfo, ..Default::default() }, null, &mut device),
+              70, b"vkCreateDevice (step)");
+        let mut queue = vk::Queue::null();
+        vkGetDeviceQueue(device, 0, 0, &mut queue);
+        let mut pool = vk::CommandPool::null();
+        check(vkCreateCommandPool(device, &vk::CommandPoolCreateInfo::default(), null, &mut pool),
+              71, b"vkCreateCommandPool (step)");
+        let mut cmd = vk::CommandBuffer::null();
+        check(vkAllocateCommandBuffers(device, &vk::CommandBufferAllocateInfo {
+            command_pool: pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1,
+            ..Default::default() }, &mut cmd), 72, b"vkAllocateCommandBuffers (step)");
+        (device, queue, cmd)
+    }
+}
+
+/// Steps 24 and 25: the relief shader on a device of its own - binding 0
+/// the destination, bindings 1 to 3 three small uniform buffers (5, 3
+/// and 1000: they take the compute stage's three constant buffer
+/// slots), binding 4 the records, which the shader therefore reads by
+/// address. With `hold` the pipeline is compiled to hold its values
+/// (the compiler without relief): the same answers either way, each
+/// worked out here. True when every thread's is right.
+unsafe fn relief_step(physical: vk::PhysicalDevice, name: &[u8], hold: bool) -> bool {
+    let null = core::ptr::null();
+    say(b"  step ");
+    say(name);
+    say(b"\n");
+    unsafe {
+        let (device, queue, cmd) = own_device(physical);
+        let (dst, dst_w) = storage(device, 1024, 73);
+        for i in 0..256 {
+            dst_w.add(i).write_volatile(SENTINEL);
+        }
+        let (a, b, c) = (5u32, 3u32, 1000u32);
+        let uniform = vk::BufferUsageFlags::UNIFORM_BUFFER;
+        let small: Vec<(vk::Buffer, *mut u32)> = (0..3).map(|_| buffer_of(device, 16, uniform, 77)).collect();
+        for (k, v) in [a, b, c].iter().enumerate() {
+            small[k].1.write_volatile(*v);
+        }
+        let (recs, recs_w) = buffer_of(device, 2560, uniform, 77);
+        for i in 0..640 {
+            recs_w.add(i).write_volatile(relief_word(i as u32));
+        }
+        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..5).map(|k| vk::DescriptorSetLayoutBinding {
+            binding: k,
+            descriptor_type: if k == 0 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::UNIFORM_BUFFER },
+            descriptor_count: 1, stage_flags: vk::ShaderStageFlags::COMPUTE, ..Default::default()
+        }).collect();
+        let mut set_layout = vk::DescriptorSetLayout::null();
+        check(vkCreateDescriptorSetLayout(device, &vk::DescriptorSetLayoutCreateInfo {
+            binding_count: 5, p_bindings: bindings.as_ptr(), ..Default::default() }, null, &mut set_layout),
+              81, b"vkCreateDescriptorSetLayout (step)");
+        let mut pl = vk::PipelineLayout::null();
+        check(vkCreatePipelineLayout(device, &vk::PipelineLayoutCreateInfo {
+            set_layout_count: 1, p_set_layouts: &set_layout, ..Default::default() }, null, &mut pl),
+              82, b"vkCreatePipelineLayout (step)");
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
+                     vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 }];
+        let mut dpool = vk::DescriptorPool::null();
+        check(vkCreateDescriptorPool(device, &vk::DescriptorPoolCreateInfo {
+            max_sets: 1, pool_size_count: 2, p_pool_sizes: sizes.as_ptr(), ..Default::default() }, null, &mut dpool),
+              83, b"vkCreateDescriptorPool (step)");
+        let mut set = vk::DescriptorSet::null();
+        check(vkAllocateDescriptorSets(device, &vk::DescriptorSetAllocateInfo {
+            descriptor_pool: dpool, descriptor_set_count: 1, p_set_layouts: &set_layout, ..Default::default() },
+            &mut set), 84, b"vkAllocateDescriptorSets (step)");
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: dst, offset: 0, range: 1024 },
+            vk::DescriptorBufferInfo { buffer: small[0].0, offset: 0, range: 16 },
+            vk::DescriptorBufferInfo { buffer: small[1].0, offset: 0, range: 16 },
+            vk::DescriptorBufferInfo { buffer: small[2].0, offset: 0, range: 16 },
+            vk::DescriptorBufferInfo { buffer: recs, offset: 0, range: 2560 },
+        ];
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..5).map(|k| vk::WriteDescriptorSet {
+            dst_set: set, dst_binding: k, descriptor_count: 1, descriptor_type: bindings[k as usize].descriptor_type,
+            p_buffer_info: &infos[k as usize], ..Default::default() }).collect();
+        vkUpdateDescriptorSets(device, 5, writes.as_ptr(), 0, core::ptr::null());
+        let one = 1u32;
+        let entry = vk::SpecializationMapEntry { constant_id: NO_RELIEF_SPEC_ID, offset: 0, size: 4 };
+        let held = vk::SpecializationInfo {
+            map_entry_count: 1, p_map_entries: &entry, data_size: 4, p_data: &one as *const u32 as *const c_void,
+            ..Default::default()
+        };
+        let pipeline = compute_pipeline_spec(device, pl, STEP_RELIEF, 85, hold.then_some(&held));
+        check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 87, b"vkBeginCommandBuffer (step)");
+        vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, 1, &set, 0, core::ptr::null());
+        vkCmdDispatch(cmd, 1, 1, 1);
+        let done = submit_bounded(device, queue, cmd);
+        let mut wrong = 0u32;
+        if !done {
+            say(b"    the grid did not finish in 2 s: it faulted or hung - WRONG (the firmware's lines above say how)\n");
+        } else {
+            for t in 0..64u32 {
+                let (want, got) = (relief_answer(t, a, b, c), dst_w.add(t as usize).read_volatile());
+                if got != want {
+                    wrong += 1;
+                    say(b"    thread ");
+                    number(t as u64);
+                    say(b": want ");
+                    hex(want as u64);
+                    say(b" got ");
+                    hex(got as u64);
+                    say(b" - WRONG\n");
+                }
+            }
+            let past = dst_w.add(64).read_volatile();
+            if past != SENTINEL {
+                wrong += 1;
+                say(b"    word 64, past the threads: want 0xdeadbeef got ");
+                hex(past as u64);
+                say(b" - WRONG\n");
+            }
+            if wrong == 0 {
+                say(b"    64 threads, two records of 80 words each: every answer as worked out on the processor\n");
+            }
+        }
+        vkDestroyDevice(device, null);
+        done && wrong == 0
+    }
+}
+
+// ---- steps 26 and 27: what a register costs --------------------------------
+
+static STEP_WALK: &[u8] = include_bytes!("../shaders/steps/26walk.comp.spv");
+static STEP_SPIN: &[u8] = include_bytes!("../shaders/steps/27spin.comp.spv");
+
+/// The sweep's size: workgroups of 64 threads, the loads a thread makes,
+/// and the register counts declared - 0 for the code's own.
+const SWEEP_GROUPS: u32 = 2048;
+const SWEEP_STEPS: u32 = 96;
+const SWEEP_COUNTS: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 192, 224, 250];
+/// Runs at each count: the first pays for whatever the card has not
+/// seen yet.
+const SWEEP_RUNS: usize = 3;
+
+/// Word `w` of the walk's source.
+fn walk_word(w: u32) -> u32 {
+    w.wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0000
+}
+
+/// What thread `id` of steps 26 and 27 stores (shaders/steps/26walk.comp
+/// and 27spin.comp): the sum over `steps` words, each read from the
+/// source (`walk`) or worked out from its place.
+fn walked(id: u32, mask: u32, steps: u32, walk: bool) -> u32 {
+    let mut at = id.wrapping_mul(2654435761).wrapping_add(12345);
+    let mut acc = 0u32;
+    for i in 0..steps {
+        let w = at & mask;
+        let v = if walk { walk_word(w) } else { w.wrapping_mul(747796405) ^ (w >> 9) };
+        acc = acc.wrapping_add(v ^ i);
+        at = at.wrapping_mul(1664525).wrapping_add(v).wrapping_add(1013904223);
+    }
+    acc
+}
+
+/// Steps 26 and 27: one grid - 2048 workgroups of 64 threads, 96 turns
+/// of a loop each - run three times at each of fifteen declared
+/// register counts, and the card's own time for each run (a timestamp
+/// before the grid and one after it has finished). With `walk` a turn
+/// loads a word from a source too big for the card's caches (in the
+/// card's own memory when the driver has a type for that), at a place
+/// the last word decides; without, it works the word out. Every run
+/// must store what the first did, and a thread in every 997 is worked
+/// out here. True when they do; the times are for reading.
+unsafe fn sweep(physical: vk::PhysicalDevice, name: &[u8], spirv: &[u8], walk: bool) -> bool {
+    let null = core::ptr::null();
+    say(b"  step ");
+    say(name);
+    say(b"\n");
+    unsafe {
+        let (device, queue, cmd) = own_device(physical);
+        let threads = SWEEP_GROUPS * 64;
+        let (dst, dst_w) = storage(device, threads as u64 * 4, 73);
+        // The source: 32 MiB if there is room for it, else less - in
+        // memory the program sees, and copied into the card's own when
+        // the driver offers that.
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        vkGetPhysicalDeviceMemoryProperties(physical, &mut props);
+        let vram_type = (0..props.memory_type_count).find(|&i| {
+            let f = props.memory_types[i as usize].property_flags;
+            f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) && !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        });
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut source = None;
+        for mib in [32u64, 8, 2] {
+            let bytes = mib << 20;
+            let mut b = vk::Buffer::null();
+            if vkCreateBuffer(device, &vk::BufferCreateInfo { size: bytes, usage, ..Default::default() }, null, &mut b)
+                != vk::Result::SUCCESS {
+                continue;
+            }
+            let mut req = vk::MemoryRequirements::default();
+            vkGetBufferMemoryRequirements(device, b, &mut req);
+            let mut m = vk::DeviceMemory::null();
+            let mut p: *mut c_void = core::ptr::null_mut();
+            if vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+                    allocation_size: req.size, memory_type_index: 0, ..Default::default() }, null, &mut m)
+                    == vk::Result::SUCCESS
+                && vkBindBufferMemory(device, b, m, 0) == vk::Result::SUCCESS
+                && vkMapMemory(device, m, 0, bytes, vk::MemoryMapFlags::empty(), &mut p) == vk::Result::SUCCESS {
+                source = Some((b, p as *mut u32, bytes));
+                break;
+            }
+        }
+        let Some((host, host_w, bytes)) = source else {
+            say(b"    no room for a source of even 2 MiB - not tried\n");
+            vkDestroyDevice(device, null);
+            return true;
+        };
+        let words = (bytes / 4) as u32;
+        for w in 0..words {
+            host_w.add(w as usize).write_volatile(walk_word(w));
+        }
+        let mut src = host;
+        let mut where_it_is: &[u8] = b"memory the processor shares with the card";
+        if let Some(t) = vram_type {
+            let mut b = vk::Buffer::null();
+            let mut m = vk::DeviceMemory::null();
+            let mut req = vk::MemoryRequirements::default();
+            if vkCreateBuffer(device, &vk::BufferCreateInfo { size: bytes, usage, ..Default::default() }, null, &mut b)
+                == vk::Result::SUCCESS {
+                vkGetBufferMemoryRequirements(device, b, &mut req);
+                if vkAllocateMemory(device, &vk::MemoryAllocateInfo {
+                        allocation_size: req.size, memory_type_index: t, ..Default::default() }, null, &mut m)
+                        == vk::Result::SUCCESS
+                    && vkBindBufferMemory(device, b, m, 0) == vk::Result::SUCCESS {
+                    check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 86,
+                          b"vkBeginCommandBuffer (step)");
+                    vkCmdCopyBuffer(cmd, host, b, 1, &vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes });
+                    if submit_bounded(device, queue, cmd) {
+                        src = b;
+                        where_it_is = b"the card's own memory";
+                    }
+                }
+            }
+        }
+        say(b"    ");
+        number(threads as u64);
+        say(b" threads, ");
+        number(SWEEP_STEPS as u64);
+        say(if walk { b" loads each from " as &[u8] } else { b" turns each, nothing loaded; bound beside it " });
+        number(bytes >> 20);
+        say(b" MiB in ");
+        say(where_it_is);
+        say(b"\n");
+
+        let (set_layout, pl) = layout(device, 2, vk::ShaderStageFlags::COMPUTE, 8, 81);
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 2 }];
+        let mut dpool = vk::DescriptorPool::null();
+        check(vkCreateDescriptorPool(device, &vk::DescriptorPoolCreateInfo {
+            max_sets: 1, pool_size_count: 1, p_pool_sizes: sizes.as_ptr(), ..Default::default() }, null, &mut dpool),
+              83, b"vkCreateDescriptorPool (step)");
+        let mut set = vk::DescriptorSet::null();
+        check(vkAllocateDescriptorSets(device, &vk::DescriptorSetAllocateInfo {
+            descriptor_pool: dpool, descriptor_set_count: 1, p_set_layouts: &set_layout, ..Default::default() },
+            &mut set), 84, b"vkAllocateDescriptorSets (step)");
+        let infos = [
+            vk::DescriptorBufferInfo { buffer: dst, offset: 0, range: threads as u64 * 4 },
+            vk::DescriptorBufferInfo { buffer: src, offset: 0, range: bytes },
+        ];
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..2).map(|k| vk::WriteDescriptorSet {
+            dst_set: set, dst_binding: k, descriptor_count: 1, descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+            p_buffer_info: &infos[k as usize], ..Default::default() }).collect();
+        vkUpdateDescriptorSets(device, 2, writes.as_ptr(), 0, core::ptr::null());
+        let mut stamps = vk::QueryPool::null();
+        check(vkCreateQueryPool(device, &vk::QueryPoolCreateInfo {
+            query_type: vk::QueryType::TIMESTAMP, query_count: 2, ..Default::default() }, null, &mut stamps),
+              88, b"vkCreateQueryPool (step)");
+
+        let push = [words - 1, SWEEP_STEPS];
+        let mut first: Vec<u32> = Vec::new();
+        let mut right = true;
+        'counts: for &count in &SWEEP_COUNTS {
+            let entry = vk::SpecializationMapEntry { constant_id: REGISTERS_SPEC_ID, offset: 0, size: 4 };
+            let declared = vk::SpecializationInfo {
+                map_entry_count: 1, p_map_entries: &entry, data_size: 4, p_data: &count as *const u32 as *const c_void,
+                ..Default::default()
+            };
+            let pipeline = compute_pipeline_spec(device, pl, spirv, 85, (count != 0).then_some(&declared));
+            say(b"    registers ");
+            if count == 0 {
+                say(b"as the code needs");
+            } else {
+                number(count as u64);
+            }
+            say(b":");
+            for _ in 0..SWEEP_RUNS {
+                for i in 0..threads as usize {
+                    dst_w.add(i).write_volatile(SENTINEL);
+                }
+                check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 87,
+                      b"vkBeginCommandBuffer (step)");
+                vkCmdResetQueryPool(cmd, stamps, 0, 2);
+                vkCmdBindPipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                vkCmdBindDescriptorSets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, 1, &set, 0, core::ptr::null());
+                vkCmdPushConstants(cmd, pl, vk::ShaderStageFlags::COMPUTE, 0, 8, push.as_ptr() as *const c_void);
+                vkCmdWriteTimestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, stamps, 0);
+                vkCmdDispatch(cmd, SWEEP_GROUPS, 1, 1);
+                // After the grid: the driver holds the timestamp until
+                // the compute engine has finished.
+                vkCmdWriteTimestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, stamps, 1);
+                check(vkEndCommandBuffer(cmd), 60, b"vkEndCommandBuffer");
+                let mut fence = vk::Fence::null();
+                check(vkCreateFence(device, &vk::FenceCreateInfo::default(), null, &mut fence), 63, b"vkCreateFence");
+                let began = GetTickCount();
+                let sent = vkQueueSubmit(queue, 1, &vk::SubmitInfo {
+                    command_buffer_count: 1, p_command_buffers: &cmd, ..Default::default() }, fence);
+                if sent != vk::Result::SUCCESS
+                    || vkWaitForFences(device, 1, &fence, vk::TRUE, 20_000_000_000) != vk::Result::SUCCESS {
+                    say(b" the grid did not finish in 20 s - WRONG (it faulted or hung; the sweep stops here)\n");
+                    right = false;
+                    break 'counts;
+                }
+                let ms = GetTickCount().wrapping_sub(began);
+                let mut t = [0u64; 2];
+                let got = vkGetQueryPoolResults(device, stamps, 0, 2, 16, t.as_mut_ptr() as *mut c_void, 8,
+                                                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT);
+                say(b" ");
+                if got == vk::Result::SUCCESS {
+                    number(t[1].wrapping_sub(t[0]) / 1000);
+                    say(b" us");
+                } else {
+                    say(b"(no timestamps)");
+                }
+                say(b" (");
+                number(ms as u64);
+                say(b" ms by the processor)");
+                // The same words as the first run stored, and a thread
+                // in every 997 as worked out here.
+                let mut differ = 0u32;
+                if first.is_empty() {
+                    first = (0..threads as usize).map(|i| dst_w.add(i).read_volatile()).collect();
+                    let mut id = 0;
+                    while id < threads {
+                        differ += (first[id as usize] != walked(id, words - 1, SWEEP_STEPS, walk)) as u32;
+                        id += 997;
+                    }
+                    differ += (first[threads as usize - 1] != walked(threads - 1, words - 1, SWEEP_STEPS, walk)) as u32;
+                } else {
+                    for i in 0..threads as usize {
+                        differ += (dst_w.add(i).read_volatile() != first[i]) as u32;
+                    }
+                }
+                if differ != 0 {
+                    say(b" - WRONG, ");
+                    number(differ as u64);
+                    say(b" words not as worked out");
+                    right = false;
+                }
+                say(b";");
+            }
+            say(b"\n");
+        }
+        say(if right { b"    every run stored what was worked out on the processor\n" as &[u8] }
+            else { b"    WRONG: a run stored something else - the lines above say which\n" });
+        vkDestroyDevice(device, null);
+        right
+    }
+}
+
 /// One word's line: wanted, got, and the verdict.
 fn word(what: &[u8], want: u32, got: u32) -> bool {
     say(b"  ");
@@ -597,6 +1042,13 @@ pub extern "win64" fn start() -> ! {
         say(b"  steps right: ");
         number(steps_right as u64);
         say(b" of 23\n");
+        // Steps 24 to 27 are not the barrier's: the compiler's relief,
+        // checked, and what it is for, timed.
+        let mut later_right = true;
+        later_right &= relief_step(physical, b"24: a record loaded whole and read later, its loads made again where they are read", false);
+        later_right &= relief_step(physical, b"25: step 24 compiled to hold the record instead (no relief)", true);
+        later_right &= sweep(physical, b"26: what a register costs - threads that wait on memory, at each declared count", STEP_WALK, true);
+        later_right &= sweep(physical, b"27: the same with nothing to wait for", STEP_SPIN, false);
 
         let priority = [1.0f32];
         let qinfo = vk::DeviceQueueCreateInfo {
@@ -1043,6 +1495,7 @@ pub extern "win64" fn start() -> ! {
         }
 
         vkDestroyDevice(device, null);
+        right &= later_right;
         if right {
             say(b"  every compute and storage buffer value as worked out by hand\n");
             ExitProcess(0)

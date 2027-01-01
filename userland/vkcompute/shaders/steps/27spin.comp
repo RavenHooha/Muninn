@@ -1,0 +1,22 @@
+#version 450
+// Step 27: step 26 with nothing to wait for - the same loop, the word a
+// load would have read worked out from where it would have been read.
+// A thread here is never idle, so how many the SM has in flight should
+// matter little: if the time rises with the register count here as it
+// does in step 26, it is not the waiting that the count costs.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) readonly buffer Src { uint s[]; } src;
+layout(push_constant) uniform Push { uint mask; uint steps; } push;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint at = id * 2654435761u + 12345u;
+    uint acc = 0u;
+    for (uint i = 0u; i < push.steps; i++) {
+        uint w = at & push.mask;
+        uint v = (w * 747796405u) ^ (w >> 9);
+        acc += v ^ i;
+        at = at * 1664525u + v + 1013904223u;
+    }
+    dst.d[id] = acc;
+}

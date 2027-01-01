@@ -352,6 +352,108 @@ fn barriers_and_fences_take_their_cycles() {
     }
 }
 
+static RELIEF: &[u8] = include_bytes!("../../vkcompute/shaders/steps/24relief.comp.spv");
+
+/// VKCOMPUTE step 24's layout as the driver binds it: the destination a
+/// storage buffer, three uniform buffers in the compute stage's three
+/// constant buffer slots, and the fourth - the records - read by
+/// address, its descriptor in the set's constant buffer like a storage
+/// buffer's.
+fn bind_relief(set: u32, binding: u32, kind: Kind) -> Option<(u8, u16)> {
+    match (kind, binding) {
+        (Kind::Push, _) => Some((0, 0)),
+        (Kind::Storage, 0) | (Kind::UniformMemory, 4) => Some(((1 + set) as u8, (16 * binding) as u16)),
+        (Kind::Uniform, 1..=3) => Some(((4 + binding) as u8, 0)),
+        _ => None,
+    }
+}
+
+/// Word `i` of step 24's records, and what thread `t` must store: the
+/// shader's arithmetic (userland/vkcompute/shaders/steps/24relief.comp),
+/// worked out here as VKCOMPUTE works it out.
+fn relief_word(i: u32) -> u32 {
+    i.wrapping_mul(2654435761).wrapping_add(12345) ^ (i << 7)
+}
+
+fn relief_answer(t: u32, a: u32, b: u32, c: u32) -> u32 {
+    let (x, y, z, w) = (0, 1, 2, 3);
+    let mut acc = c;
+    for turn in 0..2 {
+        let r = (t.wrapping_mul(a).wrapping_add(b).wrapping_add(turn * 3)) & 7;
+        let v = |k: u32, comp: u32| relief_word(4 * (20 * r + k) + comp);
+        if t & 1 != 0 {
+            acc = acc.wrapping_add(v(0, x).wrapping_mul(3).wrapping_add(v(1, y)));
+        } else {
+            acc ^= v(2, z).wrapping_add(v(3, w));
+        }
+        for _ in 0..(t & 3) + 1 {
+            acc = acc.wrapping_mul(31).wrapping_add(v(4, x));
+            acc = acc.wrapping_add(if acc & 1 != 0 { v(5, y) } else { v(6, z) });
+            acc ^= v(7, w);
+        }
+        acc = acc.wrapping_add(v(8, x)).wrapping_add(v(9, y).wrapping_mul(7)).wrapping_add(v(10, z)).wrapping_add(v(11, w));
+        for _ in 0..((t >> 2) & 3) + 1 {
+            if acc & 2 != 0 {
+                acc = acc.wrapping_mul(5).wrapping_add(v(12, x));
+            } else {
+                acc ^= v(13, y);
+            }
+            acc = acc.wrapping_add(v(14, z) ^ v(15, w));
+        }
+        acc = acc.wrapping_add(v(16, x)).wrapping_add(v(17, y)).wrapping_add(v(18, z)).wrapping_add(v(19, w));
+        for k in 0..20 {
+            // Each vector's other three words, xored: all but the one
+            // read above, which is x, y, z, w by turns.
+            let rest = (0..4).filter(|c| *c != k % 4).fold(0, |m, c| m ^ v(k, c));
+            acc = acc.wrapping_add(rest);
+        }
+    }
+    acc
+}
+
+/// VKCOMPUTE step 24 (and 25, the same shader held): in a loop, a
+/// record of 80 words loaded whole from a uniform buffer read by
+/// address, at a run-time offset, and read on both sides of a branch,
+/// in two inner loops and after each. Relief makes the loads again where they are read - fewer
+/// registers, the same answers - and the card's model runs both.
+#[test]
+fn relief_makes_uniform_loads_again_and_the_answers_stay() {
+    let w = words(RELIEF);
+    let relieved = shader::compile_options(&w, &bind_relief, &[], shader::Options::default()).unwrap();
+    let held = shader::compile_options(&w, &bind_relief, &[], shader::Options { hold: true, ..Default::default() }).unwrap();
+    dump("relief", &relieved.code);
+    dump("relief_held", &held.code);
+    // What the pass is for, and what it costs.
+    assert!(relieved.registers + 24 <= held.registers, "{} registers with relief, {} held", relieved.registers, held.registers);
+    let loads = |c: &shader::Compiled| c.code.chunks(4).filter(|i| i[0] & 0xfff == 0x981).count();
+    assert_eq!(loads(&held), 20);
+    assert!(loads(&relieved) > 24, "{} loads with relief", loads(&relieved));
+    let (a, b, c) = (5, 3, 1000);
+    const RECS: u64 = 0x10_0000_2000;
+    let recs: Vec<u32> = (0..640).map(relief_word).collect();
+    for compiled in [&relieved, &held] {
+        let info = compiled.compute.unwrap();
+        // Set 0: the destination's descriptor at 0, the records' at 64.
+        let mut set = vec![0u32; 20];
+        set[..4].copy_from_slice(&[DST as u32, (DST >> 32) as u32, 1024, 0]);
+        set[16..].copy_from_slice(&[RECS as u32, (RECS >> 32) as u32, 2560, 0]);
+        let mut card = Card {
+            cbs: BTreeMap::from([(0, vec![0; 512]), (1, le(&set)), (5, le(&[a, 0, 0, 0])), (6, le(&[b, 0, 0, 0])),
+                                 (7, le(&[c, 0, 0, 0]))]),
+            memory: vec![(DST, le(&vec![SENTINEL; 256])), (RECS, le(&recs))],
+        };
+        dispatch(&mut card, &compiled.code, info.local_size, [1, 1, 1], info.shared_bytes);
+        for t in 0..64 {
+            assert_eq!(card.read(DST + 4 * t as u64), relief_answer(t, a, b, c), "thread {t}, {} registers", compiled.registers);
+        }
+        assert_eq!(card.read(DST + 4 * 64), SENTINEL);
+    }
+    // Threads through the two lists of operations agree as well, and
+    // run everything relief made.
+    let agreed = shader::relief_agrees(&w, &bind_relief, &[], shader::Options::default(), 64, 2000).unwrap();
+    assert!(agreed.again > 24 && agreed.again_run == agreed.again, "{agreed:?}");
+}
+
 /// The register count a program declares can be asked up
 /// (`Options::registers`, VKCOMPUTE's sweep) and never down: the code is
 /// the same, and a count below what it needs is what it needs.
@@ -363,5 +465,62 @@ fn a_register_count_can_be_declared_higher_and_not_lower() {
         let c = shader::compile_options(&w, &bind, &[], shader::Options { registers: asked, ..Default::default() }).unwrap();
         assert_eq!(c.code, plain.code);
         assert_eq!(c.registers, plain.registers.max(asked as u32), "asked for {asked}");
+    }
+}
+
+static WALK: &[u8] = include_bytes!("../../vkcompute/shaders/steps/26walk.comp.spv");
+static SPIN: &[u8] = include_bytes!("../../vkcompute/shaders/steps/27spin.comp.spv");
+
+/// What a thread of VKCOMPUTE's steps 26 and 27 stores: the walk's sum
+/// over `steps` loads of a source of `mask + 1` words (`word`), or with
+/// no source the spin's, which works each word out from its place.
+fn walked(id: u32, mask: u32, steps: u32, word: Option<&dyn Fn(u32) -> u32>) -> u32 {
+    let mut at = id.wrapping_mul(2654435761).wrapping_add(12345);
+    let mut acc = 0u32;
+    for i in 0..steps {
+        let w = at & mask;
+        let v = match word {
+            Some(f) => f(w),
+            None => w.wrapping_mul(747796405) ^ (w >> 9),
+        };
+        acc = acc.wrapping_add(v ^ i);
+        at = at.wrapping_mul(1664525).wrapping_add(v).wrapping_add(1013904223);
+    }
+    acc
+}
+
+/// VKCOMPUTE's register sweep (steps 26 and 27): the walk through a
+/// buffer and the spin that waits for nothing give every thread the sum
+/// worked out here - with the register count as the code needs, and
+/// declared at 250, where the code is the same.
+#[test]
+fn the_walk_and_the_spin_vkcompute_times() {
+    let source = |w: u32| w.wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0000;
+    let (mask, steps, groups) = (255u32, 24u32, 3u32);
+    for (spirv, word) in [(WALK, Some(&source as &dyn Fn(u32) -> u32)), (SPIN, None)] {
+        for asked in [0u8, 250] {
+            let c = shader::compile_options(&words(spirv), &bind, &[], shader::Options { registers: asked, ..Default::default() }).unwrap();
+            assert_eq!(c.registers, if asked == 0 { 24 } else { 250 });
+            let info = c.compute.unwrap();
+            assert_eq!((info.local_size, info.shared_bytes, info.barriers), ([64, 1, 1], 0, false));
+            let mut push = vec![0u32; 128];
+            push[0] = mask;
+            push[1] = steps;
+            push[64] = groups;
+            push[65] = 1;
+            push[66] = 1;
+            // Binding 0 the destination, binding 1 the source.
+            let set = le(&[DST as u32, (DST >> 32) as u32, 1024, 0, SRC as u32, (SRC >> 32) as u32, 1024, 0]);
+            let src: Vec<u32> = (0..256).map(source).collect();
+            let mut card = Card {
+                cbs: BTreeMap::from([(0, le(&push)), (1, set)]),
+                memory: vec![(SRC, le(&src)), (DST, le(&vec![SENTINEL; 256]))],
+            };
+            dispatch(&mut card, &c.code, info.local_size, [groups, 1, 1], 0);
+            for id in 0..64 * groups {
+                assert_eq!(card.read(DST + 4 * id as u64), walked(id, mask, steps, word), "thread {id}");
+            }
+            assert_eq!(card.read(DST + 4 * 64 * groups as u64), SENTINEL);
+        }
     }
 }
