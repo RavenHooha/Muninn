@@ -264,15 +264,11 @@ fn open_session_pane() -> Result<(usize, bool), &'static str> {
     let p = if wide {
         let lw = top.w / 2 - 20;
         held[last].w = lw;
-        Pane { x: top.x + lw + 40, y: top.y,
-               w: top.w - lw - 40, h: top.h,
-               session: sid as u8, quiet: false, bare: false }
+        Pane::new(top.x + lw + 40, top.y, top.w - lw - 40, top.h, sid as u8)
     } else {
         let th = top.h / 2 - 24;
         held[last].h = th;
-        Pane { x: top.x, y: top.y + th + 48,
-               w: top.w, h: top.h - th - 48,
-               session: sid as u8, quiet: false, bare: false }
+        Pane::new(top.x, top.y + th + 48, top.w, top.h - th - 48, sid as u8)
     };
     held.push(p);
     drop(held);
@@ -12973,9 +12969,20 @@ struct Pane {
     /// Drawn with nothing round it: no title, no edges, no close box,
     /// no grip. A program's window that asked for no frame.
     bare: bool,
+    /// How a program's window is put over what is under it: whole, by
+    /// its own pixels' alpha, or by one weight.
+    blend: crate::window::Blend,
+    /// A press where its window drew nothing goes to what is under it.
+    through: bool,
 }
 
 impl Pane {
+    /// A pane with a frame, drawn whole.
+    fn new(x: i32, y: i32, w: i32, h: i32, session: u8) -> Pane {
+        Pane { x, y, w, h, session, quiet: false, bare: false,
+               blend: crate::window::Blend::Solid, through: false }
+    }
+
     /// How far the frame reaches above the picture.
     fn title(&self) -> i32 {
         if self.bare { 0 } else { PANE_TITLE }
@@ -13032,7 +13039,10 @@ use crate::deskplan::texture::desc;
 /// know. Slight, because a terminal that is hard to read is a worse
 /// terminal. A program's window is drawn solid: its pixels are the
 /// program's picture, and a game with the desktop showing through it
-/// is a wrong picture, not a style.
+/// is a wrong picture, not a style - unless the program asked for its
+/// window to be seen through, as a menu with rounded corners does, and
+/// then by the window's own pixels or the one weight it gave
+/// (`window::Blend`).
 const CHROME_ALPHA: f32 = 0.92;
 const CONTENT_ALPHA: f32 = 0.88;
 const PANE_MIN_W: i32 = 320;
@@ -13176,15 +13186,8 @@ fn the_resident_desktop(rig: &mut Rig) {
     {
         let mut held = PANES.lock();
         if held.is_empty() {
-            held.push(Pane {
-                x: rig.sc_w as i32 * 8 / 100,
-                y: rig.sc_h as i32 * 85 / 1000,
-                w: rig.sc_w as i32 * 84 / 100,
-                h: rig.sc_h as i32 * 83 / 100,
-                session: 0,
-                quiet: false,
-                bare: false,
-            });
+            held.push(Pane::new(rig.sc_w as i32 * 8 / 100, rig.sc_h as i32 * 85 / 1000,
+                                rig.sc_w as i32 * 84 / 100, rig.sc_h as i32 * 83 / 100, 0));
         }
     }
     panes_bump();
@@ -13379,6 +13382,9 @@ fn the_resident_desktop(rig: &mut Rig) {
         let mut dragged = false;
         if left && !was_left {
             let (cx, cy) = (rig.cx, rig.cy);
+            // Which pane the press is on, found before the panes are
+            // held: it asks the windows.
+            let pressed = pane_at(cx, cy);
             let mut held = PANES.lock();
             // A press inside a window's own picture, when its pane is not
             // the one on top, is the program's to answer: it is told of
@@ -13387,7 +13393,7 @@ fn the_resident_desktop(rig: &mut Rig) {
             // frame round it - the title, the edges, the grip - is the
             // desktop's, and a press there raises the pane as before.
             let top = held.len().wrapping_sub(1);
-            if let Some(i) = (0..held.len()).rev().find(|&i| held[i].holds(cx, cy))
+            if let Some(i) = pressed.and_then(|s| held.iter().rposition(|p| p.session == s && p.holds(cx, cy)))
                 .filter(|&i| (i == top && !held[i].quiet) || !in_picture(&held[i], cx, cy))
             {
                 // Raised by moving to the end of the list, which is
@@ -13556,7 +13562,9 @@ fn the_resident_desktop(rig: &mut Rig) {
                                   x1: p.x + p.w + p.edge(), y1: p.y + p.h + p.edge() },
                     session: p.session,
                     bottom,
-                    opaque: p.session >= 10,
+                    // A program's window hides what is under it unless
+                    // it asked to be blended; a terminal never does.
+                    opaque: p.session >= 10 && p.blend == crate::window::Blend::Solid,
                     front: in_front == Some(i),
                 }
             }).collect(),
@@ -13790,7 +13798,16 @@ fn the_resident_desktop(rig: &mut Rig) {
                     Blend::Alpha, 12,
                     shared_page::SCANOUT_DRAW_SEMAPHORE_AT));
             }
-            let content = if p.session >= 10 { Blend::Off } else { Blend::Constant(CONTENT_ALPHA) };
+            // A terminal's text by a constant; a program's window
+            // whole, unless it asked otherwise - then by its own pixels'
+            // alpha, their colours multiplied by it already, or by the
+            // one weight it gave.
+            let content = match (p.session >= 10, p.blend) {
+                (false, _) => Blend::Constant(CONTENT_ALPHA),
+                (true, crate::window::Blend::Solid) => Blend::Off,
+                (true, crate::window::Blend::Pixels) => Blend::Premultiplied,
+                (true, crate::window::Blend::Constant(a)) => Blend::Constant(a as f32 / 255.0),
+            };
             push.extend_from_slice(&rig.textured_stream(
                 at + shared_page::PANE_CONTENT, content_desc,
                 content, 6,
@@ -14026,9 +14043,30 @@ fn in_picture(p: &Pane, x: i32, y: i32) -> bool {
 /// pane on top there, if it is a window's and the place is in its picture
 /// and not on the frame the desktop draws round it.
 pub fn pane_window_at(x: i32, y: i32) -> Option<usize> {
-    let held = PANES.lock();
-    let p = held.iter().rev().find(|p| p.holds(x, y))?;
-    in_picture(p, x, y).then(|| p.session as usize - 10)
+    let s = pane_at(x, y)? as usize;
+    let p = PANES.lock().iter().rfind(|p| p.session as usize == s && p.holds(x, y)).copied()?;
+    in_picture(&p, x, y).then(|| s - 10)
+}
+
+/// The pane a place on the screen is on, by what it shows: the one on
+/// top there, passing over a layered window where it drew nothing - a
+/// press there is for what is under it, as on Windows. The panes are
+/// copied out first: whether a window drew something at a place is the
+/// windows' to say, and they are not asked with the panes held.
+fn pane_at(x: i32, y: i32) -> Option<u8> {
+    let (panes, n) = {
+        let held = PANES.lock();
+        let mut panes = [None; PANES_MOST];
+        let n = held.len().min(PANES_MOST);
+        for (to, p) in panes.iter_mut().zip(held.iter().rev()) {
+            *to = Some(*p);
+        }
+        (panes, n)
+    };
+    panes[..n].iter().flatten().find(|p| {
+        p.holds(x, y) && !(p.through && in_picture(p, x, y)
+            && crate::window::clear_on_surface(p.session as usize - 10, x - p.x, y - p.y))
+    }).map(|p| p.session)
 }
 
 /// Where a window surface's pane has its picture on the screen.
@@ -14050,6 +14088,31 @@ pub fn win_pane_raise(k: usize) {
     }
     drop(held);
     panes_bump();
+}
+
+/// A window's program asked for it to be blended another way, or the
+/// card began to draw it: its pane is blended so from the next frame.
+pub fn win_pane_blend(k: usize, blend: crate::window::Blend, through: bool) {
+    let mut held = PANES.lock();
+    let Some(p) = held.iter_mut().find(|p| p.session as usize == 10 + k) else { return };
+    if p.blend == blend && p.through == through {
+        return;
+    }
+    p.blend = blend;
+    p.through = through;
+    drop(held);
+    say_blend(k, blend);
+    panes_bump();
+}
+
+/// How a window's pane is blended, in the log: after a boot on the
+/// laptop, whether each window that asked to be seen through was.
+fn say_blend(k: usize, blend: crate::window::Blend) {
+    match blend {
+        crate::window::Blend::Solid => crate::log_println!("  desktop: the window on surface {} is drawn whole", k),
+        crate::window::Blend::Pixels => crate::log_println!("  desktop: the window on surface {} is blended by             its own pixels' alpha", k),
+        crate::window::Blend::Constant(a) => crate::log_println!("  desktop: the window on surface {} is blended             by {} of 255 over all of it", k, a),
+    }
 }
 
 /// A program moved its window: its pane goes there, kept where its title
@@ -14079,9 +14142,11 @@ pub fn win_pane_move(k: usize, x: i32, y: i32) {
 /// pixels start.
 ///
 /// `quiet` is a window shown without being made the one in front, and
-/// `bare` one with no frame round it.
+/// `bare` one with no frame round it; `blend` and `through` are how it
+/// is put over what is under it.
+#[allow(clippy::too_many_arguments)]
 pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
-                     h: usize, quiet: bool, bare: bool) {
+                     h: usize, quiet: bool, bare: bool, blend: crate::window::Blend, through: bool) {
     use core::sync::atomic::Ordering;
     if !DESKTOP_RUN.load(Ordering::Acquire) {
         return;
@@ -14108,8 +14173,13 @@ pub fn win_pane_open(k: usize, x: usize, y: usize, w: usize,
         session: (10 + k) as u8,
         quiet,
         bare,
+        blend,
+        through,
     });
     drop(held);
+    if blend != crate::window::Blend::Solid {
+        say_blend(k, blend);
+    }
     panes_bump();
 }
 

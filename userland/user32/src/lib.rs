@@ -188,6 +188,8 @@ pub(crate) const RESIZE: u64 = 6;
 pub(crate) const PLACE: u64 = 8;
 /// A window moved on the screen, `b` packing x and y.
 pub(crate) const MOVE: u64 = 9;
+/// How a window is put over what is under it: `b` as draw.rs packs it.
+pub(crate) const COMPOSE: u64 = 10;
 pub(crate) const WM_SIZE: u32 = 0x0005;
 
 /// The display as the kernel describes it: the panel's mode (width and

@@ -2787,6 +2787,22 @@ fn window_call(what: u64, a: u64, b: u64, c: u64) -> u64 {
                 REFUSED
             }
         }
+        // How a window is put over what is under it (`window::Compose`).
+        // In `b`: bit 0, its pixels' own alpha counts; bit 1, a colour is
+        // its key, in bits 32 to 55 as a pixel has it; bit 2, a press goes
+        // through where nothing of it is drawn; bits 8 to 15, how solid
+        // all of it is, of 255; bits 56 up, what the program did to ask,
+        // for the log.
+        10 => {
+            let Some(process) = crate::process::current() else { return REFUSED };
+            let c = crate::window::Compose {
+                pixels: b & 1 != 0,
+                constant: (b >> 8) as u8,
+                key: (b & 2 != 0).then_some((b >> 32) as u32 & 0xFF_FFFF),
+                through: b & 4 != 0,
+            };
+            if crate::window::set_compose(a as usize, process.id, c, (b >> 56) as u8) { 0 } else { REFUSED }
+        }
         _ => REFUSED,
     }
 }

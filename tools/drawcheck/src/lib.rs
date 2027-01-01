@@ -244,15 +244,18 @@ mod tests {
         // a session, 10.. a window's surface.
         let codes: Vec<u8> = (0..=SESSIONS as u8).chain((0..SURFACES as u8).map(|k| 10 + k)).collect();
         assert_eq!(codes.len(), PANES_MOST);
+        // A window in three is seen through - a menu with a shadow, a
+        // layered window - and is blended with what is under it, as a
+        // terminal is.
         let window = |r: &mut Rng, s: u8, bare: bool| {
             let mut p = pane(r, s);
-            p.opaque = s >= 10;
+            p.opaque = s >= 10 && r.below(3) != 0;
             if bare {
                 p.outer = p.content;
             }
             p
         };
-        let (mut small, mut full, mut based) = (0, 0, 0);
+        let (mut small, mut full, mut based, mut through) = (0, 0, 0, 0);
         for seed in 1..120u64 {
             let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut held = vec![0u32; (W * H) as usize];
@@ -284,7 +287,15 @@ mod tests {
                             let i = r.below(n as i32) as usize;
                             look.panes[i].bottom += 1;
                         }
-                        7..=9 => look.pointer = Rect::new(r.below(W), r.below(H), 4, 6),
+                        // A window that was solid asks to be seen
+                        // through, or one that was not to be solid.
+                        7 => {
+                            let i = r.below(n as i32) as usize;
+                            if look.panes[i].session >= 10 {
+                                look.panes[i].opaque ^= true;
+                            }
+                        }
+                        8 | 9 => look.pointer = Rect::new(r.below(W), r.below(H), 4, 6),
                         _ => {
                             let i = r.below(n as i32) as usize;
                             let s = look.panes[i].session as usize;
@@ -302,11 +313,59 @@ mod tests {
                 small += (d != SCREEN) as u32;
                 full += (look.panes.len() == PANES_MOST) as u32;
                 based += base(&look.panes, &d).is_some() as u32;
+                // A partial frame that drew a see-through window over
+                // what is under it: the case this is for.
+                through += (d != SCREEN && look.panes.iter()
+                    .any(|p| p.session >= 10 && !p.opaque && p.content.meets(&d))) as u32;
+                // Drawing never starts from a pane that is seen through.
+                if let Some(b) = base(&look.panes, &d) {
+                    assert!(look.panes[b].opaque, "seed {seed}: drawing starts from a see-through pane");
+                }
                 last = Some(look.clone());
             }
         }
-        assert!(small > 10_000 && full > 1_000 && based > 1_000,
-                "{small} partial, {full} with every pane, {based} from a window");
+        assert!(small > 10_000 && full > 1_000 && based > 1_000 && through > 5_000,
+                "{small} partial, {full} with every pane, {based} from a window, {through} over a see-through window");
+    }
+
+    /// A menu that is seen through, over a game: the game's new frame is
+    /// drawn from the game, and the menu blended over it again - not left
+    /// as it was, which would show the game's last frame through it, and
+    /// not drawn from the menu, which would blend it twice.
+    #[test]
+    fn a_see_through_window_over_a_game_is_drawn_over_the_games_new_frame() {
+        let game = dress(Rect::new(10, 10, 60, 40), 3);
+        let mut menu = dress(Rect::new(20, 20, 30, 20), 4);
+        menu.outer = menu.content;
+        menu.opaque = false;
+        let look = Look { panes: vec![game, menu], pointer: Rect::new(80, 50, 4, 6) };
+        // The game drew: all of it is damage, and drawing starts from it.
+        let d = damage(Some(&look), &look, &[true, false], &SCREEN);
+        assert_eq!(d, game.content);
+        assert_eq!(base(&look.panes, &d), Some(0));
+        // The menu drew: its own rectangle, which the game covers, so
+        // drawing starts from the game there and the menu is laid over.
+        let d = damage(Some(&look), &look, &[false, true], &SCREEN);
+        assert_eq!(d, menu.content);
+        assert_eq!(base(&look.panes, &d), Some(0));
+        // Solid, the menu is where drawing starts.
+        let mut solid = look.clone();
+        solid.panes[1].opaque = true;
+        assert_eq!(base(&solid.panes, &d), Some(1));
+        // And asking to be seen through is a frame drawn whole.
+        assert_eq!(damage(Some(&solid), &look, &[false, false], &SCREEN), SCREEN);
+        let mut stamps = [0u32; 6];
+        let mut held = vec![0u32; (W * H) as usize];
+        compose(&mut held, &look, &stamps, &SCREEN, true);
+        for turn in 0..6 {
+            let who = turn % 2;
+            stamps[look.panes[who].session as usize] += 1;
+            let d = damage(Some(&look), &look, &[who == 0, who == 1], &SCREEN);
+            compose(&mut held, &look, &stamps, &d, false);
+            let mut want = vec![0u32; (W * H) as usize];
+            compose(&mut want, &look, &stamps, &SCREEN, true);
+            assert!(held == want, "turn {turn}");
+        }
     }
 }
 

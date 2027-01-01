@@ -827,6 +827,56 @@ impl Screen {
         GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 
+    /// Lays a rectangle of 32-bit colour over what the screen holds
+    /// there, each pixel by its own fourth byte: how solid it is, with
+    /// its colours already multiplied by that, as Windows has the pixels
+    /// of a window that is see-through in places. What was there is kept
+    /// by what the alpha leaves and the pixel's colour added whole - and
+    /// held at white, for a program that left a colour stronger than its
+    /// alpha allows.
+    ///
+    /// For a window on the bare console that asked to be blended; every
+    /// other window is copied by `blit_bgra` as before.
+    pub fn blend_bgra(&mut self, x: usize, y: usize, w: usize, h: usize, src: &[u8]) {
+        let bpp = self.info.bytes_per_pixel;
+        let right = (x + w).min(self.info.width);
+        let bottom = (y + h).min(self.info.height);
+        if right <= x || bottom <= y || w == 0 || bpp < 3 || !self.shadowed() {
+            // No copy of the screen to read what is under it from, or no
+            // colour to blend: laid down whole.
+            return self.blit_bgra(x, y, w, h, src);
+        }
+        let swap = matches!(self.info.pixel_format, PixelFormat::Rgb);
+        for row in y..bottom {
+            let from = (row - y) * w * 4;
+            let to = (row * self.info.stride + x) * bpp;
+            let count = right - x;
+            if from + count * 4 > src.len() || to + count * bpp > self.shadow.len() {
+                break;
+            }
+            for i in 0..count {
+                let p = &src[from + i * 4..from + i * 4 + 4];
+                let cell = &mut self.shadow[to + i * bpp..to + i * bpp + bpp];
+                let keep = 255 - p[3] as u32;
+                let over = |s: u8, d: u8| -> u8 {
+                    let t = d as u32 * keep + 128;
+                    (s as u32 + ((t + (t >> 8)) >> 8)).min(255) as u8
+                };
+                if swap {
+                    cell[0] = over(p[2], cell[0]);
+                    cell[1] = over(p[1], cell[1]);
+                    cell[2] = over(p[0], cell[2]);
+                } else {
+                    cell[0] = over(p[0], cell[0]);
+                    cell[1] = over(p[1], cell[1]);
+                    cell[2] = over(p[2], cell[2]);
+                }
+            }
+        }
+        self.touch(y, bottom);
+        GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+
     /// Reads a rectangle back as 32-bit colour, for a check that wants
     /// to know what actually landed on the screen.
     ///

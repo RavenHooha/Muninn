@@ -632,6 +632,7 @@ const WS_EX_NOPARENTNOTIFY: u32 = 4;
 /// A top-level window that a press of a button does not make the active
 /// one: a tooltip, a list dropped from a box, an on-screen keyboard.
 pub(crate) const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
 
 pub(crate) const HWND_MESSAGE: Handle = -3isize as Handle;
 /// The window every message-only window is a child of.
@@ -884,6 +885,9 @@ pub(crate) fn glass_made(h: Handle) -> Option<usize> {
     }
     let class = narrowed(&class_name(h).unwrap_or_default());
     crate::say(&[b"window ", b" of class ", &class, b" ", b"x"], &[g as i64, i64::MIN, i64::MIN, w as i64, ht as i64]);
+    // The kernel knows nothing of this window yet: how it is to be put
+    // over what is under it.
+    crate::draw::composition(h, true);
     Some(g)
 }
 
@@ -1561,6 +1565,9 @@ const GWLP_USERDATA: i32 = -21;
 
 /// One of a window's words, `size` bytes of it, and what it becomes.
 fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> isize {
+    // What the kernel is told of when it changes: whether the window is
+    // layered.
+    let mut layered = None;
     let r = with(|s| {
         let w = s.window(h).ok_or(crate::ERROR_INVALID_WINDOW_HANDLE)?;
         Ok(match index {
@@ -1583,7 +1590,12 @@ fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> i
             }
             GWL_EXSTYLE => {
                 let was = w.ex as i32 as isize;
-                if let Some(v) = set { w.ex = v as u32; }
+                if let Some(v) = set {
+                    w.ex = v as u32;
+                    if (was as u32 ^ w.ex) & WS_EX_LAYERED != 0 {
+                        layered = Some(w.ex & WS_EX_LAYERED != 0);
+                    }
+                }
                 was
             }
             GWLP_USERDATA => {
@@ -1619,6 +1631,9 @@ fn word(h: Handle, index: i32, size: usize, set: Option<isize>, wide: bool) -> i
             _ => return Err(ERROR_INVALID_INDEX),
         })
     });
+    if let Some(layered) = layered {
+        crate::draw::layering_changed(h, layered);
+    }
     r.unwrap_or_else(|code| {
         fail(code);
         0

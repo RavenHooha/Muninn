@@ -715,7 +715,9 @@ winmm's five names are forwards to it, as on Windows), `hid` (no devices), `UIAu
 ordinals), `crypt32` (stores, chains and the SSL policy, real - see
 "Trusting a server" below),
 `opengl32` (no context), `winhttp` (sessions, and no proxy), `iphlpapi`
-(no ICMP for programs), `dwmapi` (no compositor), `shlwapi`, `bcrypt`
+(no ICMP for programs), `dwmapi` (composition is on; a window whose frame
+is extended over all of it is blended by its own alpha, and hints about a
+frame Windows would draw are refused), `shlwapi`, `bcrypt`
 (`RDRAND`, then `RDSEED`, or a failure - never a weak substitute),
 `bcryptprimitives` (`ProcessPrng`, from the same source; it has no way to
 report a failure, so without a generator it ends the program),
