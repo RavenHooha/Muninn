@@ -28,9 +28,13 @@ const CLSCTX_INPROC_SERVER: u32 = 1;
 const IID_ICLASSFACTORY: Guid = ole(1);
 
 /// The classes that come with the system, and where each is.
-const OURS: [(Guid, &str); 1] = [
+const OURS: [(Guid, &str); 3] = [
     // MMDeviceEnumerator: the sound devices.
     (guid(0xBCDE_0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]), "mmdevapi.dll"),
+    // FileOpenDialog and FileSaveDialog: asking the person for a file,
+    // which is the desktop's picker behind either.
+    (guid(0xDC1C_5A9C, 0xE88A, 0x4DDE, [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]), "comdlg32.dll"),
+    (guid(0xC0B4_E2F3, 0xBA21, 0x4773, [0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B]), "comdlg32.dll"),
 ];
 
 /// Which library has a class.
