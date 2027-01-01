@@ -33,9 +33,10 @@
 //!
 //! So the controller is not a thing by itself. It sits in the
 //! coprocessor's power domain, which an operating system switches off by
-//! putting both functions in D3 and on again by waking either - and
-//! Windows does put both in D3, whenever nothing has played for a while
-//! and again when it shuts down.
+//! putting both functions in D3 and on again by waking either. Both are
+//! in D3 when an operating system has shut down, and may be whenever
+//! nothing plays: this laptop's Windows is set to put the codec there
+//! five seconds after the last sound.
 //!
 //! ## Why this is here
 //!

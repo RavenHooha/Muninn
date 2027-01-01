@@ -860,8 +860,8 @@ pub fn why(c: &mut Controller, d: &crate::pci::Device) -> bool {
 /// that. What does is outside
 /// it: on AMD the controller sits in the power domain of the audio
 /// coprocessor beside it, which the firmware gates when both are in D3 -
-/// as Windows has them when nothing plays and when it shuts down - and
-/// takes off again through `_PS0` (`soundpower.rs`). Linux has this
+/// as an operating system leaves them when it shuts down - and takes off
+/// again through `_PS0` (`soundpower.rs`). Linux has this
 /// controller's codec fail to answer "at the early boot" on "a few recent
 /// AMD systems" too, cause unknown, and asks again every second for a
 /// minute (its commit c0f1886de7e1); and on another laptop with these two
