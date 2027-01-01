@@ -277,7 +277,7 @@ WANTED = [
     "CreateTimerQueue", "CreateTimerQueueTimer", "ChangeTimerQueueTimer", "DeleteTimerQueueTimer",
     "DeleteTimerQueueEx", "DeleteTimerQueue", "EnumResourceLanguagesW", "EnumResourceLanguagesA",
     "EnumSystemLocalesA", "IsDBCSLeadByte", "GetProcessWorkingSetSize", "GetSystemTimeAdjustment",
-    "SetConsoleTitleW",
+    "SetConsoleTitleW", "SearchPathW", "SearchPathA",
 ]
 
 TABLE_SIZE = 0x20000  # must match link.ld

@@ -788,4 +788,6 @@ rustflags = [
     "-C", "link-arg=--undefined=GetProcessWorkingSetSize",
     "-C", "link-arg=--undefined=GetSystemTimeAdjustment",
     "-C", "link-arg=--undefined=SetConsoleTitleW",
+    "-C", "link-arg=--undefined=SearchPathW",
+    "-C", "link-arg=--undefined=SearchPathA",
 ]

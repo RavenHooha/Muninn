@@ -1162,7 +1162,7 @@ pub(crate) fn answer(units: &[u16], into: *mut u16, room: u32) -> u32 {
 /// The same into a narrow buffer, through the ANSI code page, `?` for
 /// anything it does not have. Code page 1252 is one byte a unit, so the
 /// lengths are the wide ones.
-fn answer_ansi(units: &[u16], into: *mut u8, room: u32) -> u32 {
+pub(crate) fn answer_ansi(units: &[u16], into: *mut u8, room: u32) -> u32 {
     let n = units.len();
     if into.is_null() || (room as usize) < n + 1 {
         return n as u32 + 1;

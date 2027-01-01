@@ -551,6 +551,8 @@ RtlUnwind kn
 RtlUnwindEx kn
 RtlVerifyVersionInfo n
 RtlVirtualUnwind kn
+SearchPathA kb
+SearchPathW kb
 SetCommBreak kb
 SetCommState kb
 SetCommTimeouts kb
