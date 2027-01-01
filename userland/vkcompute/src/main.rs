@@ -366,6 +366,11 @@ unsafe fn layout(device: vk::Device, bindings: u32, stages: vk::ShaderStageFlags
 /// channel dead, and a wait without an end would hold the boot (it did,
 /// 2026-12-23). True when the work finished.
 unsafe fn submit_bounded(device: vk::Device, queue: vk::Queue, cmd: vk::CommandBuffer) -> bool {
+    unsafe { submit_within(device, queue, cmd, 2_000_000_000) }
+}
+
+/// Submit and wait at most `ns` nanoseconds. True when the work finished.
+unsafe fn submit_within(device: vk::Device, queue: vk::Queue, cmd: vk::CommandBuffer, ns: u64) -> bool {
     unsafe {
         check(vkEndCommandBuffer(cmd), 60, b"vkEndCommandBuffer");
         let mut fence = vk::Fence::null();
@@ -377,7 +382,7 @@ unsafe fn submit_bounded(device: vk::Device, queue: vk::Queue, cmd: vk::CommandB
             say(b"  vkQueueSubmit refused\n");
             return false;
         }
-        vkWaitForFences(device, 1, &fence, vk::TRUE, 2_000_000_000) == vk::Result::SUCCESS
+        vkWaitForFences(device, 1, &fence, vk::TRUE, ns) == vk::Result::SUCCESS
     }
 }
 
@@ -807,9 +812,15 @@ unsafe fn sweep(physical: vk::PhysicalDevice, name: &[u8], spirv: &[u8], walk: b
                     check(vkBeginCommandBuffer(cmd, &vk::CommandBufferBeginInfo::default()), 86,
                           b"vkBeginCommandBuffer (step)");
                     vkCmdCopyBuffer(cmd, host, b, 1, &vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes });
-                    if submit_bounded(device, queue, cmd) {
+                    // Twenty seconds: the command buffer is used again,
+                    // and must not be while the copy is still going.
+                    if submit_within(device, queue, cmd, 20_000_000_000) {
                         src = b;
                         where_it_is = b"the card's own memory";
+                    } else {
+                        say(b"    the copy into the card's memory did not finish in 20 s - WRONG; not tried\n");
+                        vkDestroyDevice(device, null);
+                        return false;
                     }
                 }
             }
