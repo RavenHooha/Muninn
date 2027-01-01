@@ -513,8 +513,15 @@ fn read_only() -> Option<(Vec<u16>, Vec<u16>)> {
                             let mut file = folder.clone();
                             file.push(b'\\' as u16);
                             file.extend_from_slice(&inside.name[..m]);
-                            answer = Some((folder.clone(), file));
-                            break;
+                            // One that can be read: some on that volume
+                            // are stored in ways the reader does not do.
+                            let named: Vec<u16> = file.iter().copied().chain([0]).collect();
+                            let h = CreateFileW(named.as_ptr(), 0x8000_0000, 1, core::ptr::null_mut(), 3, 0x80, core::ptr::null_mut());
+                            if h as isize != -1 {
+                                CloseHandle(h);
+                                answer = Some((folder.clone(), file));
+                                break;
+                            }
                         }
                         if FindNextFileW(within, &mut inside) == 0 {
                             break;
