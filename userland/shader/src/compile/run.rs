@@ -428,7 +428,7 @@ pub(super) fn run(ir: &[Ir], seed: u32, branches: u32, hit: &mut [bool]) -> Ran 
                     t.reg[*d as usize] = t.outside(16, &w, k);
                 }
             }
-            Ir::Ldg { dst, addr, offset, pred: p } => {
+            Ir::Ldg { dst, addr, offset, pred: p, .. } => {
                 let inside = pred(&t, p);
                 let at = (t.reg[addr[0] as usize] as u64 | (t.reg[addr[1] as usize] as u64) << 32)
                     .wrapping_add(*offset as i64 as u64);

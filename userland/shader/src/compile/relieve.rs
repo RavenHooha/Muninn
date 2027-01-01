@@ -290,14 +290,18 @@ impl Flow {
 /// Whether an operation may be made again somewhere its operands still
 /// hold what they held: it is pure, or it reads what cannot change while
 /// the shader runs - a constant buffer, a system register of the thread,
-/// or with `fixed` global memory (the shader stores to none). A copy
-/// (MOV) is left where it is. A comparison may, though `pure_key`
+/// a uniform buffer read by address (a load `fixed`), or with
+/// `all_fixed` any global memory (the shader stores to none). A uniform
+/// buffer that is also bound as a storage buffer and stored to through
+/// that is taken not to happen, as NIR takes it: its load_ubo may be
+/// reordered and eliminated whatever the shader stores. A copy (MOV) is
+/// left where it is. A comparison may, though `pure_key`
 /// refuses it for value numbering: made again it lives only as long as
 /// the load it guards.
-fn again_able(i: &Ir, fixed: bool) -> bool {
+fn again_able(i: &Ir, all_fixed: bool) -> bool {
     match i {
         Ir::Mov { .. } => false,
-        Ir::Ldg { .. } => fixed,
+        Ir::Ldg { fixed, .. } => *fixed || all_fixed,
         Ir::S2R { .. } | Ir::SetP { .. } => true,
         _ => is_pure(i),
     }
@@ -821,7 +825,8 @@ mod tests {
         ];
         for k in 0..40u32 {
             ir.push(Ir::SetP { dst: 200 + k, a: Val::V(13), b: Val::Imm(4 * k + 3), cmp: Cmp::I(ICmp::Gt, false) });
-            ir.push(Ir::Ldg { dst: vec![100 + k], addr: [10, 11], offset: 4 * k as i32, pred: Some((200 + k, false)) });
+            ir.push(Ir::Ldg { dst: vec![100 + k], addr: [10, 11], offset: 4 * k as i32, pred: Some((200 + k, false)),
+                              fixed: false });
         }
         ir.extend(body);
         ir.push(Ir::Label(90));
@@ -860,14 +865,24 @@ mod tests {
     }
 
     /// The same shader with a store to global memory in it: what it
-    /// loads may change under it, and nothing is made again.
+    /// loads may change under it, and nothing is made again - unless
+    /// the loads are of a uniform buffer, which no store reaches.
     #[test]
     fn loads_stay_where_memory_may_change() {
-        let ir = record(Ir::S2R { dst: 1, sr: 0x21 }, vec![]);
+        let mut ir = record(Ir::S2R { dst: 1, sr: 0x21 }, vec![]);
         assert!(relieve(&ir, false).is_none_or(|r| {
             let label = r.iter().position(|i| matches!(i, Ir::Label(90))).unwrap();
             r[label..].iter().all(|i| !matches!(i, Ir::Ldg { .. }))
         }));
+        for i in ir.iter_mut() {
+            if let Ir::Ldg { fixed, .. } = i {
+                *fixed = true;
+            }
+        }
+        let relieved = relieve(&ir, false).expect("forty words of a uniform buffer held across a label");
+        let label = relieved.iter().position(|i| matches!(i, Ir::Label(90))).unwrap();
+        assert_eq!(loads(&relieved[label..]), 39);
+        same(&ir, &relieved);
     }
 
     /// The loads inside a loop that counts value 1 up, read in the same

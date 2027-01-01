@@ -166,7 +166,7 @@ impl Lower<'_> {
         let (cb, desc) = (self.bind)(set, binding, Kind::UniformMemory)?;
         let dynamic = (self.bind)(set, binding, Kind::DynamicOffset);
         Some(Place::Mem {
-            space: Space::Buffer { cb, desc, index: None, dynamic },
+            space: Space::Buffer { cb, desc, index: None, dynamic, uniform: true },
             offset: 0, dynoff: None, ty, mstride: 0, row_major: false, vstride: 4, align: BUFFER_ALIGN,
         })
     }
@@ -177,7 +177,7 @@ impl Lower<'_> {
         })?;
         let dynamic = (self.bind)(set, binding, Kind::DynamicOffset);
         Ok(Place::Mem {
-            space: Space::Buffer { cb, desc, index, dynamic },
+            space: Space::Buffer { cb, desc, index, dynamic, uniform: false },
             offset: 0, dynoff: None, ty, mstride: 0, row_major: false, vstride: 4, align: BUFFER_ALIGN,
         })
     }
@@ -378,7 +378,7 @@ impl Lower<'_> {
     /// A place whose constant offset is past what an instruction's
     /// 24-bit offset holds has it moved into the run-time offset first.
     fn buffer(&mut self, space: Space, offset: &mut u32, dynoff: Option<V>, end: u32) -> Result<([V; 2], V, Option<V>), String> {
-        let Space::Buffer { cb, desc, index, dynamic } = space else { unreachable!() };
+        let Space::Buffer { cb, desc, index, dynamic, .. } = space else { unreachable!() };
         let mut dynoff = dynoff;
         if offset.wrapping_add(end) >= 0x7f_ffff {
             let d = self.value();
@@ -491,7 +491,8 @@ impl Lower<'_> {
             let at = offset + words[i];
             let pred = self.in_bounds(range, clamped, at, 4 * n as u32);
             let dst: Vec<V> = (0..n).map(|_| self.value()).collect();
-            self.ir.push(Ir::Ldg { dst: dst.clone(), addr, offset: at as i32, pred: Some(pred) });
+            let fixed = matches!(space, Space::Buffer { uniform: true, .. });
+            self.ir.push(Ir::Ldg { dst: dst.clone(), addr, offset: at as i32, pred: Some(pred), fixed });
             out.extend(dst.into_iter().map(Val::V));
         }
         Ok(out)
@@ -842,7 +843,7 @@ impl Alloc {
     pub(super) fn memory(&mut self, at: usize, i: &Ir) -> Result<(), String> {
         let mut temps = Vec::new();
         match i {
-            Ir::Ldg { dst, addr, offset, pred } => {
+            Ir::Ldg { dst, addr, offset, pred, .. } => {
                 let (a, t) = self.run_of(&[Val::V(addr[0]), Val::V(addr[1])])?;
                 temps.extend(t);
                 let p = pred.map(|(p, n)| (self.pred_reg(p), n));

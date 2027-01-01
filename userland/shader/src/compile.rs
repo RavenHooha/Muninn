@@ -359,8 +359,10 @@ enum Ir {
     /// Memory (compile/memory.rs): global loads, stores and atomics at
     /// an address pair, bounded by a predicate value; shared memory at an
     /// address value (or none) plus an offset; a system register;
-    /// barriers; an address plus a 32-bit offset.
-    Ldg { dst: Vec<V>, addr: [V; 2], offset: i32, pred: Option<(V, bool)> },
+    /// barriers; an address plus a 32-bit offset. A load `fixed` reads
+    /// memory no shader can store to - a uniform buffer's, read by
+    /// address - so what it reads is the same wherever it is read from.
+    Ldg { dst: Vec<V>, addr: [V; 2], offset: i32, pred: Option<(V, bool)>, fixed: bool },
     Stg { addr: [V; 2], offset: i32, vals: Vec<Val>, pred: Option<(V, bool)> },
     AtomG { dst: V, addr: [V; 2], offset: i32, data: Val, cmp: Option<Val>, op: Atom, ty: AtomTy, pred: Option<(V, bool)> },
     Lds { dst: Vec<V>, addr: Option<V>, offset: i32 },
@@ -621,10 +623,12 @@ enum Place {
 
 /// Which memory a `Place::Mem` is in: a storage buffer, by where its
 /// descriptor is (and the element of an array of them, and where a
-/// dynamic offset is), or the workgroup's shared memory.
+/// dynamic offset is), or the workgroup's shared memory. `uniform`: a
+/// uniform buffer read the same way (`Kind::UniformMemory`), which
+/// shaders only read.
 #[derive(Clone, Copy, Debug)]
 enum Space {
-    Buffer { cb: u8, desc: u16, index: Option<Val>, dynamic: Option<(u8, u16)> },
+    Buffer { cb: u8, desc: u16, index: Option<Val>, dynamic: Option<(u8, u16)>, uniform: bool },
     Shared,
 }
 
