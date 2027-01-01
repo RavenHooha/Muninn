@@ -270,12 +270,14 @@ fn compile_full(module: &ShaderModule, layout: &PipelineLayout, spec: &[(u32, u6
     };
     // VKCOMPUTE step 12's experiment (shader::Options::bar_bit80), asked
     // for by a specialization constant no shader declares - as are the
-    // others: the shared memory form, and a compile that holds its
-    // values instead of making them again where they are read.
+    // others: the shared memory form, a compile that holds its values
+    // instead of making them again where they are read, and a register
+    // count declared higher than the code needs.
     let plain = shader::Options {
         bar_bit80: spec.iter().any(|&(id, v)| id == shader::BAR_BIT80_SPEC_ID && v != 0),
         shared_plain: spec.iter().any(|&(id, v)| id == shader::SHARED_PLAIN_SPEC_ID && v != 0),
         hold: spec.iter().any(|&(id, v)| id == shader::NO_RELIEF_SPEC_ID && v != 0),
+        registers: spec.iter().find(|s| s.0 == shader::REGISTERS_SPEC_ID).map_or(0, |s| s.1.min(255) as u8),
         samples: sampling.samples as u8,
         force_sample_shading: sampling.forced,
         passes: sampling.passes as u8,
@@ -1119,8 +1121,8 @@ unsafe fn create_compute(dev: &mut crate::device::Device, info: &vk::ComputePipe
         return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
     }
     let Some(va) = dev.place_code(&code) else { return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) };
-    log!("vulkan: a compute pipeline: workgroup {:?}, {} bytes shared, barriers {}, code at {:#x}",
-         info.local_size, info.shared_bytes, info.barriers, va);
+    log!("vulkan: a compute pipeline: workgroup {:?}, {} bytes shared, barriers {}, {} registers, code at {:#x}",
+         info.local_size, info.shared_bytes, info.barriers, registers, va);
     // No header in front of a grid's code: the QMD names it.
     crate::note_code(va, code.len(), 0, dump, vk::ShaderStageFlags::COMPUTE.as_raw());
     // Where each shared memory access is, so a record's site is an

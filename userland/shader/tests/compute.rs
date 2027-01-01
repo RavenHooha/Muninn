@@ -351,3 +351,17 @@ fn barriers_and_fences_take_their_cycles() {
         assert!(seen > 0, "{name}: no BAR or MEMBAR");
     }
 }
+
+/// The register count a program declares can be asked up
+/// (`Options::registers`, VKCOMPUTE's sweep) and never down: the code is
+/// the same, and a count below what it needs is what it needs.
+#[test]
+fn a_register_count_can_be_declared_higher_and_not_lower() {
+    let w = words(REDUCE);
+    let plain = compile_with(&w, &bind).unwrap();
+    for asked in [0u8, 1, 24, 64, 128, 250, 255] {
+        let c = shader::compile_options(&w, &bind, &[], shader::Options { registers: asked, ..Default::default() }).unwrap();
+        assert_eq!(c.code, plain.code);
+        assert_eq!(c.registers, plain.registers.max(asked as u32), "asked for {asked}");
+    }
+}

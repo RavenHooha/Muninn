@@ -131,6 +131,15 @@ pub struct Options {
     /// same shader both ways - and what a test asks for to see what the
     /// pass did (`NO_RELIEF_SPEC_ID`).
     pub hold: bool,
+    /// The registers to declare for a thread, when that is more than
+    /// the code needs (zero: what it needs) - an experiment, not a
+    /// default. The card gives every thread the registers its program
+    /// declares, out of one file an SM's threads share, and so runs
+    /// fewer threads at once the more are declared: the same code
+    /// declared at 32, 64, 128 and 250 shows on the card what a
+    /// register costs, which nothing on the build machine can.
+    /// VKCOMPUTE's sweep asks for this (`REGISTERS_SPEC_ID`).
+    pub registers: u8,
 }
 
 /// Vulkan's standard sample locations for one sample and for four, in
@@ -199,6 +208,8 @@ pub const NO_SHARED_CHECK_SPEC_ID: u32 = 0x4d55_0c0f;
 pub const BAR_BIT80_SPEC_ID: u32 = 0x4d55_0080;
 /// The specialization constant that asks for `Options::hold`.
 pub const NO_RELIEF_SPEC_ID: u32 = 0x4d55_0a9a;
+/// The specialization constant whose value is `Options::registers`.
+pub const REGISTERS_SPEC_ID: u32 = 0x4d55_0ec0;
 
 /// The colour targets a pixel shader can write (SPHV3_T2's OMAP_TARGET
 /// has eight; NVK_MAX_RTS).
@@ -7963,7 +7974,8 @@ fn compile_seen(words: &[u32], bind: Bindings<'_>, spec: &[(u32, u64)], opts: Op
         shared_bytes: l.shared_bytes,
         barriers: l.barrier,
     });
-    let registers = register_count(a.highest);
+    // No fewer than the code needs, whatever was asked for.
+    let registers = register_count(a.highest).max(opts.registers as u32);
     let mut code = crate::encode::encode_all(&instrs);
     if opts.bar_bit80 {
         for w in code.chunks_mut(4) {
