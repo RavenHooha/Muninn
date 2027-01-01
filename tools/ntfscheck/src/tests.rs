@@ -509,3 +509,151 @@ fn gpt_tables_are_checked() {
     none[512] = b'X';
     assert!(read(&none).is_err());
 }
+
+/// A disk with a whole table, both copies, kept as the blocks that are
+/// not zero: what `gpt::own` is asked about. `parts` are (type, first
+/// block, last block).
+fn tabled(blocks: u64, parts: &[([u8; 16], u64, u64)]) -> std::collections::BTreeMap<u64, [u8; 512]> {
+    tabled_as(blocks, parts, 34, blocks - 1)
+}
+
+/// The same, with the first usable block and where the first header says
+/// the second is as given: for tables whole by their checksums and wrong
+/// in what they say.
+fn tabled_as(blocks: u64, parts: &[([u8; 16], u64, u64)], first_usable: u64, says_second_at: u64)
+    -> std::collections::BTreeMap<u64, [u8; 512]>
+{
+    use crate::gpt;
+    let mut entries = vec![0u8; 128 * 128];
+    for (i, (ty, first, last)) in parts.iter().enumerate() {
+        let e = &mut entries[i * 128..(i + 1) * 128];
+        e[0..16].copy_from_slice(ty);
+        e[16] = i as u8 + 1;
+        e[32..40].copy_from_slice(&first.to_le_bytes());
+        e[40..48].copy_from_slice(&last.to_le_bytes());
+    }
+    let header = |mine: u64, other: u64, entries_at: u64| {
+        let mut h = [0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x00010000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&mine.to_le_bytes());
+        h[32..40].copy_from_slice(&other.to_le_bytes());
+        h[40..48].copy_from_slice(&first_usable.to_le_bytes());
+        h[48..56].copy_from_slice(&(blocks - 34).to_le_bytes());
+        h[56] = 7;
+        h[72..80].copy_from_slice(&entries_at.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&gpt::crc32(&entries).to_le_bytes());
+        let crc = gpt::crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+    let mut disk = std::collections::BTreeMap::new();
+    let mut mbr = [0u8; 512];
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 8] = 1;
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    disk.insert(0, mbr);
+    disk.insert(1, header(1, says_second_at, 2));
+    disk.insert(blocks - 1, header(blocks - 1, 1, blocks - 33));
+    for (i, chunk) in entries.chunks(512).enumerate() {
+        let mut b = [0u8; 512];
+        b.copy_from_slice(chunk);
+        disk.insert(2 + i as u64, b);
+        disk.insert(blocks - 33 + i as u64, b);
+    }
+    disk
+}
+
+fn own_of(blocks: u64, disk: &std::collections::BTreeMap<u64, [u8; 512]>) -> Result<Option<crate::gpt::Own>, &'static str> {
+    crate::gpt::own(512, blocks, &mut |lba, into: &mut [u8]| {
+        for (i, chunk) in into.chunks_mut(512).enumerate() {
+            match disk.get(&(lba + i as u64)) {
+                Some(b) => chunk.copy_from_slice(&b[..chunk.len()]),
+                None => chunk.fill(0),
+            }
+        }
+        lba + (into.len() as u64).div_ceil(512) <= blocks
+    })
+}
+
+/// Which blocks of somebody else's disk are Muninn's to write: the one
+/// partition of its type, and only from a table that holds in every part.
+/// Each way a table can fail to is tried, and each must give no leave.
+#[test]
+fn only_a_whole_table_gives_leave_to_write() {
+    use crate::gpt::{self, BASIC_DATA, EFI_SYSTEM, MUNINN};
+    const BLOCKS: u64 = 4 << 20;
+    const OURS: (u64, u64) = (2_000_000, 2_999_999);
+    let usual = [(EFI_SYSTEM, 2048, 4095), (BASIC_DATA, 4096, 1_999_999), (MUNINN, OURS.0, OURS.1),
+                 (gpt::WINDOWS_RECOVERY, 3_000_000, 3_100_000)];
+    let good = tabled(BLOCKS, &usual);
+    let own = own_of(BLOCKS, &good).expect("a whole table").expect("a partition of Muninn's");
+    assert_eq!((own.first, own.end, own.index), (OURS.0, OURS.1 + 1, 2));
+    assert_eq!(gpt::guid_text(&MUNINN), "8C06C72A-5588-4EA4-8CB2-EEF9609457AA");
+
+    // A whole table with nothing of Muninn's in it: no leave, and no fault.
+    assert_eq!(own_of(BLOCKS, &tabled(BLOCKS, &usual[..2])), Ok(None));
+
+    // Refused, and for the reason meant: a table turned away by some
+    // other test than the one aimed at says nothing about that one.
+    let refused = |what: &str, disk: &std::collections::BTreeMap<u64, [u8; 512]>, blocks: u64, why: &str| {
+        match own_of(blocks, disk) {
+            Err(said) => assert!(said.contains(why), "{what}: refused, but as \"{said}\""),
+            Ok(got) => panic!("{what}: not refused - {got:?}"),
+        }
+    };
+    let flipped = |at: u64, byte: usize| {
+        let mut d = good.clone();
+        d.entry(at).or_insert([0u8; 512])[byte] ^= 1;
+        d
+    };
+    refused("first header changed", &flipped(1, 40), BLOCKS, "header's checksum");
+    refused("second header changed", &flipped(BLOCKS - 1, 48), BLOCKS, "header's checksum");
+    refused("first entries changed", &flipped(2, 2 * 128 + 32), BLOCKS, "entries' checksum");
+    refused("second entries changed", &flipped(BLOCKS - 33, 2 * 128 + 40), BLOCKS, "entries' checksum");
+    refused("an unused entry changed", &flipped(20, 5), BLOCKS, "entries' checksum");
+    let mut d = good.clone();
+    d.remove(&(BLOCKS - 1));
+    refused("no second header", &d, BLOCKS, "is not one");
+    let mut d = good.clone();
+    d.remove(&1);
+    refused("no first header", &d, BLOCKS, "is not one");
+    // A disk that grew after its table was written: the second copy is no
+    // longer in the last block.
+    refused("the disk is longer than its table says", &good, BLOCKS + 2048, "is not one");
+    // The two copies each whole, and not of the same table.
+    let mut d = good.clone();
+    let other = tabled(BLOCKS, &[(EFI_SYSTEM, 2048, 4095), (MUNINN, 4096, 2_999_999)]);
+    for at in BLOCKS - 33..BLOCKS {
+        match other.get(&at) {
+            Some(b) => { d.insert(at, *b); }
+            None => { d.remove(&at); }
+        }
+    }
+    refused("two copies that differ", &d, BLOCKS, "do not say the same");
+    // Block 0 giving its own account of the disk.
+    let mut d = good.clone();
+    d.get_mut(&0).unwrap()[446 + 16 + 4] = 0x07;
+    refused("a second record in block 0", &d, BLOCKS, "protective record");
+    let mut d = good.clone();
+    d.remove(&0);
+    refused("no protective record", &d, BLOCKS, "protective record");
+
+    refused("two of Muninn's type", &tabled(BLOCKS, &[(MUNINN, 2048, 999_999), (MUNINN, 1_000_000, 1_999_999)]), BLOCKS, "more than one");
+    refused("sharing blocks with another", &tabled(BLOCKS, &[(BASIC_DATA, 4096, 2_000_000), (MUNINN, OURS.0, OURS.1)]), BLOCKS, "share a block");
+    refused("inside another", &tabled(BLOCKS, &[(BASIC_DATA, 4096, 3_500_000), (MUNINN, OURS.0, OURS.1)]), BLOCKS, "share a block");
+    refused("around another", &tabled(BLOCKS, &[(MUNINN, 4096, 3_500_000), (BASIC_DATA, OURS.0, OURS.1)]), BLOCKS, "share a block");
+    refused("running backwards", &tabled(BLOCKS, &[(MUNINN, OURS.1, OURS.0)]), BLOCKS, "runs backwards");
+    refused("over the first table", &tabled(BLOCKS, &[(MUNINN, 2, 999_999)]), BLOCKS, "outside the usable");
+    refused("over the second table", &tabled(BLOCKS, &[(MUNINN, OURS.0, BLOCKS - 2)]), BLOCKS, "outside the usable");
+    refused("past the end", &tabled(BLOCKS, &[(MUNINN, OURS.0, BLOCKS + 5)]), BLOCKS, "outside the usable");
+    refused("a table among the blocks it hands out", &tabled_as(BLOCKS, &usual, 20, BLOCKS - 1), BLOCKS, "among the blocks");
+    refused("a first header that points elsewhere", &tabled_as(BLOCKS, &usual, 34, BLOCKS - 9), BLOCKS, "point at each other");
+    refused("too small to be meant", &tabled(BLOCKS, &[(MUNINN, 2048, 4095)]), BLOCKS, "too small");
+    assert!(gpt::own(4096, BLOCKS, &mut |_, _| true).is_err(), "4 KiB blocks");
+    assert!(gpt::own(512, BLOCKS, &mut |_, _| false).is_err(), "a disk that cannot be read");
+}

@@ -151,6 +151,7 @@ fn manifest() -> Option<String> {
 pub fn run() {
     the_fence_fails_closed();
     the_boot_decided_every_namespace();
+    the_partition_is_all_that_opens();
     let Some((info, place)) = crate::vfs::windows_info() else {
         check::absent("the Windows drive mounts read-only", "no NTFS Windows partition on this machine's disk");
         check::absent("the Windows drive refuses every write", "no Windows drive");
@@ -665,6 +666,74 @@ fn the_fence_fails_closed() {
     }
     check::record("the NVMe write fence fails closed", wrong == 0,
                   "unfenced only for a MUNINN FAT32 volume from block 0 with no partition table, read whole");
+}
+
+/// On a disk that is somebody else's but for one partition: the driver
+/// lets a write through to that partition and to no other block. Asked of
+/// the function `start` asks, so nothing is sent to find out - on the
+/// laptop the blocks outside are Windows.
+fn the_partition_is_all_that_opens() {
+    const NAME: &str = "on a disk with a partition table, only Muninn's partition can be written";
+    let Some(nvme) = crate::nvme::disk() else {
+        check::absent(NAME, "no NVMe disk");
+        return;
+    };
+    let Some(own) = nvme.own() else {
+        check::absent(NAME, "no disk here has a partition of Muninn's type");
+        return;
+    };
+    let Some(ns) = nvme.namespace(own.nsid) else {
+        check::record(NAME, false, "the partition is on a namespace the driver does not have");
+        return;
+    };
+    let len = own.end - own.first;
+    let mut wrong = 0u32;
+    let mut expect = |lba: u64, blocks: u64, allowed: bool, what: &str| {
+        if nvme.write_allowed(own.nsid, lba, blocks) != allowed {
+            say!("  WRONG: {} blocks at {} ({}) would be {}", blocks, lba, what,
+                 if allowed { "refused" } else { "ALLOWED" });
+            wrong += 1;
+        }
+    };
+    expect(own.first, 1, true, "its first block");
+    expect(own.end - 1, 1, true, "its last block");
+    expect(own.first, len.min(65536), true, "a long write from its start");
+    expect(own.end - len.min(65536), len.min(65536), true, "a long write to its end");
+    expect(own.first + len / 2, 8, true, "its middle");
+    expect(0, 1, false, "block 0");
+    expect(1, 1, false, "the table's header");
+    expect(2, 32, false, "the table's entries");
+    expect(ns.max_lba - 1, 1, false, "the second header");
+    expect(ns.max_lba - 33, 32, false, "the second entries");
+    expect(own.first - 1, 1, false, "the block before it");
+    expect(own.first - 1, 2, false, "a write that starts one block early");
+    expect(own.end - 1, 2, false, "a write that runs one block over");
+    expect(own.end, 1, false, "the block after it");
+    expect(own.first, len + 1, false, "all of it and one more");
+    expect(own.first, 0, false, "a write of nothing");
+    expect(u64::MAX - 3, 8, false, "a block number that wraps");
+    // Every other partition the table names, end to end.
+    let mut others = 0;
+    if let Ok(table) = crate::gpt::read(ns.block_size, ns.max_lba, &mut |lba, into| nvme.read_ns(own.nsid, lba, into)) {
+        for p in table.partitions.iter().filter(|p| p.first != own.first) {
+            expect(p.first, 1, false, "another partition's first block");
+            expect(p.last, 1, false, "another partition's last block");
+            expect(p.first + p.blocks() / 2, 1, false, "another partition's middle");
+            others += 1;
+        }
+    }
+    // And the whole disk at even steps: allowed exactly inside.
+    let step = (ns.max_lba / 4096).max(1);
+    let mut at = 0;
+    while at < ns.max_lba {
+        expect(at, 1, at >= own.first && at < own.end, "a block of the disk, stepped through");
+        at += step;
+    }
+    let reason = nvme.fence_reason(own.nsid);
+    say!("  namespace {}: blocks {} to {} are Muninn's ({} MiB); {} other partitions and the table refused",
+         own.nsid, own.first, own.end - 1, len * ns.block_size as u64 >> 20, others);
+    check::record(NAME, wrong == 0 && reason == crate::nvme::Fence::Partition && others > 0,
+                  "inside allowed; the table, every other partition, a block either side and a write across the edge refused");
 }
 
 /// What the boot decided for each namespace, said again, and held to the

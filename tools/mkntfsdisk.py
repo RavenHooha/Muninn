@@ -9,6 +9,9 @@ Partitions, in order, each starting on a 1 MiB boundary:
   1  EFI system partition         1 MiB, a marker in it - never opened
   2  Microsoft reserved           1 MiB
   3  Basic data (NTFS)            target/ntfs/volume.img
+  5  Muninn                       96 MiB of nothing, of Muninn's own partition
+                                  type: the one stretch of this disk the
+                                  kernel may write, as on the laptop
   4  muninn-manifest              target/ntfs/manifest.txt, raw: an 8-byte
                                   length, then the text. A type of its own,
                                   so nothing mistakes it for a volume.
@@ -53,6 +56,10 @@ MSR = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
 BASIC = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 # Ours, made up for this and for nothing else.
 MANIFEST_TYPE = "6D756E69-6E6E-4D61-6E69-666573740001"
+# Muninn's partition type (kernel/src/gpt.rs, MUNINN), and how large the
+# one on this disk is.
+MUNINN_TYPE = "8C06C72A-5588-4EA4-8CB2-EEF9609457AA"
+MUNINN_MIB = 96
 
 
 def guid(text):
@@ -117,7 +124,8 @@ def main():
     for type_guid, name, size in [(ESP, "EFI system partition", MIB),
                                   (MSR, "Microsoft reserved partition", MIB),
                                   (BASIC, "Basic data partition", volume_bytes),
-                                  (MANIFEST_TYPE, "muninn-manifest", len(manifest_blob))]:
+                                  (MANIFEST_TYPE, "muninn-manifest", len(manifest_blob)),
+                                  (MUNINN_TYPE, "Muninn", MUNINN_MIB * MIB)]:
         blocks = mib_blocks(size)
         layout.append((type_guid, name, at, blocks))
         at += blocks

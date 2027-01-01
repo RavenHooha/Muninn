@@ -171,6 +171,16 @@ pub struct Nvme {
     /// Writes `start` refused because of a fence. Zero on every healthy
     /// boot; the checks look at it.
     pub refused_writes: core::sync::atomic::AtomicU64,
+    /// The one stretch of a fenced namespace that may be written all the
+    /// same: the partition of Muninn's type on a disk that is otherwise
+    /// somebody else's (`gpt::own`). The namespace (0 for none), the first
+    /// block and the one after the last. Set once, by `decide_fences`,
+    /// the blocks before the namespace so that a reader who sees the
+    /// namespace sees its blocks; never changed after. The namespace's
+    /// fence stays up: this is leave for those blocks and no others.
+    own_ns: core::sync::atomic::AtomicU32,
+    own_first: core::sync::atomic::AtomicU64,
+    own_end: core::sync::atomic::AtomicU64,
 }
 
 /// Why a namespace is writable or not - the one decision both the write
@@ -198,6 +208,10 @@ pub enum Fence {
     /// Blocks are not 512 bytes, which the FAT code here is written for.
     /// Fenced, and not mounted.
     BlockSize = 7,
+    /// A disk with a partition table, both copies of it whole and saying
+    /// the same, and one partition on it of Muninn's type. Fenced, every
+    /// block of it, but for the blocks of that partition.
+    Partition = 8,
 }
 
 impl Fence {
@@ -210,6 +224,7 @@ impl Fence {
             5 => Fence::BackupTable,
             6 => Fence::MbrPartitions,
             7 => Fence::BlockSize,
+            8 => Fence::Partition,
             _ => Fence::Undecided,
         }
     }
@@ -224,8 +239,19 @@ impl Fence {
             Fence::BackupTable => "a backup GUID partition table (last block)",
             Fence::MbrPartitions => "MBR partition entries in block 0",
             Fence::BlockSize => "blocks other than 512 bytes",
+            Fence::Partition => "a GUID partition table with one partition of Muninn's type, writable and nothing else is",
         }
     }
+}
+
+/// Muninn's partition on a namespace that is otherwise fenced: the blocks
+/// `start` lets a write through to there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    pub nsid: u32,
+    /// The first block, and the one after the last.
+    pub first: u64,
+    pub end: u64,
 }
 
 /// One namespace's geometry.
@@ -329,6 +355,9 @@ impl Nvme {
             fenced: [const { core::sync::atomic::AtomicBool::new(true) }; 5],
             fence_reason: [const { core::sync::atomic::AtomicU8::new(Fence::Undecided as u8) }; 5],
             refused_writes: core::sync::atomic::AtomicU64::new(0),
+            own_ns: core::sync::atomic::AtomicU32::new(0),
+            own_first: core::sync::atomic::AtomicU64::new(0),
+            own_end: core::sync::atomic::AtomicU64::new(0),
         };
 
         let cap = unsafe {
@@ -726,19 +755,23 @@ impl Nvme {
         use core::sync::atomic::{fence, Ordering};
         // What this driver sends and nothing else: read and flush
         // anywhere, write only to a namespace the boot decided is
-        // Muninn's. Write zeroes, deallocate, compare-and-write, write
+        // Muninn's or to the blocks of Muninn's partition on one that is
+        // not. Write zeroes, deallocate, compare-and-write, write
         // uncorrectable and every opcode not yet invented are refused
         // everywhere - adding one is a deliberate change here.
+        //
+        // The blocks are read out of the command itself, as the drive
+        // will read them, and not taken from whoever built it.
+        let lba = cmd.cdw10 as u64 | (cmd.cdw11 as u64) << 32;
         let allowed = match cmd.opcode {
             READ | FLUSH => true,
-            WRITE => !self.is_fenced(cmd.nsid),
+            WRITE => self.may_write(cmd.nsid, lba, (cmd.cdw12 & 0xFFFF) as u64 + 1),
             _ => false,
         };
         if !allowed {
             self.refused_writes.fetch_add(1, Ordering::Relaxed);
-            crate::serial_println!("  nvme: refused command {:#04x} to read-only namespace {} at block {}",
-                                   cmd.opcode, cmd.nsid,
-                                   cmd.cdw10 as u64 | (cmd.cdw11 as u64) << 32);
+            crate::serial_println!("  nvme: refused command {:#04x} to namespace {} at block {}, {} blocks - not Muninn's to write",
+                                   cmd.opcode, cmd.nsid, lba, (cmd.cdw12 & 0xFFFF) as u64 + 1);
             return Start::Failed;
         }
         self.locked(|held| {
@@ -1029,13 +1062,43 @@ spun {}, interrupts seen {}, preemptible {}",
     }
 
     /// Whether a write of `blocks` blocks at `lba` on namespace `nsid`
-    /// would be let through: the namespace unfenced and the range inside
-    /// it. Asks what `start` asks, without sending anything - which is
-    /// how a check can prove the fence covers a disk without trying to
-    /// write to it.
+    /// would be let through: the range inside the namespace, and either
+    /// the namespace unfenced or every block of the range inside Muninn's
+    /// partition. Asks what `start` asks, by the same function, without
+    /// sending anything - which is how a check can prove the fence covers
+    /// a disk without trying to write to it.
     pub fn write_allowed(&self, nsid: u32, lba: u64, blocks: u64) -> bool {
         let Some(ns) = self.namespace(nsid) else { return false };
-        !self.is_fenced(nsid) && blocks > 0 && lba.checked_add(blocks).is_some_and(|end| end <= ns.max_lba)
+        blocks > 0 && lba.checked_add(blocks).is_some_and(|end| end <= ns.max_lba)
+            && self.may_write(nsid, lba, blocks)
+    }
+
+    /// The one answer to "may these blocks be written", for `start` and
+    /// for everything that asks ahead of it. A namespace that is Muninn's
+    /// whole; or, on one that is not, a write that lies entirely inside
+    /// Muninn's partition - one block of it outside and the whole write is
+    /// refused, not trimmed.
+    fn may_write(&self, nsid: u32, lba: u64, blocks: u64) -> bool {
+        if !self.is_fenced(nsid) {
+            return true;
+        }
+        match self.own() {
+            Some(own) => own.nsid == nsid && blocks > 0 && lba >= own.first
+                && lba.checked_add(blocks).is_some_and(|end| end <= own.end),
+            None => false,
+        }
+    }
+
+    /// Muninn's partition on a disk that is otherwise somebody else's, if
+    /// the boot proved there is one.
+    pub fn own(&self) -> Option<Own> {
+        use core::sync::atomic::Ordering;
+        let nsid = self.own_ns.load(Ordering::Acquire);
+        if nsid == 0 {
+            return None;
+        }
+        let (first, end) = (self.own_first.load(Ordering::Acquire), self.own_end.load(Ordering::Acquire));
+        (first < end).then_some(Own { nsid, first, end })
     }
 
     fn is_fenced(&self, nsid: u32) -> bool {
@@ -1068,12 +1131,40 @@ spun {}, interrupts seen {}, preemptible {}",
     /// read and true: 512-byte blocks; no GPT header in block 1 or in the
     /// last block; no MBR partition entries in block 0; and block 0 a
     /// FAT32 volume labelled MUNINN that fits the namespace. In the
-    /// emulator that is the scratch image `tools/mkfat32.py` makes. On
-    /// the laptop it is nothing: the whole internal disk stays fenced.
+    /// emulator that is the scratch image `tools/mkfat32.py` makes.
+    ///
+    /// A namespace with a partition table is never unfenced. What it can
+    /// have is one stretch that is let through the fence: the partition of
+    /// Muninn's type, when `gpt::own` can hold the table to everything it
+    /// asks - both copies whole and the same, one such partition, sharing
+    /// no block with another. On the laptop that is the partition its
+    /// owner made for Muninn beside Windows, and every other block of the
+    /// disk is refused as before. A table that cannot be held to it gives
+    /// no leave at all, and the line in the log says which part failed.
     pub fn decide_fences(&self) {
         use core::sync::atomic::Ordering;
         for ns in self.namespaces() {
-            let reason = self.judge(ns);
+            let mut reason = self.judge(ns);
+            if reason == Fence::PartitionTable {
+                match crate::gpt::own(ns.block_size, ns.max_lba, &mut |lba, into| self.read_ns(ns.nsid, lba, into)) {
+                    Ok(Some(own)) if self.own_ns.load(Ordering::Acquire) == 0 => {
+                        self.own_first.store(own.first, Ordering::Release);
+                        self.own_end.store(own.end, Ordering::Release);
+                        self.own_ns.store(ns.nsid, Ordering::Release);
+                        reason = Fence::Partition;
+                        crate::serial_println!(
+                            "  nvme: namespace {} partition {} is Muninn's: blocks {} to {}, {} MiB [{}]",
+                            ns.nsid, own.index + 1, own.first, own.end - 1,
+                            (own.end - own.first) * ns.block_size as u64 >> 20,
+                            crate::gpt::guid_text(&own.unique));
+                    }
+                    Ok(Some(_)) => crate::serial_println!(
+                        "  nvme: namespace {} has a partition of Muninn's type too - one is all that is taken", ns.nsid),
+                    Ok(None) => {}
+                    Err(why) => crate::serial_println!(
+                        "  nvme: namespace {} - no partition of it is taken as Muninn's: {}", ns.nsid, why),
+                }
+            }
             if let Some(r) = self.fence_reason.get(ns.nsid as usize) {
                 r.store(reason as u8, Ordering::Release);
             }
@@ -1083,7 +1174,11 @@ spun {}, interrupts seen {}, preemptible {}",
                 }
             }
             crate::serial_println!("  nvme: namespace {} {} - {}", ns.nsid,
-                if reason == Fence::Muninn { "writable" } else { "fenced, read-only" }, reason.why());
+                match reason {
+                    Fence::Muninn => "writable",
+                    Fence::Partition => "fenced but for Muninn's partition",
+                    _ => "fenced, read-only",
+                }, reason.why());
         }
     }
 
