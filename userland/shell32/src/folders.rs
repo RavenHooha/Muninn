@@ -401,7 +401,9 @@ pub unsafe extern "win64" fn SHGetFolderPathW(
 }
 
 /// `SHGetFolderPathW` with the path in the system's code page: the same
-/// numbers, the same answers, and a buffer of MAX_PATH bytes.
+/// numbers, the same answers, and a buffer of MAX_PATH bytes - which is
+/// written only when there is a path to write: refused, Windows leaves
+/// it as it was.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SHGetFolderPathA(
     window: *mut c_void, csidl: i32, token: *mut c_void, kind: u32, into: *mut u8,
@@ -409,7 +411,6 @@ pub unsafe extern "win64" fn SHGetFolderPathA(
     if into.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { into.write(0) };
     let mut wide = [0u16; MAX_PATH];
     let verdict = unsafe { SHGetFolderPathW(window, csidl, token, kind, wide.as_mut_ptr()) };
     if verdict != S_OK {

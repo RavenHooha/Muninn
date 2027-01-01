@@ -16,7 +16,8 @@
 //! identifier; nothing, and no error, for a place past the last group and
 //! for a file that is no program; nothing and the file system's error for
 //! a file that is not there; nothing and ERROR_RESOURCE_TYPE_NOT_FOUND
-//! for a program with no icons. Not here: an `.ico` file by itself, and
+//! for a program with resources and no icons among them, and
+//! ERROR_RESOURCE_DATA_NOT_FOUND for one with no resources at all. Not here: an `.ico` file by itself, and
 //! the other calls of the family (`ExtractIconEx`, `ExtractAssociatedIcon`).
 
 use alloc::vec::Vec;
@@ -47,6 +48,7 @@ unsafe extern "system" {
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
@@ -197,7 +199,7 @@ pub unsafe extern "win64" fn ExtractIconW(_instance: Handle, file: *const u16, i
         let resources = match open(file) {
             Opened::Missing => return null_mut(),
             Opened::NotAProgram => return fail(0),
-            Opened::NoResources => return fail(ERROR_RESOURCE_TYPE_NOT_FOUND),
+            Opened::NoResources => return fail(ERROR_RESOURCE_DATA_NOT_FOUND),
             Opened::Program(resources) => resources,
         };
         let Some(groups) = resources.under(0, RT_GROUP_ICON) else { return fail(ERROR_RESOURCE_TYPE_NOT_FOUND) };
