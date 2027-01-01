@@ -752,7 +752,81 @@ where
     if !c.fresh && !c.anybody() && !c.start_over() {
         return None;
     }
+    // Resetting the link did not bring anybody: in four boots of twelve
+    // on the laptop the controller never so much as read the command out
+    // of its ring, whatever the link was made to wait. What it says of
+    // itself is written down, and then the function's power is taken
+    // away and given back, which starts everything in it from nothing -
+    // the one thing left that does not go through the part that is stuck.
+    if !c.anybody() {
+        say_why(&c, d, "before its power is taken");
+        if power_cycle(d) {
+            let up = c.reset() && c.rings();
+            let anybody = up && (c.anybody() || (c.start_over() && c.anybody()));
+            crate::serial_println!("  hda: the controller's power taken away and given back: {}",
+                if anybody { "a codec answers now" } else { "still none" });
+            if !anybody {
+                say_why(&c, d, "after it");
+            }
+        } else {
+            crate::serial_println!("  hda: the controller has no power state to take away");
+        }
+    }
     Some(c)
+}
+
+/// The controller's global status, its interrupts' control and status, its
+/// wall clock and the command ring's status.
+const GSTS: u64 = 0x10;
+const INTSTS: u64 = 0x24;
+const WALCLK: u64 = 0x30;
+const CORBSTS: u64 = 0x4D;
+
+/// What a controller that sends nothing says of itself. The wall clock is
+/// the link's own: one that stands still is a link with no clock, and a
+/// command ring that reports a memory error is a controller that could not
+/// reach the ring. Either is an answer the rings' pointers do not give.
+fn say_why(c: &Controller, d: &crate::pci::Device, when: &str) {
+    let first = c.r32(WALCLK);
+    crate::time::spin_ms(2);
+    let second = c.r32(WALCLK);
+    crate::serial_println!("  hda: {}: control {:#010x}, status {:#06x}, codecs seen {:#06x}; interrupts {:#010x} and {:#010x}; \
+        the wall clock went {} in 2 ms (a running link counts 96 in that); the command ring's status {:#04x}",
+        when, c.r32(GCTL), c.r16(GSTS), c.r16(STATESTS), c.r32(INTCTL), c.r32(INTSTS),
+        second.wrapping_sub(first), c.r8(CORBSTS));
+    let power = d.capability(0x01).map(|off| d.at.read(off + 4));
+    crate::serial_println!("  hda:   on the bus: command and status {:#010x}, power control {}, its own words at 0x40 {:#010x} {:#010x} {:#010x} {:#010x}",
+        d.at.read(0x04),
+        power.map_or(alloc::string::String::from("none"), |p| alloc::format!("{:#010x}", p)),
+        d.at.read(0x40), d.at.read(0x44), d.at.read(0x48), d.at.read(0x4C));
+}
+
+/// Takes the function's power away and gives it back (D3hot and D0 again),
+/// with everything a function may lose on the way written back: where its
+/// registers are, its interrupt line, its command word. False if it has no
+/// power management to do it with.
+fn power_cycle(d: &crate::pci::Device) -> bool {
+    let Some(off) = d.capability(0x01) else { return false };
+    const KEPT: [u8; 5] = [0x10, 0x14, 0x0C, 0x3C, 0x04];
+    let mut kept = [0u32; 5];
+    for (k, at) in KEPT.iter().enumerate() {
+        kept[k] = d.at.read(*at);
+    }
+    // The status half of the command word is cleared by writing ones to
+    // it: only the command half goes back.
+    kept[4] &= 0xFFFF;
+    // Bit 15 of the power word is cleared by writing a one too, and is
+    // left as it is.
+    let power = d.at.read(off + 4) & !(1 << 15);
+    d.at.write(off + 4, power | 0b11);
+    crate::time::spin_ms(20);
+    d.at.write(off + 4, power & !0b11);
+    // Ten milliseconds before anything else means anything; twenty.
+    crate::time::spin_ms(20);
+    for (k, at) in KEPT.iter().enumerate() {
+        d.at.write(*at, kept[k]);
+    }
+    true
 }
 
 /// The controller's own view of its rings, for when a verb goes

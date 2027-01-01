@@ -4573,3 +4573,26 @@ written for had not touched.
 The kind: *a test that checks what is easy to say of the result*. What is
 promised is written down first, and the test is made from its lines; a
 rule that some bytes are not promised names which.
+
+## 2026-12-31: one cause found, and the fault called explained
+
+Two browsers on the laptop took no presses of the mouse and a third did.
+The log showed the two changing their window in front forty times a
+minute - a tooltip and a dropped list taking the front from the window
+they were opened over - and the third, whose popups had nowhere to be
+drawn, not at all. That was a real fault and it was mended, and it was
+written down as why the presses went nowhere.
+
+It was not why. The two stood on the right of the screen and the third
+on the left: the pointer's place was kept inside the console's size, and
+on the desktop the console is a pane smaller than the glass, so every
+press past its width was told to the program as made on that line. The
+owner found it by dragging a window to the left and to the right. The
+log had the three windows' places in it all along, and the one that
+worked differed from the two that did not in two ways, of which one was
+looked at.
+
+The kind: *a cause that fits, taken for the cause*. What differs between
+the case that works and the one that does not is listed whole before any
+of it is believed, and a mend that cannot be tried where the fault is
+seen is said to be a mend of what it mends, not of the fault.

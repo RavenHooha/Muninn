@@ -429,7 +429,12 @@ pub fn pointer(step: Step, at: Option<(i32, i32)>) {
         let _np = crate::thread::NoPreempt::new();
         let mut d = DESK.lock();
         let was = (d.x, d.y);
-        let (w, h) = crate::screen::dimensions();
+        // The panel's size and not the console's: on the desktop the
+        // console is a pane, smaller than the glass, and a pointer kept
+        // inside the console's size was told to every program as
+        // standing on that line wherever it went past it - a browser on
+        // the right of the laptop's screen had every press at x 2149.
+        let (w, h, _) = crate::screen::panel();
         let (mut x, mut y) = at.unwrap_or((d.x + step.dx, d.y + step.dy));
         x = x.clamp(0, (w as i32 - 1).max(0));
         y = y.clamp(0, (h as i32 - 1).max(0));
