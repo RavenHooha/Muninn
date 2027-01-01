@@ -69,7 +69,7 @@ def checks():
         out.append(Check(d, d, ["cargo", "+nightly", "build", "--release", "-q"], d))
     for d in ("userland/shader", "userland/nvpush"):
         out.append(Check(d + " tests", d, ["cargo", "test", "-q"], d))
-    for t in ("amlcheck", "drawcheck", "fatcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "tcpcheck", "unwindcheck"):
+    for t in ("amlcheck", "drawcheck", "fatcheck", "manifestcheck", "memcheck", "needscheck", "ntfscheck", "pathcheck", "tcpcheck", "unwindcheck"):
         out.append(Check(f"tools/{t} tests", f"tools/{t}", ["cargo", "test", "-q", "-p", t], "workspace"))
     # DirectWrite's modules name each other the plain way, by `mod`, which
     # is not followed: so the whole library is named here.

@@ -1827,6 +1827,25 @@ pub unsafe fn borrow_space<T>(process: *mut crate::process::Process, f: impl FnO
     answer
 }
 
+/// The manifest a program carries in its own file, as text: read out of
+/// its resources where the file lies, before any of the program is laid
+/// out. None for a program with no resources, or none of that kind.
+fn manifest_of<B: crate::pe::Bytes + ?Sized>(source: &B, image: &crate::pe::Image) -> Option<alloc::string::String> {
+    if image.resources_rva == 0 || image.resources_size == 0 {
+        return None;
+    }
+    let at = |rva: u32, into: &mut [u8]| -> bool {
+        crate::pe::file_offset(&image.sections, rva).is_some_and(|offset| source.read(offset, into))
+    };
+    let read = |past: u32, into: &mut [u8]| -> bool {
+        image.resources_rva.checked_add(past).is_some_and(|rva| at(rva, into))
+    };
+    let (rva, length) = crate::manifest::place(image.resources_size, &read)?;
+    // at most manifest::LONGEST, a quarter of a megabyte: `place` gives no longer one
+    let mut bytes = alloc::vec![0u8; length as usize];
+    at(rva, &mut bytes).then(|| crate::manifest::text(&bytes))
+}
+
 /// Hands a finished process's memory back. True when all of it is back
 /// as this returns; false when a thread of it had not left yet, and what
 /// it holds goes back when that thread has (`late_release`).
@@ -3944,6 +3963,11 @@ pub unsafe fn spawn_process_on(
         if image.is_dll {
             crate::serial_println!("  {} is a library, not a program", name);
             return Err(ERROR_BAD_EXE_FORMAT);
+        }
+        // What its manifest says of libraries of its own, before any of
+        // them is looked for.
+        if let Some(manifest) = manifest_of(&source, &image) {
+            crate::dllpath::private(crate::dllpath::private_files(name, &manifest));
         }
         prepare_pe(
             crate::memory::phys_offset(),

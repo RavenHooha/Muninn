@@ -89,6 +89,10 @@ pub struct Image {
     pub imports: Vec<Import>,
     pub relocations_rva: u32,
     pub relocations_size: u32,
+    /// Where the resources are, and how long: the tree a program's
+    /// manifest is in (`manifest`). Nothing else of them is read here.
+    pub resources_rva: u32,
+    pub resources_size: u32,
     /// Where the function table is, and how big.
     ///
     /// Every function with a prologue worth undoing has an entry: where
@@ -321,6 +325,7 @@ pub fn parse<B: Bytes + ?Sized>(b: &B) -> Result<Image, Rejected> {
     };
     let (export_rva, export_size) = dir(0);
     let (import_rva, _) = dir(1);
+    let (resources_rva, resources_size) = dir(2);
     let (functions_rva, functions_size) = dir(3);
     let (relocations_rva, relocations_size) = dir(5);
     let (tls_rva, _) = dir(9);
@@ -384,6 +389,8 @@ pub fn parse<B: Bytes + ?Sized>(b: &B) -> Result<Image, Rejected> {
         forwarders,
         relocations_rva,
         relocations_size,
+        resources_rva,
+        resources_size,
         functions_rva,
         functions_size,
         tls_rva,

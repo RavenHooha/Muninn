@@ -38,6 +38,9 @@ use crate::lock::Mutex;
 struct Dirs {
     program: String,
     set: Option<String>,
+    /// The files of the program's private assemblies, each with the
+    /// folder its assembly's manifest is in (`private_files`).
+    private: Vec<(String, String)>,
 }
 
 /// By process id. Written when a process is laid out, read by every
@@ -56,6 +59,8 @@ struct Context {
     exact: Option<(String, String)>,
     /// That library's directory, for its imports.
     beside: Option<String>,
+    /// The program's private assemblies' files, while it is laid out.
+    private: Vec<(String, String)>,
 }
 
 static CONTEXTS: Mutex<Vec<Context>> = Mutex::new(Vec::new());
@@ -101,8 +106,60 @@ pub fn laying_out(exe: &str) -> Scope {
         program: Some(String::from(directory_of(exe))),
         exact: None,
         beside: None,
+        private: Vec::new(),
     });
     Scope(thread)
+}
+
+/// The files of the private assemblies a program's manifest names, each
+/// with the folder it is to be taken from: what Windows calls the
+/// program's activation context, as far as libraries go.
+///
+/// For an assembly `X` with no public key, Windows looks beside the
+/// program for `X.manifest` and then for `X\X.manifest` (and, before
+/// both, in folders named for a language, and for `X.dll` with the
+/// manifest inside it - neither looked for here). The files the first
+/// one found lists are the assembly's, and are in the folder it is in.
+/// `exe` is the program's path; `manifest` what its own manifest says.
+pub fn private_files(exe: &str, manifest: &str) -> Vec<(String, String)> {
+    let here = directory_of(exe);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for name in crate::manifest::depends_on(manifest) {
+        let places = [
+            (alloc::format!("{}\\{}.manifest", here, name), String::from(here)),
+            (alloc::format!("{}\\{}\\{}.manifest", here, name, name), alloc::format!("{}\\{}", here, name)),
+        ];
+        let Some((bytes, folder)) = places.into_iter().find_map(|(path, folder)| {
+            let size = crate::vfs::stat_size(&path).filter(|(directory, _)| !*directory)?.1;
+            if size as usize > crate::manifest::LONGEST {
+                return None;
+            }
+            crate::vfs::read(&path).map(|b| (b, folder))
+        }) else {
+            crate::log_println!("  {} depends on its own assembly \"{}\", and no manifest of that name is \
+                beside it or in a folder of that name: its files are looked for as any others are",
+                file_of(exe), name);
+            continue;
+        };
+        let files = crate::manifest::files(&crate::manifest::text(&bytes));
+        crate::log_println!("  {} depends on its own assembly \"{}\": {} file(s) of it are taken from {}",
+            file_of(exe), name, files.len(), folder);
+        for f in files {
+            if !out.iter().any(|(have, _)| have.eq_ignore_ascii_case(&f)) {
+                out.push((f, folder.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Gives the program being laid out on this thread its private
+/// assemblies' files, before its imports are looked for.
+pub fn private(files: Vec<(String, String)>) {
+    let thread = me();
+    if let Some(c) = CONTEXTS.lock().iter_mut().rev().find(|x| x.thread == thread && x.program.is_some()) {
+        c.private = files;
+    }
 }
 
 /// For the length of the returned scope, `name` is the file at `path`,
@@ -114,13 +171,20 @@ pub fn loading_from(path: &str) -> Scope {
         program: None,
         exact: Some((String::from(file_of(path)), String::from(path))),
         beside: Some(String::from(directory_of(path))),
+        private: Vec::new(),
     });
     Scope(thread)
 }
 
-/// Remembers where a process's program is.
+/// Remembers where a process's program is, and the private assemblies'
+/// files it was laid out with on this thread.
 pub fn adopt(process: u64, exe: &str) {
-    BY_PROCESS.lock().insert(process, Dirs { program: String::from(directory_of(exe)), set: None });
+    let thread = me();
+    let private = CONTEXTS.lock().iter().rev()
+        .find(|x| x.thread == thread && x.program.is_some())
+        .map(|x| x.private.clone())
+        .unwrap_or_default();
+    BY_PROCESS.lock().insert(process, Dirs { program: String::from(directory_of(exe)), set: None, private });
 }
 
 /// Forgets a process that is gone.
@@ -231,6 +295,24 @@ pub fn open_library(name: &str) -> Option<(crate::image::Source, String)> {
             }
         }
         return crate::image::Source::open(&path).map(|s| (s, path));
+    }
+    // A file of one of the program's own assemblies: from that assembly's
+    // folder, before anywhere else - which is the only place Google's
+    // Chrome keeps `chrome_elf.dll`. A known library is the system's
+    // whatever a manifest says.
+    if !name.contains(['\\', '/']) && !is_known(name) {
+        let laying = CONTEXTS.lock().iter().rev()
+            .find(|x| x.thread == thread && x.program.is_some())
+            .map(|x| x.private.clone());
+        let private = laying.or_else(|| {
+            crate::process::current().and_then(|p| BY_PROCESS.lock().get(&p.id).map(|d| d.private.clone()))
+        }).unwrap_or_default();
+        if let Some((_, folder)) = private.iter().find(|(file, _)| file.eq_ignore_ascii_case(name)) {
+            let path = alloc::format!("{}\\{}", folder, name);
+            if let Some(s) = crate::image::Source::open(&path) {
+                return Some((s, path));
+            }
+        }
     }
     for dir in search_order(name) {
         let path = if dir.is_empty() || name.contains(['\\', '/']) {

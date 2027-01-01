@@ -79,6 +79,7 @@ mod needs;
 mod power;
 mod ntfs;
 mod dllpath;
+mod manifest;
 mod image;
 mod pickcheck;
 mod shellcheck;
