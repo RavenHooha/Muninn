@@ -201,3 +201,35 @@ fn every_shader_in_a_private_corpus_compiles() {
     let results = run(Path::new(&dir));
     assert_eq!(report(&results), 0, "modules of {dir} that do not compile");
 }
+
+/// How many registers each module of a private corpus is given, the most
+/// first: a count for looking at, not a check. The card runs fewer
+/// threads at once the more registers each has, so a compute shader with
+/// a hundred and fifty is slow whatever it does.
+#[test]
+#[ignore]
+fn the_registers_a_private_corpus_takes() {
+    let Ok(dir) = std::env::var("SHADER_CORPUS") else { return };
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "spv")).collect();
+    names.sort();
+    let mut rows = Vec::new();
+    for p in names {
+        let b = std::fs::read(&p).unwrap();
+        let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let layout = std::fs::read_to_string(p.with_extension("layout")).ok().map(|s| parse(s.trim()));
+        let r = std::panic::catch_unwind(|| match &layout {
+            Some(l) => compile_specialized(&w, &bind_for(l, is_compute(&w)), &l.spec),
+            None => compile_specialized(&w, &any_binding, &[]),
+        });
+        if let Ok(Ok(c)) = r {
+            rows.push((c.registers, c.code.len() / 4, is_compute(&w), p.file_stem().unwrap().to_string_lossy().to_string()));
+        }
+    }
+    rows.sort_by(|a, b| b.cmp(a));
+    for (registers, instructions, compute, name) in rows.iter().take(40) {
+        println!("{registers:4} registers  {instructions:6} instructions  {}  {name}", if *compute { "compute" } else { "       " });
+    }
+    let over = |n: u32| rows.iter().filter(|r| r.0 > n).count();
+    println!("{} modules; over 32 registers: {}, over 64: {}, over 128: {}", rows.len(), over(32), over(64), over(128));
+}
