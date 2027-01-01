@@ -67,6 +67,9 @@ unsafe extern "system" {
     fn GetStartupInfoW(into: *mut u64);
     fn GetFileType(handle: *mut c_void) -> u32;
     fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
+    fn GetFileSizeEx(handle: *mut c_void, size: *mut i64) -> i32;
+    fn FlushFileBuffers(handle: *mut c_void) -> i32;
+    fn SetEndOfFile(handle: *mut c_void) -> i32;
     fn Sleep(millis: u32);
 }
 
@@ -197,26 +200,37 @@ pub(super) fn stream_flags(own: bool, append: bool, binary: bool) -> u8 {
     as_flags(if own { O_NOINHERIT } else { 0 } | if append { O_APPEND } else { 0 } | if binary { O_BINARY } else { 0 })
 }
 
-/// Opens a file, for a child to have as well or not.
+/// Opens a file, for a child to have as well or not, shared with other
+/// opens as `share` says (FILE_SHARE_READ and FILE_SHARE_WRITE).
 pub(super) unsafe fn open_for_children(
-    name: *const u16, access: u32, disposition: u32, yes: bool,
+    name: *const u16, access: u32, share: u32, disposition: u32, yes: bool,
 ) -> *mut c_void {
     let security = inherited(yes);
-    // Shared for reading and writing, which is what the Microsoft
-    // runtime's opens ask for (_SH_DENYNO).
     unsafe {
-        CreateFileW(name, access, 3, &raw const security as *mut c_void, disposition, 0, core::ptr::null_mut())
+        CreateFileW(name, access, share, &raw const security as *mut c_void, disposition, 0, core::ptr::null_mut())
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
+/// Shared for reading and writing, which is what the Microsoft runtime's
+/// plain opens ask for (_SH_DENYNO).
+pub(super) const SHARE_ALL: u32 = 3;
+
+/// `_sopen`'s sharing flag as `CreateFile`'s, or None for a value that is
+/// none of the four.
+fn share_for(flag: i32) -> Option<u32> {
+    match flag {
+        0x10 => Some(0), // _SH_DENYRW
+        0x20 => Some(1), // _SH_DENYWR: others may read
+        0x30 => Some(2), // _SH_DENYRD: others may write
+        0x40 => Some(SHARE_ALL),
+        _ => None,
+    }
+}
+
+/// Every open by name ends here, with the name wide: `_open`, `_wopen`
+/// and the two that say how the file is shared.
+unsafe fn open_wide(wide: *const u16, flags: i32, share: u32) -> i32 {
     unsafe {
-        let _ = &rest;
-        let mut wide = [0u16; 260];
-        if !widen_name(name, &mut wide) {
-            return failed(ENAMETOOLONG, -1);
-        }
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_NEW: u32 = 1;
@@ -225,6 +239,11 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
         const OPEN_ALWAYS: u32 = 4;
         const TRUNCATE_EXISTING: u32 = 5;
 
+        // Emptying a file that is opened only to be read is refused, as
+        // Windows' runtime refuses it.
+        if flags & O_TRUNC != 0 && flags & 3 == 0 {
+            return failed(EINVAL, -1);
+        }
         // With O_APPEND every write goes to the end: a handle that may
         // only append, which the kernel keeps at the end on each write.
         const FILE_APPEND_DATA: u32 = 0x4;
@@ -238,10 +257,10 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
             (true, true, _) => CREATE_NEW,
             (true, false, true) => CREATE_ALWAYS,
             (true, false, false) => OPEN_ALWAYS,
-            (false, _, true) if flags & 3 != 0 => TRUNCATE_EXISTING,
+            (false, _, true) => TRUNCATE_EXISTING,
             _ => OPEN_EXISTING,
         };
-        let handle = open_for_children(wide.as_ptr(), access, disposition, flags & O_NOINHERIT == 0);
+        let handle = open_for_children(wide, access, share, disposition, flags & O_NOINHERIT == 0);
         if handle.is_null() || handle as isize == -1 {
             let why = GetLastError();
             say_failed(b"_open", b"\0".as_ptr(), why);
@@ -259,6 +278,80 @@ pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
             SetFilePointerEx(handle, 0, core::ptr::null_mut(), FILE_END);
         }
         d
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _open(name: *const u8, flags: i32, rest: ...) -> i32 {
+    unsafe {
+        let _ = &rest;
+        let mut wide = [0u16; 260];
+        if !widen_name(name, &mut wide) {
+            return failed(ENAMETOOLONG, -1);
+        }
+        open_wide(wide.as_ptr(), flags, SHARE_ALL)
+    }
+}
+
+/// `_open` with the name wide already.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wopen(name: *const u16, flags: i32, rest: ...) -> i32 {
+    unsafe {
+        let _ = &rest;
+        if name.is_null() {
+            return failed(EINVAL, -1);
+        }
+        open_wide(name, flags, SHARE_ALL)
+    }
+}
+
+/// `_open` saying what other opens of the file may do while this one
+/// lasts. A sharing flag that is none of the four is refused with EINVAL,
+/// as Windows' runtime refuses it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _sopen(name: *const u8, flags: i32, share: i32, rest: ...) -> i32 {
+    unsafe {
+        let _ = &rest;
+        let Some(share) = share_for(share) else { return failed(EINVAL, -1) };
+        let mut wide = [0u16; 260];
+        if !widen_name(name, &mut wide) {
+            return failed(ENAMETOOLONG, -1);
+        }
+        open_wide(wide.as_ptr(), flags, share)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wsopen(name: *const u16, flags: i32, share: i32, rest: ...) -> i32 {
+    unsafe {
+        let _ = &rest;
+        let Some(share) = share_for(share) else { return failed(EINVAL, -1) };
+        if name.is_null() {
+            return failed(EINVAL, -1);
+        }
+        open_wide(name, flags, share)
+    }
+}
+
+/// The same with the descriptor handed back through a pointer and the
+/// error as the answer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wsopen_s(into: *mut i32, name: *const u16, flags: i32, share: i32, _mode: i32) -> i32 {
+    unsafe {
+        if into.is_null() {
+            return failed(EINVAL, EINVAL);
+        }
+        *into = -1;
+        let Some(share) = share_for(share) else { return failed(EINVAL, EINVAL) };
+        if name.is_null() {
+            return failed(EINVAL, EINVAL);
+        }
+        let d = open_wide(name, flags, share);
+        if d < 0 {
+            return *_errno();
+        }
+        *into = d;
+        0
     }
 }
 
@@ -342,6 +435,77 @@ pub unsafe extern "C" fn _lseeki64(descriptor: i32, offset: i64, from: i32) -> i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _telli64(descriptor: i32) -> i64 {
     unsafe { _lseeki64(descriptor, 0, 1) }
+}
+
+/// `_lseeki64` with a position that fits a long. A place before the
+/// file's start, and a starting point that is none of the three, are
+/// EINVAL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _lseek(descriptor: i32, offset: i32, from: i32) -> i32 {
+    unsafe {
+        if handle_for(descriptor).is_null() {
+            return failed(EBADF, -1);
+        }
+        if !(0..=2).contains(&from) {
+            return failed(EINVAL, -1);
+        }
+        match _lseeki64(descriptor, offset as i64, from) {
+            -1 => failed(EINVAL, -1),
+            at => at as i32,
+        }
+    }
+}
+
+/// How long the file behind a descriptor is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _filelengthi64(descriptor: i32) -> i64 {
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return failed(EBADF, -1);
+        }
+        let mut size = 0i64;
+        if GetFileSizeEx(h, &mut size) == 0 { failed(EBADF, -1) } else { size }
+    }
+}
+
+/// What has been written through a descriptor is on the disk when this
+/// comes back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _commit(descriptor: i32) -> i32 {
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return failed(EBADF, -1);
+        }
+        if FlushFileBuffers(h) == 0 { failed(EBADF, -1) } else { 0 }
+    }
+}
+
+/// Makes the file behind a descriptor a given length: cut short, or
+/// longer with zeros. Where the descriptor was reading or writing stays
+/// where it was.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _chsize(descriptor: i32, size: i32) -> i32 {
+    unsafe {
+        let h = handle_for(descriptor);
+        if h.is_null() {
+            return failed(EBADF, -1);
+        }
+        if size < 0 {
+            return failed(EINVAL, -1);
+        }
+        let mut was = 0i64;
+        if SetFilePointerEx(h, 0, &mut was, 1) == 0
+            || SetFilePointerEx(h, size as i64, core::ptr::null_mut(), 0) == 0
+        {
+            return failed(EBADF, -1);
+        }
+        let done = SetEndOfFile(h) != 0;
+        let why = GetLastError();
+        SetFilePointerEx(h, was, core::ptr::null_mut(), 0);
+        if done { 0 } else { failed(errno_for(why), -1) }
+    }
 }
 
 #[unsafe(no_mangle)]
