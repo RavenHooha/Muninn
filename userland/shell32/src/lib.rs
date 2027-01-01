@@ -4,8 +4,9 @@
 //! that knows: how a command line splits into arguments (`arguments`),
 //! where the user's folders are (`folders`), what files a dropped or
 //! copied list names (`drop`), which places there are below the desktop
-//! and what they are called (`places`, `items`), and starting a program
-//! by name (`run`).
+//! and what they are called (`places`, `items`), starting a program by
+//! name (`run`), and moving, copying, renaming and deleting files and
+//! folders (`ops`, asked for through `fileop`).
 //!
 //! What is refused is what the shell would do with the user's choices,
 //! because nobody has made any: opening a document or an address in the
@@ -27,33 +28,17 @@ mod bare;
 #[path = "../../common/com.rs"]
 mod com;
 mod drop;
+mod fileop;
 mod folders;
 #[path = "../../common/heap.rs"]
 mod heap;
 mod items;
+mod ops;
 mod places;
 mod run;
 mod wanted_by_chromium;
 
 type Handle = *mut c_void;
-
-/// Copying, moving, renaming and deleting whole sets of files, with the
-/// shell's progress window and its recycle bin. Refused: ERROR_NOT_SUPPORTED,
-/// returned and set as the last error. None of it is here - there is no
-/// recycle bin to move to, and a partial version that deleted where the
-/// program asked for "undoable" would be worse than a refusal - and a
-/// program uses it for housekeeping it can live without. Nothing is
-/// reported as aborted by the user, because no user was asked.
-#[unsafe(no_mangle)]
-pub unsafe extern "win64" fn SHFileOperationW(operation: *mut u8) -> i32 {
-    const ERROR_NOT_SUPPORTED: u32 = 50;
-    if !operation.is_null() {
-        // fAnyOperationsAborted, after hwnd, wFunc, pFrom, pTo and fFlags.
-        unsafe { (operation.add(36) as *mut i32).write_unaligned(0) };
-    }
-    unsafe { folders::SetLastError(ERROR_NOT_SUPPORTED) };
-    ERROR_NOT_SUPPORTED as i32
-}
 
 /// One of the pictures the shell has for ordinary things: a folder, a
 /// printer, a warning. They are the theme's, and there is no theme here:

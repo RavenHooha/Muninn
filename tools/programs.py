@@ -131,6 +131,9 @@ PROGRAMS = [
     # And one that asks for a file every way a Windows program can,
     # while the kernel's check plays the person choosing.
     ("pickertest", "x86_64-pc-windows-msvc", "pickertest.exe", "PICKT.EXE"),
+    # And one that moves, copies, renames and deletes through the shell,
+    # both ways a Windows program asks, and says what came of each.
+    ("fileoptest", "x86_64-pc-windows-msvc", "fileoptest.exe", "FILEOPT.EXE"),
     # And the first program to use the graphics card: a channel of its
     # own, memory both sides see, and numbers the card writes into it.
     ("gputest", "x86_64-pc-windows-msvc", "gputest.exe", "GPUTEST.EXE"),

@@ -81,6 +81,7 @@ mod ntfs;
 mod dllpath;
 mod image;
 mod pickcheck;
+mod shellcheck;
 mod winchecks;
 pub mod gdt;
 pub mod gpuvm;
@@ -5276,6 +5277,7 @@ fn ring_three(phys_offset: x86_64::VirtAddr, frames: &mut (impl x86_64::structur
     the_glass();
     the_desk();
     pickcheck::run();
+    shellcheck::run();
 
     match exec::pending() {
         Some(bytes) => from_disk(&bytes, frames),
