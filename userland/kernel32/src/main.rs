@@ -65,6 +65,7 @@ mod tasks;
 mod machine;
 mod io_ex;
 mod wanted_by_chromium;
+mod wanted_by_vlc;
 mod ntkeys;
 mod objects;
 mod pipes;

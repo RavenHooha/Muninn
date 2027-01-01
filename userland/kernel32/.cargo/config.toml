@@ -774,4 +774,18 @@ rustflags = [
     "-C", "link-arg=--undefined=TransactNamedPipe",
     "-C", "link-arg=--undefined=TzSpecificLocalTimeToSystemTime",
     "-C", "link-arg=--undefined=muninn_iocp_forget",
+    # What VLC's libraries import: the timer queue, and wanted_by_vlc.rs.
+    "-C", "link-arg=--undefined=CreateTimerQueue",
+    "-C", "link-arg=--undefined=CreateTimerQueueTimer",
+    "-C", "link-arg=--undefined=ChangeTimerQueueTimer",
+    "-C", "link-arg=--undefined=DeleteTimerQueueTimer",
+    "-C", "link-arg=--undefined=DeleteTimerQueueEx",
+    "-C", "link-arg=--undefined=DeleteTimerQueue",
+    "-C", "link-arg=--undefined=EnumResourceLanguagesW",
+    "-C", "link-arg=--undefined=EnumResourceLanguagesA",
+    "-C", "link-arg=--undefined=EnumSystemLocalesA",
+    "-C", "link-arg=--undefined=IsDBCSLeadByte",
+    "-C", "link-arg=--undefined=GetProcessWorkingSetSize",
+    "-C", "link-arg=--undefined=GetSystemTimeAdjustment",
+    "-C", "link-arg=--undefined=SetConsoleTitleW",
 ]

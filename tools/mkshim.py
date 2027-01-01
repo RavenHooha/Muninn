@@ -272,9 +272,18 @@ WANTED = [
     "TzSpecificLocalTimeToSystemTime",
     # A socket's completion-port association ends with it (ws2_32's closesocket).
     "muninn_iocp_forget",
+    # What VLC's libraries import (userland/kernel32/src/wanted_by_vlc.rs),
+    # and the timer queue beside the thread pool's timers.
+    "CreateTimerQueue", "CreateTimerQueueTimer", "ChangeTimerQueueTimer", "DeleteTimerQueueTimer",
+    "DeleteTimerQueueEx", "DeleteTimerQueue", "EnumResourceLanguagesW", "EnumResourceLanguagesA",
+    "EnumSystemLocalesA", "IsDBCSLeadByte", "GetProcessWorkingSetSize", "GetSystemTimeAdjustment",
+    "SetConsoleTitleW",
 ]
 
-TABLE_SIZE = 0x10000  # must match link.ld
+TABLE_SIZE = 0x20000  # must match link.ld
+# Where in those bytes kernelbase's own headers start: a second front,
+# for the handle a program is given when it asks for kernelbase by name.
+KERNELBASE = 0x10000
 PAGE = 0x1000
 R, W, X = 0x4000_0000, 0x8000_0000, 0x2000_0000
 CODE, DATA = 0x20, 0x40

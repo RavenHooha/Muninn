@@ -313,6 +313,10 @@ pub struct Object {
     /// An I/O object's handle, and how many operations it was told to
     /// expect (`StartThreadpoolIo`).
     expected: AtomicU32,
+    /// What to call, with the context, as the object is freed - after
+    /// its last callback has returned. A timer-queue timer's record goes
+    /// then. Nought for none.
+    at_the_end: usize,
 }
 
 /// The parts of a `TP_CALLBACK_ENVIRON` this reads (x64 offsets): the
@@ -371,8 +375,13 @@ fn release(o: *mut Object) {
     unsafe {
         if (*o).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             let pool = (*o).pool;
+            let (at_the_end, context) = ((*o).at_the_end, (*o).context);
             crate::heap_free(o as *mut u8);
             pool_release(pool);
+            if at_the_end != 0 {
+                let f: fn(usize) = core::mem::transmute(at_the_end);
+                f(context);
+            }
         }
     }
 }
@@ -420,10 +429,16 @@ fn quieten(o: &Object) {
 fn run(e: Entry) {
     let o = e.object;
     let obj = unsafe { &*o };
-    // Cancelled since it was queued: nothing to run.
+    // Counted as running before it stops being counted as queued: there
+    // is then no moment at which somebody waiting for the object to be
+    // idle sees neither, with this callback still to come.
+    obj.running.fetch_add(1, Ordering::AcqRel);
     let mut n = obj.pending.load(Ordering::Acquire);
     loop {
         if n == 0 {
+            // Cancelled since it was queued: nothing to run.
+            obj.running.fetch_sub(1, Ordering::AcqRel);
+            quieten(obj);
             // A simple callback's object exists only for its one call,
             // so a cancelled one goes now.
             if obj.kind == KIND_SIMPLE {
@@ -438,7 +453,6 @@ fn run(e: Entry) {
             Err(now) => n = now,
         }
     }
-    obj.running.fetch_add(1, Ordering::AcqRel);
     let mut instance = Instance {
         object: o,
         event: core::ptr::null_mut(),
@@ -1310,4 +1324,264 @@ pub fn io_completed(object: u64, overlapped: u64, status: u32, bytes: u32) {
         s => RtlNtStatusToDosError(s as i32),
     };
     submit(o, overlapped, ((result as u64) << 32) | bytes as u64);
+}
+
+// ---- timer queues ----------------------------------------------------------
+//
+// The older interface to the same thing: `CreateTimerQueueTimer` and its
+// neighbours. A timer-queue timer is a thread pool timer with a record
+// beside it - the program's callback, which has another shape, and the
+// queue it belongs to - and its callbacks run on the default pool's
+// threads whatever its flags ask for (Windows runs some on the timer
+// thread itself; a program cannot tell which).
+//
+// What each call answers is what this machine's Windows answered: a
+// timer deleted while its callback runs, by a caller who will not wait,
+// is FALSE and ERROR_IO_PENDING and goes when the callback returns; an
+// event handed to the deletion is set once it has; a one-shot timer that
+// has fired is not started again by `ChangeTimerQueueTimer`, which says
+// TRUE all the same.
+
+const ERROR_IO_PENDING: u32 = 997;
+const INVALID_HANDLE: Handle = -1isize as Handle;
+const WT_EXECUTEONLYONCE: u32 = 0x8;
+
+#[repr(C)]
+pub struct TimerQueue {
+    lock: AtomicU32,
+    /// The queue's timers, a list through `QueueTimer::next`.
+    first: AtomicU64,
+}
+
+#[repr(C)]
+pub struct QueueTimer {
+    timer: *mut Object,
+    callback: usize,
+    parameter: usize,
+    queue: *mut TimerQueue,
+    next: AtomicU64,
+    /// Never to fire again once it has: a period of nought, or
+    /// WT_EXECUTEONLYONCE.
+    once: bool,
+    fired: AtomicBool,
+    /// Set when the timer is gone for good, if the deleter gave one.
+    event: AtomicU64,
+}
+
+/// The queue a timer made with no queue belongs to.
+static DEFAULT_QUEUE: TimerQueue = TimerQueue { lock: AtomicU32::new(0), first: AtomicU64::new(0) };
+
+fn queue_of(queue: Handle) -> *mut TimerQueue {
+    if queue.is_null() { &raw const DEFAULT_QUEUE as *mut TimerQueue } else { queue as *mut TimerQueue }
+}
+
+/// A timer-queue timer came due: the program's callback, which is told
+/// TRUE - it was a timer and not a wait.
+unsafe extern "win64" fn queue_timer_fired(_i: *mut Instance, context: usize, _o: *mut Object) {
+    let t = context as *const QueueTimer;
+    unsafe {
+        (*t).fired.store(true, Ordering::Release);
+        let f: unsafe extern "win64" fn(usize, u8) = core::mem::transmute((*t).callback);
+        f((*t).parameter, 1);
+    }
+}
+
+/// The thread pool timer behind one has been freed: nothing can call
+/// into the record again.
+fn queue_timer_gone(context: usize) {
+    let t = context as *mut QueueTimer;
+    let event = unsafe { (*t).event.load(Ordering::Acquire) } as Handle;
+    if !event.is_null() {
+        unsafe { SetEvent(event) };
+    }
+    crate::heap_free(t as *mut u8);
+}
+
+fn queue_link(t: *mut QueueTimer) {
+    let q = unsafe { &*(*t).queue };
+    take(&q.lock);
+    unsafe { (*t).next.store(q.first.load(Ordering::Relaxed), Ordering::Relaxed) };
+    q.first.store(t as u64, Ordering::Relaxed);
+    give(&q.lock);
+}
+
+/// Takes a timer off its queue's list; false if it was not on it (it has
+/// been deleted already, or never was a timer of this queue).
+fn queue_unlink(q: &TimerQueue, t: *mut QueueTimer) -> bool {
+    take(&q.lock);
+    let mut at = &q.first;
+    let mut found = false;
+    loop {
+        let here = at.load(Ordering::Relaxed) as *mut QueueTimer;
+        if here.is_null() {
+            break;
+        }
+        if here == t {
+            at.store(unsafe { (*t).next.load(Ordering::Relaxed) }, Ordering::Relaxed);
+            found = true;
+            break;
+        }
+        at = unsafe { &(*here).next };
+    }
+    give(&q.lock);
+    found
+}
+
+fn start_queue_timer(t: *mut QueueTimer, due_ms: u32, period_ms: u32) {
+    let due = -(due_ms as i64 * 10_000);
+    unsafe {
+        let period = if (*t).once { 0 } else { period_ms };
+        (*t).fired.store(false, Ordering::Release);
+        SetThreadpoolTimerEx((*t).timer, &due, period, 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "win64" fn CreateTimerQueue() -> Handle {
+    let q = alloc::<TimerQueue>();
+    if q.is_null() {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    q as Handle
+}
+
+/// A timer that calls back after `due` milliseconds and then, unless it
+/// is to fire once, every `period`.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn CreateTimerQueueTimer(
+    out: *mut Handle, queue: Handle, callback: usize, parameter: usize, due: u32, period: u32, flags: u32,
+) -> i32 {
+    let t = alloc::<QueueTimer>();
+    if t.is_null() {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    let timer = new_object(KIND_TIMER, queue_timer_fired as usize, t as usize, core::ptr::null());
+    if timer.is_null() {
+        crate::heap_free(t as *mut u8);
+        return 0;
+    }
+    unsafe {
+        (*timer).at_the_end = queue_timer_gone as usize;
+        (*t).timer = timer;
+        (*t).callback = callback;
+        (*t).parameter = parameter;
+        (*t).queue = queue_of(queue);
+        (*t).once = period == 0 || flags & WT_EXECUTEONLYONCE != 0;
+        queue_link(t);
+        // Handed back before it is started: its callback may use it.
+        *out = t as Handle;
+    }
+    start_queue_timer(t, due, period);
+    1
+}
+
+/// A new due time and period for a timer. A timer that was to fire once
+/// and has is left as it is, and the answer is TRUE even so.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn ChangeTimerQueueTimer(_queue: Handle, timer: Handle, due: u32, period: u32) -> i32 {
+    let t = timer as *mut QueueTimer;
+    if t.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe {
+        if (*t).once && (*t).fired.load(Ordering::Acquire) {
+            return 1;
+        }
+        // The period it is changed to is its own from now on.
+        (*t).once = period == 0;
+    }
+    start_queue_timer(t, due, period);
+    1
+}
+
+/// Stops one timer and lets it go: at once if nothing of it is running;
+/// after waiting for its callbacks, if the caller will wait
+/// (INVALID_HANDLE_VALUE); otherwise once they return, with FALSE and
+/// ERROR_IO_PENDING now and the event, if there is one, set then.
+fn delete_queue_timer(t: *mut QueueTimer, completion: Handle) -> i32 {
+    let timer = unsafe { (*t).timer };
+    disarm(timer);
+    changed();
+    if completion == INVALID_HANDLE {
+        wait_callbacks(timer, true);
+        close_object(timer);
+        return 1;
+    }
+    let obj = unsafe { &*timer };
+    if obj.pending.swap(0, Ordering::AcqRel) != 0 {
+        quieten(obj);
+    }
+    let idle = obj.running.load(Ordering::Acquire) == 0;
+    unsafe { (*t).event.store(completion as u64, Ordering::Release) };
+    close_object(timer);
+    if idle {
+        1
+    } else {
+        set_error(ERROR_IO_PENDING);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteTimerQueueTimer(queue: Handle, timer: Handle, completion: Handle) -> i32 {
+    let t = timer as *mut QueueTimer;
+    if t.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let q = unsafe { &*queue_of(queue) };
+    if !queue_unlink(q, t) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    delete_queue_timer(t, completion)
+}
+
+/// Deletes a queue and every timer of it, waiting for their callbacks if
+/// asked to. There is no deleting the queue timers belong to when they
+/// name none.
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteTimerQueueEx(queue: Handle, completion: Handle) -> i32 {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    if queue.is_null() {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let q = queue as *mut TimerQueue;
+    let mut all_gone = true;
+    loop {
+        let t = unsafe {
+            take(&(*q).lock);
+            let first = (*q).first.load(Ordering::Relaxed) as *mut QueueTimer;
+            if !first.is_null() {
+                (*q).first.store((*first).next.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            give(&(*q).lock);
+            first
+        };
+        if t.is_null() {
+            break;
+        }
+        // Each timer's going is waited for or not as the queue's is; the
+        // event is the queue's, and is set below.
+        let waited = if completion == INVALID_HANDLE { INVALID_HANDLE } else { core::ptr::null_mut() };
+        all_gone &= delete_queue_timer(t, waited) != 0;
+    }
+    crate::heap_free(q as *mut u8);
+    if !completion.is_null() && completion != INVALID_HANDLE {
+        unsafe { SetEvent(completion) };
+    }
+    if all_gone {
+        1
+    } else {
+        set_error(ERROR_IO_PENDING);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn DeleteTimerQueue(queue: Handle) -> i32 {
+    unsafe { DeleteTimerQueueEx(queue, core::ptr::null_mut()) }
 }
