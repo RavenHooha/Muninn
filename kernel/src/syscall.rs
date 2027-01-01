@@ -342,7 +342,9 @@ pub const SYS_CLOCK_HZ: u64 = 55;
 /// 1970, or 0 when it could not be read; `wallclock(1)` - the
 /// `SYS_UPTIME` count at that moment. Together they are the date: what
 /// `GetSystemTimeAsFileTime` reports, and what a certificate's validity
-/// is checked against.
+/// is checked against. `wallclock(2, to)` - the time zone programs are
+/// told, 432 bytes of DYNAMIC_TIME_ZONE_INFORMATION at `to`: 1 if one
+/// is set, 0 if not.
 pub const SYS_WALLCLOCK: u64 = 56;
 /// `address(size, at, value)` - sleep while a word of memory holds a
 /// value; `address(0, at)` - wake everything sleeping on it.
@@ -868,6 +870,8 @@ fn serve(r: &mut Regs) {
         SYS_ALLOC => crate::user::alloc(r.rdi),
         SYS_UPTIME => crate::time::cycles(),
         SYS_ADDRESS => address_wait(r.rdi, r.rsi, r.rdx),
+        // `wallclock(2, to)`: the machine's time zone, written out.
+        SYS_WALLCLOCK if r.rdi == 2 => crate::timezone::tell(r.rsi),
         SYS_WALLCLOCK => crate::clock::at_boot(r.rdi),
         SYS_CLOCK_HZ => match crate::time::hz() {
             0 => 3_000_000_000,

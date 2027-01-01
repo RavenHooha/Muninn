@@ -976,10 +976,28 @@ fn ini_value<'a>(text: &'a [u16], section: &[u16], key: &[u16]) -> Option<&'a [u
 
 // ---- time ----------------------------------------------------------------------
 
-/// Local time is universal time here (`GetTimeZoneInformation`).
+/// A universal time as the machine's zone shows it
+/// (`GetTimeZoneInformation`): the zone's bias at that moment taken off.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn FileTimeToLocalFileTime(utc: *const u64, local: *mut u64) -> i32 {
-    unsafe { wanted_by_putty::LocalFileTimeToFileTime(utc, local) }
+    unsafe {
+        if utc.is_null() || local.is_null() {
+            set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let at = utc.read_unaligned();
+        let bias = match wanted_by_putty::machine_zone() {
+            Some(z) => wanted_by_unity::period(z.as_ptr(), at).0,
+            None => 0,
+        };
+        let shown = at as i64 - bias * 600_000_000;
+        if shown < 0 {
+            set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        local.write_unaligned(shown as u64);
+        1
+    }
 }
 
 // ---- resources -----------------------------------------------------------------

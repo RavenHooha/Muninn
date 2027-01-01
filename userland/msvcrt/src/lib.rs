@@ -2323,6 +2323,9 @@ fn emit_number(
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn FileTimeToLocalFileTime(utc: *const u64, local: *mut u64) -> i32;
+    fn LocalFileTimeToFileTime(local: *const u64, utc: *mut u64) -> i32;
+    fn GetTimeZoneInformation(into: *mut u8) -> u32;
     fn MultiByteToWideChar(
         code_page: u32,
         flags: u32,
@@ -3277,14 +3280,61 @@ pub extern "C" fn clock() -> i64 {
     0
 }
 
-/// No time zone, so no offset, and `_tzset` has nothing to set. A
-/// variable of the program's to write, as the two modes below are: it
-/// has to be in memory that can be written.
+/// How many seconds the machine's zone is behind universal time in its
+/// standard half, as `_tzset` leaves it: zero until then, and on a
+/// machine with no zone. A variable of the program's to write, as the
+/// two modes below are: it has to be in memory that can be written.
 #[unsafe(no_mangle)]
 pub static mut _timezone: i64 = 0;
 
+/// The zone's standard offset, in minutes to add to local time for
+/// universal: what kernel32 says of the machine's zone.
+fn standard_minutes() -> i64 {
+    let mut zone = [0u8; 172];
+    unsafe {
+        if GetTimeZoneInformation(zone.as_mut_ptr()) == u32::MAX {
+            return 0;
+        }
+    }
+    let word = |at: usize| i32::from_le_bytes([zone[at], zone[at + 1], zone[at + 2], zone[at + 3]]) as i64;
+    word(0) + word(84)
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn _tzset() {}
+pub extern "C" fn _tzset() {
+    unsafe { (&raw mut _timezone).write(standard_minutes() * 60) };
+}
+
+/// Seconds between 1601, where a FILETIME counts from, and 1970.
+const TO_1970: i64 = 11_644_473_600;
+
+/// A universal time in seconds since 1970 as the machine's zone shows
+/// it, and whether that is the zone's daylight half. As it came, and
+/// not daylight, for a time kernel32 cannot place (before 1601).
+fn local_of(seconds: i64) -> (i64, bool) {
+    let Some(ticks) = seconds.checked_add(TO_1970).filter(|s| *s >= 0).and_then(|s| s.checked_mul(10_000_000)) else {
+        return (seconds, false);
+    };
+    let (utc, mut local) = (ticks as u64, 0u64);
+    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
+        return (seconds, false);
+    }
+    let shown = (local / 10_000_000) as i64 - TO_1970;
+    (shown, seconds - shown != standard_minutes() * 60)
+}
+
+/// The other way: a time written in the machine's zone, in seconds since
+/// 1970 as if it were universal, as the universal time it is.
+fn universal_of(local: i64) -> i64 {
+    let Some(ticks) = local.checked_add(TO_1970).filter(|s| *s >= 0).and_then(|s| s.checked_mul(10_000_000)) else {
+        return local;
+    };
+    let (shown, mut utc) = (ticks as u64, 0u64);
+    if unsafe { LocalFileTimeToFileTime(&shown, &mut utc) } == 0 {
+        return local;
+    }
+    (utc / 10_000_000) as i64 - TO_1970
+}
 
 // ---- what runs before main -------------------------------------------
 //
@@ -4097,12 +4147,20 @@ pub unsafe extern "C" fn _gmtime64(when: *const i64) -> *mut Tm {
     }
 }
 
-/// Local time, which here is the same as UTC: nothing on this system
-/// knows what zone it is in, and inventing an offset would put every
-/// timestamp a few hours out with no way for a program to tell.
+/// Local time: the machine's zone, as kernel32 has it from the kernel.
+/// On a machine with no zone that is universal time.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _localtime64(when: *const i64) -> *mut Tm {
-    unsafe { _gmtime64(when) }
+    unsafe {
+        if when.is_null() {
+            return core::ptr::null_mut();
+        }
+        let (shown, daylight) = local_of(*when);
+        let into = &raw mut BROKEN_DOWN;
+        break_down(shown, into);
+        (*into).isdst = daylight as i32;
+        into
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4118,7 +4176,13 @@ pub unsafe extern "C" fn _gmtime32(when: *const i32) -> *mut Tm {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _localtime32(when: *const i32) -> *mut Tm {
-    unsafe { _gmtime32(when) }
+    unsafe {
+        if when.is_null() {
+            return core::ptr::null_mut();
+        }
+        let wide = *when as i64;
+        _localtime64(&wide)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4138,9 +4202,12 @@ pub unsafe extern "C" fn _mktime64(from: *mut Tm) -> i64 {
             + (*from).hour as i64 * 3600
             + (*from).min as i64 * 60
             + (*from).sec as i64;
-        // Written back, normalised, as the interface requires.
+        // Written back, normalised, as the interface requires. The
+        // fields are local time; what is returned is universal.
         break_down(seconds, from);
-        seconds
+        let universal = universal_of(seconds);
+        (*from).isdst = (universal - seconds != standard_minutes() * 60) as i32;
+        universal
     }
 }
 

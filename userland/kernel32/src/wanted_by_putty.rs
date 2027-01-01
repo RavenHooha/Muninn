@@ -718,8 +718,38 @@ pub(super) fn civil_of(filetime: u64) -> Civil {
     }
 }
 
-/// Local time is universal time: there is no zone set, and the clock
-/// the kernel keeps is the one it was given.
+/// The machine's time zone, as the kernel has it from Muninn's own
+/// setting (`wallclock(2)`): a DYNAMIC_TIME_ZONE_INFORMATION, or none -
+/// with no zone set, local time is universal time. Asked once.
+pub(crate) fn machine_zone() -> Option<&'static [u8; 432]> {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static mut ZONE: [u8; 432] = [0; 432];
+    loop {
+        match STATE.load(Ordering::Acquire) {
+            2 => return Some(unsafe { &*(&raw const ZONE) }),
+            3 => return None,
+            0 if STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+                let mut z = [0u8; 432];
+                let have = unsafe { call(SYS_WALLCLOCK, 2, z.as_mut_ptr() as u64, 0) } == 1;
+                if have {
+                    // Daylight time turned off is a zone with no changes
+                    // in it, which is how Windows hands it out.
+                    if z[428] != 0 {
+                        z[68..84].fill(0);
+                        z[152..168].fill(0);
+                    }
+                    unsafe { (&raw mut ZONE).write(z) };
+                }
+                STATE.store(if have { 2 } else { 3 }, Ordering::Release);
+            }
+            // Another thread is asking this moment.
+            _ => core::hint::spin_loop(),
+        }
+    }
+}
+
+/// The time the machine's zone shows now.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetLocalTime(into: *mut Civil) {
     unsafe {
@@ -728,10 +758,13 @@ pub unsafe extern "win64" fn GetLocalTime(into: *mut Civil) {
         }
         let mut now = 0u64;
         GetSystemTimeAsFileTime(&mut now);
-        into.write_unaligned(civil_of(now));
+        let mut local = 0u64;
+        wanted_by_chromium::FileTimeToLocalFileTime(&now, &mut local);
+        into.write_unaligned(civil_of(local));
     }
 }
 
+/// A time written in the machine's zone as universal time.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn LocalFileTimeToFileTime(local: *const u64, utc: *mut u64) -> i32 {
     unsafe {
@@ -739,20 +772,38 @@ pub unsafe extern "win64" fn LocalFileTimeToFileTime(local: *const u64, utc: *mu
             set_error(EINVAL);
             return 0;
         }
-        utc.write_unaligned(local.read_unaligned());
+        let at = local.read_unaligned();
+        let (whole, rest) = (civil_of(at), at % 10_000);
+        let mut out: Civil = core::mem::zeroed();
+        if wanted_by_unity::TzSpecificLocalTimeToSystemTime(core::ptr::null(), &whole, &mut out) == 0 {
+            return 0;
+        }
+        let mut ft = 0u64;
+        if wanted_by_unity::SystemTimeToFileTime(&out, &mut ft) == 0 {
+            return 0;
+        }
+        utc.write_unaligned(ft + rest);
         1
     }
 }
 
-/// TIME_ZONE_INFORMATION: a bias and two named transitions, 172 bytes.
-/// No zone, so no bias and no transitions, and the answer
-/// TIME_ZONE_ID_UNKNOWN (0) says so the documented way.
+/// TIME_ZONE_INFORMATION: a bias and two named transitions, 172 bytes -
+/// the machine's zone, and which half of it the clock is in now
+/// (TIME_ZONE_ID_STANDARD 1, TIME_ZONE_ID_DAYLIGHT 2, or 0 for a zone
+/// that never changes). A machine with no zone to tell keeps universal
+/// time: no bias, no transitions, "UTC", and 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetTimeZoneInformation(into: *mut u8) -> u32 {
     unsafe {
         if into.is_null() {
             set_error(EINVAL);
             return u32::MAX;
+        }
+        if let Some(z) = machine_zone() {
+            core::ptr::copy_nonoverlapping(z.as_ptr(), into, 172);
+            let mut now = 0u64;
+            GetSystemTimeAsFileTime(&mut now);
+            return wanted_by_unity::period(z.as_ptr(), now).1;
         }
         core::ptr::write_bytes(into, 0, 172);
         for (i, &b) in b"UTC".iter().enumerate() {

@@ -840,8 +840,18 @@ unsafe fn parameters(action: u32, param: u32, data: *mut u8, wide: bool) -> i32 
                 put_font(data, &system_font(), wide);
                 1
             }
-            SPI_GETSCREENSAVEACTIVE | SPI_GETSCREENSAVERRUNNING | SPI_GETCLIENTAREAANIMATION => {
+            SPI_GETSCREENSAVEACTIVE | SPI_GETSCREENSAVERRUNNING => {
                 put_u32(data, 0, 0);
+                1
+            }
+            // Whether what is inside windows may move: it may - nothing
+            // here turns a program's animations off, and Windows' own
+            // setting is on unless its user turned it off. This answered
+            // "off", which a browser passes on to every page as its user
+            // having asked for less motion (prefers-reduced-motion), and
+            // the pages stop their animations.
+            SPI_GETCLIENTAREAANIMATION => {
+                put_u32(data, 0, 1);
                 1
             }
             SPI_SETSCREENSAVEACTIVE => {

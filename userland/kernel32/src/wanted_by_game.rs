@@ -473,15 +473,24 @@ unsafe fn utc_zone(into: *mut u8) {
     unsafe { wanted_by_putty::GetTimeZoneInformation(into) };
 }
 
-/// `GetDynamicTimeZoneInformation`: UTC, with the registry key name
-/// Windows uses for it ("UTC") and dynamic daylight time not disabled
-/// (there is none to disable). TIME_ZONE_ID_UNKNOWN, as for the plain
-/// call: a zone with no daylight time.
+/// `GetDynamicTimeZoneInformation`: the machine's zone with the name of
+/// its registry key ("Eastern Standard Time") and whether daylight time
+/// is turned off, and which half of it the clock is in now, as the plain
+/// call answers. A machine with no zone to tell: UTC, with the key name
+/// Windows uses for it ("UTC"), and TIME_ZONE_ID_UNKNOWN.
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn GetDynamicTimeZoneInformation(into: *mut u8) -> u32 {
     if into.is_null() {
         set_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
+    }
+    if let Some(z) = wanted_by_putty::machine_zone() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(z.as_ptr(), into, 432);
+            let mut now = 0u64;
+            GetSystemTimeAsFileTime(&mut now);
+            return wanted_by_unity::period(z.as_ptr(), now).1;
+        }
     }
     unsafe {
         core::ptr::write_bytes(into, 0, 432);
@@ -507,7 +516,35 @@ unsafe fn names_utc(dynamic: *const u8) -> bool {
     }
 }
 
-/// `GetTimeZoneInformationForYear`: UTC's rules are the same every year.
+/// Whether a DYNAMIC_TIME_ZONE_INFORMATION names the machine's own zone:
+/// its key name, letter for letter, or none given (the current zone).
+unsafe fn names_machine(dynamic: *const u8, z: &[u8; 432]) -> bool {
+    if dynamic.is_null() {
+        return true;
+    }
+    unsafe {
+        let (a, b) = (dynamic.add(172) as *const u16, z.as_ptr().add(172) as *const u16);
+        if a.read_unaligned() == 0 {
+            return true;
+        }
+        for i in 0..128 {
+            let (x, y) = (a.add(i).read_unaligned(), b.add(i).read_unaligned());
+            if x != y {
+                return false;
+            }
+            if x == 0 {
+                break;
+            }
+        }
+        true
+    }
+}
+
+/// `GetTimeZoneInformationForYear`: the machine's zone, or UTC, whose
+/// rules are the same every year. The machine's zone is told with the
+/// rule the kernel read for the year it started in: a year in which the
+/// zone's rule was another is answered with this one - no zone in the
+/// United States or the European Union has changed its rule since 2007.
 /// Another zone asked for by name is not one this system has: FALSE with
 /// ERROR_FILE_NOT_FOUND, which is what Windows says when the zone's
 /// registry key is not there.
@@ -518,6 +555,12 @@ pub unsafe extern "win64" fn GetTimeZoneInformationForYear(
     if into.is_null() {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    if let Some(z) = wanted_by_putty::machine_zone() {
+        if unsafe { names_machine(dynamic, z) } {
+            unsafe { core::ptr::copy_nonoverlapping(z.as_ptr(), into, 172) };
+            return 1;
+        }
     }
     if !dynamic.is_null() && !unsafe { names_utc(dynamic) } {
         set_error(ERROR_FILE_NOT_FOUND);

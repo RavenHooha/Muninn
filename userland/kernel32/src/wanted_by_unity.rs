@@ -205,10 +205,40 @@ fn transition(rule: &Civil, year: u32) -> Option<u64> {
     filetime_of(&t)
 }
 
+/// A zone's bias at a universal time, in minutes to add to local time to
+/// get universal, and which half of the zone that is: 1 standard, 2
+/// daylight, 0 for a zone with no changes in it.
+pub(crate) unsafe fn period(tz: *const u8, utc: u64) -> (i64, u32) {
+    unsafe {
+        let bias = tz_i32(tz, TZ_BIAS) as i64;
+        let standard = tz_date(tz, TZ_STANDARD_DATE);
+        let daylight = tz_date(tz, TZ_DAYLIGHT_DATE);
+        let std_bias = tz_i32(tz, TZ_STANDARD_BIAS) as i64;
+        if standard.month == 0 || daylight.month == 0 {
+            return (bias + std_bias, 0);
+        }
+        let year = wanted_by_putty::civil_of(utc).year as u32;
+        let minute = 600_000_000i64;
+        let dst_bias = tz_i32(tz, TZ_DAYLIGHT_BIAS) as i64;
+        // Daylight time starts at a moment written in standard local
+        // time and ends at one written in daylight local time; both
+        // turned into universal time to compare with the one given.
+        let starts = transition(&daylight, year).map(|t| t as i64 + (bias + std_bias) * minute);
+        let ends = transition(&standard, year).map(|t| t as i64 + (bias + dst_bias) * minute);
+        let in_daylight = match (starts, ends) {
+            (Some(s), Some(e)) => {
+                let t = utc as i64;
+                if s < e { t >= s && t < e } else { !(t >= e && t < s) }
+            }
+            _ => false,
+        };
+        if in_daylight { (bias + dst_bias, 2) } else { (bias + std_bias, 1) }
+    }
+}
+
 /// Universal time to a zone's local time, daylight saving included when
-/// the zone has it. With no zone given, the system's - which is UTC
-/// here, as `GetTimeZoneInformation` says, so the time comes back as it
-/// went in.
+/// the zone has it. With no zone given, the machine's
+/// (`GetTimeZoneInformation`).
 #[unsafe(no_mangle)]
 pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
     zone: *const u8, universal: *const Civil, local: *mut Civil,
@@ -229,30 +259,7 @@ pub unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(
         } else {
             zone
         };
-        let mut bias = tz_i32(tz, TZ_BIAS) as i64;
-        let standard = tz_date(tz, TZ_STANDARD_DATE);
-        let daylight = tz_date(tz, TZ_DAYLIGHT_DATE);
-        if standard.month != 0 && daylight.month != 0 {
-            let year = universal.read_unaligned().year as u32;
-            let minute = 600_000_000i64;
-            let dst_bias = tz_i32(tz, TZ_DAYLIGHT_BIAS) as i64;
-            let std_bias = tz_i32(tz, TZ_STANDARD_BIAS) as i64;
-            // Daylight time starts at a moment written in standard local
-            // time and ends at one written in daylight local time; both
-            // turned into universal time to compare with the one given.
-            let starts = transition(&daylight, year).map(|t| t as i64 + (bias + std_bias) * minute);
-            let ends = transition(&standard, year).map(|t| t as i64 + (bias + dst_bias) * minute);
-            let in_daylight = match (starts, ends) {
-                (Some(s), Some(e)) => {
-                    let t = utc as i64;
-                    if s < e { t >= s && t < e } else { !(t >= e && t < s) }
-                }
-                _ => false,
-            };
-            bias += if in_daylight { dst_bias } else { std_bias };
-        } else {
-            bias += tz_i32(tz, TZ_STANDARD_BIAS) as i64;
-        }
+        let (bias, _) = period(tz, utc);
         let local_ft = utc as i64 - bias * 600_000_000;
         if local_ft < 0 {
             set_error(ERROR_INVALID_PARAMETER);
